@@ -1,0 +1,1281 @@
+/**
+ * hud.js —— DOM 层界面：回合指示 / 将军横幅 / 走子记录 / 吃子陈列 /
+ *            toast / 结束面板 / 帮助面板 / 加载进度
+ *
+ * 所有 DOM 查询都做空值保护：即使某个节点缺失也不会让游戏崩溃。
+ * class / id 命名严格遵循契约第 5 节与 index.html。
+ */
+
+import {
+  RED, BLACK, SIDE_NAMES, PIECE_NAMES, PALETTE, TIMING, PT
+} from '../core/constants.ts';
+
+const $ = (sel: string, root: Document = document): any => root.querySelector(sel);
+const $$ = (sel: string, root: Document = document): any[] => Array.from(root.querySelectorAll(sel));
+
+/** 规则速查（Windex：一句话说清每个子怎么走） */
+export const RULE_CHEATSHEET = [
+  ['帥 / 將', '九宫内每次走一步直线，不能出九宫；双方将帅不可在同一纵线上直接照面（白脸将）。'],
+  ['仕 / 士', '九宫内每次走一步斜线，不能出九宫。'],
+  ['相 / 象', '走"田"字（斜走两格），田字中心有子则被"塞象眼"，且永远不可过河。'],
+  ['馬', '走"日"字，若移动方向的相邻格有子则被"蹩马腿"，此方向不可走。'],
+  ['俥 / 車', '直线任意步，路径上不能有任何棋子。'],
+  ['炮 / 砲', '不吃子时走法同车；吃子时中间必须**恰好隔一个棋子**（炮架）。'],
+  ['兵 / 卒', '过河前只能向前一步；过河后可向前或左右横走一步；任何时候都不能后退。']
+];
+
+/** 快捷键说明 */
+export const SHORTCUTS = [
+  ['R', '复位视角'],
+  ['F', '翻转红黑视角'],
+  ['Space', '俯视 / 斜视切换'],
+  ['U 或 Ctrl+Z', '悔棋'],
+  ['M', '音效开关'],
+  ['N', '重新开局'],
+  ['T', '棋盘居中 / 棋子居中（跟随相机开关）'],
+  ['?', '打开 / 关闭本帮助'],
+  ['Esc', '取消当前选择 / 关闭浮层']
+];
+
+/** L2：复盘模式快捷键（docs/design/review-export-design.md §5.6，追加到帮助面板） */
+export const REVIEW_SHORTCUTS = [
+  ['← / →', '复盘：上一 / 下一步'],
+  ['Shift+← / Shift+→ 或 Home / End', '复盘：跳到开始 / 结尾'],
+  ['Space', '复盘：自动播放 开 / 关'],
+  ['Esc', '复盘：退出复盘']
+];
+
+// ---------------------------------------------------------------------------
+// T-004 / T-005：联机阶段视图模型（纯函数，无 DOM）
+// ---------------------------------------------------------------------------
+// 为什么抽成纯视图模型：握手期间 label / 主按钮 / 码文本 / 状态文字必须原子同步，
+// 历史 bug 正是各处只改其中一项。把「阶段→视图」收敛到一张表，setNetPhase 只做落盘。
+// T-005：码的生成/复制/粘贴全部收进浮层；发码区与贴码区由同一阶段原子驱动。
+
+export const NET_PHASES = [
+  'idle',
+  'host-input',
+  'host-code-ready',
+  'host-await-peer',
+  'guest-await-input',
+  'guest-code-ready',
+  'connected',
+  'disconnected'
+] as const;
+
+export type NetPhase = typeof NET_PHASES[number];
+
+/**
+ * 房主生成对局码后必须进入的下一阶段（死状态机修复的唯一真源）。
+ * 旧实现停在 host-code-ready（只读 + 复制），对方码没有可贴的入口；
+ * main.netOffer 与单测都引用本常量，避免两处各写一遍再漂移。
+ */
+export const HOST_AFTER_OFFER_PHASE: NetPhase = 'host-await-peer';
+
+export interface NetPhaseCtx {
+  /** 贴码输入框内容；null/undefined = 保留用户当前输入，不覆写。 */
+  code?: string | null;
+  /** 发给对方的码文本；null/undefined = 保留当前展示。 */
+  shareCode?: string | null;
+  /** 附加状态前缀（局号 / 座位 / 胜场），阶段自身的状态词由阶段表提供。 */
+  detail?: string;
+}
+
+export interface NetPhaseView {
+  label: string;          // ① 贴码输入框 label
+  buttonText: string;     // ② 单一主按钮文案
+  buttonAction: string;   // 主按钮派发的语义动作（'' 表示不可点）
+  buttonDisabled: boolean;
+  code: string | null;    // ③ 贴码框内容；null = 保留现状
+  codeVisible: boolean;
+  codeEditable: boolean;
+  placeholder: string;
+  status: string;         // ④ 状态文字
+  seatsVisible: boolean;  // 连上后显示昵称/座位/胜场
+  rolesVisible: boolean;  // 仅 idle 显示三角色选择
+  /** 发码区：把这段发给对方（只读文本 + 复制） */
+  shareLabel: string;
+  shareCode: string | null;
+  shareVisible: boolean;
+  copyText: string;
+  copyVisible: boolean;
+  /** 码浮层在本阶段是否自动弹出 */
+  modalVisible: boolean;
+}
+
+type PhaseBase = Omit<NetPhaseView, 'code' | 'shareCode' | 'status'> & { statusWord: string };
+
+const NET_PHASE_TABLE: Record<NetPhase, PhaseBase> = {
+  idle: {
+    label: '对局码', buttonText: '生成对局码', buttonAction: '', buttonDisabled: true,
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '未选择角色',
+    seatsVisible: false, rolesVisible: true,
+    shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
+    modalVisible: false
+  },
+  'host-input': {
+    label: '对局码', buttonText: '生成对局码', buttonAction: 'offer', buttonDisabled: false,
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '准备生成对局码',
+    seatsVisible: false, rolesVisible: false,
+    shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
+    modalVisible: true
+  },
+  'host-code-ready': {
+    label: '把这段发给对方', buttonText: '复制发给对方', buttonAction: 'copy', buttonDisabled: false,
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '对局码已生成，发给对方',
+    seatsVisible: false, rolesVisible: false,
+    shareLabel: '把这段发给对方', shareVisible: true, copyText: '复制发给对方', copyVisible: false,
+    modalVisible: true
+  },
+  'host-await-peer': {
+    label: '把对方发来的贴到这里', buttonText: '确认连接', buttonAction: 'connect', buttonDisabled: false,
+    codeVisible: true, codeEditable: true, placeholder: '把对方发来的贴到这里', statusWord: '已发出确认，等待连接',
+    seatsVisible: false, rolesVisible: false,
+    shareLabel: '把这段发给对方', shareVisible: true, copyText: '复制发给对方', copyVisible: true,
+    modalVisible: true
+  },
+  'guest-await-input': {
+    label: '把对方发来的贴到这里', buttonText: '加入对局', buttonAction: 'answer', buttonDisabled: false,
+    codeVisible: true, codeEditable: true, placeholder: '把对方发来的贴到这里', statusWord: '等待粘贴对局码',
+    seatsVisible: false, rolesVisible: false,
+    shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
+    modalVisible: true
+  },
+  'guest-code-ready': {
+    label: '把这段发给对方', buttonText: '复制发给对方', buttonAction: 'copy', buttonDisabled: false,
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '对局码已生成，发给对方',
+    seatsVisible: false, rolesVisible: false,
+    shareLabel: '把这段发给对方', shareVisible: true, copyText: '复制发给对方', copyVisible: false,
+    modalVisible: true
+  },
+  connected: {
+    label: '对局信息', buttonText: '已连接', buttonAction: '', buttonDisabled: true,
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '已连接',
+    seatsVisible: true, rolesVisible: false,
+    shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
+    modalVisible: false
+  },
+  disconnected: {
+    label: '对局信息', buttonText: '已断线', buttonAction: '', buttonDisabled: true,
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '已断线（可在高级选项重连）',
+    seatsVisible: true, rolesVisible: false,
+    shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
+    modalVisible: false
+  }
+};
+
+/** 阶段 → 视图的唯一映射；setNetPhase 与单测都只认它。 */
+export function computeNetPhaseView(phase: NetPhase, ctx: NetPhaseCtx = {}): NetPhaseView {
+  const base = NET_PHASE_TABLE[phase] || NET_PHASE_TABLE.idle;
+  const { statusWord, ...view } = base;
+  const detail = ctx.detail ? `${ctx.detail} · ` : '';
+  return {
+    ...view,
+    code: ctx.code == null ? null : String(ctx.code),
+    shareCode: ctx.shareCode == null ? null : String(ctx.shareCode),
+    status: `${detail}${statusWord}`
+  };
+}
+
+export class HUD {
+  opts: Record<string, any>;
+  loadingScreen: any;
+  loadingFill: any;
+  loadingText: any;
+  loadingError: any;
+  hud: any;
+  turnIndicator: any;
+  turnSwatch: any;
+  turnLabel: any;
+  turnMeta: any;
+  checkBanner: any;
+  moveLog: any;
+  moveLogList: any;
+  moveLogEmpty: any;
+  moveLogCollapse: any;
+  btnReview: any;
+  btnExport: any;
+  exportPanel: any;
+  btnExportClose: any;
+  tabUcci: any;
+  tabChinese: any;
+  exportUcciPre: any;
+  exportChinesePre: any;
+  btnCopy: any;
+  btnDownload: any;
+  reviewBar: any;
+  reviewCursor: any;
+  rvFirst: any;
+  rvPrev: any;
+  rvNext: any;
+  rvLast: any;
+  rvPlay: any;
+  rvInterval: any;
+  rvExit: any;
+  btnReviewGameOver: any;
+  _exportTab: string;
+  capturedRed: any;
+  capturedBlack: any;
+  toastContainer: any;
+  gameOver: any;
+  gameOverTitle: any;
+  gameOverDetail: any;
+  gameOverStats: any;
+  btnAgain: any;
+  helpPanel: any;
+  helpToggle: any;
+  helpContent: any;
+  helpClose: any;
+  helpBackdrop: any;
+  /** T-002 联机面板：昵称/状态/座位一律 textContent 写入，禁 innerHTML。 */
+  netPanel: any;
+  netRoles: any;        // 三个 .net-role 角色按钮
+  netRolesBox: any;     // 角色选择容器（仅 idle 显示）
+  netNickname: any;
+  netCodeField: any;    // code 输入框那一 .net-field 容器（含 label）
+  netCodeLabel: any;    // ① label 文案
+  netCode: any;
+  netStatus: any;
+  netSeats: any;
+  btnNetPrimary: any;   // ② 阶段化单一主按钮（action 由 data-net-action 决定）
+  btnNetLeave: any;
+  btnNetClose: any;
+  btnNetReconnect: any;     // T-003：断线重连入口
+  btnNetSpectator: any;     // T-003：host 生成观战码
+  btnNetNext: any;          // T-003：终局面板「开下一局」（仅 host 可见）
+  gameOverNext: any;        // T-003：「下一局由 X 执红先走」
+  _netPrimaryDisabledByPhase: boolean; // setNetBusy(false) 时据此恢复，不覆盖阶段禁用态
+  /** T-005：码交互浮层（发码/贴码/复制全在此闭环，主面板只留昵称与交互入口） */
+  netModal: any;
+  netModalBackdrop: any;
+  netModalStatus: any;
+  netShareField: any;
+  netShareLabel: any;
+  netShareCode: any;
+  btnNetCopy: any;
+  btnNetModalClose: any;
+  btnNetModalReopen: any;
+  _netModalPhase: NetPhase | null;  // 阶段切换时重置「已关闭」，同一阶段内尊重用户关闭
+  _netModalDismissed: boolean;
+  /** T-008 悔棋确认浮层：只做语义回调，昵称等信息一律 textContent 写入。 */
+  undoRequest: any;
+  undoRequestBackdrop: any;
+  undoRequestInfo: any;
+  btnUndoAccept: any;
+  btnUndoReject: any;
+  _undoDecision: { onAccept: () => void, onReject: () => void } | null;
+  _toasts: Array<{ el: HTMLElement, timer: ReturnType<typeof setTimeout> }>;
+  _timerStart: number;
+  _timerRunning: boolean;
+  _lastTurnSide: string | null;
+
+  constructor(opts: Record<string, any> = {}) {
+    this.opts = opts;
+
+    // —— 加载 ——
+    this.loadingScreen = $('#loading-screen');
+    this.loadingFill = $('#loading-screen .loading-fill');
+    this.loadingText = $('#loading-screen .loading-text');
+    this.loadingError = $('#loading-screen .loading-error');
+
+    // —— HUD ——
+    this.hud = $('#hud');
+    this.turnIndicator = $('.turn-indicator');
+    this.turnSwatch = $('.turn-indicator .turn-swatch');
+    this.turnLabel = $('.turn-indicator .turn-label');
+    this.turnMeta = $('.turn-indicator .turn-meta');
+    this.checkBanner = $('.check-banner');
+
+    // —— 走子记录 ——
+    this.moveLog = $('#move-log');
+    this.moveLogList = $('.move-log-list');
+    this.moveLogEmpty = $('.move-log-empty');
+    this.moveLogCollapse = $('.move-log-collapse');   // UI-FIX-123：可折叠（移动端不遮棋盘）
+
+    // —— L2 复盘 / 导出 ——
+    this.btnReview = $('#btn-review');
+    this.btnExport = $('#btn-export');
+    this.exportPanel = $('#export-panel');
+    this.btnExportClose = $('#btn-export-close');
+    this.tabUcci = $('#tab-ucci');
+    this.tabChinese = $('#tab-chinese');
+    this.exportUcciPre = $('#export-ucci');
+    this.exportChinesePre = $('#export-chinese');
+    this.btnCopy = $('#btn-copy');
+    this.btnDownload = $('#btn-download');
+    this.reviewBar = $('#review-bar');
+    this.reviewCursor = $('#rv-cursor');
+    this.rvFirst = $('#rv-first');
+    this.rvPrev = $('#rv-prev');
+    this.rvNext = $('#rv-next');
+    this.rvLast = $('#rv-last');
+    this.rvPlay = $('#rv-play');
+    this.rvInterval = $('#rv-interval');
+    this.rvExit = $('#rv-exit');
+    this.btnReviewGameOver = $('#btn-review-gameover');
+    this._exportTab = 'ucci';
+
+    // —— 吃子陈列 ——
+    this.capturedRed = $('.captured-red');
+    this.capturedBlack = $('.captured-black');
+
+    // —— toast ——
+    this.toastContainer = $('#toast-container');
+
+    // —— 结束面板 ——
+    this.gameOver = $('#game-over');
+    this.gameOverTitle = $('.game-over-title');
+    this.gameOverDetail = $('.game-over-detail');
+    this.gameOverStats = $('.game-over-stats');
+    this.btnAgain = $('#btn-again');
+
+    // —— 帮助 ——
+    this.helpPanel = $('.help-panel');
+    this.helpToggle = $('.help-toggle');
+    this.helpContent = $('.help-content');
+    this.helpClose = $('.help-close');        // UI-FIX-123：规则浮层关闭按钮
+    this.helpBackdrop = $('.help-backdrop');  // UI-FIX-123：点击遮罩关闭
+
+    // —— T-002 联机面板 ——
+    this.netPanel = $('#net-panel');
+    this.netRoles = Array.from(document.querySelectorAll('.net-role'));
+    this.netRolesBox = $('#net-roles');
+    this.netNickname = $('#net-nickname');
+    this.netCodeField = $('#net-code-field');
+    this.netCodeLabel = $('#net-code-label');
+    this.netCode = $('#net-code');
+    this.netStatus = $('#net-status');
+    this.netSeats = $('#net-seats');
+    this.btnNetPrimary = $('#btn-net-primary');
+    this.btnNetLeave = $('#btn-net-leave');
+    this.btnNetClose = $('#btn-net-close');
+    this.btnNetReconnect = $('#btn-net-reconnect');
+    this.btnNetSpectator = $('#btn-net-spectator');
+    this.btnNetNext = $('#btn-net-next');
+    this.gameOverNext = $('.game-over-next');
+
+    // —— T-005：码交互浮层 ——
+    this.netModal = $('#net-code-modal');
+    this.netModalBackdrop = $('#net-code-modal-backdrop');
+    this.netModalStatus = $('#net-modal-status');
+    this.netShareField = $('#net-share-field');
+    this.netShareLabel = $('#net-share-label');
+    this.netShareCode = $('#net-share-code');
+    this.btnNetCopy = $('#btn-net-copy');
+    this.btnNetModalClose = $('#btn-net-modal-close');
+    this.btnNetModalReopen = $('#btn-net-modal-reopen');
+    this._netModalPhase = null;
+    this._netModalDismissed = false;
+
+    // —— T-008：悔棋确认浮层 ——
+    this.undoRequest = $('#undo-request-modal');
+    this.undoRequestBackdrop = $('#undo-request-backdrop');
+    this.undoRequestInfo = $('#undo-request-info');
+    this.btnUndoAccept = $('#btn-undo-accept');
+    this.btnUndoReject = $('#btn-undo-reject');
+    this._undoDecision = null;
+
+    this._netPrimaryDisabledByPhase = false;
+    this._toasts = [];
+    this._timerStart = 0;
+    this._timerRunning = false;
+    this._lastTurnSide = null;
+
+    this._bind();
+    this.renderHelp();
+    // 移动端默认折叠对局记录，避免遮挡核心棋盘（UI-FIX-123）
+    if (typeof matchMedia === 'function' && matchMedia('(max-width: 768px)').matches) {
+      this.toggleMoveLog(true);
+    }
+  }
+
+  _bind(): void {
+    if (this.helpToggle) {
+      this.helpToggle.addEventListener('click', () => this.toggleHelp());
+    }
+    if (this.helpClose) {
+      this.helpClose.addEventListener('click', () => this.toggleHelp(false));
+    }
+    if (this.helpBackdrop) {
+      this.helpBackdrop.addEventListener('click', () => this.toggleHelp(false));
+    }
+    if (this.moveLogCollapse) {
+      this.moveLogCollapse.addEventListener('click', () => this.toggleMoveLog());
+    }
+    if (this.btnAgain) {
+      this.btnAgain.addEventListener('click', () => {
+        this.hideGameOver();
+        if (this.opts.onRestart) this.opts.onRestart();
+      });
+    }
+    const closeBtn = $('#game-over .game-over-close');
+    if (closeBtn) closeBtn.addEventListener('click', () => this.hideGameOver());
+
+    if (this.moveLogList) {
+      this.moveLogList.addEventListener('click', (ev: Event) => {
+        const cell = (ev.target as HTMLElement).closest('[data-move-index]') as HTMLElement | null;
+        if (!cell) return;
+        const idx = Number(cell.dataset.moveIndex);
+        if (Number.isNaN(idx) || idx < 0) return;
+        if (this.opts.onPreviewMove) this.opts.onPreviewMove(idx);
+      });
+      // L2：双击着法 → 进入复盘到该步（或复盘内跳转）
+      this.moveLogList.addEventListener('dblclick', (ev: Event) => {
+        const cell = (ev.target as HTMLElement).closest('[data-move-index]') as HTMLElement | null;
+        if (!cell) return;
+        const idx = Number(cell.dataset.moveIndex);
+        if (Number.isNaN(idx) || idx < 0) return;
+        if (this.opts.onMoveLogDblClick) this.opts.onMoveLogDblClick(idx);
+      });
+    }
+
+    // —— L2：棋谱导出 ——
+    if (this.btnExport) {
+      this.btnExport.addEventListener('click', () => { if (this.opts.onExport) this.opts.onExport(); });
+    }
+    if (this.btnExportClose) {
+      this.btnExportClose.addEventListener('click', () => this.closeExportPanel());
+    }
+    if (this.tabUcci) {
+      this.tabUcci.addEventListener('click', () => this.setExportTab('ucci'));
+    }
+    if (this.tabChinese) {
+      this.tabChinese.addEventListener('click', () => this.setExportTab('chinese'));
+    }
+    if (this.btnCopy) {
+      this.btnCopy.addEventListener('click', () => {
+        if (this._exportPanelOpen()) this.copyText(this.getExportText());
+      });
+    }
+    if (this.btnDownload) {
+      this.btnDownload.addEventListener('click', () => {
+        if (this._exportPanelOpen()) this.downloadText(this.getExportText(), this._exportFilename());
+      });
+    }
+
+    // —— L2：复盘控制条 ——
+    const reviewBind = (el: any, action: string) => {
+      if (!el) return;
+      el.addEventListener('click', () => { if (this.opts[action]) this.opts[action](); });
+    };
+    reviewBind(this.rvFirst, 'onReviewFirst');
+    reviewBind(this.rvPrev, 'onReviewPrev');
+    reviewBind(this.rvNext, 'onReviewNext');
+    reviewBind(this.rvLast, 'onReviewLast');
+    reviewBind(this.rvPlay, 'onReviewTogglePlay');
+    reviewBind(this.rvExit, 'onReviewExit');
+    if (this.rvInterval) {
+      this.rvInterval.addEventListener('change', (ev: Event) => {
+        if (this.opts.onReviewInterval) this.opts.onReviewInterval(Number((ev.target as HTMLSelectElement).value));
+      });
+    }
+    // T-009：昵称纯文本持久化 —— change / 失焦派发语义事件，UI 不碰 localStorage
+    if (this.netNickname) {
+      const persistNickname = () => {
+        if (this.opts.onNetNicknameChange) this.opts.onNetNicknameChange(this.getNetNickname());
+      };
+      this.netNickname.addEventListener('change', persistNickname);
+      this.netNickname.addEventListener('blur', persistNickname);
+    }
+    if (this.btnReviewGameOver) {
+      this.btnReviewGameOver.addEventListener('click', () => {
+        if (this.opts.onReviewEnter) this.opts.onReviewEnter();
+      });
+    }
+    // L2：move-log 头部「复盘」按钮
+    if (this.btnReview) {
+      this.btnReview.addEventListener('click', () => { if (this.opts.onReviewEnter) this.opts.onReviewEnter(); });
+    }
+
+    // —— T-002：联机面板（只派发语义回调，业务状态留在 main） ——
+    for (const btn of this.netRoles) {
+      btn.addEventListener('click', () => {
+        if (this.opts.onNetRole) this.opts.onNetRole(String((btn as HTMLElement).dataset.role || ''));
+      });
+    }
+    const netBind = (el: any, action: string) => {
+      if (!el) return;
+      el.addEventListener('click', () => { if (this.opts[action]) this.opts[action](); });
+    };
+    // 单一主按钮：语义动作由 setNetPhase 写入 data-net-action，UI 不持有握手状态
+    if (this.btnNetPrimary) {
+      this.btnNetPrimary.addEventListener('click', () => {
+        const actionMap: Record<string, string> = {
+          offer: 'onNetOffer', answer: 'onNetAnswer',
+          connect: 'onNetConnect', copy: 'onNetCopy'
+        };
+        const action = String((this.btnNetPrimary as HTMLElement).dataset.netAction || '');
+        const cb = actionMap[action];
+        if (cb && this.opts[cb]) this.opts[cb]();
+      });
+    }
+    netBind(this.btnNetLeave, 'onNetLeave');
+    netBind(this.btnNetClose, 'onNetClose');
+    netBind(this.btnNetReconnect, 'onNetReconnect');
+    netBind(this.btnNetSpectator, 'onNetSpectator');
+    netBind(this.btnNetNext, 'onNetNextGame');
+
+    // —— T-005：码浮层（表现层只管开关/焦点，业务动作仍派发语义回调） ——
+    if (this.btnNetCopy) {
+      this.btnNetCopy.addEventListener('click', () => { if (this.opts.onNetCopy) this.opts.onNetCopy(); });
+    }
+    if (this.btnNetModalClose) {
+      this.btnNetModalClose.addEventListener('click', () => this.closeNetCodeModal(true));
+    }
+    if (this.netModalBackdrop) {
+      this.netModalBackdrop.addEventListener('click', () => this.closeNetCodeModal(true));
+    }
+    if (this.btnNetModalReopen) {
+      this.btnNetModalReopen.addEventListener('click', () => this.reopenNetCodeModal());
+    }
+    // —— T-008：悔棋确认（表现层只派发语义回调，棋盘决策留在 main） ——
+    if (this.btnUndoAccept) {
+      this.btnUndoAccept.addEventListener('click', () => this._resolveUndoRequest(true));
+    }
+    if (this.btnUndoReject) {
+      this.btnUndoReject.addEventListener('click', () => this._resolveUndoRequest(false));
+    }
+    if (this.undoRequestBackdrop) {
+      this.undoRequestBackdrop.addEventListener('click', () => this._resolveUndoRequest(false));
+    }
+    // Esc：controls 在输入框聚焦时跳过快捷键，这里独立兜底保证浮层一定能关。
+    window.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape' || !this.isNetCodeModalOpen()) return;
+      ev.preventDefault();
+      this.closeNetCodeModal(true);
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // 加载界面
+  // -------------------------------------------------------------------------
+
+  /**
+   * @param {number} pct 0..1
+   * @param {string} [text]
+   */
+  setLoadingProgress(pct: number, text?: string): void {
+    const p = Math.max(0, Math.min(1, pct));
+    if (this.loadingFill) this.loadingFill.style.width = (p * 100).toFixed(1) + '%';
+    if (text && this.loadingText) this.loadingText.textContent = text;
+  }
+
+  /** 淡出加载界面 */
+  hideLoading(delay = 260): Promise<void> {
+    if (!this.loadingScreen) return Promise.resolve();
+    return new Promise(resolve => {
+      setTimeout(() => {
+        this.loadingScreen.classList.add('is-hidden');
+        setTimeout(() => {
+          if (this.loadingScreen) this.loadingScreen.style.display = 'none';
+          resolve();
+        }, 700);
+      }, delay);
+    });
+  }
+
+  /**
+   * 在加载界面显示可读错误（替代白屏）。
+   * @param links 可选诊断链接（白名单：仅允许 edge:// chrome:// https:// http://），
+   *              渲染为可点击按钮，避免误导用户仅靠「开启硬件加速」无法解决时无处着手。
+   */
+  showFatalError(message: string, detail?: string, links?: { label: string; url: string }[]): void {
+    if (this.loadingScreen) {
+      this.loadingScreen.style.display = '';
+      this.loadingScreen.classList.remove('is-hidden');
+      this.loadingScreen.classList.add('has-error');
+    }
+    if (this.loadingText) this.loadingText.textContent = message || '初始化失败';
+    if (this.loadingFill) this.loadingFill.style.width = '100%';
+    if (this.loadingError) {
+      this.loadingError.style.display = 'block';
+      this.loadingError.textContent = detail || '';
+    } else if (this.loadingScreen) {
+      const p = document.createElement('pre');
+      p.className = 'loading-error';
+      p.textContent = detail || '';
+      this.loadingScreen.appendChild(p);
+    }
+    // 诊断链接（白名单，杜绝 XSS）
+    const ALLOW = /^(edge:\/\/|chrome:\/\/|https:\/\/|http:\/\/)/i;
+    const box0 = this.loadingScreen?.querySelector('.loading-links') as HTMLElement | null;
+    let box = box0;
+    if (links && links.length) {
+      if (!box && this.loadingScreen) {
+        const inner = this.loadingScreen.querySelector('.loading-inner');
+        box = document.createElement('div');
+        box.className = 'loading-links';
+        if (inner) inner.appendChild(box); else this.loadingScreen.appendChild(box);
+      }
+      if (box) {
+        box.innerHTML = '';
+        box.style.display = 'flex';
+        for (const l of links) {
+          if (!ALLOW.test(l.url)) continue;
+          const a = document.createElement('a');
+          a.className = 'loading-link';
+          a.textContent = l.label;
+          a.href = l.url;
+          // 浏览器禁止网页直接跳转内部页（edge:// chrome://），改为点击复制地址并提示手动访问
+          if (/^(edge:\/\/|chrome:\/\/)/i.test(l.url)) {
+            a.addEventListener('click', (ev) => {
+              ev.preventDefault();
+              try { navigator.clipboard?.writeText(l.url); } catch (e) { /* 忽略 */ }
+              a.textContent = `已复制地址，请在地址栏粘贴访问：${l.url}`;
+            });
+          } else {
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+          }
+          box.appendChild(a);
+        }
+      }
+    } else if (box) {
+      box.style.display = 'none';
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 回合 / 将军
+  // -------------------------------------------------------------------------
+
+  /**
+   * @param {'r'|'b'} side
+   * @param {{aiThinking?:boolean, moveNumber?:number}} [info]
+   */
+  setTurn(side: string, info: { aiThinking?: boolean, moveNumber?: number } = {}): void {
+    if (this.turnIndicator) {
+      this.turnIndicator.classList.toggle('is-red', side === RED);
+      this.turnIndicator.classList.toggle('is-black', side === BLACK);
+      if (this._lastTurnSide !== side) {
+        this.turnIndicator.classList.remove('turn-flip');
+        // 强制重排以重启动画
+        void this.turnIndicator.offsetWidth;
+        this.turnIndicator.classList.add('turn-flip');
+        this._lastTurnSide = side;
+      }
+    }
+    if (this.turnSwatch) {
+      this.turnSwatch.style.background = side === RED ? PALETTE.CSS.chiHongLight : PALETTE.CSS.xuanHei;
+      this.turnSwatch.style.boxShadow = side === RED
+        ? `0 0 12px ${PALETTE.CSS.chiHongLight}`
+        : `0 0 12px ${PALETTE.CSS.qingTong}`;
+    }
+    if (this.turnLabel) {
+      this.turnLabel.textContent = info.aiThinking ? `${SIDE_NAMES[side]}思考中…` : `${SIDE_NAMES[side]}走棋`;
+    }
+    if (this.turnMeta && info.moveNumber != null) {
+      this.turnMeta.textContent = `第 ${info.moveNumber} 回合`;
+    }
+  }
+
+  /**
+   * 将军横幅
+   * @param {boolean} on
+   * @param {'r'|'b'} [side] 被将军的一方
+   */
+  setCheck(on: boolean, side?: string): void {
+    if (!this.checkBanner) return;
+    this.checkBanner.classList.toggle('is-visible', !!on);
+    if (on) {
+      this.checkBanner.textContent = side ? `将 军 ！${SIDE_NAMES[side]}被将` : '将 军 ！';
+      this.checkBanner.setAttribute('aria-hidden', 'false');
+    } else {
+      this.checkBanner.setAttribute('aria-hidden', 'true');
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 走子记录
+  // -------------------------------------------------------------------------
+
+  /**
+   * @param {Array<{no:number, red:string, black:string, redIndex:number, blackIndex:number}>} rows
+   * @param {number} [activeIndex] 高亮的半回合下标
+   */
+  renderMoveLog(rows: Array<{ no: number, red: string, black: string, redIndex: number, blackIndex: number }>, activeIndex = -1): void {
+    if (!this.moveLogList) return;
+    if (this.moveLogEmpty) this.moveLogEmpty.style.display = rows.length ? 'none' : '';
+    // L2：有历史才可复盘 / 导出
+    const hasMoves = rows.length > 0;
+    if (this.btnExport) this.btnExport.disabled = !hasMoves;
+    if (this.btnReview) this.btnReview.disabled = !hasMoves;
+    const html = rows.map(r => {
+      const redActive = r.redIndex === activeIndex ? ' is-active' : '';
+      const blackActive = r.blackIndex === activeIndex ? ' is-active' : '';
+      const black = r.black
+        ? `<span class="move-cell move-black${blackActive}" data-move-index="${r.blackIndex}">${escapeHtml(r.black)}</span>`
+        : '<span class="move-cell move-black is-empty">—</span>';
+      return `<li class="move-row">
+        <span class="move-no">${r.no}</span>
+        <span class="move-cell move-red${redActive}" data-move-index="${r.redIndex}">${escapeHtml(r.red)}</span>
+        ${black}
+      </li>`;
+    }).join('');
+    this.moveLogList.innerHTML = html;
+    // 自动滚到底
+    const scroller = this.moveLog && this.moveLog.querySelector('.move-log-scroll') || this.moveLogList;
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  }
+
+  /** 吃子陈列 */
+  renderCaptured(captured: any): void {
+    const fill = (el: any, list: any) => {
+      if (!el) return;
+      if (!list || !list.length) { el.innerHTML = '<span class="captured-none">—</span>'; return; }
+      const order = [PT.ROOK, PT.CANNON, PT.HORSE, PT.ELEPHANT, PT.ADVISOR, PT.PAWN, PT.KING];
+      const sorted = list.slice().sort((a: any, b: any) => order.indexOf(a.type) - order.indexOf(b.type));
+      el.innerHTML = sorted.map((p: any) =>
+        `<span class="captured-chip ${p.side === RED ? 'is-red' : 'is-black'}">${PIECE_NAMES[p.side]?.[p.type] ?? ''}</span>`
+      ).join('');
+    };
+    // captured[RED] = 被吃掉的红子
+    fill(this.capturedRed, captured && captured[RED]);
+    fill(this.capturedBlack, captured && captured[BLACK]);
+  }
+
+  // -------------------------------------------------------------------------
+  // 计时
+  // -------------------------------------------------------------------------
+
+  startTimer(): void { this._timerStart = performance.now(); this._timerRunning = true; }
+  stopTimer(): void { this._timerRunning = false; }
+
+  updateTimer(): void {
+    if (!this._timerRunning) return;
+    const el = $('.hud-timer');
+    if (!el) return;
+    const s = Math.floor((performance.now() - this._timerStart) / 1000);
+    const mm = String(Math.floor(s / 60)).padStart(2, '0');
+    const ss = String(s % 60).padStart(2, '0');
+    el.textContent = `${mm}:${ss}`;
+  }
+
+  // -------------------------------------------------------------------------
+  // Toast
+  // -------------------------------------------------------------------------
+
+  /**
+   * @param {string} msg
+   * @param {'info'|'warn'|'error'|'success'|'check'} [type]
+   * @param {number} [life] 秒
+   */
+  showToast(msg: string, type: string = 'info', life: number = TIMING.toastLife): HTMLElement | null {
+    if (!msg) return null;
+    const container = this.toastContainer || document.body;
+    const el = document.createElement('div');
+    el.className = `toast toast-${type}`;
+    el.setAttribute('role', 'status');
+    el.textContent = msg;
+    container.appendChild(el);
+    // 触发入场动画
+    requestAnimationFrame(() => el.classList.add('is-in'));
+
+    const timer = setTimeout(() => {
+      el.classList.remove('is-in');
+      el.classList.add('is-out');
+      setTimeout(() => { if (el.parentNode) el.parentNode.removeChild(el); }, 420);
+    }, life * 1000);
+
+    // 最多同时 4 条
+    this._toasts.push({ el, timer });
+    while (this._toasts.length > 4) {
+      const old = this._toasts.shift()!;
+      clearTimeout(old.timer);
+      if (old.el.parentNode) old.el.parentNode.removeChild(old.el);
+    }
+    return el;
+  }
+
+  clearToasts(): void {
+    for (const t of this._toasts) {
+      clearTimeout(t.timer);
+      if (t.el.parentNode) t.el.parentNode.removeChild(t.el);
+    }
+    this._toasts.length = 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // T-008 · 悔棋确认浮层（信息在前、按钮在后；昵称只走 textContent）
+  // -------------------------------------------------------------------------
+
+  showUndoRequest(info: { requesterName: string, steps: number, turn: number,
+    onAccept: () => void, onReject: () => void }): void {
+    this._undoDecision = { onAccept: info.onAccept, onReject: info.onReject };
+    if (this.undoRequestInfo) {
+      this.undoRequestInfo.textContent =
+        `${info.requesterName} 请求退回上一回合（退 ${info.steps} 步）· 当前第 ${info.turn} 回合`;
+    }
+    if (this.undoRequest) {
+      this.undoRequest.classList.add('is-visible');
+      this.undoRequest.setAttribute('aria-hidden', 'false');
+    }
+    if (this.undoRequestBackdrop) this.undoRequestBackdrop.classList.add('is-visible');
+  }
+
+  hideUndoRequest(): void {
+    this._undoDecision = null;
+    if (this.undoRequest) {
+      this.undoRequest.classList.remove('is-visible');
+      this.undoRequest.setAttribute('aria-hidden', 'true');
+    }
+    if (this.undoRequestBackdrop) this.undoRequestBackdrop.classList.remove('is-visible');
+  }
+
+  isUndoRequestOpen(): boolean {
+    return !!(this.undoRequest && this.undoRequest.classList.contains('is-visible'));
+  }
+
+  private _resolveUndoRequest(accept: boolean): void {
+    const d = this._undoDecision;
+    this.hideUndoRequest();
+    if (!d) return;
+    if (accept) d.onAccept(); else d.onReject();
+  }
+
+  // -------------------------------------------------------------------------
+  // 结束面板
+  // -------------------------------------------------------------------------
+
+  /**
+   * @param {{title:string, detail:string, stats?:Array<[string,string]>, tone?:'win'|'lose'|'draw'}} info
+   */
+  showGameOver(info: any): void {
+    if (!this.gameOver) return;
+    if (this.gameOverTitle) this.gameOverTitle.textContent = info.title || '对局结束';
+    if (this.gameOverDetail) this.gameOverDetail.textContent = info.detail || '';
+    if (this.gameOverStats) {
+      this.gameOverStats.innerHTML = (info.stats || [])
+        .map(([k, v]: [string, string]) => `<div class="stat-row"><span class="stat-k">${escapeHtml(k)}</span><span class="stat-v">${escapeHtml(v)}</span></div>`)
+        .join('');
+    }
+    this.gameOver.classList.remove('tone-win', 'tone-lose', 'tone-draw');
+    if (info.tone) this.gameOver.classList.add(`tone-${info.tone}`);
+    this.gameOver.classList.add('is-visible');
+    this.gameOver.setAttribute('aria-hidden', 'false');
+    this.setNetNextInfo(info.nextText || '', !!info.canNext);
+  }
+
+  hideGameOver(): void {
+    if (!this.gameOver) return;
+    this.gameOver.classList.remove('is-visible');
+    this.gameOver.setAttribute('aria-hidden', 'true');
+    this.setNetNextInfo('', false);
+  }
+
+  // -------------------------------------------------------------------------
+  // 帮助面板
+  // -------------------------------------------------------------------------
+
+  renderHelp(): void {
+    if (!this.helpContent) return;
+    const rules = RULE_CHEATSHEET.map(([name, desc]) =>
+      `<div class="help-rule"><span class="help-piece">${escapeHtml(name)}</span><span class="help-desc">${(desc ?? '').replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')}</span></div>`
+    ).join('');
+    const keys = SHORTCUTS.map(([k, d]) =>
+      `<div class="help-key-row"><kbd>${escapeHtml(k)}</kbd><span>${escapeHtml(d)}</span></div>`
+    ).join('');
+    // L2：复盘模式快捷键（design §5.6）
+    const reviewKeys = REVIEW_SHORTCUTS.map(([k, d]) =>
+      `<div class="help-key-row"><kbd>${escapeHtml(k)}</kbd><span>${escapeHtml(d)}</span></div>`
+    ).join('');
+    this.helpContent.innerHTML = `
+      <section class="help-section">
+        <h3 class="help-title">走子规则速查</h3>
+        ${rules}
+      </section>
+      <section class="help-section">
+        <h3 class="help-title">界面提示</h3>
+        <div class="help-rule"><span class="help-piece">绿色光圈</span><span class="help-desc">可以落子的空点</span></div>
+        <div class="help-rule"><span class="help-piece">红色准星</span><span class="help-desc">可以吃掉的敌方棋子</span></div>
+        <div class="help-rule"><span class="help-piece">灰色叉号</span><span class="help-desc">因蹩马腿 / 塞象眼 / 不可过河而走不到的点</span></div>
+        <div class="help-rule"><span class="help-piece">蓝金方框</span><span class="help-desc">上一步的起点与终点</span></div>
+        <div class="help-rule"><span class="help-piece">红色脉冲环</span><span class="help-desc">正在被将军的将 / 帅</span></div>
+      </section>
+      <section class="help-section">
+        <h3 class="help-title">快捷键</h3>
+        ${keys}
+      </section>
+      <section class="help-section">
+        <h3 class="help-title">复盘模式</h3>
+        ${reviewKeys}
+        <div class="help-rule"><span class="help-piece">入口</span><span class="help-desc">move-log「复盘」按钮，或双击某步着法；结束面板「复盘本局」</span></div>
+        <div class="help-rule"><span class="help-piece">说明</span><span class="help-desc">复盘期间输入与 AI 冻结，Esc 退出后原样恢复</span></div>
+      </section>
+      <section class="help-section">
+        <h3 class="help-title">操作方式</h3>
+        <div class="help-rule"><span class="help-piece">选子</span><span class="help-desc">单击己方棋子，再单击目标点落子（无需拖拽）</span></div>
+        <div class="help-rule"><span class="help-piece">换选</span><span class="help-desc">直接点击己方另一枚棋子即可切换</span></div>
+        <div class="help-rule"><span class="help-piece">视角</span><span class="help-desc">按住拖动旋转，滚轮缩放</span></div>
+      </section>`;
+  }
+
+  toggleHelp(force?: boolean): boolean {
+    if (!this.helpPanel) return false;
+    const open = force != null ? force : !this.helpPanel.classList.contains('is-open');
+    this.helpPanel.classList.toggle('is-open', open);
+    this.helpPanel.setAttribute('aria-hidden', open ? 'false' : 'true');
+    if (this.helpToggle) this.helpToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    // UI-FIX-123：遮罩随浮层显隐；关闭后清理焦点，保证再打开状态干净
+    if (this.helpBackdrop) this.helpBackdrop.classList.toggle('is-open', open);
+    if (!open && document.activeElement && this.helpClose &&
+        (document.activeElement === this.helpClose || document.activeElement === this.helpToggle)) {
+      (document.activeElement as HTMLElement).blur();
+    }
+    return open;
+  }
+
+  /**
+   * 对局记录折叠 / 展开（UI-FIX-123：移动端不遮挡棋盘）。
+   * @param {boolean} [force]
+   * @returns {boolean} 折叠后是否为 collapsed
+   */
+  toggleMoveLog(force?: boolean): boolean {
+    if (!this.moveLog) return false;
+    const collapsed = force != null ? !!force : !this.moveLog.classList.contains('is-collapsed');
+    this.moveLog.classList.toggle('is-collapsed', collapsed);
+    if (this.moveLogCollapse) this.moveLogCollapse.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    return collapsed;
+  }
+
+  // -------------------------------------------------------------------------
+  // L2 · 棋谱导出面板（design §4：双 Tab + 复制/下载）
+  // -------------------------------------------------------------------------
+
+  /** 切换导出面板 Tab（ucci / chinese），并同步内容显隐 */
+  setExportTab(tab: string): void {
+    this._exportTab = tab === 'chinese' ? 'chinese' : 'ucci';
+    const isUcci = this._exportTab === 'ucci';
+    if (this.tabUcci) {
+      this.tabUcci.classList.toggle('is-active', isUcci);
+      this.tabUcci.setAttribute('aria-selected', isUcci ? 'true' : 'false');
+    }
+    if (this.tabChinese) {
+      this.tabChinese.classList.toggle('is-active', !isUcci);
+      this.tabChinese.setAttribute('aria-selected', !isUcci ? 'true' : 'false');
+    }
+    if (this.exportUcciPre) this.exportUcciPre.classList.toggle('is-active', isUcci);
+    if (this.exportChinesePre) this.exportChinesePre.classList.toggle('is-active', !isUcci);
+  }
+
+  /**
+   * 打开导出面板并填充内容（导出始终为完整对局；复盘游标不影响导出内容）。
+   * @param {{ucci:string, chinese:string}} data
+   */
+  openExportPanel({ ucci, chinese }: { ucci: string, chinese: string }): boolean {
+    if (!this.exportPanel) return false;
+    if (this.exportUcciPre) this.exportUcciPre.textContent = ucci || '';
+    if (this.exportChinesePre) this.exportChinesePre.textContent = chinese || '';
+    this.exportPanel.classList.add('is-visible');
+    this.exportPanel.setAttribute('aria-hidden', 'false');
+    this.setExportTab('ucci');
+    return true;
+  }
+
+  closeExportPanel(): void {
+    if (!this.exportPanel) return;
+    this.exportPanel.classList.remove('is-visible');
+    this.exportPanel.setAttribute('aria-hidden', 'true');
+  }
+
+  _exportPanelOpen(): boolean {
+    return !!(this.exportPanel && this.exportPanel.classList.contains('is-visible'));
+  }
+
+  /** 当前 Tab 的棋谱文本 */
+  getExportText(): string {
+    const pre = this._exportTab === 'ucci' ? this.exportUcciPre : this.exportChinesePre;
+    return pre ? pre.textContent : '';
+  }
+
+  /** 下载文件名：秦风棋谱_YYYYMMDD_HHmmss_格式.txt */
+  _exportFilename(): string {
+    const d = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    return `秦风棋谱_${stamp}_${this._exportTab === 'ucci' ? 'UCCI' : '中文'}.txt`;
+  }
+
+  /**
+   * 复制文本到剪贴板（优先 Clipboard API，失败降级 execCommand）。
+   * @returns {Promise<boolean>}
+   */
+  async copyText(text: string): Promise<boolean> {
+    if (!text) return false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        this.showToast('已复制到剪贴板', 'success', 1.8);
+        return true;
+      }
+    } catch (e) { /* 权限被拒 → 降级 */ }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const done = document.execCommand('copy');
+      document.body.removeChild(ta);
+      if (done) { this.showToast('已复制到剪贴板', 'success', 1.8); return true; }
+    } catch (e2) { /* 继续降级 */ }
+    this.showToast('复制失败，请手动选择复制', 'warn', 2.4);
+    return false;
+  }
+
+  /** 下载棋谱为 UTF-8 .txt（Blob + <a download>） */
+  downloadText(text: string, filename: string): boolean {
+    if (!text) return false;
+    try {
+      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      this.showToast('已下载棋谱', 'success', 1.8);
+      return true;
+    } catch (e) {
+      this.showToast('下载失败，请手动复制', 'warn', 2.4);
+      return false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // L2 · 复盘控制条（design §5：游标/自动播放/退出）
+  // -------------------------------------------------------------------------
+
+  /**
+   * 同步复盘条状态（显隐 / 游标文本 / 按钮可用态 / 播放态）。
+   * @param {{active:boolean, cursor:number, len:number, playing:boolean}} st
+   */
+  setReviewState({ active, cursor = 0, len = 0, playing = false }: { active: boolean, cursor?: number, len?: number, playing?: boolean }): void {
+    if (!this.reviewBar) return;
+    this.reviewBar.classList.toggle('is-visible', !!active);
+    this.reviewBar.setAttribute('aria-hidden', active ? 'false' : 'true');
+    if (this.reviewCursor) this.reviewCursor.textContent = `${cursor}/${len}`;
+    const atStart = cursor <= 0;
+    const atEnd = cursor >= len;
+    if (this.rvFirst) this.rvFirst.disabled = atStart;
+    if (this.rvPrev) this.rvPrev.disabled = atStart;
+    if (this.rvNext) this.rvNext.disabled = atEnd;
+    if (this.rvLast) this.rvLast.disabled = atEnd;
+    if (this.rvPlay) {
+      const canPlay = len > 0 && !atEnd;
+      this.rvPlay.disabled = !canPlay && !playing;
+      this.rvPlay.classList.toggle('is-on', playing);
+      const label = this.rvPlay.querySelector('.btn-label') || this.rvPlay;
+      label.textContent = playing ? '暂停' : '播放';
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 状态整体刷新
+  // -------------------------------------------------------------------------
+
+  /**
+   * 一次性同步全部 HUD 状态
+   * @param {import('../core/gameState.ts').GameState} gs
+   * @param {Object} [extra]
+   */
+  // —— T-002：联机面板（纯文本渲染，禁 innerHTML） ——
+
+  openNetPanel(): void {
+    if (!this.netPanel) return;
+    this.netPanel.classList.add('is-visible');
+    this.netPanel.setAttribute('aria-hidden', 'false');
+  }
+
+  closeNetPanel(): void {
+    if (!this.netPanel) return;
+    this.netPanel.classList.remove('is-visible');
+    this.netPanel.setAttribute('aria-hidden', 'true');
+  }
+
+  isNetPanelOpen(): boolean { return !!(this.netPanel && this.netPanel.classList.contains('is-visible')); }
+
+  /** T-005：按阶段自动弹出码浮层；焦点优先给可贴的码框，其次给可点按钮。 */
+  openNetCodeModal(): void {
+    if (!this.netModal) return;
+    this.netModal.classList.add('is-visible');
+    this.netModal.setAttribute('aria-hidden', 'false');
+    if (this.netModalBackdrop) this.netModalBackdrop.classList.add('is-visible');
+    const canPaste = !!(this.netCode && !(this.netCode as HTMLTextAreaElement).readOnly
+      && !(this.netCodeField && (this.netCodeField as HTMLElement).hidden));
+    const target: any = canPaste ? this.netCode
+      : (this.btnNetCopy && !this.btnNetCopy.hidden ? this.btnNetCopy : this.btnNetPrimary);
+    if (target && typeof target.focus === 'function') {
+      try { target.focus({ preventScroll: true }); } catch (e) { try { target.focus(); } catch (e2) { /* 忽略 */ } }
+    }
+  }
+
+  /** dismissed=true 表示用户主动关闭：同一阶段内不再自动弹出，直到阶段变化或点重开。 */
+  closeNetCodeModal(dismissed = false): void {
+    if (!this.netModal) return;
+    this.netModal.classList.remove('is-visible');
+    this.netModal.setAttribute('aria-hidden', 'true');
+    if (this.netModalBackdrop) this.netModalBackdrop.classList.remove('is-visible');
+    if (dismissed) {
+      this._netModalDismissed = true;
+      if (this.opts.onNetModalClosed) this.opts.onNetModalClosed();
+    }
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (active && this.netModal.contains && this.netModal.contains(active as Node)
+        && typeof (active as HTMLElement).blur === 'function') {
+      (active as HTMLElement).blur();
+    }
+  }
+
+  isNetCodeModalOpen(): boolean { return !!(this.netModal && this.netModal.classList.contains('is-visible')); }
+
+  /** 主面板「重新打开」：回到当前阶段对应的浮层内容，不改动任何握手状态。 */
+  reopenNetCodeModal(): void {
+    this._netModalDismissed = false;
+    this.openNetCodeModal();
+  }
+
+  getNetNickname(): string { return this.netNickname ? String(this.netNickname.value || '') : ''; }
+  /** T-009：启动回填昵称（真源为 settings，由 main 传入） */
+  setNetNickname(value: string): void { if (this.netNickname) this.netNickname.value = String(value || ''); }
+  /** T-009：启动回填复盘间隔下拉框（值必须在三个合法选项内） */
+  setReviewInterval(ms: number): void {
+    if (!this.rvInterval) return;
+    const v = String(Number(ms) || 1000);
+    const opts = Array.from(this.rvInterval.options || []) as Array<{ value: string }>;
+    this.rvInterval.value = opts.some(o => String(o.value) === v) ? v : '1000';
+  }
+  getNetCode(): string { return this.netCode ? String(this.netCode.value || '') : ''; }
+  /** 发码区的码文本（复制按钮读它，贴码框读 getNetCode，两者不混用）。 */
+  getNetShareCode(): string { return this.netShareCode ? String(this.netShareCode.value || '') : ''; }
+  // 刻意不提供 setNetCode / setNetStatus：局部更新正是两个握手 bug 的根因，
+  // 所有写入必须经 setNetPhase 一次性同步整张视图。
+
+  setNetRole(role: string): void {
+    for (const el of this.netRoles) {
+      const btn = el as HTMLElement;
+      btn.classList.toggle('is-active', btn.dataset.role === role);
+    }
+    // 观战码只由创建者生成；观众端不出现任何可发起的联机操作
+    const isHost = role === 'host';
+    if (this.btnNetSpectator) this.btnNetSpectator.hidden = !isHost;
+  }
+
+  /**
+   * T-004：所有握手迁移点的唯一 HUD 刷新入口。
+   * 一次调用同步四件事：①label ②单一主按钮文案/动作 ③code 框内容与可见性 ④状态文字。
+   * 禁止在 main 的回调里只改其中一项——历史两个 bug 的根因就是局部更新。
+   */
+  setNetPhase(phase: NetPhase, ctx: NetPhaseCtx = {}): void {
+    const view = computeNetPhaseView(phase, ctx);
+    // ① 输入框 label
+    if (this.netCodeLabel) this.netCodeLabel.textContent = view.label;
+    // ② 单一主按钮：文案 + 语义动作 + 可点状态
+    if (this.btnNetPrimary) {
+      const btn = this.btnNetPrimary as HTMLButtonElement;
+      btn.textContent = view.buttonText;
+      btn.dataset.netAction = view.buttonAction;
+      btn.hidden = !view.buttonAction;
+      btn.disabled = view.buttonDisabled;
+      this._netPrimaryDisabledByPhase = view.buttonDisabled;
+    }
+    // ③ code 框内容 / 可见性 / 可编辑性
+    if (this.netCodeField) (this.netCodeField as HTMLElement).hidden = !view.codeVisible;
+    if (this.netCode) {
+      const box = this.netCode as HTMLTextAreaElement;
+      if (view.code !== null) box.value = view.code;
+      box.readOnly = !view.codeEditable;
+      box.placeholder = view.placeholder;
+    }
+    // ④ 状态文字
+    if (this.netStatus) this.netStatus.textContent = view.status;
+    if (this.netModalStatus) this.netModalStatus.textContent = view.status;
+    if (this.netSeats) (this.netSeats as HTMLElement).hidden = !view.seatsVisible;
+    if (this.netRolesBox) (this.netRolesBox as HTMLElement).hidden = !view.rolesVisible;
+    // ⑤ T-005 发码区（与贴码区同一阶段原子落盘，杜绝只改一半）
+    if (this.netShareLabel) this.netShareLabel.textContent = view.shareLabel;
+    if (this.netShareField) (this.netShareField as HTMLElement).hidden = !view.shareVisible;
+    if (this.netShareCode) {
+      const box = this.netShareCode as HTMLTextAreaElement;
+      if (view.shareCode !== null) box.value = view.shareCode;
+      box.readOnly = true;
+    }
+    if (this.btnNetCopy) {
+      const btn = this.btnNetCopy as HTMLButtonElement;
+      btn.textContent = view.copyText;
+      btn.hidden = !view.copyVisible;
+    }
+    if (this.btnNetModalReopen) (this.btnNetModalReopen as HTMLElement).hidden = !view.modalVisible;
+    // ⑥ 浮层按阶段弹出：换阶段清除「用户已关闭」；同阶段的重复刷新尊重用户选择。
+    if (phase !== this._netModalPhase) {
+      this._netModalPhase = phase;
+      this._netModalDismissed = false;
+    }
+    if (view.modalVisible) {
+      if (!this._netModalDismissed) this.openNetCodeModal();
+    } else {
+      this.closeNetCodeModal();
+    }
+  }
+
+  /** 座位列表：只写 textContent，昵称允许重名，靠座位标记 + 胜场区分。 */
+  setNetSeats(entries: Array<{ name: string, seat: string, wins?: number }>): void {
+    if (!this.netSeats) return;
+    while (this.netSeats.firstChild) this.netSeats.removeChild(this.netSeats.firstChild);
+    for (const e of entries) {
+      const row = document.createElement('span');
+      row.textContent = `${e.name} · ${e.seat}${typeof e.wins === 'number' ? ` · ${e.wins}胜` : ''}`;
+      this.netSeats.appendChild(row);
+    }
+  }
+
+  setNetBusy(busy: boolean): void {
+    for (const btn of [this.btnNetLeave, this.btnNetReconnect, this.btnNetSpectator]) {
+      if (btn) btn.disabled = !!busy;
+    }
+    if (this.btnNetPrimary) {
+      this.btnNetPrimary.disabled = busy ? true : this._netPrimaryDisabledByPhase;
+    }
+  }
+
+  /** 昵称一旦选角即锁定：观战者同样不可改昵称（只读契约）。 */
+  setNetNicknameLocked(locked: boolean): void {
+    if (this.netNickname) this.netNickname.disabled = !!locked;
+  }
+
+  /** 断线/停局时显示「重连」入口；已连接时隐藏。 */
+  setNetReconnectAvailable(available: boolean): void {
+    if (this.btnNetReconnect) this.btnNetReconnect.hidden = !available;
+  }
+
+  /** 终局面板：双方都看到下一局执红提示，只有房主拿到「开下一局」按钮。 */
+  setNetNextInfo(text: string, canStart: boolean): void {
+    if (this.gameOverNext) {
+      this.gameOverNext.textContent = String(text ?? '');
+      this.gameOverNext.hidden = !text;
+    }
+    if (this.btnNetNext) this.btnNetNext.hidden = !canStart;
+  }
+
+  syncAll(gs: any, extra: { aiThinking?: boolean, activeIndex?: number } = {}): void {
+    this.setTurn(gs.sideToMove, { moveNumber: gs.moveNumber, aiThinking: extra.aiThinking });
+    const checked = gs.status === 'check' || gs.status === 'checkmate';
+    this.setCheck(checked && !gs.isGameOver(), gs.sideToMove);
+    this.renderMoveLog(gs.getMoveLog(), extra.activeIndex != null ? extra.activeIndex : gs.history.length - 1);
+    this.renderCaptured(gs.captured);
+  }
+}
+
+function escapeHtml(s: unknown): string {
+  return String(s).replace(/[&<>"']/g, c => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!
+  ));
+}
+
+export function createHUD(opts?: Record<string, any>): HUD { return new HUD(opts); }
+
+export default HUD;

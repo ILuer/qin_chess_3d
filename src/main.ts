@@ -1,0 +1,2841 @@
+/**
+ * main.js —— 启动流程、主循环、集成（engineering-lead）
+ *
+ * 职责：把 core / render / ui / ai / 美术(art) / 音频(audio) 各模块拼成完整游戏。
+ *  - 分阶段加载（场景 → 棋盘/环境 → 棋子 → 效果 → 输入/控件 → AI），进度条 + 秦风文案
+ *  - 主循环：updateTweens → input.update → effects.update → scene.update → scene.render
+ *  - 全局错误捕获：出错时在加载界面显示可读信息，绝不白屏
+ *  - window.__game 调试句柄
+ *
+ * 所有 import 路径与符号均按 `docs/CONTRACT.md` 与各模块实际导出对齐（见文末自查）。
+ */
+
+import * as THREE from 'three';
+import {
+  RED, BLACK, PT, FILES, RANKS, GRID, BOARD_HALF_W, PALETTE, TIMING, toWorld, INITIAL_FEN
+} from './core/constants.ts';
+import { GameState } from './core/gameState.ts';
+import { ReviewController } from './core/reviewController.ts';   // L2：复盘状态机（纯逻辑）
+import { loadSave, writeSave, clearSave, buildSave } from './core/save.ts';   // M4 对局存档/恢复
+// T-009：非音频设置的单一真源；与对局存档解耦（存档字段仅保留兼容，不再作为回填真源）
+import { getSettings, saveSettings, migrateLegacyAiConfig } from './core/settings.ts';
+import { createSceneSystem, probeGraphics } from './render/scene.ts';
+import { createEffects } from './render/effects.ts';
+import { animator, updateTweens } from './render/animator.ts';
+import { applyPawnGait, quantizeStride } from './render/combat/gait.ts';
+import { applyElephantFlight } from './render/combat/elephantFlight.ts';
+import { resetAdvisorIdle, applyAdvisorGait, applyAdvisorKill } from './render/combat/advisor.ts';
+import { applyIdleForPiece, resetIdleForPiece } from './render/combat/genericIdle.ts';
+import { applyHorseGait, applyHorseKill, applyHorseDissolve, resetHorsePose, applySpearDetach } from './render/combat/horseRig.ts';
+import { applyCannonGait, resetCannonGait } from './render/combat/cannonGait.ts';
+import { applyRookGait, resetRookGait } from './render/combat/rookGait.ts';
+import { applyKingGait, resetKingGait } from './render/combat/kingGait.ts';
+// 🔴 #120 K 五步席位消隐：#109 applySeatVisibility(sub,v)（v=1 可见 / 0 视觉消隐 / 中间可插值）
+import { applySeatVisibility, applyGuardVisibility, applyMeteorVisibility } from './render/procRig.ts';
+// 🔴 #147 召唤击杀：main 在 tickIdle 之后读状态写侍卫/陨石姿态（避免同帧被 _writeBaseline 覆盖）
+import { applyKingSummon, applyElephantSummon } from './render/combat/summonAction.ts';
+import { steerFacing } from './render/combat/facing.ts';
+import { createFollowCamera, computeFollowFitRadius } from './render/followCamera.ts';
+// 🔴 阶段 A（#90）：ClipBank 四层架构地基——mixer 接线 + 调用顺序守卫
+import { PieceMixerRegistry } from './render/anim/mixerBridge.ts';
+import { markOrder, assertRuntimeOrder, staticOrderGuard, staticLeanClearGuard } from './render/anim/orderGuard.ts';
+import { ownershipConflicts } from './render/anim/ownership.ts';
+import { createInputSystem } from './ui/input.ts';
+import { createHUD, HOST_AFTER_OFFER_PHASE, type NetPhase } from './ui/hud.ts';
+import { createControls } from './ui/controls.ts';
+import { createAIEngine } from './ai/engine.ts';
+import { createPieceMesh, disposePieceFactory, setPieceLod } from './render/pieceFactory.ts';
+import { preloadGlbPieces, glbAssemblyEnabled } from './render/glbAssembly.ts';
+import { createBoard, createEnvironment } from './render/boardMesh.ts';
+import { getMaterials, disposeMaterials } from './render/materials.ts';
+import { SFX } from './audio/sfx.ts';
+import { AmbienceSystem } from './audio/ambience.ts';
+import * as recipes from './audio/recipes.ts';
+// T-002：P2P 纯逻辑层（不 import Three.js；WebRTC 只做薄适配）
+import {
+  SignalingSession, NetPeer, isSignalText,
+  type Role, type SignalErrorCode
+} from './net/signaling.ts';
+import {
+  MatchController, encodeMoveWire, decodeMoveWire, type MovePayload,
+  MatchSession, encodeMatchWire, decodeMatchWire, normalizeSnapshot,
+  redSeatOf, seatColorOf, otherSeat, expectedSideToMove, computeScoreboard, scoreDigest,
+  ScoreDivergenceError, shouldPumpNetQueue,
+  canRequestUndo, canApproveUndo, verifyUndoBasis, applyAgreedUndo, undoTargetFor,
+  type SessionSnapshot, type Seat, type UndoPending, type UndoRequestCtx, type UndoWire
+} from './net/match.ts';
+import { CombatDirector } from './render/combat/CombatDirector.ts';
+// 🔴 59 §7.1：终局 GroupBeat（溃散/弃械待缚/双方同退），与主循环 dt 拆通道接线。
+import { RoutSequence } from './render/combat/routSequence.ts';
+import { trackEvent, trackError, flush as flushTelemetry, tickFps, elapsedMs, telemetryDebugEnabled } from './telemetry.ts';
+
+// ---------------------------------------------------------------------------
+// 全局状态
+// ---------------------------------------------------------------------------
+
+let sceneSys: any = null;      // SceneSystem
+let effects: any = null;       // Effects
+let input: any = null;         // InputSystem
+let hud: any = null;           // HUD
+let controls: any = null;      // Controls
+let aiEngine: any = null;      // AIEngine
+let gs: any = null;            // GameState
+let followCam: any = null;     // FollowCamera（棋子检查跟随；T 键切换）
+
+// 🔴 阶段 A（#90）：ClipBank 地基——mixer 注册表（clip 跨枚共享、mixer per-piece）
+const animMixers = new PieceMixerRegistry();
+let animOrderWarned = false;   // #101 D-2：顺序违规只告警一次（状态翻转），不每帧刷屏
+
+/**
+ * 静态守卫（模块加载时跑一次）：① 调用顺序 tickIdle < mixer.update < 状态分支；
+ * ② L2.5 清零守卫由 animator.ts 的 idleGroup.rotation.x=0 承担（见 check-anim-arch.mjs 负样本）；
+ * ③ 通道所有权 R1 无冲突。失败直接 console.error（不静默失效）。
+ */
+{
+  // 顺序的实际断言由 check-anim-arch.mjs 读源码完成；这里只做所有权运行时自检（零 IO）
+  const conflicts = ownershipConflicts();
+  if (conflicts.length) console.error('[ANIM-ARCH] 通道所有权冲突:', conflicts);
+}
+
+/** 棋子网格映射：pieceMeshes[file][rank] = THREE.Group | null */
+let pieceMeshes: any[][] = [];
+
+/** 人机对战开关；默认开启，人类执红，AI 执黑。T-009：真源取本地设置而非对局存档 */
+const _bootSettings = getSettings();
+let aiEnabled = _bootSettings.aiEnabled;
+const humanSide = RED;
+const aiSide = BLACK;
+let difficulty = _bootSettings.difficulty;
+
+let aiBusy = false;       // AI 思考中
+let gameOver = false;
+let hoverMesh: any = null;     // 当前悬停浮起的棋子
+let started = false;
+let combatDirector: any = null; // CombatDirector 战场演出总调度
+let routSequence: RoutSequence | null = null; // 终局 GroupBeat（59 §7.1）
+let ambience: any = null;       // AmbienceSystem · 8 层战场环境音（T1 · 死代码复活）
+
+// ---------------------------------------------------------------------------
+// T-002 · P2P 联机会话状态（逻辑层只做预校验；唯一落子入口仍是 applyMove）
+// ---------------------------------------------------------------------------
+
+interface NetSpectator {
+  id: string;
+  session: SignalingSession;
+  peer: NetPeer;
+  ready: boolean;
+}
+interface NetRuntime {
+  modeRole: Role | null;              // 已选角色：host / guest / spectator
+  session: SignalingSession | null;
+  peer: NetPeer | null;
+  controller: MatchController | null; // 注入共享 gs；不持第二份棋盘
+  mySeat: string | null;              // 由 MatchSession.mySeat(role) 派生，观战恒 null
+  ready: boolean;                     // ICE + 数据通道就绪
+  halted: boolean;                    // 分叉 / ICE 失败 → 停局
+  queue: MovePayload[];               // 演出中到达的对端走法，按序补偿
+  prevAiEnabled: boolean;             // 离开对局时恢复人机开关
+  matchSession: MatchSession | null;  // 🔴 gameIndex 唯一真源（三处共用，不另存）
+  spectators: NetSpectator[];         // host 侧每个观众一条独立 data channel
+  disconnected: boolean;              // 断线态（可重连），区别于 halted 停局
+  pendingSnapshot: SessionSnapshot | null; // 重连建连后由 host 推送的权威快照
+  gameRecorded: boolean;              // 本局是否已记账（认输/自然终局只记一次）
+  lastScoreDigest: string | null;     // 本端最近一次战绩摘要，用于跨端比对
+  undoPending: UndoPending | null;    // T-008：悔棋挂起态唯一真源（不另存第二份）
+  undoTimer: ReturnType<typeof setTimeout> | null; // 无应答兜底定时器（只服务于 undoPending）
+  uiPhase: NetPhase;                  // T-004：联机面板阶段（唯一交给 HUD 的刷新入参）
+}
+const net: NetRuntime = {
+  modeRole: null, session: null, peer: null, controller: null,
+  mySeat: null, ready: false, halted: false, queue: [], prevAiEnabled: true,
+  matchSession: null, spectators: [], disconnected: false,
+  pendingSnapshot: null, gameRecorded: false, lastScoreDigest: null,
+  undoPending: null, undoTimer: null,
+  uiPhase: 'idle'
+};
+/**
+ * 挂起期间没有应答就解锁：对端标签被关闭 / 切后台 / 通道假活时，
+ * 不能让棋盘永久停在「双方都不能落子」的中间态。
+ */
+const UNDO_REPLY_TIMEOUT_MS = 20_000;
+/** 是否处于联机模式（含握手大厅）：用于冻结 AI / 悔棋 / 重开等本地破坏性操作。 */
+function netMode(): boolean { return net.modeRole !== null; }
+
+// C2（ADR-2）：AudioListener 每帧更新用的临时前向向量（复用避免每帧分配）
+const _listenerFwd = new THREE.Vector3();
+
+// L4b · 当前应用中的几何 LOD 档位（null=尚未评估；true=低模/远景）
+let currentLodFar: boolean | null = null;
+
+// L2 · REVIEW 复盘状态（docs/design/review-export-design.md §5）
+let reviewCtrl: any = null;        // ReviewController（纯逻辑状态机，boot 中创建）
+let reviewGs: any = null;          // scratch 局面：从 gs.startFen 重放 history[0..cursor)
+let renderGs: any = null;          // 显示局面：PLAY=gs，REVIEW=reviewGs（rebuildPieces/updateCheckRing 读它）
+let reviewActive = false;     // 镜像 reviewCtrl.active（输入/AI 冻结快速判断）
+let reviewTimer: ReturnType<typeof setTimeout> | null = null;       // 自动播放定时器句柄
+let reviewHidGameOver = false;// 进入复盘时是否隐藏了结束面板（退出时恢复）
+let lastGameOverInfo: any = null;  // 结束面板内容缓存（复盘退出后重新展示，避免重复音效/埋点）
+
+// ---------------------------------------------------------------------------
+// 棋子网格管理
+// ---------------------------------------------------------------------------
+
+/** 依据当前显示局面（renderGs）重建全部棋子网格（悔棋 / 重开 / 复盘游标变化时使用） */
+function rebuildPieces() {
+  // 终局演完的棋子仍在场；棋盘重建前必须归还被 GroupBeat 写过的 TRS/材质。
+  if (routSequence && routSequence.active) routSequence.abort();
+  const src = renderGs || gs;
+  if (sceneSys) {
+    for (let f = 0; f < FILES; f++) {
+      if (!pieceMeshes[f]) continue;
+      for (let r = 0; r < RANKS; r++) {
+        const m = pieceMeshes[f]?.[r];
+        if (!m) continue;
+        // H3：引用计数释放（内部 remove + tpl.count--；模板几何收口到 disposePieceFactory）
+        if (typeof m.userData.dispose === 'function') m.userData.dispose();
+        else sceneSys.piecesGroup.remove(m);
+      }
+    }
+  }
+  pieceMeshes = [];
+  for (let f = 0; f < FILES; f++) pieceMeshes[f] = new Array(RANKS).fill(null);
+
+  // L4b：重建后棋子默认高模（lod0）；下一帧 applyLodByDistance 按当前距离收敛
+  currentLodFar = null;
+
+  src.board.forEach((p: any, f: number, r: number) => {
+    const mesh = createPieceMesh(p.type, p.side);
+    const w = toWorld(f, r);
+    mesh.position.set(w.x, 0, w.z);
+    mesh.userData.cell = { file: f, rank: r };
+    mesh.userData.__homeY = 0;
+    mesh.userData.idlePhase = ((f * 137 + r * 53) % 1000) / 1000 * Math.PI * 2;
+    mesh.userData._busy = false;
+    if (sceneSys) sceneSys.piecesGroup.add(mesh);
+    pieceMeshes[f]![r] = mesh;
+  });
+  // 🔴 #153 C5：rebuildPieces 后硬收——新 mesh 由 C1 出厂隐藏，复用旧 mesh 则此处显式 v=0 + 清 state
+  hardHideSummons();
+  // L6 · T7：全量换网格 ⇒ caster 集合 + 世界变换全变（覆盖 T9 悔棋 / T10 重开 / T11 复盘 seek / T12 进出复盘）
+  if (sceneSys) sceneSys.invalidateShadow('rebuild');
+}
+
+// ---------------------------------------------------------------------------
+// L4b · 距离驱动的几何 LOD 切换（联动 L4a farView + H5 lowMesh）
+// ---------------------------------------------------------------------------
+
+/**
+ * 按 sceneSys 节流评估出的远景状态，把棋子几何切到高模/低模。
+ * 保护：动画中（animator.isBusy）/ 选中态（input.getSelection()）跳过；
+ * 复盘期间由 setInteractionBusy 冻结 sceneSys 的 farView 评估，本函数自然收敛。
+ * H5 联动：降档到 L0 时 lowMesh=true → 强制低模（即使近景）。
+ */
+function applyLodByDistance() {
+  if (!sceneSys || sceneSys.disposed) return;
+  const far = sceneSys.farView;
+  if (far == null) return;                       // 距离尚未评估（节流首拍前）
+  if (animator.isBusy) return;                   // 动画中跳过（开启动画/移动/吃子/震屏）
+  const sel = input ? input.getSelection() : null;
+  if (sel) return;                               // 选中态跳过（避免特写时抖动）
+  const target = (!!sceneSys.lowMesh) || far;    // H5 L0 强制低模
+  if (target === currentLodFar) return;
+  currentLodFar = target;
+
+  let changed = 0;
+  for (let f = 0; f < FILES; f++) {
+    const col = pieceMeshes[f];
+    if (!col) continue;
+    for (let r = 0; r < RANKS; r++) {
+      const m = col[r];
+      if (m && setPieceLod(m, target ? 1 : 0)) changed++;
+    }
+  }
+  if (changed > 0) trackEvent('lod_switch', { far: target, changed });   // H1 埋点
+}
+
+// ---------------------------------------------------------------------------
+// 走子流程
+// ---------------------------------------------------------------------------
+
+/**
+ * 执行一步走子（用户或 AI 均走此入口）。
+ * 先改逻辑模型（gs.move），再委托 CombatDirector 驱动视觉演出。
+ * @returns 是否真正落子；false 时由走法队列决定是否保留队首等待下一帧。
+ */
+function applyMove(from: any, to: any, opts: { fromRemote?: boolean } = {}): boolean {
+  if (reviewActive) return false;   // L2：复盘期间冻结一切落子（防幽灵落子兜底）
+  if (gameOver) return false;
+  // T-008：挂起 = 锁盘。本地落子直接拒绝；远端来步则属时序违规，必须停局而非静默丢弃。
+  if (netMode() && net.undoPending) {
+    if (!opts.fromRemote) { hud.showToast('悔棋请求处理中，暂不能落子', 'warn', 2.2); return false; }
+    netHalt('悔棋请求期间收到对端走法', 'DIVERGENCE');
+    return false;
+  }
+  if ((combatDirector && combatDirector.isBusy) || aiBusy) {
+    // 对端走法到达时本地仍在演出：按序入队，等动画结束补演，绝不丢步
+    if (opts.fromRemote && netMode() && !net.halted) {
+      net.queue.push({ from: { file: from.file, rank: from.rank }, to: { file: to.file, rank: to.rank } });
+    }
+    return false;
+  }
+  if (netMode()) {
+    if (net.halted) return false;
+    if (!opts.fromRemote && net.controller) {
+      // 本地落子：MatchController 只在共享 gs 的快照上预校验 + 发送；不在这里落子
+      const pre = net.controller.localMove(from, to);
+      if (!pre.ok || net.halted) return false;
+    }
+  }
+  // 唯一一次真实落子（本地 / 远端都走这条入口，force=false）
+  const res = gs.move(from, to);
+  if (!res.ok) {
+    hud.showToast(res.error || '这步棋不合法', 'warn');
+    return false;
+  }
+  const rec = res.record;
+
+  const movingMesh = pieceMeshes[from.file]![from.rank];
+  const captureMesh = rec.captured ? pieceMeshes[to.file]![to.rank] : null;
+
+  // 更新网格映射（逻辑已先行变更）
+  pieceMeshes[from.file]![from.rank] = null;
+  pieceMeshes[to.file]![to.rank] = movingMesh;
+  if (movingMesh) {
+    movingMesh.userData.cell = { file: to.file, rank: to.rank };
+    movingMesh.position.y = 0;
+  }
+
+  // 清选择 / 提示 / 悬停
+  effects.clearAllHints();
+  input.reset();
+  // 🔴 P4-CAM-RESTORE：跟随相机**不在走子开头复位**。
+  //    原来在这里 `clearTarget()` ⇒ 演出还没开始，镜头就已经掉头回棋盘中心，
+  //    整段接近/击打/消散都在"已经拉远"的视角里演完 —— 等于看不见动作。
+  //    改为：演出期间保持跟随（目标物件未变，镜头的目标点仍是这枚棋子），
+  //    由 `done()` 在**CombatDirector 全部动作结束之后**统一复位到棋盘中心。
+  //    `input.reset()` 只清 selected 字段、不触发 onDeselect，所以不会提前打断跟随。
+  if (hoverMesh) { animator.unhover(hoverMesh); hoverMesh = null; }
+
+  // 标记移动中：待机微动让位
+  if (movingMesh) movingMesh.userData._busy = true;
+  if (captureMesh) captureMesh.userData._busy = true;
+
+  const aiFast = aiEnabled && gs.sideToMove === aiSide;
+
+  // 收尾回调：CombatDirector 演出完成后调用（保留 afterMove 语义）
+  const done = () => {
+    effects.showLastMoveMarker(from, to);
+    // 🔴 P4-CAM-RESTORE：**全部动作结束后**才把跟随相机复位到棋盘中心。
+    //    这里的时机是 CombatDirector 的 onComplete —— 走子的接近/击打、吃子的消散都已在此时演完，
+    //    所以"看动作"与"回居中"两件事不再互相牺牲。
+    //    `viewAutoFit` 与 onDeselect 对称恢复（跟随期间它是让位的）。
+    if (followCam) {
+      followCam.clearTarget();
+      if (sceneSys) sceneSys.viewAutoFit = true;
+    }
+    // L6 · T8：落子完成 ⇒ 棋子世界变换已变，重算一次阴影（离散步；演出期间的逐帧运动由 T16 覆盖）
+    if (sceneSys) sceneSys.invalidateShadow('move');
+
+    if (gs.status === 'check' || gs.status === 'checkmate') {
+      const k = gs.board.findKing(gs.sideToMove);
+      const km = k ? (pieceMeshes[k.file] && pieceMeshes[k.file]![k.rank]) : null;
+      effects.setCheckedKing(km);
+      hud.setCheck(true, gs.sideToMove);
+      SFX.play('check');
+      effects.checkPulse(0.55);
+      sceneSys.screenShake(0.12, 0.3);
+    } else {
+      effects.setCheckedKing(null);
+      hud.setCheck(false);
+    }
+
+    hud.syncAll(gs, { activeIndex: gs.history.length - 1 });
+    syncControls();
+
+    if (gs.isGameOver()) { onGameOver(); return; }
+    // 轮到 AI 时由 pumpAI 每帧轮询自动接管
+    if (netMode() && net.queue.length) setTimeout(flushNetQueue, 0);
+  };
+
+  // ★ 委托 CombatDirector（若已就绪；否则走兜底）
+  if (combatDirector) {
+    if (rec.captured) {
+      // 判定冲击级
+      const vType = captureMesh ? captureMesh.userData.pieceType : null;
+      let impactLevel = 'L3';
+      if (gs.status === 'checkmate') impactLevel = 'L5';
+      else if (gs.status === 'check' || (vType && (vType === 'K' || vType === 'R' || vType === 'C' || vType === 'N' || vType === 'B' || vType === 'A'))) {
+        // 大子（车/炮/马/象/士）及将军 → L4
+        impactLevel = (vType === 'P') ? 'L3' : 'L4';
+        if (gs.status === 'check') impactLevel = 'L4';
+      }
+      combatDirector.playCapture(movingMesh, captureMesh, from, to, {
+        aiFast,
+        impactLevel,
+        onComplete: done
+      });
+    } else {
+      combatDirector.playMove(movingMesh, from, to, {
+        aiFast,
+        onComplete: done
+      });
+    }
+  } else {
+    // 兜底：CombatDirector 未就绪时直接走 afterMove
+    done();
+    if (movingMesh) movingMesh.userData._busy = false;
+    if (captureMesh) captureMesh.userData._busy = false;
+  }
+  return true;
+}
+
+/** 走子完成后的统一收尾：记谱 / 将军提示 / 胜负判定 / 触发 AI */
+function afterMove(rec: any, from: any, to: any): void {
+  effects.showLastMoveMarker(from, to);
+
+  if (gs.status === 'check' || gs.status === 'checkmate') {
+    const k = gs.board.findKing(gs.sideToMove);
+    const km = k ? (pieceMeshes[k.file] && pieceMeshes[k.file]![k.rank]) : null;
+    effects.setCheckedKing(km);
+    hud.setCheck(true, gs.sideToMove);
+    SFX.play('check');
+    effects.checkPulse(0.55);
+    sceneSys.screenShake(0.12, 0.3);
+  } else {
+    effects.setCheckedKing(null);
+    hud.setCheck(false);
+  }
+
+  hud.syncAll(gs, { activeIndex: gs.history.length - 1 });
+  syncControls();
+
+  if (gs.isGameOver()) { onGameOver(); return; }
+  // 轮到 AI 时由 pumpAI 每帧轮询自动接管，不在此处一次性触发
+}
+
+/**
+ * AI 回合泵 —— 每帧轮询「是否该轮到 AI 落子」。
+ *
+ * 【为什么不用事件触发】
+ * 原实现是一次性事件触发：走子动画结束时调一次 maybeRequestAI，
+ * 再 setTimeout 60ms 兜底调一次，两次都带 `animator.isBusy` 判断。
+ * 但吃子时被吃方的消散动画（延迟 0.19s + 时长 0.42s，0.61s 才解锁）
+ * 活得比主移动动画（0.38s）更久 —— 60ms 兜底在 0.44s 触发时锁还没放，
+ * 两次触发全部落空，且此后再无任何重试，AI 就此永久失联。
+ * 这正是「AI 棋子被吃后回合流转中断」的根因：
+ * 不吃子时消散动画不存在，所以只有吃子这一条路径会挂。
+ *
+ * 【为什么轮询是对的】
+ * 回合该不该流转是一个**持续为真的状态**，不是一个瞬时事件。
+ * 用状态轮询表达状态，触发条件只要成立就必然被命中，
+ * 结构上不存在「错过时间窗」这种失败模式——多晚都会自愈。
+ */
+const AI_THINK_DELAY = 0.16;   // 动画落定后的短暂停顿，避免 AI 抢拍显得机械
+let aiCooldown = 0;
+
+// OQ-6：选中棋子时周期性播放专属待机音（未选中不触发），营造"被托在掌心"的气场
+const IDLE_SOUND_INTERVAL = 1.1; // 触发周期（秒）
+let idleSoundTimer = 0;          // 倒计时
+
+function pumpAI(dt: number): void {
+  if (netMode()) return;      // T-002：联机模式由远端走法驱动，AI 回合泵冻结
+  if (reviewActive) return;   // L2：复盘期间 AI 回合泵停止
+  if (!gs || !aiEnabled || gameOver || aiBusy) return;
+  if (gs.sideToMove !== aiSide) return;
+  if (animator.isBusy) { aiCooldown = AI_THINK_DELAY; return; }  // 动画未落定，重置节奏
+  aiCooldown -= dt;
+  if (aiCooldown > 0) return;
+  aiCooldown = AI_THINK_DELAY;
+  requestAI();
+}
+
+/** 异步请求 AI 思考；完成后落子 */
+async function requestAI(): Promise<void> {
+  if (aiBusy) return;
+  aiBusy = true;
+  hud.setTurn(aiSide, { aiThinking: true, moveNumber: gs.moveNumber });
+  const fen = gs.board.toFen();
+  try {
+    const res = await aiEngine.think(fen, aiSide);
+    if (reviewActive) return;   // L2：思考返回时若已进入复盘，丢弃（防幽灵落子）
+    if (gameOver || gs.sideToMove !== aiSide) return;
+    if (!res || !res.from || !res.to) {
+      // AI 无着可走。正常情况下 gs 早已判定将死/困毙并结束对局，
+      // 能走到这里说明逻辑状态与 AI 认知不同步——重判一次兜底，别让回合死等。
+      console.warn('[MAIN:ai] 未返回着法，重新判定局面', { status: gs.status, fen: gs.board.toFen() });
+      if (gs.isGameOver()) onGameOver();
+      return;
+    }
+    // 先解锁 AI：落子后的输入拦截交给 animator 的锁接管。
+    // 万一此刻 animator 仍忙导致 applyMove 空转，pumpAI 下一帧会自动重试。
+    aiBusy = false;
+    applyMove(res.from, res.to);
+  } catch (e) {
+    console.warn('[MAIN:ai] 思考异常', { fen, side: aiSide }, e);
+  } finally {
+    aiBusy = false;
+    syncControls();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 游戏控制：悔棋 / 重开 / 认输 / 切换 AI / 难度
+// ---------------------------------------------------------------------------
+
+/**
+ * T-009：本地回退的唯一执行口 —— 全文件仅此处调用一次 GameState 回退入口。
+ * gs.undo 同步回退 history / board / captured / sideToMove / _posKeys / status 并 emit 'undo'；
+ * 'undo' 钩子已挂 saveGame + exitReviewIfActive，因此这里**不重复写档、不造重放机制**。
+ * @param steps 回退的半回合数
+ * @param focusIndex 恢复后要高亮的着法下标（0-based）；缺省由 syncAll 取末步
+ */
+function applyUndoSteps(steps: number, focusIndex?: number): void {
+  const undone = gs.undo(steps);
+  if (!undone.length) return;
+
+  gameOver = false;
+  effects.clearAll();
+  input.reset();
+  if (hoverMesh) { animator.unhover(hoverMesh); hoverMesh = null; }
+  rebuildPieces();
+  // syncAll 内部 renderMoveLog(activeIndex)；显式传 idx 即该步起终点高亮
+  hud.syncAll(gs, focusIndex != null ? { activeIndex: focusIndex } : {});
+  updateCheckRing();
+  SFX.play('undo');
+  syncControls();
+}
+
+function doUndo(): void {
+  exitReviewIfActive();   // L2：E9/E10 —— 破坏性操作优先退出复盘再执行
+  if (netMode()) { netRequestUndo(); return; }   // T-008：联机走双方共识，不在这里单边回退
+  if (gameOver || animator.isBusy || aiBusy) return;
+  if (!gs.canUndo()) return;
+
+  aiEngine.cancel();
+  aiBusy = false;
+
+  // 人机模式退两步（退回玩家上一次决策点），双人模式退一步
+  const last = gs.history[gs.history.length - 1];
+  const steps = (aiEnabled && last && last.side !== humanSide) ? 2 : 1;
+
+  applyUndoSteps(steps);
+}
+
+/**
+ * T-009：单机棋谱条目单击 = 恢复到该步并截断后续着法（可直接接着下）。
+ * data-move-index 为 0-based 着法下标：目标 history 长度 = idx+1，
+ * steps = history.length-(idx+1)。复用上面的唯一回退执行口，不另造棋盘灌入。
+ */
+function restoreToMove(idx: number): void {
+  if (!gs) return;
+  // 联机（含观战）：禁跳步，提示走悔棋请求；保留该步预览反馈
+  if (netMode()) {
+    hud.showToast('联机对局请走悔棋请求，暂不支持棋谱跳步', 'info', 2.6);
+    hud.renderMoveLog(gs.getMoveLog(), idx);
+    const rec = gs.history[idx];
+    if (rec) effects.showLastMoveMarker(rec.from, rec.to);
+    return;
+  }
+  if (reviewActive) { previewMove(idx); return; }   // 复盘态单击仍是只读游标跳转
+  if (animator.isBusy || aiBusy) {
+    hud.showToast('动画或思考进行中，请稍候', 'warn', 2.0);
+    return;
+  }
+  exitReviewIfActive();   // E9/E10 前置；gs.undo 的 'undo' 钩子也会再兜一次（幂等）
+  if (!Number.isInteger(idx) || idx < 0 || idx >= gs.history.length) return;
+
+  const steps = gs.history.length - (idx + 1);
+  if (steps <= 0) {
+    // 点末步：不改局面，仅重画高亮（负样本：steps=0 不改 history / FEN）
+    hud.renderMoveLog(gs.getMoveLog(), idx);
+    const rec = gs.history[idx];
+    if (rec) effects.showLastMoveMarker(rec.from, rec.to);
+    return;
+  }
+
+  aiEngine.cancel();
+  aiBusy = false;
+  // 终局残留：status 由 undo 内 refreshStatus 重算；这里只清 UI / 单机残留标志
+  gameOver = false;
+  hud.hideGameOver();
+  net.gameRecorded = false;
+  if (followCam) followCam.clearTarget();
+  if (sceneSys) sceneSys.viewAutoFit = true;
+  applyUndoSteps(steps, idx);
+  // 恢复步的起终点高亮（syncAll 已画棋谱高亮，这里补 3D 落点标记）
+  const rec = gs.history[idx];
+  if (rec) effects.showLastMoveMarker(rec.from, rec.to);
+}
+
+function doReset(): void {
+  exitReviewIfActive();   // L2：E9/E10 —— 破坏性操作优先退出复盘再执行
+  if (netMode()) { hud.showToast('联机对局中不可重开（请先离开对局）', 'warn'); return; }
+  if (animator.isBusy) return;          // 动画中忽略；AI 思考中也会先 cancel
+  aiEngine.cancel();
+  aiBusy = false;
+  animator.killAll(false);
+  hardHideSummons();  // 🔴 #153 C4：killAll 后立刻硬收（不等下一帧）
+  if (combatDirector) combatDirector.abort(); // 清理战场演出残留
+  if (sceneSys && sceneSys.clearCombatLight) sceneSys.clearCombatLight(); // 清理战斗灯光脉冲残留（bug-light-blinding 方案 B）
+  gs.reset();
+  gameOver = false;
+  effects.clearAll();
+  input.reset();
+  if (hoverMesh) { animator.unhover(hoverMesh); hoverMesh = null; }
+  sceneSys.resetView(false);
+  saveSettings({ topView: false });   // T-009：复位会关俯视，同步设置避免刷新后回弹
+  rebuildPieces();
+  hud.hideGameOver();
+  hud.syncAll(gs, {});
+  updateCheckRing();
+  hud.startTimer();
+  SFX.play('start');
+  syncControls();
+  openingAnimation();
+  aiCooldown = 0.9;                     // 开局动画期间不打扰；之后由 pumpAI 接管
+  trackEvent('game_start', { aiEnabled, difficulty });   // H1 事件
+}
+
+function doResign(): void {
+  exitReviewIfActive();   // L2：E9/E10 —— 破坏性操作优先退出复盘再执行
+  if (netMode()) { netResign(); return; }   // T-003：联机认输经 net 同步双方终局
+  if (gameOver) return;
+  const side = aiEnabled ? humanSide : gs.sideToMove;
+  gs.resign(side);
+  gameOver = true;
+  onGameOver();
+  syncControls();
+}
+
+function toggleAI(): void {
+  if (netMode()) { hud.showToast('联机对局中不能切换 AI', 'warn'); return; }
+  aiEnabled = !aiEnabled;
+  hud.showToast(aiEnabled ? '已开启人机对战（你执红）' : '已切换为双人对战', 'info', 2.0);
+  saveSettings({ aiEnabled });   // T-009：独立设置真源
+  saveGame();       // 兼容：buildSave 仍带 aiEnabled（观战快照 / 存档 Schema v1 不变）
+  syncControls();
+  trackEvent('ai_mode', { aiEnabled, difficulty });   // H1 事件
+  // 若切回人机且此刻正轮到 AI，pumpAI 会在下一帧自动接手
+}
+
+function setDifficulty(level: number): void {
+  // D10：大师档（4）仅 worker 模式开放——controls 已灰显，此处兜底拦截
+  if (Number(level) === 4 && aiEngine && aiEngine.mode === 'sliced') {
+    hud.showToast('大师难度仅在 AI 独立线程模式可用（已保持当前难度）', 'warn', 2.4);
+    syncControls();
+    return;
+  }
+  difficulty = aiEngine.setDifficulty(level);
+  saveSettings({ difficulty });   // T-009：独立设置真源
+  saveGame();       // 兼容：buildSave 仍带 difficulty（存档 Schema v1 不变）
+  syncControls();
+  trackEvent('ai_mode', { difficulty, aiEnabled });   // H1 事件
+}
+
+function toggleSound(): void {
+  const on = !SFX.isEnabled();
+  SFX.setEnabled(on);
+  if (on) {
+    // 修复：开启后 AudioContext 可能因浏览器自动暂停策略仍处于 suspended，
+    // playEvent 当帧会早返回吞掉声音；且 setEnabled 内的 resume 是异步的，
+    // 单帧 retry 不可靠。此处等待 resume 真正完成后（Promise 回调 / 兜底延时）
+    // 再播一声「select」，确保重开棋子音效必定可闻，彻底解决「开了没声」。
+    const ctxAny = SFX._internals && SFX._internals.ctx;
+    const playProbe = () => { try { SFX.play('select'); } catch (e) { /* 忽略 */ } };
+    if (ctxAny && ctxAny.state === 'suspended') {
+      try {
+        const p = ctxAny.resume();
+        if (p && typeof p.then === 'function') p.then(playProbe).catch(playProbe);
+        else setTimeout(playProbe, 60);
+      } catch (e) { setTimeout(playProbe, 60); }
+    } else {
+      requestAnimationFrame(playProbe);
+    }
+  }
+  syncControls();
+  hud.showToast(on ? '棋子音效已开启' : '棋子音效已静音', 'info', 1.6);
+}
+
+/** 环境音（战场氛围）独立开关 —— A+B+C 改造：与棋子音效解耦，不绑快捷键 */
+function toggleAmbient(): void {
+  const on = !ambience.isEnabled();
+  // 注意：不要在此预调 ambience.start()。setEnabled(true) 内部已对「未激活」分支
+  // 惰性 start()（ambience.ts:157），若此处先 start() 再 setEnabled 会触发 _startTimers
+  // 二次排程（banner/drum 定时器重复）。交给 setEnabled 统一拉起即可。
+  ambience.setEnabled(on);
+  syncControls();
+  hud.showToast(on ? '环境音效已开启' : '环境音效已静音', 'info', 1.6);
+}
+
+/** 切换跟随相机模式（T 键；调试辅助：跟随 ↔ 固定对比） */
+function toggleFollowCamera(): void {
+  const on = followCam.toggleEnabled();
+  saveSettings({ followCam: on });   // T-009：跟随相机开关持久化（T 键与按钮同走此处）
+  // 跟随激活：fixed 视图窄屏适配让位；关闭后恢复
+  if (sceneSys) sceneSys.viewAutoFit = !on;
+  if (on) {
+    // 开启：若已有选中棋子，立即平滑聚焦（携带落点适配距离，保证落点可见）
+    const sel = input ? input.getSelection() : null;
+    if (sel && sel.mesh) followCam.setTarget(sel.mesh, { fitRadius: followFitRadiusFor(sel) });
+    hud.showToast('跟随相机：开（选中棋子自动聚焦）', 'info', 1.8);
+  } else {
+    hud.showToast('固定相机：开（选中棋子不移动视角）', 'info', 1.8);
+  }
+  syncControls();   // 与按钮状态同源（UI-FIX-123：开关与 T 键互相同步）
+}
+
+/**
+ * 计算选中棋子的落点自适应跟随距离（UI-FIX-123）。
+ * 保证跟随模式下选中棋子的全部落点标记投影进视口。
+ * @param {{mesh:THREE.Object3D, moves:Array}} sel input.getSelection()
+ * @returns {number|null}
+ */
+function followFitRadiusFor(sel: any): number | null {
+  if (!sel || !sel.mesh || !sceneSys) return null;
+  return computeFollowFitRadius({
+    camera: sceneSys.camera,
+    controls: sceneSys.controls,
+    moves: sel.moves,
+    piece: sel.mesh
+  });
+}
+
+/** 走子记录单击：PLAY=轻量预览（高亮该步起终点）；REVIEW=游标跳到该步之后 */
+function previewMove(idx: number): void {
+  if (!gs) return;
+  if (reviewActive) { reviewCtrl.seek(idx + 1); return; }
+  hud.renderMoveLog(gs.getMoveLog(), idx);
+  const rec = gs.history[idx];
+  if (rec) effects.showLastMoveMarker(rec.from, rec.to);
+}
+
+// ---------------------------------------------------------------------------
+// L2 · REVIEW 复盘 / 棋谱导出（docs/design/review-export-design.md §4-§5）
+// ---------------------------------------------------------------------------
+
+/**
+ * REVIEW 渲染钩子：游标/子状态每次变化都会触发。
+ * 重建 scratch 局面（fromFen(startFen) + 重放 history[0..cursor)）、
+ * 切换显示局面 renderGs、重建棋子网格、同步 HUD。
+ */
+function renderReview(cursor: number, len: number, sub: string, active: boolean): void {
+  reviewActive = active;
+  if (active) {
+    reviewGs = GameState.fromFen(gs.startFen || INITIAL_FEN);
+    for (let i = 0; i < cursor && i < gs.history.length; i++) {
+      const rec = gs.history[i];
+      reviewGs.move(rec.from, rec.to, { force: true });
+    }
+    renderGs = reviewGs;
+  } else {
+    renderGs = gs;
+  }
+
+  rebuildPieces();
+  if (effects) {
+    effects.clearAllHints();
+    if (active && cursor > 0) {
+      const rec = gs.history[cursor - 1];
+      effects.showLastMoveMarker(rec.from, rec.to);
+    }
+  }
+  if (hud) {
+    if (active) {
+      hud.renderMoveLog(gs.getMoveLog(), cursor - 1);
+      hud.setTurn(reviewGs.sideToMove, { moveNumber: reviewGs.moveNumber });
+      hud.renderCaptured(reviewGs.captured);
+    } else {
+      hud.syncAll(gs, {});   // 退出复盘：完整恢复 live HUD
+    }
+    hud.setReviewState({ active, cursor, len, playing: sub === 'playing' });
+  }
+  updateCheckRing();
+}
+
+/** E1：进入复盘（move-log「复盘」按钮 / 着法双击 / 结束面板「复盘本局」） */
+function enterReview(entryIndex?: number): void {
+  if (reviewActive) return;
+  if (!reviewCtrl || !gs) return;
+  if (gs.history.length === 0) {
+    hud.showToast('尚无着法可复盘', 'warn', 2.0);
+    return;
+  }
+  if (aiBusy || (animator && animator.isBusy)) {
+    hud.showToast('当前动画进行中，请稍候', 'warn', 2.0);
+    return;
+  }
+  // AI 兜底取消（E1 前置已保证非 busy；杜绝退出复盘后 AI 幽灵落子）
+  if (aiEngine) aiEngine.cancel();
+  aiBusy = false;
+  // 冻结输入：清选择与提示
+  if (input) input.deselect('review');
+  if (effects) effects.clearAllHints();
+  if (hoverMesh) { animator.unhover(hoverMesh); hoverMesh = null; }
+  if (followCam) followCam.clearTarget();
+  // 结束面板：进入复盘先隐藏，退出时恢复（避免模态遮挡棋盘）
+  if (gameOver && hud.gameOver && hud.gameOver.classList.contains('is-visible')) {
+    reviewHidGameOver = true;
+    hud.hideGameOver();
+  }
+  const ok = reviewCtrl.enter(entryIndex);
+  if (!ok) return;
+  hud.showToast('复盘模式：←→ 逐步 · Space 自动播放 · Esc 退出', 'info', 2.8);
+  syncControls();
+  trackEvent('review_enter', { moves: gs.history.length, entry: entryIndex != null ? entryIndex : gs.history.length });
+}
+
+/** E9：退出复盘（Esc / 复盘条「退出」 / 破坏性操作前置） */
+function exitReview(): void {
+  if (!reviewActive || !reviewCtrl) return;
+  reviewCtrl.exit();   // 停定时器、复位状态；onChange → renderReview(active=false) 恢复 live 渲染
+  hud.setReviewState({ active: false, cursor: 0, len: gs.history.length, playing: false });
+  // 对局已结束时：恢复结束面板（不重复音效 / 埋点）
+  if (reviewHidGameOver && gameOver) {
+    reviewHidGameOver = false;
+    if (lastGameOverInfo) hud.showGameOver(lastGameOverInfo);
+  }
+  updateCheckRing();
+  syncControls();
+  SFX.play('select');
+}
+
+/** 破坏性操作前置：先退出复盘再执行（E9/E10 语义） */
+/**
+ * 🔴 #153 C5/C6：对所有 K/B 棋子硬收召唤物（v=0 + 清 state）。
+ *   用于 rebuildPieces 后（若复用旧 mesh）、复盘退出、killAll/abort 兜底——C1 出厂隐藏覆盖新建情形。
+ */
+function hardHideSummons(): void {
+  try {
+    for (const col of pieceMeshes) {
+      if (!col) continue;
+      for (const m of col) {
+        const sg = m && m.userData && m.userData.subGroups;
+        if (!sg) continue;
+        const t = m.userData.pieceType;
+        if (t === 'K') {
+          applyGuardVisibility(sg, 1, 0); applyGuardVisibility(sg, 2, 0);
+          m.userData._kingSummon = null;
+        } else if (t === 'B') {
+          applyMeteorVisibility(sg, 0); m.userData._elephantSummon = null;
+        }
+      }
+    }
+  } catch (e) { /* 桩兼容 */ }
+}
+
+function exitReviewIfActive(): void {
+  if (reviewActive) exitReview();
+  hardHideSummons();   // C6 复盘退出：默认隐藏（重放击杀须走 §2 状态机，禁直接置 v=1）
+}
+
+/** 走子记录双击：PLAY=进入复盘到该步之后；REVIEW=游标跳到该步之后 */
+function onMoveLogDblClick(idx: number): void {
+  if (reviewActive) { reviewCtrl.seek(idx + 1); return; }
+  enterReview(idx + 1);
+}
+
+/** 导出棋谱入口（move-log「导出棋谱」按钮） */
+function openExportPanelFlow(): void {
+  if (!gs || gs.history.length === 0) {
+    hud.showToast('尚无着法可导出', 'warn', 2.0);
+    return;
+  }
+  hud.openExportPanel({ ucci: gs.exportUcci(), chinese: gs.exportChinese() });
+  trackEvent('export_open', { moves: gs.history.length });
+}
+
+// ---------------------------------------------------------------------------
+// 视觉辅助
+// ---------------------------------------------------------------------------
+
+/** 根据当前显示局面（renderGs）刷新将军红光 / 横幅（REVIEW 时读 scratch 局面） */
+function updateCheckRing(): void {
+  const src = renderGs || gs;
+  if (src.status === 'check' || src.status === 'checkmate') {
+    const k = src.board.findKing(src.sideToMove);
+    const km = k ? (pieceMeshes[k.file] && pieceMeshes[k.file]![k.rank]) : null;
+    effects.setCheckedKing(km);
+    hud.setCheck(true, src.sideToMove);
+  } else {
+    effects.setCheckedKing(null);
+    hud.setCheck(false);
+  }
+}
+
+/** 开局动画：棋子贴地列阵入场归位（R-1：整枚绝不离地） */
+function openingAnimation(): void {
+  let i = 0;
+  for (let f = 0; f < FILES; f++) {
+    for (let r = 0; r < RANKS; r++) {
+      const m = pieceMeshes[f] && pieceMeshes[f]![r];
+      if (!m) continue;
+      const home = toWorld(f, r);
+      // ★ R-1（冻结红线·最高优先级）：原实现 `m.position.set(home.x, 2.6, home.z)` +
+      //   `arcMove(..., { lift: 0.18 })` 是「整体浮起 2.6 → 抛物落下」的 LiftAndMove 范式，
+      //   违反「禁止整体（root）离地」（判定：每帧 piece.position.y === 0，容差 ≤0.02；
+      //   2.6 是容差的 130 倍）。
+      //   改为**贴地列阵入场**：自本方一侧（红 +Z / 黑 −Z）场外沿棋盘平面滑入归位。
+      //   「错落」由每枚递进的起步延迟承担，「落定顿挫」由 squashLand（纯缩放，
+      //   绕 root 原点 y=0 压缩，不产生位移与穿透）承担。
+      const outZ = (m.userData.pieceSide === RED ? 1 : -1) * GRID * 1.6;
+      m.position.set(home.x, 0, home.z + outZ);
+      animator.arcMove(m, new THREE.Vector3(home.x, 0, home.z), {
+        duration: 0.5, lift: 0, lock: false,
+        delay: (i % 9) * 0.03,
+        onComplete: () => animator.squashLand(m, 0.18)
+      });
+      i++;
+    }
+  }
+  if (input) input.setEnabled(false);
+  setTimeout(() => { if (input) input.setEnabled(true); }, 820);
+}
+
+/** 结束面板 */
+function onGameOver(): void {
+  gameOver = true;
+  netUndoAbortOnGameOver();   // 终局时不能留着挂起态锁盘
+  controls.setUndoEnabled(false);
+  // T-003：联机终局只记「局面事件」，胜负仍由 startFen+moves 重算；随后交换计数摘要。
+  if (netMode() && net.matchSession && !net.gameRecorded) {
+    net.gameRecorded = true;
+    net.matchSession.recordGame(gs, 'board');
+    netExchangeScore();
+  }
+  const winner = gs.winner;
+  const tone = winner === humanSide ? 'win' : (winner ? 'lose' : 'draw');
+  SFX.play(winner ? (winner === humanSide ? 'win' : 'lose') : 'start');
+  // H1 事件：对局结束（result 以执棋方视角记 win/lose/draw，turns=已过回合数）
+  trackEvent('game_over', {
+    result: winner ? (winner === RED ? 'red' : 'black') : 'draw',
+    tone,
+    turns: Math.max(0, gs.moveNumber - 1),
+    moves: gs.history.length,
+    aiEnabled,
+    difficulty
+  });
+  // L2：缓存面板内容（复盘退出后重新展示时复用，避免重复音效/埋点）
+  const ms = net.matchSession;
+  const sb = ms ? computeScoreboard(ms.records) : null;
+  const nextRedSeat: Seat | null = (netMode() && ms) ? redSeatOf(ms.gameIndex + 1) : null;
+  lastGameOverInfo = {
+    title: winner ? (winner === RED ? '红方胜' : '黑方胜') : '和棋',
+    detail: gs.getResultText(),
+    tone,
+    stats: [
+      ['回合数', String(Math.max(0, gs.moveNumber - 1))],
+      ['着法总数', String(gs.history.length)],
+      ['我方吃子', String(gs.captured[aiSide].length)],
+      ['对方吃子', String(gs.captured[humanSide].length)],
+      ...(sb ? [['累计战绩', `房主 ${sb.host.win}胜/${sb.host.loss}负/${sb.host.draw}和 · 客人 ${sb.guest.win}胜/${sb.guest.loss}负/${sb.guest.draw}和`] as [string, string]] : [])
+    ],
+    // T-003：双方都看到「下一局由 X 执红先走」，但只有房主有「开下一局」按钮
+    nextText: nextRedSeat ? `下一局由${seatOwnerName(nextRedSeat)}执红先走` : '',
+    canNext: !!(netMode() && net.modeRole === 'host' && !net.halted)
+  };
+  let panelShown = false;
+  const showPanel = () => {
+    if (panelShown) return;
+    panelShown = true;
+    hud.showGameOver(lastGameOverInfo);
+  };
+  if (routSequence && !reviewActive) {
+    const pieces: any[] = [];
+    for (let f = 0; f < FILES; f++) for (let r = 0; r < RANKS; r++) {
+      const m = pieceMeshes[f]?.[r];
+      if (m) pieces.push(m);
+    }
+    routSequence.play({
+      status: gs.status,
+      winner,
+      pieces,
+      onBeat: (beat) => { if (beat === 'B2') showPanel(); },
+      onComplete: () => showPanel()
+    });
+  } else {
+    showPanel();
+  }
+}
+
+/** 同步控件启用 / 状态显示 */
+function syncControls(): void {
+  if (!controls) return;
+  // T-008：联机按钮不再一刀切禁用——可请求时放行，挂起且自己是请求方时变成「撤回请求」。
+  const myUndoRequest = !!(net.undoPending && net.undoPending.requester === net.modeRole);
+  const localUndo = !netMode() && gs.canUndo() && !animator.isBusy && !aiBusy && !gameOver;
+  const canUndo = netMode()
+    ? (net.undoPending ? myUndoRequest : canRequestUndo(gs, undoRequestCtx()).ok)
+    : localUndo;
+  controls.setUndoEnabled(canUndo);
+  controls.setUndoLabel(myUndoRequest ? '撤回请求' : '悔棋');
+  controls.setNetState(netMode());
+  controls.setAIState(aiEnabled, difficulty);
+  controls.setSoundState(SFX.isEnabled());
+  if (ambience) controls.setAmbientState(ambience.isEnabled());
+  // 音量滑块初始同步（背景 / 棋子，独立于主音量）
+  try { controls.setVolumeStates(SFX.getAmbientVolume(), SFX.getSFXVolume()); } catch (e) { /* 忽略 */ }
+  if (sceneSys) {
+    controls.setFlipState(sceneSys.viewSide);
+    controls.setTopViewState(sceneSys.isTopView);
+  }
+  if (followCam) controls.setFollowCamState(followCam.enabled);
+}
+
+// ---------------------------------------------------------------------------
+// M4 对局存档/恢复
+// ---------------------------------------------------------------------------
+
+/** 落子 / 悔棋 / AI 开关 / 难度变更后写入存档（localStorage 不可用时静默降级） */
+function saveGame(): void {
+  if (!gs) return;
+  writeSave(buildSave(gs, { aiEnabled, difficulty }));
+}
+
+/** 对局结束 / 重开时清除存档 */
+function clearGameSave(): void {
+  clearSave();
+}
+
+/**
+ * 启动读档恢复：fromFen(startFen) + 重放 moves（复用 gs.move(force=true)）+ 回填配置。
+ * 重放后 toFen() === 存档 fen（当前局面快照）才视为完整恢复；
+ * 不一致（坏档 / 版本漂移 / 历史缺失）降级为仅按 fen 恢复（保棋盘与行棋方，丢走子记录）。
+ * @param {object} save normalizeSave 后的存档对象
+ * @returns {{restored:boolean, full:boolean}}
+ */
+function restoreFromSave(save: any): { restored: boolean, full: boolean } {
+  let full = true;
+  // 冗余字段校验：sideToMove 必须与当前局面 FEN 第 2 段一致
+  const fenSide = save.fen.trim().split(/\s+/)[1] === 'b' ? 'b' : 'r';
+  if (save.sideToMove !== fenSide) full = false;
+
+  try {
+    gs = GameState.fromFen(save.startFen);   // 从起始局面开始重放（不可用当前局面，否则双重落子）
+  } catch (e) {
+    return { restored: false, full: false };
+  }
+
+  if (full) {
+    for (const mv of save.moves) {
+      const res = gs.move(mv.from, mv.to, { force: true });
+      if (!res.ok) { full = false; break; }   // 历史与起始局面不一致 → 降级
+    }
+  }
+
+  if (full) {
+    try { if (gs.toFen() !== save.fen) full = false; } catch (e) { full = false; }
+  }
+
+  if (!full) {
+    // 降级：只按当前局面 fen 恢复（丢走子记录，保棋盘与行棋方）
+    try { gs = GameState.fromFen(save.fen); } catch (e) { return { restored: false, full: false }; }
+  }
+
+  // T-009：aiEnabled / difficulty 不再以存档为真源（由 settings + 一次性迁移决定）。
+  // buildSave 仍保留这两字段仅为 Schema v1 / 观战快照兼容，读档一律忽略。
+  return { restored: true, full };
+}
+
+// ---------------------------------------------------------------------------
+// 输入适配器（input.js 通过此对象回调，实现 Oil 交互）
+// ---------------------------------------------------------------------------
+
+const inputGame = {
+  isLocked: (): boolean => reviewActive || animator.isBusy || aiBusy || gameOver
+    || (netMode() && (net.queue.length > 0 || net.halted || net.undoPending !== null)),
+  canControl: (side: string): boolean => {
+    if (reviewActive || gameOver || aiBusy) return false;
+    if (side !== gs.sideToMove) return false;
+    if (netMode()) {
+      if (net.halted || !net.ready || net.queue.length > 0 || net.undoPending) return false;
+      return net.mySeat !== null && side === net.mySeat; // 观战恒不可落子
+    }
+    return !aiEnabled || side === humanSide;
+  },
+  pieceAt: (f: number, r: number): any => gs.pieceAt(f, r),
+  legalMoves: (f: number, r: number): any => gs.getLegalMoves(f, r),
+  blockedPoints: (f: number, r: number): any => gs.getBlockedPoints(f, r),
+  whyIllegal: (from: any, to: any): any => gs.whyIllegal(from, to),
+  meshAt: (f: number, r: number): any => (pieceMeshes[f] ? pieceMeshes[f]![r] : null),
+
+  onSelect: (sel: any): void => {
+    if (hoverMesh && hoverMesh === sel.mesh) { animator.unhover(hoverMesh); hoverMesh = null; }
+    effects.highlightSelected(sel.mesh);          // 选中光环（Windex）
+    effects.showMoveHints(sel.moves);             // 合法落点光圈 / 危险环
+    effects.showBlockedHints(sel.blocked);        // 蹩马腿 / 塞象眼 灰叉
+    // 跟随相机：平滑聚焦选中棋子；携带落点自适应距离，保证全部落点标记在视口内（UI-FIX-123）
+    if (followCam) {
+      followCam.setTarget(sel.mesh, { fitRadius: followFitRadiusFor(sel) });
+      // 跟随期间 fixed 视图窄屏适配让位（避免 resize 时与 fitRadius 打架）
+      if (sceneSys) sceneSys.viewAutoFit = false;
+    }
+    SFX.play('select', { piece: sel.type, faction: sel.side });
+  },
+  onDeselect: (): void => {
+    effects.clearAllHints();
+    if (hoverMesh) { animator.unhover(hoverMesh); hoverMesh = null; }
+    if (followCam) {
+      followCam.clearTarget();       // 取消选中：平滑回到棋盘中心视图
+      if (sceneSys) sceneSys.viewAutoFit = true;
+    }
+  },
+  onMove: (from: any, to: any): void => { applyMove(from, to); },
+  /** 联机态点不可控棋子时给明确 toast（canControl 只是判定，不负责提示） */
+  onNoop: (_cell: any, piece: any): void => {
+    if (!netMode() || !piece || net.halted) return;
+    if (net.undoPending) hud.showToast('悔棋请求处理中，暂不能落子', 'warn', 2.2);
+    else if (net.mySeat === null) hud.showToast('观战模式下不可落子', 'warn', 2.2);
+    else if (!net.ready) hud.showToast('联机尚未连接，暂不能落子', 'warn', 2.2);
+    else if (piece.side !== gs.sideToMove) hud.showToast('现在不是你的回合', 'warn', 2.2);
+  },
+  onIllegal: (from: any, to: any, reason: string, mesh: any): void => {
+    if (mesh) animator.shakeMesh(mesh, 0.12, 0.3); // 明确拒绝反馈（Oil）
+    SFX.play('illegal');
+    hud.showToast(reason || '这步棋走不了', 'warn');
+  },
+  onHover: (mesh: any): void => {
+    if (hoverMesh && hoverMesh !== mesh) { animator.unhover(hoverMesh); }
+    const sel = input && input.getSelection();
+    if (mesh && (!sel || sel.mesh !== mesh)) {
+      animator.hover(mesh, 0.12, 0.14);
+      hoverMesh = mesh;
+    } else {
+      hoverMesh = null;
+    }
+  }
+};
+
+// ---------------------------------------------------------------------------
+// T-002 · P2P 联机接线（语义事件 → 唯一落子入口；本层不含 WebRTC 细节）
+// ---------------------------------------------------------------------------
+
+/** 座位名字也只从 MatchSession 的 hostName/guestName 取，不各存一份昵称。 */
+function seatOwnerName(seat: Seat): string {
+  const ms = net.matchSession;
+  return seat === 'host' ? (ms?.hostName || '房主') : (ms?.guestName || '客人');
+}
+
+/**
+ * T-004：状态文字前缀（局号 / 座位 / 身份）。连接状态词由 HUD 阶段表给出，
+ * 这里不再拼信令 state —— 技术细节对用户不可见，也避免两处写法漂移。
+ */
+function netPhaseDetail(): string {
+  const role = net.modeRole;
+  if (!role) return '';
+  const ms = net.matchSession;
+  const seat = ms ? ms.mySeat(role) : (role === 'host' ? RED : role === 'guest' ? BLACK : null);
+  const seatText = `${seatName(seat)}${role === 'spectator' ? ' · 观战只读'
+    : ` · ${role === 'host' ? '创建者' : '加入者'}`}`;
+  const gi = ms ? `第 ${ms.gameIndex} 局` : '';
+  return [gi, seatText].filter(Boolean).join(' · ');
+}
+
+/** 唯一阶段刷新入口：所有握手迁移点只经这里，禁止只改 label/按钮/状态之一。 */
+function netRefreshPhase(phase: NetPhase, code?: string | null, shareCode?: string | null): void {
+  net.uiPhase = phase;
+  if (hud) hud.setNetPhase(phase, { code, shareCode, detail: netPhaseDetail() });
+}
+
+function netStatusUpdate(): void {
+  if (!hud) return;
+  const role = net.modeRole;
+  if (!role) {
+    netRefreshPhase('idle', '');
+    hud.setNetSeats([]);
+    hud.setNetReconnectAvailable(false);
+    hud.setNetNextInfo('', false);
+    if (controls) controls.setNetState(false);
+    return;
+  }
+  // 连接性事件优先于显式阶段：net:connected / net:disconnected 一律收敛到 connected/disconnected
+  let phase: NetPhase = net.uiPhase;
+  if (net.halted || net.disconnected) phase = 'disconnected';
+  else if (net.ready || net.session?.state === 'connected') phase = 'connected';
+  net.uiPhase = phase;
+  hud.setNetPhase(phase, { detail: netPhaseDetail() });
+
+  const ms = net.matchSession;
+  const state = net.session ? net.session.state : 'idle';
+  const seat = ms ? ms.mySeat(role) : (role === 'host' ? RED : role === 'guest' ? BLACK : null);
+  const sb = ms ? ms.scoreboard() : null;
+  // 胜场按座位颜色从权威记分板取；观战无席位，不显示胜场
+  const winsOf = (color: string | null): number | undefined => {
+    if (!ms || !sb || color == null) return undefined;
+    const hostIsRed = ms.redSeat() === 'host';
+    return ((color === RED) === hostIsRed ? sb.host : sb.guest).win;
+  };
+  const selfName = net.session ? net.session.nickname : (role === 'host' ? ms?.hostName : ms?.guestName) || '我';
+  const seats: Array<{ name: string, seat: string, wins?: number }> = [
+    { name: selfName, seat: role === 'spectator' ? '观战' : seatName(seat), wins: winsOf(seat) }
+  ];
+  if (ms) {
+    const peerSeat: Seat = role === 'host' ? 'guest' : 'host';
+    const peerName = role === 'host' ? ms.guestName : ms.hostName;
+    if (peerName) seats.push({
+      name: peerName, seat: seatName(seatColorOf(ms.redSeat(), peerSeat)),
+      wins: winsOf(seatColorOf(ms.redSeat(), peerSeat))
+    });
+  }
+  hud.setNetSeats(seats);
+  hud.setNetReconnectAvailable(!!(net.disconnected || net.halted
+    || (state !== 'idle' && state !== 'connected')));
+  if (controls) controls.setNetState(true);
+}
+
+function seatName(seat: string | null): string {
+  return seat === RED ? '红方' : seat === BLACK ? '黑方' : '观战';
+}
+
+/** 统一停局：错误 / 战绩分叉 / ICE 失败都走这里，绝不静默。 */
+function netHalt(reason: string, code: SignalErrorCode = 'ICE_FAILED'): void {
+  if (net.halted) return;
+  netClearUndoPending();   // 停局 / 分叉时也必须解锁，杜绝挂起态残留
+  net.halted = true;
+  net.ready = false;
+  net.disconnected = false;
+  net.pendingSnapshot = null;
+  net.queue.length = 0;
+  if (hud) hud.showToast(`联机已停局：${reason}`, 'error', 5);
+  if (net.session && net.session.state !== 'failed') net.session.fail(code, reason);
+  netStatusUpdate();
+  syncControls();
+}
+
+/** 帧泵判据：与主循环共用 match.ts 的纯函数，杜绝两处条件漂移。 */
+function netPumpGateOpen(): boolean {
+  return shouldPumpNetQueue({
+    netMode: netMode(),
+    halted: net.halted,
+    gameOver,
+    reviewActive,
+    queueLength: net.queue.length,
+    busy: !!(combatDirector && combatDirector.isBusy) || aiBusy
+  });
+}
+
+/** 防重入：done() 的 setTimeout 与帧泵可能同拍请求消费，一次只放行一条。 */
+let netQueuePumping = false;
+
+/**
+ * 消费队首一步（每次恰好一条）：先判据后出队，真正落子后才 shift。
+ * 未落子（仍在忙碌 / 中断态）保留队首，下一帧由 pumpNetQueueFrame 重试：
+ * 不丢步、不重复落子，且不再依赖 done() 这一个触发点。
+ */
+function flushNetQueue(): void {
+  if (netQueuePumping || !netPumpGateOpen()) return;
+  const next = net.queue[0] as MovePayload | undefined;
+  if (!next) return;
+  netQueuePumping = true;
+  try {
+    if (applyMove(next.from, next.to, { fromRemote: true })) net.queue.shift();
+  } catch (e) {
+    console.warn('[MAIN:net] 走法队列消费异常，保留队首等待下一帧', e);
+  } finally {
+    netQueuePumping = false;
+  }
+}
+
+/**
+ * 主循环每帧兜底：任意一次入队最终都有消费路径。
+ * 观战席没有落子席位（mySeat=null），这里只消费「远端来步」的展示重放，
+ * 绝不会走 controller.localMove 产生本地走法。
+ */
+function pumpNetQueueFrame(): void {
+  if (!netMode() || !net.controller) return;
+  flushNetQueue();
+}
+
+/** 把一条线协议转发给全部观战席（观众只读：只有 host 侧调用）。 */
+function netFanoutToSpectators(text: string): void {
+  if (net.modeRole !== 'host') return;
+  for (const sp of net.spectators) if (sp.ready) sp.peer.send(text);
+}
+
+/** 收到走法信封：MatchController 权威预校验 → 唯一落子入口（不在这里落子）。 */
+function handleMoveWire(m: MovePayload, h: string): void {
+  if (!net.controller || net.halted) return;
+  try { net.controller.receiveMove(m, h); }
+  catch (e) {
+    const msg = (e as Error)?.message || '走法校验失败';
+    if (!net.halted) netHalt(msg);
+  }
+}
+
+/** 把收到的全量会话快照回写唯一真源并复原局面；失败一律停局。 */
+function applySnapshotWire(raw: unknown): boolean {
+  const ms = net.matchSession;
+  if (!ms || !net.controller) return false;
+  exitReviewIfActive();
+  netClearUndoPending();   // 棋盘将被换掉，旧基准立即失效
+  const r = ms.restoreSnapshot(raw);
+  const s = normalizeSnapshot(raw);
+  if (!r.ok || !s) {
+    netHalt(`会话复原失败：${r.errors.join('；') || '快照非法'}`, 'DIVERGENCE');
+    return false;
+  }
+  ms.adoptSnapshot(s);      // 回写同一个 MatchSession 实例，不 new 第二份 gameIndex
+  gs = r.gs!;
+  net.controller.replaceGame(gs);
+  renderGs = gs;
+  net.mySeat = ms.mySeat(net.modeRole!);
+  net.gameRecorded = ms.records.some(rec => rec.gameIndex === ms.gameIndex);
+  gameOver = gs.isGameOver();
+  net.queue.length = 0;
+  if (routSequence && routSequence.active) routSequence.abort();
+  effects.clearAll();
+  input.reset();
+  rebuildPieces();
+  if (!gameOver) hud.hideGameOver();
+  hud.syncAll(gs, {});
+  updateCheckRing();
+  syncControls();
+  netStatusUpdate();
+  hud.showToast(`第 ${ms.gameIndex} 局局面已复原：${seatOwnerName(ms.redSeat())}执红`, 'success', 3.2);
+  return true;
+}
+
+/** 终局双方交换计数摘要；不一致即「战绩分叉」停局，绝不取一方为准。 */
+function netExchangeScore(): void {
+  const ms = net.matchSession;
+  if (!ms || !net.peer) return;
+  const digest = ms.digest();
+  net.lastScoreDigest = digest;
+  const text = encodeMatchWire({ t: 'score', digest, gameIndex: ms.gameIndex, from: net.modeRole as Role });
+  net.peer.send(text);
+  netFanoutToSpectators(text);
+}
+
+// ---------------------------------------------------------------------------
+// T-008 · 联机悔棋共识：pending 唯一真源 + baseLen 基准 + 观战跟随
+// ---------------------------------------------------------------------------
+
+/** 请求判据的全部入参都取自 net / gs / 演出状态，纯函数不持有状态。 */
+function undoRequestCtx(): UndoRequestCtx {
+  return {
+    netMode: netMode(),
+    role: net.modeRole || 'spectator',
+    mySide: net.mySeat,
+    pending: net.undoPending,
+    halted: net.halted,
+    gameOver,
+    gameRecorded: net.gameRecorded,
+    reviewActive,
+    busy: !!animator?.isBusy || !!(combatDirector && combatDirector.isBusy) || aiBusy,
+    ready: net.ready
+  };
+}
+
+/** 悔棋帧只发基准+步数，不携带任何棋盘；观众收到的同一份文本由房主转发。 */
+function undoSend(t: UndoWire['t'], baseLen: number, steps: number, reason?: string): boolean {
+  const ms = net.matchSession;
+  if (!ms || !net.peer || net.halted) return false;
+  if (net.modeRole !== 'host' && net.modeRole !== 'guest') return false;
+  const from = net.modeRole as Role;
+  const wire: UndoWire = reason
+    ? { t, gameIndex: ms.gameIndex, baseLen, steps, from, reason }
+    : { t, gameIndex: ms.gameIndex, baseLen, steps, from };
+  const text = encodeMatchWire(wire);
+  if (!net.peer.send(text)) {
+    netHalt('悔棋消息发送失败，连接可能已断开');
+    return false;
+  }
+  netFanoutToSpectators(text);
+  return true;
+}
+
+/** 请求方判定只读 pending 真源，不另设 flag。 */
+function selfIsRequester(p: UndoPending): boolean {
+  return p.requester === net.modeRole;
+}
+
+/** 断连即撤回自己发出的请求，防止“对方永远不答”导致锁盘。 */
+function netUndoAbortOnDisconnect(): void {
+  const p = net.undoPending;
+  if (!p) return;
+  if (selfIsRequester(p) && net.peer?.isOpen && !net.halted) {
+    undoSend('undo-cancel', p.baseLen, p.steps, '连接已断开');
+  }
+  netClearUndoPending();
+  hud.showToast('连接中断，悔棋请求已自动撤回', 'info', 3);
+}
+
+/** 终局兜底：能发就补发撤回，随后一律清 pending 解锁。 */
+function netUndoAbortOnGameOver(): void {
+  const p = net.undoPending;
+  if (!p) return;
+  if (selfIsRequester(p) && net.peer?.isOpen && !net.halted) {
+    undoSend('undo-cancel', p.baseLen, p.steps, '对局已结束');
+  }
+  netClearUndoPending();
+}
+
+/** 按钮 / 快捷键统一入口：请求 → 挂起锁盘；再点 → 撤回。 */
+function netRequestUndo(): void {
+  const ms = net.matchSession;
+  if (!ms || !net.controller || !hud) return;
+  if (net.modeRole !== 'host' && net.modeRole !== 'guest') return;
+  if (net.undoPending) {
+    if (net.undoPending.requester !== net.modeRole) {
+      hud.showToast('对方已请求悔棋，请在弹出的浮层中答复', 'warn', 2.6);
+      return;
+    }
+    const base = net.undoPending.baseLen;
+    const steps = net.undoPending.steps;
+    netClearUndoPending();
+    if (undoSend('undo-cancel', base, steps)) hud.showToast('已撤回悔棋请求', 'info', 2.4);
+    return;
+  }
+  const gate = canRequestUndo(gs, undoRequestCtx());
+  if (!gate.ok) { hud.showToast(gate.reason || '当前不能请求悔棋', 'warn', 2.6); return; }
+  const baseLen = gs.history.length;
+  // 步数来自 gate 的同一真源 undoTargetFor，不在别处另算（判据与执行同源）。
+  const steps = gate.steps!;
+  net.undoPending = { requester: net.modeRole, baseLen, steps };
+  armUndoTimer();
+  if (!undoSend('undo-req', baseLen, steps)) { netClearUndoPending(); return; }
+  hud.showToast(`已请求退回 ${steps} 步，等待对方同意…`, 'info', 4);
+  syncControls();
+}
+
+/** 解锁的唯一入口：清定时器 + 清 pending + 收起浮层 + 同步按钮。 */
+function netClearUndoPending(): void {
+  if (net.undoTimer !== null) { clearTimeout(net.undoTimer); net.undoTimer = null; }
+  net.undoPending = null;
+  if (hud) hud.hideUndoRequest();
+  syncControls();
+}
+
+/** 无应答兜底：避免对端标签关闭 / 切后台后双方永久锁盘，到时自动撤回 / 解锁。 */
+function armUndoTimer(): void {
+  if (net.undoTimer !== null) clearTimeout(net.undoTimer);
+  net.undoTimer = setTimeout(() => {
+    net.undoTimer = null;
+    const p = net.undoPending;
+    if (!p) return;
+    const selfRequester = selfIsRequester(p);
+    if (selfRequester && !net.halted) undoSend('undo-cancel', p.baseLen, p.steps, '对方未应答');
+    netClearUndoPending();
+    hud?.showToast(selfRequester ? '对方未应答，已自动撤回悔棋请求' : '对方悔棋请求超时，已自动解除', 'info', 3);
+  }, UNDO_REPLY_TIMEOUT_MS);
+}
+
+/** 双方（含观众）共同的回退落盘：先清残留来步，再退 steps 步，再双源 FEN 校验。 */
+function netCompleteUndo(baseLen: number, steps: number): void {
+  if (!net.matchSession || !net.controller || net.halted) return;
+  if (!verifyUndoBasis(gs, baseLen)) {
+    netHalt('回退基准不一致', 'DIVERGENCE');
+    return;
+  }
+  if (!Number.isInteger(steps) || steps < 1 || steps > baseLen) {
+    netHalt('回退步数非法', 'DIVERGENCE');
+    return;
+  }
+  net.queue.length = 0;   // 回退前清空，防残留远端来步在退步后重放
+  const r = applyAgreedUndo(gs, steps, baseLen);
+  if (!r.ok) {
+    netHalt(`局面分叉：${r.error || '回退校验失败'}`, 'DIVERGENCE');
+    return;
+  }
+  netClearUndoPending();
+  exitReviewIfActive();
+  gameOver = false;
+  effects.clearAll();
+  input.reset();
+  if (hoverMesh) { animator.unhover(hoverMesh); hoverMesh = null; }
+  if (followCam) { followCam.clearTarget(); if (sceneSys) sceneSys.viewAutoFit = true; }
+  rebuildPieces();
+  hud.syncAll(gs, {});
+  updateCheckRing();
+  SFX.play('undo');
+  syncControls();
+  hud.showToast(`已退回 ${steps} 步`, 'success', 2.6);
+}
+
+/** 四个悔棋帧的分派；观众只跟随 ack，任何上行在 onNetWire 已被丢弃。 */
+function handleUndoWire(wire: UndoWire, text: string): void {
+  const ms = net.matchSession;
+  if (!ms || net.halted) return;
+  if (wire.gameIndex !== ms.gameIndex) {
+    hud.showToast('收到上一局的悔棋消息，已忽略', 'warn', 2);
+    return;
+  }
+  netFanoutToSpectators(text);   // 观众跟随同一份 ack；其他帧同样转发，保持时序可见
+  if (net.modeRole === 'spectator') {
+    if (wire.t === 'undo-ack') netCompleteUndo(wire.baseLen, wire.steps);
+    return;                      // 观众不持有 pending，不请求 / 不批准
+  }
+  const p = net.undoPending;
+  switch (wire.t) {
+    case 'undo-req': {
+      if (wire.from === net.modeRole) { netHalt('收到自己发出的悔棋请求', 'DIVERGENCE'); return; }
+      if (p) {
+        if (p.requester === wire.from) return;   // 重发幂等
+        if (selfIsRequester(p)) {
+          // 双方同时请求：对称撤回，不比先后，避免出现两个基准
+          undoSend('undo-cancel', p.baseLen, p.steps, '双方同时请求');
+          netClearUndoPending();
+          hud.showToast('双方同时请求悔棋，已自动撤回，请稍后重试', 'info', 3);
+        } else {
+          undoSend('undo-nack', wire.baseLen, wire.steps, '已有悔棋请求');
+        }
+        return;
+      }
+      if (!verifyUndoBasis(gs, wire.baseLen)) {
+        undoSend('undo-nack', wire.baseLen, wire.steps, '回退基准不符');
+        hud.showToast('对方悔棋请求的时机与当前棋局不符，已拒绝', 'warn', 3);
+        return;
+      }
+      // 批准方只判"能否安全批准"，不要求自己走过——对方可能一步未走却有权同意。
+      // steps 一律采用请求方发来的 wire.steps：双方座位不同，各自算 undoTargetFor
+      // 会得到不同步数，绝不能各算各的。
+      const gate = canApproveUndo(gs, wire.steps, undoRequestCtx());
+      if (!gate.ok) {
+        undoSend('undo-nack', wire.baseLen, wire.steps, gate.reason);
+        hud.showToast(gate.reason || '已拒绝对方的悔棋请求', 'warn', 3);
+        return;
+      }
+      net.undoPending = { requester: wire.from as Seat, baseLen: wire.baseLen, steps: wire.steps };
+      armUndoTimer();
+      hud.showUndoRequest({
+        requesterName: seatOwnerName(wire.from as Seat),
+        steps: wire.steps,
+        turn: gs.moveNumber,
+        onAccept: () => {
+          const cur = net.undoPending;
+          hud.hideUndoRequest();
+          if (!cur || cur.requester !== wire.from || cur.baseLen !== wire.baseLen || cur.steps !== wire.steps) return;
+          if (undoSend('undo-ack', cur.baseLen, cur.steps)) netCompleteUndo(cur.baseLen, cur.steps);
+        },
+        onReject: () => {
+          const cur = net.undoPending;
+          hud.hideUndoRequest();
+          if (!cur || cur.requester !== wire.from) return;
+          if (undoSend('undo-nack', cur.baseLen, cur.steps, '对方拒绝')) {
+            netClearUndoPending();
+            hud.showToast('已拒绝对方的悔棋请求', 'info', 2.4);
+          }
+        }
+      });
+      syncControls();
+      return;
+    }
+    case 'undo-ack': {
+      if (!p) { netHalt('收到未请求的悔棋同意', 'DIVERGENCE'); return; }
+      if (p.requester !== net.modeRole || wire.from !== otherSeat(p.requester)) {
+        netHalt('悔棋同意来自错误的座位', 'DIVERGENCE'); return;
+      }
+      if (wire.baseLen !== p.baseLen) { netHalt('悔棋回退基准不一致', 'DIVERGENCE'); return; }
+      if (wire.steps !== p.steps) { netHalt('悔棋回退步数不一致', 'DIVERGENCE'); return; }
+      netCompleteUndo(p.baseLen, p.steps);
+      return;
+    }
+    case 'undo-nack': {
+      if (!p || p.requester !== net.modeRole || wire.from !== otherSeat(p.requester)) {
+        netHalt('悔棋拒绝来自错误的座位', 'DIVERGENCE'); return;
+      }
+      netClearUndoPending();
+      hud.showToast('对方拒绝悔棋', 'warn', 2.6);
+      return;
+    }
+    case 'undo-cancel': {
+      if (!p || p.requester !== wire.from) {
+        hud.showToast('对方已撤回请求', 'info', 2.2);
+        return;
+      }
+      netClearUndoPending();
+      hud.showToast('对方已撤回悔棋请求', 'info', 2.6);
+      return;
+    }
+  }
+}
+
+/** 联机认输：本地终局 + 记录认输事件 + 同步对端与观众。 */
+function netResign(): void {
+  if (!netMode() || !net.controller || !net.matchSession || net.halted || gameOver) return;
+  if (net.undoPending) { hud.showToast('悔棋请求处理中，暂不能认输', 'warn', 2.4); return; }
+  if (!net.ready) { hud.showToast('联机未连接，认输无法同步给对方', 'warn'); return; }
+  if (net.mySeat === null) { hud.showToast('观战席位不能认输', 'warn'); return; }
+  const side = net.mySeat;
+  gs.resign(side);
+  net.matchSession.recordGame(gs, 'resigned', side);
+  net.gameRecorded = true;
+  gameOver = true;
+  hud.syncAll(gs, {});
+  onGameOver();              // net.gameRecorded=true → 面板只展示，不重复记账
+  netExchangeScore();
+  const text = encodeMatchWire({
+    t: 'resign', side, gameIndex: net.matchSession.gameIndex, from: net.modeRole as Role
+  });
+  if (!net.peer?.send(text)) {
+    hud.showToast('认输已本地生效，但可能未送达对方（请重连核对）', 'warn', 4);
+  }
+  netFanoutToSpectators(text);
+  syncControls();
+}
+
+/** 房主开下一局：唯一真源 nextGame() → 正确 sideToMove 重开 → 广播新快照。 */
+function netNextGame(): void {
+  const ms = net.matchSession;
+  if (!ms || !net.controller) return;
+  if (net.halted) { hud.showToast('已停局，不能开下一局；请先重连或离开对局', 'warn'); return; }
+  if (net.modeRole !== 'host') { hud.showToast('只有房主可以开下一局', 'warn'); return; }
+  if (gameOver && net.lastScoreDigest && net.lastScoreDigest !== ms.digest()) {
+    hud.showToast('战绩摘要尚未对齐，暂不能开下一局', 'warn'); return;
+  }
+  ms.nextGame();             // 🔴 唯一递增点
+  startNextGameLocal();      // sideToMove 从 ms.sideToMove() 派生
+  const text = encodeMatchWire({ t: 'next', s: ms.buildSnapshot(gs), from: 'host' });
+  net.peer?.send(text);
+  netFanoutToSpectators(text);
+}
+
+/**
+ * 联机开局 / 下一局共用的唯一棋盘复位入口。
+ * ① 只 new 一次 GameState（标准初始布局 + 指定行棋方），第 1 局即 INITIAL_FEN 红先；
+ * ② controller 创建时可能仍指向旧 gs，这里 replaceGame 修正，杜绝两个棋盘；
+ * ③ 存档钩子挂在 boot 的旧 gs 上，这里既不 reset 旧局也不清档，单机存档原样保留，
+ *    联机期间的落子不会回写单机存档。
+ * ④ 演出中断后若队列非空，由帧级 pumpNetQueueFrame 自动接手消费。
+ */
+function resetBoardForMatch(side: string, ms: MatchSession): void {
+  exitReviewIfActive();
+  netClearUndoPending();   // 新局基准归零；不把上一局的挂起态带进新棋局
+  gs = new GameState(undefined, side);
+  if (net.controller) net.controller.replaceGame(gs);
+  renderGs = gs;
+  gameOver = false;
+  net.gameRecorded = false;
+  net.lastScoreDigest = null;
+  net.halted = false;
+  net.queue.length = 0;
+  net.mySeat = ms.mySeat(net.modeRole!);
+  if (routSequence && routSequence.active) routSequence.abort();
+  if (combatDirector && combatDirector.isBusy) combatDirector.abort();
+  if (sceneSys && sceneSys.clearCombatLight) sceneSys.clearCombatLight();
+  effects.clearAll();
+  input.reset();
+  if (hoverMesh) { animator.unhover(hoverMesh); hoverMesh = null; }
+  rebuildPieces();
+  hud.hideGameOver();
+  hud.syncAll(gs, {});
+  updateCheckRing();
+  hud.startTimer();
+  syncControls();
+  netStatusUpdate();
+  hud.showToast(`第 ${ms.gameIndex} 局开始：${seatOwnerName(ms.redSeat())}执红先走`, 'success', 3);
+}
+
+/** 双方共用的「新一局重置」：与开局走同一个复位入口，不新增 gs.move 调用点。 */
+function startNextGameLocal(): void {
+  const ms = net.matchSession;
+  if (!ms || !net.controller) return;
+  resetBoardForMatch(ms.sideToMove(), ms);
+}
+
+/** 收到线协议文本：按 t 分派；观众上行一律拒绝（只读）。 */
+function onNetWire(text: string): void {
+  if (!netMode() || net.halted || !net.controller || !net.matchSession) return;
+  const wire = decodeMatchWire(text);
+  if (!wire) {
+    const legacy = decodeMoveWire(text);   // 兼容 T-001 老走法信封
+    if (legacy) { handleMoveWire(legacy.m, legacy.h); return; }
+    hud.showToast('收到无法识别的联机消息', 'warn');
+    return;
+  }
+  // 观众只读：下行（房主/客人帧）照常展示，任何「来自观众」的帧一律丢弃
+  if (wire.from === 'spectator') {
+    hud.showToast('观战席位只读，已忽略该上行消息', 'warn', 2);
+    return;
+  }
+  const ms = net.matchSession;
+  switch (wire.t) {
+    case 'move': {
+      if (wire.gameIndex !== ms.gameIndex) { hud.showToast('收到上一局走法，已忽略', 'warn', 2); return; }
+      handleMoveWire(wire.m, wire.h);
+      return;
+    }
+    case 'session': {
+      if (wire.s.gameIndex !== ms.gameIndex) {
+        hud.showToast('重连快照局号不符，已忽略', 'warn'); return;
+      }
+      applySnapshotWire(wire.s);
+      return;
+    }
+    case 'next': {
+      if (wire.s.gameIndex !== ms.gameIndex + 1) {
+        netHalt(`下一局局号不连续（本地 ${ms.gameIndex} / 收到 ${wire.s.gameIndex}）`, 'DIVERGENCE');
+        return;
+      }
+      if (wire.s.save.moves.length !== 0
+        || wire.s.sideToMove !== ms.sideToMove()
+        || wire.s.expectedSideToMove !== ms.sideToMove()) {
+        netHalt('下一局快照的 sideToMove 与执红判定不符', 'DIVERGENCE');
+        return;
+      }
+      ms.adoptSnapshot(wire.s);  // 回写同一个真源实例
+      startNextGameLocal();
+      return;
+    }
+    case 'undo-req':
+    case 'undo-ack':
+    case 'undo-nack':
+    case 'undo-cancel': {
+      handleUndoWire(wire, text);
+      return;
+    }
+    case 'resign': {
+      if (wire.gameIndex !== ms.gameIndex || gameOver) return;
+      if (net.undoPending) { netHalt('悔棋请求期间收到认输消息', 'DIVERGENCE'); return; }
+      gs.resign(wire.side);
+      ms.recordGame(gs, 'resigned', wire.side);
+      net.gameRecorded = true;
+      hud.syncAll(gs, {});
+      onGameOver();
+      netExchangeScore();
+      return;
+    }
+    case 'score': {
+      if (wire.gameIndex !== ms.gameIndex) return;
+      try {
+        if (wire.digest !== ms.digest()) throw new ScoreDivergenceError(ms.digest(), wire.digest);
+      } catch (e) {
+        netHalt((e as Error).message || '战绩分叉', 'DIVERGENCE');
+      }
+      return;
+    }
+  }
+}
+
+function onNetIce(kind: 'connected' | 'failed', detail: string): void {
+  if (!netMode() || net.halted) return;
+  if (kind === 'connected') {
+    try {
+      if (net.session && net.session.state === 'answerReady') net.session.markConnected();
+    } catch (e) { /* 已连接时忽略重复回调 */ }
+    const wasReady = net.ready;
+    net.ready = true;
+    net.disconnected = false;
+    if (net.modeRole === 'host' && net.pendingSnapshot && net.peer?.isOpen) {
+      net.peer.send(encodeMatchWire({ t: 'session', s: net.pendingSnapshot, from: 'host' }));
+      net.pendingSnapshot = null;
+    }
+    netStatusUpdate();
+    syncControls();
+    if (!wasReady) hud.showToast('联机已连接，可以开始走子', 'success', 3);
+  } else {
+    // 通道关闭 = 可重连断线态；ICE/STUN 全失败 = 停局 + 明确错误态
+    net.ready = false;
+    netUndoAbortOnDisconnect();
+    if (detail.includes('数据通道已关闭') || detail.includes('已断开')) {
+      net.disconnected = true;
+      if (net.session && net.session.state === 'connected') net.session.drop();
+      hud.showToast('对方已离线，可点「重连」重走握手', 'warn', 4);
+      netStatusUpdate();
+      syncControls();
+    } else {
+      netHalt(detail || 'ICE 连接失败，请换一个网络再试');
+    }
+  }
+}
+
+function wireNetSession(session: SignalingSession, controller: MatchController): void {
+  session.on('net:signaling-state', () => netStatusUpdate());
+  session.on('net:connected', () => netStatusUpdate());
+  session.on('net:disconnected', () => {
+    net.ready = false;
+    net.disconnected = true;
+    netUndoAbortOnDisconnect();
+    netStatusUpdate();
+    syncControls();
+  });
+  session.on('net:error', (p: any) => netHalt(`信令失败：${p?.detail || p?.code || '未知错误'}`));
+
+  controller.bus.on('net:move', (p: any) => {
+    if (!p || p.origin !== 'local') return; // 远端来步由 onAcceptedMove 落子，不回传
+    if (net.modeRole === 'spectator') return; // 只读兜底：观众绝不发走法
+    const text = encodeMatchWire({
+      t: 'move', m: p.payload, h: p.hash,
+      from: net.modeRole as Role, gameIndex: net.matchSession!.gameIndex
+    });
+    if (!net.peer || !net.peer.send(text)) {
+      netHalt('走法发送失败，连接可能已断开');
+      return;
+    }
+    netFanoutToSpectators(text);
+  });
+  controller.bus.on('net:move-rejected', (p: any) => {
+    if (p && p.origin === 'remote') hud.showToast(`已拒绝对方非法走法：${p.reason || '不合法'}`, 'warn', 3);
+  });
+  controller.bus.on('net:divergence', (p: any) => {
+    netHalt(`局面分叉（本地 ${p?.local || '?'} ≠ 对端 ${p?.remote || '?'}）`, 'DIVERGENCE');
+  });
+}
+
+/** 观战席只订阅状态，不接 controller.bus（防重复发送/被对局错误连带停局）。 */
+function wireSpectatorSession(link: NetSpectator): void {
+  link.session.on('net:signaling-state', () => netStatusUpdate());
+  link.session.on('net:error', (p: any) => {
+    link.ready = false;
+    hud.showToast(`观战席连接失败：${(p as any)?.detail || (p as any)?.code || '未知错误'}`, 'warn', 4);
+  });
+}
+
+/** 选角色：一次会话只建一个 Session/Peer/Controller，且 controller 注入共享 gs。 */
+function netBegin(role: Role): void {
+  if (!hud) return;
+  if (net.modeRole) { hud.showToast('请先离开当前对局再切换角色', 'warn'); return; }
+  if (role !== 'host' && role !== 'guest' && role !== 'spectator') return;
+  exitReviewIfActive();
+
+  // T-009：昵称真源取本地设置；输入框为空时回退设置值 / 默认'玩家'，点角色按钮即写回
+  const typedNickname = hud.getNetNickname();
+  const nickname = typedNickname || getSettings().nickname || '玩家';
+  saveSettings({ nickname });
+  net.modeRole = role;
+  net.halted = false;
+  net.ready = false;
+  net.disconnected = false;
+  net.pendingSnapshot = null;
+  net.gameRecorded = false;
+  net.lastScoreDigest = null;
+  // 🔴 唯一真源在此创建一次；座位颜色由它派生（奇数局房主红、偶数局客人红）
+  net.matchSession = new MatchSession({ gameIndex: 1,
+    hostName: role === 'host' ? nickname : '房主',
+    guestName: role === 'guest' ? nickname : '客人' });
+  net.mySeat = net.matchSession.mySeat(role);
+  net.prevAiEnabled = aiEnabled;
+  net.session = new SignalingSession({ role, gameIndex: net.matchSession.gameIndex, nickname });
+  net.controller = new MatchController(gs, {
+    onAcceptedMove: (m: MovePayload) => applyMove(m.from, m.to, { fromRemote: true })
+  });
+  net.peer = new NetPeer(net.session, { onMessage: onNetWire, onIce: onNetIce });
+  wireNetSession(net.session, net.controller);
+
+  aiEnabled = false;
+  if (aiEngine) aiEngine.cancel();
+  aiBusy = false;
+
+  hud.setNetRole(role);
+  hud.setNetNicknameLocked(true);   // 观众同样不可改昵称（只读判据之一）
+  hud.setNetBusy(false);
+  hud.openNetPanel();
+  netRefreshPhase(role === 'host' ? 'host-input' : 'guest-await-input', '');
+  // 🔴 T-006 Bug1：进入联机立刻复位到标准初始局面（第 1 局红先），两台机器 startFen 一致。
+  // controller 上面用旧 gs 创建，resetBoardForMatch 内 replaceGame 指向新 gs，杜绝两个棋盘。
+  // 单机存档仍留在 localStorage：新 gs 没有 boot 时挂的 saveGame 钩子，联机落子不回写。
+  resetBoardForMatch(net.matchSession.sideToMove(), net.matchSession);
+  hud.showToast(
+    role === 'host' ? '已创建对局，浮层内发码并等待对方'
+      : role === 'guest' ? '在浮层内贴对方发来的码，加入对局'
+        : '已选择观战（只读：不可落子 / 开下一局 / 改昵称）',
+    'info', 3.2
+  );
+  // 创建对局即发码：房主不必回主面板找入口，同一浮层内闭环。
+  if (role === 'host') void netOffer();
+}
+
+function onNetError(e: unknown, prefix: string): void {
+  const err = e as { message?: string, code?: string };
+  const detail = `${prefix}：${err?.message || '未知错误'}${err?.code ? `（${err.code}）` : ''}`;
+  hud.showToast(detail, 'error', 5);
+  netHalt(detail);
+}
+
+async function netOffer(): Promise<void> {
+  if (!net.peer || net.halted) return;
+  hud.setNetBusy(true);
+  try {
+    const code = await net.peer.createOfferCode();
+    // 死状态机修复点：发码后落到可贴码 + 确认连接阶段，而不是只读的 host-code-ready。
+    // 同一浮层里既有「把这段发给对方」也有「把对方发来的贴到这里」。
+    netRefreshPhase(HOST_AFTER_OFFER_PHASE, '', code);
+    hud.showToast('对局码已生成，发给对方；收到对方的码后贴回浮层即可连接', 'info', 3.6);
+  } catch (e) { onNetError(e, '生成对局码失败'); }
+  finally { hud.setNetBusy(false); }
+}
+
+async function netAnswer(): Promise<void> {
+  if (!net.peer || net.halted) return;
+  const code = hud.getNetCode().trim();
+  if (!isSignalText(code)) { hud.showToast('请先粘贴创建者发来的对局码', 'warn'); return; }
+  try { await net.peer.acceptOfferCode(code); }
+  catch (e) { onNetError(e, '对局码无效或建连失败'); return; }
+  hud.setNetBusy(true);
+  try {
+    const answer = await net.peer.createAnswerCode();
+    netRefreshPhase('guest-code-ready', '', answer);
+    hud.showToast('已生成对局码，把这段发给对方', 'info', 3);
+  } catch (e) { onNetError(e, '生成对局码失败'); }
+  finally { hud.setNetBusy(false); }
+}
+
+async function netConnect(): Promise<void> {
+  if (!net.peer || net.halted) return;
+  const code = hud.getNetCode().trim();
+  if (!isSignalText(code)) { hud.showToast('请先粘贴对方发来的对局码', 'warn'); return; }
+  hud.setNetBusy(true);
+  try {
+    await net.peer.acceptAnswerCode(code);
+    // 🔴 bug#2 修复根因：成功后必须走统一阶段刷新，不能只 toast
+    netRefreshPhase('connected');
+    netStatusUpdate();
+    hud.showToast('对局码已确认，连接已建立', 'success', 3);
+  } catch (e) { onNetError(e, '对方发来的码无效或建连失败'); }
+  finally { hud.setNetBusy(false); }
+}
+
+function netCopy(): void {
+  // 发码区优先（房主/加入者生成后要发回的那段），无发码区时才取贴码框。
+  const text = hud.getNetShareCode() || hud.getNetCode();
+  if (!text.trim()) { hud.showToast('当前没有可复制的对局码', 'warn'); return; }
+  void hud.copyText(text);
+}
+
+/**
+ * 断线重连：换下一个 STUN → 用唯一真源的 gameIndex 重建会话 → 重走握手。
+ * 本端先用 startFen+moves 回放校验，host 建连后再把权威快照推给对端。
+ */
+async function netReconnect(): Promise<void> {
+  const role = net.modeRole;
+  const ms = net.matchSession;
+  if (!role || !ms || !net.peer || !net.session || !net.controller) return;
+  if (net.halted && net.session.state === 'failed') {
+    // 停局后仍允许换 STUN 重开握手；失败态在迁移表里已放行
+  }
+  const ownSnapshot = ms.buildSnapshot(gs);
+  const url = net.peer.retryStun();
+  if (!url) {
+    hud.showToast('所有免费 STUN 均已尝试仍连不通，请换网络后再试', 'error', 6);
+    netHalt('STUN 池耗尽：全部免费节点均失败', 'ICE_FAILED');
+    return;
+  }
+  if (!applySnapshotWire(ownSnapshot)) return;   // 回放 + toFen/sideToMove 校验
+
+  const nickname = net.session.nickname;
+  const sessionId = net.session.sessionId;
+  const fresh = new SignalingSession({ role, gameIndex: ms.gameIndex, nickname, sessionId });
+  const peer = new NetPeer(fresh, { onMessage: onNetWire, onIce: onNetIce });
+  // 换控制器 = 换一条干净的事件总线：避免重连后 net:move 监听器叠加导致重复发包
+  const freshCtrl = new MatchController(gs, {
+    onAcceptedMove: (m: MovePayload) => applyMove(m.from, m.to, { fromRemote: true })
+  });
+  net.session = fresh;
+  net.peer = peer;
+  net.controller = freshCtrl;
+  net.ready = false;
+  net.disconnected = false;
+  net.halted = false;
+  wireNetSession(fresh, freshCtrl);
+  netRefreshPhase(role === 'host' ? 'host-input' : 'guest-await-input', '');
+
+  hud.setNetBusy(true);
+  try {
+    if (role === 'host') {
+      net.pendingSnapshot = ms.buildSnapshot(gs);
+      const code = await peer.createOfferCode();
+      netRefreshPhase(HOST_AFTER_OFFER_PHASE, '', code);
+      hud.showToast(`重连对局码已生成（第 ${ms.gameIndex} 局），发给对方；收到对方的码贴回浮层即可连接`, 'info', 4.5);
+    } else {
+      const code = hud.getNetCode().trim();
+      if (!isSignalText(code)) { hud.showToast('请先粘贴创建者重连发来的对局码', 'warn'); return; }
+      await peer.acceptOfferCode(code);
+      const answer = await peer.createAnswerCode();
+      netRefreshPhase('guest-code-ready', '', answer);
+      hud.showToast('重连对局码已生成，发给对方', 'info', 4);
+    }
+  } catch (e) {
+    onNetError(e, '重连握手失败');
+  } finally {
+    hud.setNetBusy(false);
+    netStatusUpdate();
+  }
+}
+
+/** host 为每个观众另开一条 data channel：独立 session/peer，生成专用观战码。 */
+async function netSpectatorOffer(): Promise<void> {
+  const ms = net.matchSession;
+  if (net.modeRole !== 'host' || !ms || !net.controller) {
+    hud.showToast('只有房主可以生成观战码', 'warn'); return;
+  }
+  const id = `sp-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}`;
+  const session = new SignalingSession({
+    role: 'host', gameIndex: ms.gameIndex,
+    nickname: net.session?.nickname || ms.hostName, sessionId: id
+  });
+  const link: NetSpectator = { id, session, peer: null as unknown as NetPeer, ready: false };
+  const peer = new NetPeer(session, {
+    onMessage: () => { hud.showToast('观战席只读，已忽略上行消息', 'warn', 2); },
+    onIce: (kind) => {
+      if (kind === 'connected') {
+        link.ready = true;
+        peer.send(encodeMatchWire({ t: 'session', s: ms.buildSnapshot(gs), from: 'host' }));
+        hud.showToast('一位观众已加入（只读）', 'success', 3);
+      } else link.ready = false;
+    }
+  }, 'qin-spectator');
+  link.peer = peer;
+  net.spectators.push(link);
+  wireSpectatorSession(link);
+  hud.setNetBusy(true);
+  try {
+    const code = await peer.createOfferCode();
+    netRefreshPhase('host-code-ready', '', code);
+    hud.showToast('观战对局码已生成，发给观众加入（只读）', 'info', 4);
+  } catch (e) {
+    onNetError(e, '生成观战码失败');
+  } finally {
+    hud.setNetBusy(false);
+  }
+}
+
+function netLeave(): void {
+  netClearUndoPending();
+  if (net.peer) net.peer.close();
+  for (const sp of net.spectators) sp.peer.close();
+  net.spectators.length = 0;
+  net.modeRole = null;
+  net.session = null;
+  net.peer = null;
+  net.controller = null;
+  net.mySeat = null;
+  net.ready = false;
+  net.halted = false;
+  net.disconnected = false;
+  net.matchSession = null;
+  net.pendingSnapshot = null;
+  net.gameRecorded = false;
+  net.lastScoreDigest = null;
+  net.queue.length = 0;
+  aiEnabled = net.prevAiEnabled;
+  hud.closeNetPanel();
+  hud.setNetRole('');
+  hud.setNetNicknameLocked(false);
+  hud.setNetBusy(false);
+  netRefreshPhase('idle', '');
+  netStatusUpdate();
+  syncControls();
+  hud.showToast('已离开联机对局', 'info', 2);
+}
+
+function toggleNetPanel(): void {
+  if (!hud) return;
+  if (hud.isNetPanelOpen()) hud.closeNetPanel();
+  else { hud.openNetPanel(); netStatusUpdate(); }
+}
+
+// ---------------------------------------------------------------------------
+// 启动
+// ---------------------------------------------------------------------------
+
+function raf(): Promise<void> {
+  return new Promise((r) => requestAnimationFrame(() => r()));
+}
+
+/**
+ * 图形后端门禁：WebGPU 或 WebGL **任一可用**即放行，实际后端由 createRenderer() 决定。
+ *
+ * 【2026-08-29 线上事故修复 + 精准降级】原实现只探测 `getContext('webgl')`，而渲染器
+ * 工厂是「WebGPU 优先、WebGL 回退」；Edge 151 上 WebGPU 可用但 WebGL 被禁时会被误杀。
+ * 现判定与渲染路径对齐：任一可用即通过。
+ *
+ * 两者都不可用时，按探测细节给出**精准**指引而非笼统的「请开启硬件加速」：
+ * - 若 navigator.gpu 存在但两端都起不来 → 典型「GPU 进程崩溃后被强制禁用」场景，
+ *   此时用户即使已开硬件加速也救不了，必须去 edge://gpu 看崩溃原因 + 更新驱动。
+ * - 否则 → 常规「未启用/不支持」提示，给出开启硬件加速的链接。
+ */
+async function graphicsGate(): Promise<{
+  webgpu: boolean; webgl: boolean; webgl2: boolean; gpuApi: boolean; gpuAdapter: boolean;
+}> {
+  const caps = await probeGraphics();
+  if (caps.webgpu || caps.webgl) return caps;
+
+  if (caps.gpuApi) {
+    const e = new Error(
+      '当前浏览器的 GPU 加速已被强制关闭——WebGPU 与 WebGL 均无法初始化。' +
+      '这通常是因为 GPU 进程反复崩溃后，浏览器出于保护自动禁用了所有图形硬件加速；' +
+      '即便已在「设置 → 系统」中打开硬件加速，该崩溃保护仍会强制关闭，并非开关没开。'
+    );
+    (e as any).kind = 'graphics-gate';
+    (e as any).detail =
+      '建议排查步骤：\n' +
+      '① 关闭所有 Edge 窗口后重新打开（崩溃计数器会在新会话重置）；\n' +
+      '② 打开 edge://gpu，查看顶部 Graphics Feature Status 与底部 “Problems Detected”；\n' +
+      '③ 若显示 “GPU process crashed too many times”，删除 Edge 的 ShaderCache 目录后重启；\n' +
+      '④ 更新显卡驱动（务必用官网完整版，勿用 Windows 更新的精简驱动）；\n' +
+      '⑤ 排查是否在快捷方式 / 注册表中加了 --disable-gpu 等命令行参数。';
+    (e as any).links = [
+      { label: '在地址栏访问 edge://gpu 查看诊断', url: 'edge://gpu' },
+      { label: 'Chromium GPU 故障排查文档（新窗口）', url: 'https://support.google.com/chrome/answer/95290' }
+    ];
+    throw e;
+  }
+
+  const e = new Error(
+    '当前浏览器未启用 WebGL 或 WebGPU，无法渲染 3D 画面。' +
+    '请在「设置 → 系统 → 使用硬件加速」中开启后重启浏览器，' +
+    '或改用较新版本的 Chrome / Edge / Firefox / Safari。'
+  );
+  (e as any).kind = 'graphics-gate';
+  (e as any).detail = '';
+  (e as any).links = [
+    { label: 'Chrome 帮助：启用硬件加速', url: 'https://support.google.com/chrome/answer/14087447' },
+    { label: 'Firefox 帮助：硬件加速', url: 'https://support.mozilla.org/kb/use-hardware-acceleration' }
+  ];
+  throw e;
+}
+
+/**
+ * H3：卸载期全量释放（先几何→材质→renderer；tweens 先停避免回调引用已释放对象）。
+ * 顺序依赖：disposePieceFactory（模板几何）→ disposeMaterials（材质/贴图）→ sceneSys.dispose（renderer）。
+ */
+function disposeAll(): void {
+  try { animator && animator.killAll(false); } catch (e) { /* 幂等 */ }
+  try { disposePieceFactory(); } catch (e) { /* 幂等 */ }
+  try { disposeMaterials(); } catch (e) { /* 幂等 */ }
+  try { if (sceneSys) sceneSys.dispose(); } catch (e) { /* 幂等 */ }
+}
+
+function onFatal(e: any): void {
+  const msg = (e && e.message) || '初始化失败';
+  const detail = (e && e.error && e.error.stack) ||
+    (e && e.reason && (e.reason.stack || e.reason.message)) || '';
+  if (hud) hud.showFatalError(msg, detail);
+  else {
+    const ls = document.getElementById('loading-screen');
+    const t = ls && ls.querySelector('.loading-text');
+    if (t) t.textContent = msg;
+  }
+  console.error('[MAIN:fatal]', msg, detail);
+  trackError(msg, detail);   // H1：本地埋点错误（不上报外部）
+}
+
+function onFatalRejection(e: any): void {
+  const reason = e && e.reason;
+  onFatal({ message: '未处理的异步错误：' + (reason && reason.message ? reason.message : reason), error: reason });
+}
+
+async function boot(): Promise<void> {
+  const container = document.getElementById('canvas-container');
+
+  trackEvent('session_start', { viewport: `${window.innerWidth}x${window.innerHeight}` });   // H1 事件
+
+  // HUD 先建，便于显示进度与错误
+  hud = createHUD({
+    onRestart: doReset,
+    onPreviewMove: restoreToMove,   // T-009：单击=恢复；函数内分流联机守卫 / 复盘 seek
+    // L2：复盘 / 棋谱导出回调
+    onMoveLogDblClick: onMoveLogDblClick,
+    onExport: openExportPanelFlow,
+    onReviewEnter: () => enterReview(),
+    onReviewFirst: () => { if (reviewCtrl) reviewCtrl.first(); },
+    onReviewPrev: () => { if (reviewCtrl) reviewCtrl.prev(); },
+    onReviewNext: () => { if (reviewCtrl) reviewCtrl.next(); },
+    onReviewLast: () => { if (reviewCtrl) reviewCtrl.last(); },
+    onReviewTogglePlay: () => { if (reviewCtrl) reviewCtrl.togglePlay(); },
+    onReviewExit: () => exitReview(),
+    onReviewInterval: (ms: number): void => {
+      if (reviewCtrl) reviewCtrl.setInterval(ms);
+      saveSettings({ reviewInterval: ms });   // T-009：复盘间隔持久化
+    },
+    // T-009：昵称 change / 失焦即写本地设置（纯文本，不触网）
+    onNetNicknameChange: (value: string): void => { saveSettings({ nickname: String(value || '').slice(0, 24) }); },
+    // T-002：联机面板回调（UI 只派发语义动作，逻辑留在 main / net 层）
+    onNetRole: (role: string) => netBegin(role as Role),
+    onNetOffer: () => { void netOffer(); },
+    onNetAnswer: () => { void netAnswer(); },
+    onNetConnect: () => { void netConnect(); },
+    onNetCopy: () => netCopy(),
+    onNetLeave: () => netLeave(),
+    onNetClose: () => hud.closeNetPanel(),
+    // 浮层被用户关闭：观战码浮层关闭后房主主面板回到已连接视图
+    onNetModalClosed: () => {
+      if (net.modeRole && net.uiPhase === 'host-code-ready' && net.ready) {
+        netRefreshPhase('connected');
+        netStatusUpdate();
+      }
+    },
+    // T-003：重连 / 观战码 / 开下一局（观众按钮由 HUD 隐藏，逻辑侧再 gate 一次）
+    onNetReconnect: () => { void netReconnect(); },
+    onNetSpectator: () => { void netSpectatorOffer(); },
+    onNetNextGame: () => netNextGame()
+  });
+  // T-009：昵称启动回填（HUD 输入框来自设置真源，不再是空框）
+  hud.setNetNickname(getSettings().nickname);
+
+  // 全局错误兜底（绝不白屏）
+  window.addEventListener('error', onFatal);
+  window.addEventListener('unhandledrejection', onFatalRejection);
+  // 音频：首个用户手势初始化（SFX 未 init 时 play 静默返回）
+  const audioInit = () => {
+    SFX.init();
+    // T1 · 点亮 8 层战场环境音（死代码复活）：手势后立即实例化并 start。
+    // 若 SFX 底层尚未 ready（AudioContext 恢复竞态），主循环每帧会重试 start()。
+    if (!ambience) ambience = new AmbienceSystem();
+    if (!ambience._active) ambience.start();
+  };
+  window.addEventListener('pointerdown', audioInit, { once: true });
+  window.addEventListener('keydown', audioInit, { once: true });
+
+  // H3：页面卸载释放全部 WebGL 资源（几何→材质→renderer 顺序）。
+  // BFCache 兜底：若页面被缓存后恢复（persisted=true），直接刷新重开（WebGL 游戏常见做法）。
+  window.addEventListener('pagehide', () => {
+    flushTelemetry();
+    disposeAll();
+  });
+  window.addEventListener('pageshow', (e) => {
+    if (e.persisted) window.location.reload();
+  });
+
+  try {
+    // 图形后端门禁：任一可用即放行（WebGPU 优先，详见 graphicsGate 注释）
+    const caps = await graphicsGate();
+    console.info('[MAIN:boot] 图形后端探测', caps);
+
+    hud.setLoadingProgress(0.05, '正在搭建秦风棋枰…');
+    await raf();
+
+    // 1) 场景 / 相机 / 渲染器 / 灯光 / 视角控制
+    // L5：异步渲染器工厂 —— WebGPU 可用则 WebGPURenderer，否则 WebGLRenderer 回退
+    sceneSys = await createSceneSystem(container!, {
+      onQualityDrop: (fps: number): void => hud.showToast(`帧率偏低（约 ${fps}fps），已自动降低画质以保障流畅`, 'warn', 3.2)
+    });
+    // 棋子检查跟随相机（Phase 1.5）：选中棋子平滑聚焦；T 键切换跟随 / 固定
+    followCam = createFollowCamera();
+    // T-009：视角三件套启动回填（默认值与出厂态一致，故只在需要时翻转，避免多余动画）
+    const bootLs = getSettings();
+    if (bootLs.flipView) sceneSys.flipView(BLACK);
+    if (bootLs.topView) sceneSys.toggleTopView();
+    if (!bootLs.followCam && followCam.enabled) followCam.toggleEnabled();
+    hud.setLoadingProgress(0.2, '点亮宫灯与青铜辉光…');
+    await raf();
+
+    // 2) 棋盘 + 环境（美术模块）
+    getMaterials();                 // 预热材质，供棋子 / 棋盘复用
+    sceneSys.boardGroup.add(createBoard());
+    sceneSys.envGroup.add(createEnvironment());
+    hud.setLoadingProgress(0.44, '摆放三十二枚棋子…');
+    await raf();
+
+    // 3) 初始局面 + 棋子
+    gs = new GameState();
+    // —— M4：启动读档恢复（无档 / 坏档 / localStorage 禁用时静默跳过）——
+    let restoreToast = null;
+    const save = loadSave();
+    // T-009：迁移——settings 已有 aiEnabled/difficulty 就绝不覆盖；无键才取旧存档回填一次
+    if (save) {
+      const migrated = migrateLegacyAiConfig(save);
+      aiEnabled = migrated.aiEnabled;
+      difficulty = migrated.difficulty;
+    } else {
+      const s = getSettings();
+      aiEnabled = s.aiEnabled;
+      difficulty = s.difficulty;
+    }
+    if (save) {
+      const r = restoreFromSave(save);
+      if (r.restored) {
+        restoreToast = r.full
+          ? `已恢复上次对局（第 ${gs.moveNumber} 回合）`
+          : '存档校验不一致，已按棋盘局面恢复（走子记录已丢失）';
+        hud.setLoadingProgress(0.62, r.full ? '恢复上次对局…' : '按棋盘局面恢复…');
+      } else {
+        clearGameSave();   // 无法恢复的坏档直接清除，避免每次启动反复报错
+      }
+    }
+    // M4：状态变更钩子（落子 / 悔棋 / 重开 / 结束）。
+    // 注意：恢复重放发生在监听器挂载之前，重放触发的 'move' 不会重复写盘。
+    gs.on('move', saveGame);
+    gs.on('undo', saveGame);
+    gs.on('gameover', clearGameSave);
+    gs.on('reset', clearGameSave);
+    // L2 · E10：外部变更（undo/reset/gameover）强制退出复盘，避免 reviewGs 与 live gs 失同步
+    gs.on('undo', exitReviewIfActive);
+    gs.on('reset', exitReviewIfActive);
+    gs.on('gameover', exitReviewIfActive);
+
+    // L2：复盘状态机（纯逻辑；renderReview 为渲染钩子，定时器用 setTimeout 单拍续期）
+    reviewCtrl = new ReviewController({
+      getHistory: () => gs.history,
+      onChange: renderReview,
+      interval: 1000,
+      timer: {
+        set: (fn, ms) => { reviewTimer = setTimeout(fn, ms); },
+        clear: () => { if (reviewTimer != null) { clearTimeout(reviewTimer); reviewTimer = null; } }
+      }
+    });
+    // T-009：复盘间隔回填必须在 reviewCtrl 创建之后（控制器 + HUD 下拉框同源）
+    reviewCtrl.setInterval(getSettings().reviewInterval);
+    hud.setReviewInterval(getSettings().reviewInterval);
+
+    renderGs = gs;   // L2：显示局面默认 = live gs
+    // P4-WIRE-02：`?glb=1` 时先预加载 GLB 模板再建棋（否则首帧会全走程序化）。
+    // 失败/超时均**不阻塞**（preloadGlbPieces 内部吞错并返回成功数）⇒ 自动回退程序化。
+    if (glbAssemblyEnabled()) {
+      hud.setLoadingProgress(0.62, '装配甲胄模型…');
+      const n = await preloadGlbPieces([RED, BLACK]);
+      console.info('[MAIN:glb] GLB 模板预加载', { ok: n });
+    }
+    rebuildPieces();
+    hud.setLoadingProgress(0.68, '凝聚将 / 帅之气…');
+    await raf();
+
+    // 4) 效果层（Juice / Windex）
+    effects = createEffects(sceneSys);
+    hud.setLoadingProgress(0.8, '校准落子涟漪与将军红光…');
+    await raf();
+
+    // 4.5) 战场演出总调度（CombatDirector）
+    combatDirector = new CombatDirector({
+      animator, sceneSys, effects,
+      sfx: SFX,
+      boardGroup: sceneSys.boardGroup,
+      piecesGroup: sceneSys.piecesGroup,
+      // 🔴 2026-12-10 镜头仲裁：follow 态跳过"微推"（会被 followCam.update 覆盖并抖动），
+      //   灯光/震动不受影响。用回调而非直接引用，followCam 生命周期独立、无循环依赖。
+      isFollowActive: () => !!(followCam && followCam.isFollowing)
+    });
+    hud.setLoadingProgress(0.84, '布阵士卒冲锋、蓄势、斩击之姿…');
+    await raf();
+
+    // 终局 GroupBeat：演出期间由它直接驱动棋子；结算面板在 B2 回调中构建（59 §R5）。
+    routSequence = new RoutSequence({
+      effects,
+      sceneSys,
+      getPieces: () => {
+        const out: any[] = [];
+        for (let f = 0; f < FILES; f++) for (let r = 0; r < RANKS; r++) {
+          const m = pieceMeshes[f]?.[r];
+          if (m) out.push(m);
+        }
+        return out;
+      }
+    });
+
+    // 5) 输入 + 控件
+    input = createInputSystem({
+      domElement: sceneSys.renderer.domElement,
+      camera: sceneSys.camera,
+      piecesGroup: sceneSys.piecesGroup,
+      game: inputGame
+    });
+    controls = createControls({
+      restart: doReset,
+      undo: doUndo,
+      resetView: () => { sceneSys.resetView(); syncControls(); },
+      // T-009：视角翻转 / 俯视写本地设置（按钮与快捷键都走这两个 action）
+      flipView: () => { sceneSys.flipView(); saveSettings({ flipView: sceneSys.viewSide === BLACK }); syncControls(); },
+      toggleTopView: () => { sceneSys.toggleTopView(); saveSettings({ topView: sceneSys.isTopView }); syncControls(); },
+      toggleSound,
+      toggleAmbient,
+      toggleAI,
+      setDifficulty,
+      // 音量（背景 / 棋子，独立于主音量）— 滑块实时调节
+      setAmbientVolume: (v: number) => { try { SFX.setAmbientVolume(v); } catch (e) { /* 忽略 */ } },
+      setSFXVolume: (v: number) => { try { SFX.setSFXVolume(v); } catch (e) { /* 忽略 */ } },
+      toggleFollowCamera,
+      resign: doResign,
+      toggleNet: () => toggleNetPanel(),
+      toggleHelp: (force?: boolean): boolean => hud.toggleHelp(force),   // UI-FIX-123：force=false 供 Esc / 关闭按钮强制关闭
+      cancelSelection: () => input.deselect('esc'),
+      // L2：复盘快捷键分流（controls._bindKeys 按 isReviewActive 覆盖 ←→⏮⏭ Space Esc）
+      reviewEnter: () => enterReview(),
+      reviewExit: () => exitReview(),
+      reviewFirst: () => { if (reviewCtrl) reviewCtrl.first(); },
+      reviewPrev: () => { if (reviewCtrl) reviewCtrl.prev(); },
+      reviewNext: () => { if (reviewCtrl) reviewCtrl.next(); },
+      reviewLast: () => { if (reviewCtrl) reviewCtrl.last(); },
+      reviewTogglePlay: () => { if (reviewCtrl) reviewCtrl.togglePlay(); },
+      isReviewActive: () => reviewActive
+    });
+    // 59 §7.3：Enter 跳过终局演出；snap-to-end 与完整播放共用同一终态函数。
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && routSequence && routSequence.active && !routSequence.completed) {
+        e.preventDefault();
+        routSequence.skip();
+      }
+    });
+
+    hud.setLoadingProgress(0.92, '唤醒 AI 心智…');
+    await raf();
+
+    // 6) AI 引擎（优先 Worker，失败降级主线程时间切片）
+    aiEngine = createAIEngine({
+      difficulty,
+      onModeChange: (mode, reason) => {
+        // D10：大师档仅 worker 开放——engine 降级 sliced 时自动回高手档并同步 UI
+        if (mode === 'sliced' && difficulty === 4) {
+          difficulty = aiEngine.setDifficulty(3);
+          hud.showToast('AI 引擎降级为主线程模式，大师难度不可用，已自动切换为高手', 'warn', 3.0);
+        } else {
+          hud.showToast(`AI 引擎：${mode === 'worker' ? '独立线程' : '主线程时间切片'}${reason ? '（' + reason + '）' : ''}`, 'info', 2.4);
+        }
+        if (controls) controls.setMasterAvailable(mode !== 'sliced');
+        syncControls();
+      }
+    });
+    hud.setLoadingProgress(1.0, '红方先行');
+    await raf();
+    await raf();
+
+    // 初始 HUD 同步
+    hud.syncAll(gs, {});
+    updateCheckRing();
+    syncControls();
+    if (controls) controls.setMasterAvailable(aiEngine.mode !== 'sliced');   // D10：同步大师档可用态（unknown/worker 开放）
+    hud.startTimer();
+    SFX.play('start');
+    openingAnimation();
+
+    // 主循环
+    startLoop();
+
+    // 淡出加载界面
+    hud.hideLoading(320);
+    // M4：读档恢复提示（遮罩淡出后可见）
+    if (restoreToast) hud.showToast(restoreToast, 'info', 3.4);
+
+    // 调试句柄
+    (window as any).__game = {
+      // T-006：复位会换 gs 实例，调试句柄必须 getter 实时跟随，否则 QA 仍读到旧残局棋盘。
+      THREE, get gs() { return gs; }, sceneSys, effects, animator, aiEngine, input, hud, controls, SFX,
+      // ambience 由首个用户手势惰性创建（audioInit），此处用 getter 实时反映，
+      // 避免 __game 在 boot 时快照到 null 后永远读不到实例。
+      get ambience() { return ambience; },
+      recipes,
+      combatDirector, followCam, computeFollowFitRadius,
+      get routSequence() { return routSequence; },
+      skipRout: () => { if (routSequence && routSequence.active && !routSequence.completed) routSequence.skip(); },
+      applyMove, rebuildPieces, doReset, doUndo, doResign, toggleAI, setDifficulty, previewMove,
+      restoreToMove,   // T-009：棋谱跳步恢复（QA 真机直接调用 / 断言）
+      // T-002：联机调试句柄（QA 双标签 / 权限断言用；不写 UI 状态）
+      get net() { return { ...net, queue: net.queue.slice(), spectators: net.spectators.map(s => ({ id: s.id, ready: s.ready })) }; },
+      netBegin, netLeave, netOffer, netAnswer, netConnect, toggleNetPanel,
+      // T-006：帧泵可观察 / 可手动驱动，供 QA 验证「无 done() 也能消费队列」。
+      flushNetQueue, pumpNetQueueFrame, shouldPumpNetQueue,
+      // T-003：真源/战绩/重连/观战/轮红调试句柄（QA 只读断言用）
+      netReconnect, netSpectatorOffer, netNextGame, netResign, netExchangeScore,
+      netRequestUndo, netClearUndoPending, undoSend, undoRequestCtx,
+      applySnapshotWire, startNextGameLocal, seatOwnerName,
+      get gameIndex() { return net.matchSession ? net.matchSession.gameIndex : null; },
+      get redSeat() { return net.matchSession ? net.matchSession.redSeat() : null; },
+      get scoreboard() { return net.matchSession ? net.matchSession.scoreboard() : null; },
+      get scoreDigest() { return net.matchSession ? net.matchSession.digest() : null; },
+      get snapshot() { return net.matchSession && net.matchSession.buildSnapshot(gs); },
+      toggleFollowCamera, saveGame, clearGameSave,   // M4：QA 调试存档读写
+      reviewCtrl, get renderGs() { return renderGs; }, enterReview, exitReview, // L2：QA 复盘调试（reviewGs / 状态机）
+      get reviewGs() { return reviewGs; },
+      get reviewActive() { return reviewActive; },
+      // Phase 3 · 可观测性基线（docs/fight/63 §6.2 / §7.5.2）：仅 ?debug 返回实测值。
+      // calls/tris 是 renderer.info 的单帧累计快照，必须与 quality/backend 同读；
+      // pass 口径未统一前，不可直接与 dc 260 / 满盘 217,200 tri 对比。
+      stats: () => {
+        if (!telemetryDebugEnabled()) return null;
+        const r: any = (sceneSys as any)?.renderer;
+        const info: any = r?.info;
+        return {
+          backend: (sceneSys as any)?.backend ?? 'unknown',
+          quality: (sceneSys as any)?.qualityLevel ?? null,
+          qualityDegraded: (sceneSys as any)?.qualityDegraded ?? null,
+          calls: info?.render?.calls ?? null,
+          tris: info?.render?.triangles ?? null,
+          geometries: info?.memory?.geometries ?? null,
+          textures: info?.memory?.textures ?? null,
+          programs: Array.isArray(info?.programs) ? info.programs.length : null,
+          // L6 阴影按需更新（ADR 66 §4 可观测契约）：供 L2 探针断言「不漏触发/不误触发」
+          shadowOnDemand: (sceneSys as any)?.shadowOnDemand ?? null,
+          shadowUpdates: (sceneSys as any)?.shadowUpdates ?? null,
+          shadowSkips: (sceneSys as any)?.shadowSkips ?? null,
+          shadowCasters: (sceneSys as any)?.shadowCasters ?? null,
+          shadowInvalidations: (sceneSys as any)?.shadowInvalidations ?? null,
+          shadowIdleHz: (sceneSys as any)?.shadowIdleHz ?? null,
+          timestamp: Date.now()
+        };
+      }
+    };
+    started = true;
+
+    // H1：启动完成探针（TTI）+ 首局事件
+    trackEvent('tti', { ms: elapsedMs(), backend: sceneSys.backend });
+    trackEvent('game_start', { aiEnabled, difficulty });
+  } catch (err) {
+    // 图形门禁失败：精准指引 + 诊断链接已在 graphicsGate 内构造，直接透传给加载屏，
+    // 不走通用 onFatal（否则 links / detail 丢失，且会被当成未分类错误）。
+    if ((err as any)?.kind === 'graphics-gate') {
+      const msg = ((err as Error)?.message) || '当前浏览器不支持 3D 渲染';
+      const detail = (err as any)?.detail || '';
+      const links = (err as any)?.links || [];
+      if (hud) hud.showFatalError(msg, detail, links);
+      trackError('graphics_gate_failed', msg);
+      console.error('[MAIN:boot] 图形门禁未通过', msg);
+      return;
+    }
+    onFatal({ message: ((err as Error) && (err as Error).message) || '初始化失败', error: err });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// T1 · 战场环境音张力五因子（每帧计算，喂给 AmbienceSystem.updateTension）
+// 注意：ambience 的 materialAdv 以 /18 归一，故此处用「独立归一子力表」而非
+// constants.PIECE_VALUE（后者 KING=100000 会直接打爆归一尺度）。归一后：
+//   兵=1 / 士象=1.5 / 炮=3 / 马=3.5 / 车=5 / 将=0（将不计入，避免被吃瞬间异常）
+// ---------------------------------------------------------------------------
+
+const _TENSION_MAT: Record<string, number> = {
+  [PT.KING]: 0, [PT.ADVISOR]: 1.5, [PT.ELEPHANT]: 1.5,
+  [PT.CANNON]: 3, [PT.HORSE]: 3.5, [PT.ROOK]: 5, [PT.PAWN]: 1
+};
+
+function computeTensionState(): any {
+  const g: any = renderGs || gs;
+  if (!g || !g.board) return null;
+  let redMat = 0, blackMat = 0, pieceCount = 0, enemyAdv = 0;
+  const enemySide = g.sideToMove === RED ? BLACK : RED;
+  g.board.forEach((p: any, _f: number, r: number) => {
+    pieceCount++;
+    redMat += p.side === RED ? (_TENSION_MAT[p.type] || 0) : 0;
+    blackMat += p.side === BLACK ? (_TENSION_MAT[p.type] || 0) : 0;
+    // 敌方推进度：敌方棋子越过河界越深越高（0..1，河在 rank 4/5 之间）
+    if (p.side === enemySide) {
+      const adv = enemySide === RED ? r : (9 - r);
+      if (adv > enemyAdv) enemyAdv = adv;
+    }
+  });
+  const recent = g.history.slice(-6).filter((h: any) => h && h.captured).length;
+  const inCheck = g.status === 'check' || g.status === 'checkmate';
+  return {
+    materialAdv: redMat - blackMat,
+    pieceCount,
+    inCheck,
+    recentCaptures: recent,
+    enemyAdvancement: enemyAdv / 9
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 主循环
+// ---------------------------------------------------------------------------
+
+function startLoop(): void {
+  let last = performance.now();
+  let loopErrCount = 0;
+  let lastLoopErrAt = 0;
+  // T-011：悔棋按钮刷新的"busy 下降沿"影子状态。
+  // 根因：走子收尾 done() 在 CombatDirector 的 onComplete 内触发，此刻 _state 尚未归 IDLE，
+  // isBusy 仍为 true ⇒ canRequestUndo 因 busy 拒绝 ⇒ 按钮被刷灰；随后 _state 归 IDLE 但无人再刷新。
+  // 这里在每帧检测 busy 由 true→false 的下降沿，补一次 syncControls()（同构 T-007 的墙钟兜底）。
+  let prevUndoBusy = false;
+  function frame(now: number): void {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    try {
+    // ★ timeScale 集成：hitstop 期间 worldDt=0 ⇒ 世界冻（补间/粒子/相机）；屏震走墙钟 rawDt
+    // 🔴 59 §7.2：终局 GroupBeat 直接驱动棋子，角色世界时间归零；粒子/旗/光尘另走 envDt。
+    const routActive = !!(routSequence && routSequence.active);
+    if (routActive) routSequence!.update(dt);
+    const effectiveDt = dt * animator.timeScale * (routActive ? 0 : 1);
+    const worldDt = effectiveDt;         // 角色世界时间；保持 X12 双乘防守的字面接线
+    const charDt = worldDt;
+    const envDt = routActive ? dt : effectiveDt;
+    updateTweens(worldDt);               // 方案 b：timeScale 已在此处读取，animator 内部不再二次乘
+    // 阶段三待机微动：遍历全部棋子施加轻量呼吸 / 摆臂（移动中自动让位）
+    const tIdle = now / 1000;
+    const sel = input ? input.getSelection() : null;
+    const selMesh = sel ? sel.mesh : null;
+    for (let f = 0; f < FILES; f++) {
+      if (!pieceMeshes[f]) continue;
+      for (let r = 0; r < RANKS; r++) {
+        const pm = pieceMeshes[f]![r];
+        if (pm && routActive && routSequence!.isOwned(pm)) {
+          // 终局棋子由 GroupBeat 直接驱动；保留顺序标记，避免 anim-arch 顺序守卫误报。
+          const idx = f * RANKS + r;
+          markOrder('tickIdle', idx); markOrder('l25Write', idx);
+          markOrder('mixerUpdate', idx); markOrder('stateBranches', idx);
+          continue;
+        }
+        // 🔴 阶段 A（#90）L2.5：updateTweens 已在 tickIdle 之前写入 idleGroup.rotation.x（隐式层），
+        //   先保存其意图值；tickIdle 的 L0 会显式清零；随后在 L2.5 槽显式重写（N 恒 0）。
+        const pLean = pm ? (() => {
+          const orient = pm.getObjectByName('orient') || pm;
+          const ig = pm.userData._idleGroup || orient.getObjectByName('idleGroup') || orient;
+          return pm.userData.pieceType === 'N' ? 0 : (ig.rotation.x || 0);
+        })() : 0;
+        // A5：传 sceneSys.farView（>12 单位远景）——tickIdle 远景关 L1/L2 早退（ADR-3）
+        if (pm) animator.tickIdle(pm, tIdle, pm === selMesh, sceneSys ? !!sceneSys.farView : false);
+        // 🔴 阶段 A（#90）调用顺序铁律：tickIdle → L2.5 写回 → mixer.update → 状态分支
+        //   #101 D-2：markOrder 内部用单调 seq，传棋子下标仅作 debug 提示、不参与 > 比较。
+        if (pm) markOrder('tickIdle', f * RANKS + r);
+        // L2.5 显式写回（N 恒 0）；非 N 保持现有 lean 行为不回归（按型接地钳制留待阶段 B/C 接 blend）
+        if (pm) {
+          const orient = pm.getObjectByName('orient') || pm;
+          const ig = pm.userData._idleGroup || orient.getObjectByName('idleGroup') || orient;
+          ig.rotation.x = pLean;
+          markOrder('l25Write', f * RANKS + r);
+        }
+        if (pm) {
+          animMixers.updateIfPresent(`${f}:${r}`, charDt);
+          markOrder('mixerUpdate', f * RANKS + r);
+        }
+        /**
+         * 🔴 P4-MOTION-01b：步态必须写在 tickIdle **之后**。
+         *    tickIdle 在 _busy 档位会按 zeroChannels 把 legL/legR/armL/armR 的 rotation 清零，
+         *    而 zeroChannels 正是从 POSE_TABLE 派生的 —— 里面包含步态用的腿/臂通道。
+         *    上一版把步态写在 MoveAction 的 tween onUpdate 里，**同一帧就被 tickIdle 清零**，
+         *    所以「根本没有行军动作」。顺序错了，不是幅度不够。
+         */
+        if (pm && pm.userData._gait) {
+          const g0 = pm.userData._gait;
+          const travelled = Math.hypot(pm.position.x - g0.x0, pm.position.z - g0.z0);
+          /**
+           * 起步/收步淡入淡出：cos 相位的 φ=0 是**前极值**（脚跟着地），
+           * 若 k 恒为 1，走子第一帧腿就从中立位**跳到** ±0.46 rad（弹一下）；
+           * 收步同理。用「已走 / 剩余」各留 RAMP 距离做线性 ramp，两头都是 0。
+           */
+          const RAMP = 0.06;
+          const total = (g0.total as number) || 0;
+          let k = 1;
+          if (total > 1e-6) k = Math.min(1, travelled / RAMP, (total - travelled) / RAMP);
+          /**
+           * 步幅量化：本次走子恰好走**整数个摆腿周期**。
+           * 不量化的话 base 会停在半路（例如 3.7 个周期），收势时腿卡在「一脚前一脚后」。
+           */
+          applyPawnGait(pm.userData.subGroups, travelled, {
+            k: Math.max(0, k),
+            stride: quantizeStride(total)
+          });
+        }
+        /**
+         * 🔴 2026-12-02：B 相/象腾空姿态必须写在 tickIdle **之后**——
+         *   tickIdle 每帧 _writeBaseline/vignette 会覆盖 armL/armR/body/head，
+         *   写在 MoveAction 的 tween onUpdate 里会被同帧清掉（与 P 步态同一坑）。
+         *   状态由 MoveAction 写 userData._elephantFlight = {t}。
+         */
+        if (pm && pm.userData._elephantFlight) {
+          applyElephantFlight(pm.userData.subGroups, pm.userData._elephantFlight.t);
+        }
+        // 🔴 #147 召唤击杀状态分支（tickIdle 之后、与飞行互斥：召唤时 _elephantFlight 已清）
+        if (pm && pm.userData._elephantSummon) {
+          applyElephantSummon(pm.userData.subGroups, pm.userData._elephantSummon);
+        }
+        if (pm && pm.userData._kingSummon) {
+          applyKingSummon(pm.userData.subGroups, pm.userData._kingSummon);
+        }
+        /**
+         * 七兵种待机 / 转向统一在状态分支末尾接 `applyIdleForPiece` + `steerFacing`——
+         * 旧版只给 P 接这两条链，其余兵种即使有双态模块也读不到。
+         * 各兵种的击杀 / 走子状态分支仍留在原处（它们拥有各自的骨通道）。
+         */
+        /**
+         * 🔴 2026-12-02（86 号规格）：A 士双态待机 + 稳重步态，必须写在 tickIdle **之后**——
+         *   tickIdle 每帧 _writeBaseline/vignette 会覆盖 armL/armR/body/head/spear，
+         *   写在 tween onUpdate 会被同帧清掉（与 P 步态/B 腾空同一坑）。
+         *   非选中「宿卫持殳」/ 选中「警策」；走子中由 _advisorGait 写稳重步态。
+         */
+        if (pm && pm.userData.pieceType === PT.ADVISOR) {
+          const ud = pm.userData;
+          // 🔴 2026-12-02 L3「A 移动还是瞬移」根因：走子期间 _busy=true，
+          //    旧顺序 `else if (ud._busy)` 抢在 `_advisorGait` 前面 ⇒ 步态永远不执行
+          //    （check-advisor 只测函数随 dist 变化，没测走子时是否被调用，故门禁绿着没效果）。
+          //    修：_advisorKill > _advisorGait > _busy > 待机（步态与 P 兵 1269 一样独立分支）。
+          if (ud._advisorKill) {
+            applyAdvisorKill(ud.subGroups, ud._advisorKill.stage, ud._advisorKill.t);
+          } else if (ud._advisorGait) {
+            if (ud._aidle) { resetAdvisorIdle(ud.subGroups); ud._aidle = false; ud._aidleReady = false; }
+            applyAdvisorGait(ud.subGroups, ud._advisorGait.dist, ud._advisorGait.stride, ud._advisorGait.k);
+          } else if (ud._busy) {
+            if (ud._aidle) { resetAdvisorIdle(ud.subGroups); ud._aidle = false; ud._aidleReady = false; }
+          }
+          // 双态待机由下方统一入口接管（A 已有 advisor.ts 双态，不再单写分支）。
+        }
+        /**
+         * 🔴 2026-12-02（86 号规格 §3-§5）：N 马动作姿态，必须写在 tickIdle 之后——
+         *   tickIdle 每帧 vignette 会覆盖 bodyHorse/rider/hips（VIGNETTE.N），写在 tween onUpdate 会被同帧清掉。
+         *   顺序 _horseKill > _horseGait > _busy > 待机（同 A/P 的第 4 次同族坑防护）。
+         *   规范通道：整马=bodyHorse、骑手=rider（N 不写 body、不写 horse）。
+         */
+        if (pm && pm.userData.pieceType === PT.HORSE) {
+          const ud = pm.userData;
+          // 🔴 退回单 #2：hipsBaseY 从 subGroups 实取（procRig 出厂值，N figLift 后 =0.700），
+          //   传给 applyHorseKill/resetHorsePose/applyHorseDissolve，消除 gait 残留 1cm。
+          const hBY = (ud.subGroups && ud.subGroups.hipsBaseY != null) ? (ud.subGroups.hipsBaseY as number) : 0.700;
+          if (ud._horseKill) {
+            applyHorseKill(ud.subGroups, ud._horseKill.stage, ud._horseKill.t, hBY);
+          } else if (ud._horseDissolve) {
+            applyHorseDissolve(ud.subGroups, ud._horseDissolve.t, hBY);
+            // 🔴 #72：N 销毁脱手演示——detachAnchors.spear 存在才写（非骨挂点，武器落盘不穿）
+            if (pm.userData.detachAnchors && pm.userData.detachAnchors.spear && ud.subGroups.spear) {
+              applySpearDetach(ud.subGroups.spear, ud._horseDissolve.t);
+            }
+          } else if (ud._horseGait) {
+            if (ud._hnidle) { resetHorsePose(ud.subGroups, hBY); ud._hnidle = false; }
+            applyHorseGait(ud.subGroups, ud._horseGait.dist / ud._horseGait.distPerCell, hBY);
+          } else if (ud._busy) {
+            if (ud._hnidle) { resetHorsePose(ud.subGroups, hBY); ud._hnidle = false; }
+          } else {
+            // 🔴 真调 resetHorsePose（旧版只置标志、注释说"reset 恢复"却没调 ⇒ hips 残留 0.710）。
+            //   第 3 参 keepVignette=true：保留 tickIdle 刚写的 vignette 待机旋转（bodyHorse/rider），
+            //   只清 horseRig 写过的 hips/leg.z/武器/整马 position.y，不把待机表演清零。
+            resetHorsePose(ud.subGroups, hBY, true);
+            ud._hnidle = true;
+          }
+        }
+        /**
+         * 🔴 2026-12-03（#60）：C/R/K 走子肢体可读化——必须在 tickIdle 之后写（同 A/N 契约）。
+         *   器械/席位/帅旗绑 root 无骨，只写人形真骨；φ 由 MoveAction 的已行距离驱动。
+         */
+        if (pm && pm.userData._cannonGait) {
+          applyCannonGait(pm.userData.subGroups, pm.userData._cannonGait.phi, pm.userData._cannonGait.dist);
+        } else if (pm && pm.userData.pieceType === PT.CANNON && pm.userData._cnidle) {
+          resetCannonGait(pm.userData.subGroups); pm.userData._cnidle = false;
+        }
+        if (pm && pm.userData._rookGait) {
+          applyRookGait(pm.userData.subGroups, pm.userData._rookGait.phi, pm.userData._rookGait.dist);
+        } else if (pm && pm.userData.pieceType === PT.ROOK && pm.userData._rnidle) {
+          resetRookGait(pm.userData.subGroups); pm.userData._rnidle = false;
+        }
+        if (pm && pm.userData._kingGait) {
+          const kBY = (pm.userData.subGroups && pm.userData.subGroups.hipsBaseY != null)
+            ? (pm.userData.subGroups.hipsBaseY as number) : 0.378;
+          applyKingGait(pm.userData.subGroups, pm.userData._kingGait.phi, pm.userData._kingGait.rise, kBY,
+                        !!pm.userData._kingGait.sitPhase, pm.userData._kingGait.stepDown || 0);
+          // 🔴 #120：席位可见度随五步状态写（tickIdle 之后、无 mixer 覆盖），默认 1 防 undefined。
+          applySeatVisibility(pm.userData.subGroups, pm.userData._kingGait.seatV != null ? pm.userData._kingGait.seatV : 1);
+        } else if (pm && pm.userData.pieceType === PT.KING && pm.userData._knidle) {
+          const kBY = (pm.userData.subGroups && pm.userData.subGroups.hipsBaseY != null)
+            ? (pm.userData.subGroups.hipsBaseY as number) : 0.378;
+          resetKingGait(pm.userData.subGroups, kBY);
+          applySeatVisibility(pm.userData.subGroups, 1);   // idle 复位席位必回原样
+          pm.userData._knidle = false;
+        }
+        /**
+         * 🔴 七兵种统一待机 + 选中转向（L3：「所有棋子的目标位转向……和棋子 P 一致」）：
+         *   · 必须在 tickIdle 之后写，否则 vignette/_writeBaseline 同帧覆盖（A/N/C/R/K/B 都踩过）。
+         *   · 切态先归零，避免「非选中→选中」共用旋转通道残留。
+         *   · 只有选中才消费 facingTarget；非选中保持各兵种自身观望朝向（P 语义）。
+         *   · 转向用指数逼近（facing.advanceYaw），与帧率无关，卡帧不跳。
+         */
+        if (pm) {
+          const ud = pm.userData;
+          const type = ud.pieceType as string;
+          const sub = ud.subGroups;
+          const opts = {hipsBaseY: sub && sub.hipsBaseY != null ? sub.hipsBaseY as number : undefined};
+          const inMotion = !!(ud._busy || ud._gait || ud._advisorKill || ud._advisorGait
+            || ud._horseKill || ud._horseDissolve || ud._horseGait
+            || ud._elephantFlight || ud._elephantSummon || ud._kingSummon
+            || ud._cannonGait || ud._rookGait || ud._kingGait);
+          if (inMotion) {
+            if (ud._gidleActive) {
+              resetIdleForPiece(type, sub, opts);
+              ud._gidleActive = false;
+              ud._gidleReady = false;
+            }
+          } else {
+            const ready = (pm === selMesh);
+            if (ud._gidleReady !== ready) {
+              if (ud._gidleActive) resetIdleForPiece(type, sub, opts);
+              ud._gidleActive = true;
+              ud._gidleReady = ready;
+            }
+            // A 沿用原相位序列，其余兵种与 P 一致：同型多枚不同相观望。
+            const phase = type === 'A' ? (f * 0.61 + r * 1.13) % 5 : (f * 0.73 + r * 1.37) % 5;
+            applyIdleForPiece(type, sub, tIdle, ready, { phase, hipsBaseY: opts.hipsBaseY });
+            if (ready) steerFacing(pm, gs.board, f, r, ud.pieceSide, effectiveDt);
+          }
+        }
+        markOrder('stateBranches', f * RANKS + r);
+      }
+    }
+    // 🔴 阶段 A：运行时顺序断言（每帧一次，失败只告警不改语义；静态守卫在 check-anim-arch.mjs）
+    //   #101 D-2：正常帧 ok===true 不再刷 warn；仅在**违规状态翻转时**告警一次，避免每帧刷屏。
+    {
+      const ord = assertRuntimeOrder();
+      if (!ord.ok && !animOrderWarned) {
+        console.warn('[ANIM-ARCH] 调用顺序违规（tickIdle → L2.5 → mixer → 状态分支）:', ord.detail);
+        animOrderWarned = true;
+      } else if (ord.ok) {
+        animOrderWarned = false;
+      }
+    }
+    // OQ-6：仅对当前选中棋子播放专属待机音（被吃/移动中跳过，避免抢拍）
+    if (selMesh && !selMesh.userData._busy) {
+      idleSoundTimer -= dt;
+      if (idleSoundTimer <= 0) {
+        SFX.idle(selMesh.userData.pieceType, { faction: selMesh.userData.pieceSide });
+        idleSoundTimer = IDLE_SOUND_INTERVAL;
+      }
+    } else {
+      idleSoundTimer = 0;
+    }
+    pumpAI(dt);                       // 回合泵：rawDt（不冻回合泵）
+    pumpNetQueueFrame();              // T-006 兜底：无 done() 也能按帧消费对端来步队列
+    // T-011 兜底：演出 busy 的下降沿补刷按钮，治"走完子按钮永久灰"。
+    // 与 undoRequestCtx().busy 同源，确保判定和刷新引用同一个信号，避免两处口径漂移。
+    const undoBusyNow = !!animator?.isBusy || !!(combatDirector && combatDirector.isBusy) || aiBusy;
+    if (prevUndoBusy && !undoBusyNow) syncControls();
+    prevUndoBusy = undoBusyNow;
+    tickFps(dt);                      // H1：fps_bucket 探针（墙钟，与 scene._trackFps(rawDt) 同口径）
+    if (input) input.update();        // 悬停射线（rawDt）
+    if (effects) effects.update(envDt);  // 粒子/涟漪/旗/光尘走 envDt；死寂窗仍推进
+    if (sceneSys) {
+      // L4a/L4b：busy/selected/复盘期间冻结距离评估与 LOD 切换（防动画中抖动）
+      sceneSys.setInteractionBusy(!!selMesh || animator.isBusy || reviewActive);
+      sceneSys.update(worldDt, dt);    // 第2参 rawDt：屏震/FPS 走墙钟
+    }
+    // L4b：按节流后的远景状态切换棋子几何档位（内部再查 busy/selected）
+    applyLodByDistance();
+    // 跟随相机：scene.update 之后（拿到 controls.update 后的真实相机位）、render 之前
+    // 第4参 rawDt：跟随仍走 envDt（hitstop 冻结演出），但 done 之后的回中走墙钟，不受 timeScale 牵连。
+    if (followCam && sceneSys) followCam.update(envDt, sceneSys.camera, sceneSys.controls, dt);
+    // C2（ADR-2）：每帧把相机 world pos/朝向喂给 AudioListener（PannerNode HRTF 定位）。
+    // 仅当 SFX 已就绪且 hasPanner3D 时生效；Safari 回退 StereoPanner（标量 pan）不受影响。
+    if (sceneSys && SFX && SFX._internals && SFX._internals.setListener && SFX._internals.hasPanner3D) {
+      const cam = sceneSys.camera;
+      if (cam) {
+        cam.getWorldDirection(_listenerFwd);
+        SFX._internals.setListener(cam.position, _listenerFwd, cam.up);
+      }
+    }
+    // T1 · 战场环境音：每帧喂养张力五因子（首个手势后才存在）。
+    // 若 start() 因 AudioContext 恢复竞态未成功，这里每帧重试直到 _active。
+    if (ambience) {
+      if (!ambience._active && SFX._internals && SFX._internals.ready) ambience.start();
+      if (ambience._active) ambience.updateTension(computeTensionState(), dt);
+    }
+    if (sceneSys) sceneSys.render();
+    if (hud) hud.updateTimer();
+    } catch (err) {
+      // 主循环绝不能因单帧异常停摆：记录但继续调度下一帧。
+      loopErrCount++;
+      const t = performance.now();
+      if (t - lastLoopErrAt > 3000) {   // 去抖：同类错误 3s 内只报一次，避免每帧刷屏
+        lastLoopErrAt = t;
+        console.error('[MAIN:loop] 主循环单帧异常（已跳过该帧，循环继续）', { loopErrCount }, err);
+      }
+    } finally {
+      requestAnimationFrame(frame);
+    }
+  }
+  requestAnimationFrame(frame);
+}
+
+// 启动
+boot();
+
+// ---------------------------------------------------------------------------
+// L1 PWA · Service Worker 注册（release-ops-lead）
+// 仅在支持 SW 的环境注册；注册失败不阻塞游戏。注册时显式传 scope '/'，
+// 保证 SW 接管整站根路径（manifest scope 同此）。
+// ---------------------------------------------------------------------------
+if ('serviceWorker' in navigator) {
+  // window 'load' 之后注册，避免与首屏资源争抢
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js', { scope: './' })
+      .then((reg) => {
+        // 仅调试可观察；正式可静默
+        if (window.console && console.info) console.info('[MAIN:sw] registered, scope=', reg.scope);
+      })
+      .catch((err) => {
+        // 注册失败不应影响游戏（SW 是渐进增强）
+        if (window.console && console.warn) console.warn('[MAIN:sw] register failed', { message: err && err.message }, err);
+      });
+  });
+}

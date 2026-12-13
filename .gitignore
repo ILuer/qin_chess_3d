@@ -1,0 +1,52 @@
+# ---- 依赖与构建产物 ----
+node_modules/
+dist/
+build/
+*.log
+npm-debug.log*
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- Cloudflare / Wrangler ----
+.wrangler/
+.dev.vars
+
+# 注意：不要在此忽略下划线开头的文件。
+# _headers 是 Cloudflare Pages 的响应头配置，必须入库。
+
+# ---- 历史构建副本 / 本地缓存（本地留档，不入库）----
+# 2026-08-28 重构：设计规格、QA 探针、测试、Sprint 计划、素材工具
+# 已全部迁出本仓库，落至工作区根的 docs/ qa/ production/ tools/。
+# 本仓库只保留「构建并运行项目所必需」的内容。
+dist-sprint1/
+dist-sprint1-locked/
+dist-sprint1-locked-2/
+dist-sprint2/
+dist-sprint3/
+dist-sprint4/
+dist-sprint5/
+dist-qa-verify/
+dist-prod/
+.cache/
+
+# ---- 音频探针/合成临时产物（不入库）----
+assets/audio/foley/_probe_tmp.txt
+assets/audio/foley/*.tmp.wav
+assets/audio/foley/*.dbl.wav
+
+# ---- QA 探针 / 校验脚本（本地留档，不入库）----
+# 依据：本仓库只保留「构建并运行项目所必需」的内容（见上方 2026-08-28 说明）。
+# tools/gate_r31_weights.mjs 是权重门禁的校验脚本，docs/fight/61 里有引用，
+# 所以文件保留在原路径、只是不入库 —— 避免 git add -A 时被带进仓库。
+tools/
+
+# ---- 模型源件（GLB spike 产物，不入库）----
+# 依据：B 方案下运行时几何由 src/render/procRig.ts 程序化生成，GLB 仅作 L1 切片留档。
+# glbAssembly.ts 的动态 import 默认关闭，缺此目录不影响构建与默认运行。
+assets/models/

@@ -1,0 +1,22 @@
+{
+  "name": "qin-chess-3d",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "npm run check:contract && node build.mjs",
+    "dev": "node build.mjs --serve",
+    "typecheck": "tsc --noEmit",
+    "check:vendor": "node scripts/check-vendor-version.mjs",
+    "check:procrig": "node scripts/check-procrig.mjs",
+    "check:contract": "node scripts/check-vendor-version.mjs && node scripts/check-procrig.mjs && node scripts/check-gait.mjs && node scripts/check-pawnidle.mjs && node scripts/check-followcam.mjs && node scripts/check-shadow-distance.mjs && node scripts/run-esbuild.mjs scripts/check-piece-contract.mjs",
+    "check:shadow": "node scripts/check-shadow-distance.mjs",
+    "check:cam": "node scripts/check-followcam.mjs",
+    "check:gait": "node scripts/check-gait.mjs",
+    "check:idle": "node scripts/check-pawnidle.mjs",
+    "calib:rig": "node scripts/calibrate-rig.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3"
+  }
+}
