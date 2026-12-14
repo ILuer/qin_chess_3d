@@ -53,9 +53,14 @@ import { AmbienceSystem } from './audio/ambience.ts';
 import * as recipes from './audio/recipes.ts';
 // T-002：P2P 纯逻辑层（不 import Three.js；WebRTC 只做薄适配）
 import {
-  SignalingSession, NetPeer, isSignalText,
+  SignalingSession, NetPeer, isSignalText, decodeSignalMessage,
   type Role, type SignalErrorCode
 } from './net/signaling.ts';
+// T-IM/room：房间邀请码（可群发）+ 观众加入请求/房主回执（一对一）
+import {
+  createRoomId, createRoomInvite, decodeRoomInvite, DEFAULT_ROOM_CAPACITY,
+  type RoomScope
+} from './net/room.ts';
 // T-IM：P2P 即时通讯（身份根 + E2EE 会话 + 本地存储 + 双通道）
 import {
   generateMnemonic, isValidMnemonic, deriveIdentity, type IdentityKeys
@@ -128,10 +133,12 @@ let ambience: any = null;       // AmbienceSystem · 8 层战场环境音（T1 �
 // ---------------------------------------------------------------------------
 
 interface NetSpectator {
-  id: string;
+  id: string;                         // 观众 join 请求的 sessionId
   session: SignalingSession;
   peer: NetPeer;
   ready: boolean;
+  uid: string | null;                 // 观众稳定 UID（未来好友/群关系以它为准）
+  uidShort: string | null;
   chatSession: ChatSession | null;    // host↔该观众 的独立 E2EE 会话（解密 relay / 扇出 chat）
 }
 interface NetRuntime {
@@ -146,6 +153,10 @@ interface NetRuntime {
   prevAiEnabled: boolean;             // 离开对局时恢复人机开关
   matchSession: MatchSession | null;  // 🔴 gameIndex 唯一真源（三处共用，不另存）
   spectators: NetSpectator[];         // host 侧每个观众一条独立 data channel
+  roomId: string | null;              // 房间邀请码根：跨下一局稳定，离场即弃
+  roomHostUid: string | null;         // 邀请码签发者 UID（未来好友/群关系锚点）
+  roomCapacity: number;               // 建议席位数（默认 10），非硬上限
+  roomScope: RoomScope;               // open / friends / group：未来社交域扩展位
   disconnected: boolean;              // 断线态（可重连），区别于 halted 停局
   pendingSnapshot: SessionSnapshot | null; // 重连建连后由 host 推送的权威快照
   gameRecorded: boolean;              // 本局是否已记账（认输/自然终局只记一次）
@@ -188,7 +199,8 @@ function persistTrustedUids(): void {
 const net: NetRuntime = {
   modeRole: null, session: null, peer: null, controller: null,
   mySeat: null, ready: false, halted: false, queue: [], prevAiEnabled: true,
-  matchSession: null, spectators: [], disconnected: false,
+  matchSession: null, spectators: [], roomId: null, roomHostUid: null,
+  roomCapacity: DEFAULT_ROOM_CAPACITY, roomScope: 'open', disconnected: false,
   pendingSnapshot: null, gameRecorded: false, lastScoreDigest: null,
   undoPending: null, undoTimer: null,
   uiPhase: 'idle',
@@ -1170,8 +1182,10 @@ function netPhaseDetail(): string {
   const seat = ms ? ms.mySeat(role) : (role === 'host' ? RED : role === 'guest' ? BLACK : null);
   const seatText = `${seatName(seat)}${role === 'spectator' ? ' · 观战只读'
     : ` · ${role === 'host' ? '创建者' : '加入者'}`}`;
+  const spectatorText = role === 'host' && net.spectators.length
+    ? ` · 观战 ${net.spectators.filter(s => s.ready).length} 席（建议 ${net.roomCapacity}）` : '';
   const gi = ms ? `第 ${ms.gameIndex} 局` : '';
-  return [gi, seatText].filter(Boolean).join(' · ');
+  return [gi, seatText + spectatorText].filter(Boolean).join(' · ');
 }
 
 /** 唯一阶段刷新入口：所有握手迁移点只经这里，禁止只改 label/按钮/状态之一。 */
@@ -1846,7 +1860,8 @@ function onNetWire(text: string): void {
       return;
     }
     case 'session': {
-      if (wire.s.gameIndex !== ms.gameIndex) {
+      // 观众无权威局号：房间邀请码可跨局复用，首帧快照就是局号真源。
+      if (net.modeRole !== 'spectator' && wire.s.gameIndex !== ms.gameIndex) {
         hud.showToast('重连快照局号不符，已忽略', 'warn'); return;
       }
       applySnapshotWire(wire.s);
@@ -1901,7 +1916,9 @@ function onNetIce(kind: 'connected' | 'failed', detail: string): void {
   if (!netMode() || net.halted) return;
   if (kind === 'connected') {
     try {
-      if (net.session && net.session.state === 'answerReady') net.session.markConnected();
+      if (net.session && (net.session.state === 'answerReady' || net.session.state === 'joinAnswerReceived')) {
+        net.session.markConnected();
+      }
     } catch (e) { /* 已连接时忽略重复回调 */ }
     const wasReady = net.ready;
     net.ready = true;
@@ -1963,12 +1980,22 @@ function wireNetSession(session: SignalingSession, controller: MatchController):
   });
 }
 
-/** 观战席只订阅状态，不接 controller.bus（防重复发送/被对局错误连带停局）。 */
+/** 释放一条观战链路并回收席位；不触碰主对局 session/peer。 */
+function dropSpectatorLink(link: NetSpectator): boolean {
+  const i = net.spectators.indexOf(link);
+  if (i < 0) return false;   // 已回收：onIce / session error / 主动关闭可能双触发
+  link.ready = false;
+  net.spectators.splice(i, 1);
+  try { link.peer.close(); } catch (e) { /* 幂等释放 */ }
+  return true;
+}
+
+/** 观战席只订阅错误，不接 controller.bus，也不让观众状态事件覆盖主对局阶段。 */
 function wireSpectatorSession(link: NetSpectator): void {
-  link.session.on('net:signaling-state', () => netStatusUpdate());
   link.session.on('net:error', (p: any) => {
-    link.ready = false;
-    hud.showToast(`观战席连接失败：${(p as any)?.detail || (p as any)?.code || '未知错误'}`, 'warn', 4);
+    if (dropSpectatorLink(link)) {
+      hud.showToast(`观战席连接失败：${(p as any)?.detail || (p as any)?.code || '未知错误'}（席位已回收）`, 'warn', 4);
+    }
   });
 }
 
@@ -1990,13 +2017,18 @@ function netBegin(role: Role): void {
   net.pendingSnapshot = null;
   net.gameRecorded = false;
   net.lastScoreDigest = null;
+  // 房间邀请码根：host 自建；观众从邀请码继承。跨下一局稳定，离场即弃。
+  net.roomId = role === 'host' ? createRoomId() : null;
+  net.roomHostUid = role === 'host' ? (net.identity?.uid || null) : null;
+  net.roomCapacity = DEFAULT_ROOM_CAPACITY;
+  net.roomScope = 'open';
   // 🔴 唯一真源在此创建一次；座位颜色由它派生（奇数局房主红、偶数局客人红）
   net.matchSession = new MatchSession({ gameIndex: 1,
     hostName: role === 'host' ? nickname : '房主',
     guestName: role === 'guest' ? nickname : '客人' });
   net.mySeat = net.matchSession.mySeat(role);
   net.prevAiEnabled = aiEnabled;
-  net.session = new SignalingSession({ role, gameIndex: net.matchSession.gameIndex, nickname });
+  net.session = new SignalingSession({ role, gameIndex: net.matchSession.gameIndex, nickname, uid: net.identity?.uid });
   net.controller = new MatchController(gs, {
     onAcceptedMove: (m: MovePayload) => applyMove(m.from, m.to, { fromRemote: true })
   });
@@ -2014,7 +2046,8 @@ function netBegin(role: Role): void {
       if (net.chatSession) flushChatWires(net.chatSession.start());
     },
     onIce: onNetIce
-  }, 'qin-move', true); // T-IM：启用独立 qin-chat 通道（同一 PC / 同一次握手）
+    // 观战端必须收 host 的 qin-spectator 主通道；否则 label 不匹配会被 NetPeer 丢帧/误判未连接。
+  }, role === 'spectator' ? 'qin-spectator' : 'qin-move', true); // T-IM：同一 PC / 同一次握手挂 qin-chat
   wireNetSession(net.session, net.controller);
 
   aiEnabled = false;
@@ -2029,7 +2062,7 @@ function netBegin(role: Role): void {
   hud.showDock(true);               // L1：仅联机态挂载停靠面板；单机态 DOM 不可见
   syncChatSeats();
   refreshChatGate();
-  netRefreshPhase(role === 'host' ? 'host-input' : 'guest-await-input', '');
+  netRefreshPhase(role === 'host' ? 'host-input' : role === 'spectator' ? 'spectator-await-invite' : 'guest-await-input', '');
   // 🔴 T-006 Bug1：进入联机立刻复位到标准初始局面（第 1 局红先），两台机器 startFen 一致。
   // controller 上面用旧 gs 创建，resetBoardForMatch 内 replaceGame 指向新 gs，杜绝两个棋盘。
   // 单机存档仍留在 localStorage：新 gs 没有 boot 时挂的 saveGame 钩子，联机落子不回写。
@@ -2064,10 +2097,57 @@ async function netOffer(): Promise<void> {
   finally { hud.setNetBusy(false); }
 }
 
+/** 观众：粘贴房间邀请码 → 生成自己的加入请求（一人一码，房主逐个回执）。 */
+async function netJoinByInvite(code: string): Promise<void> {
+  if (!net.peer || net.halted) return;
+  let invite;
+  try { invite = decodeRoomInvite(code); }
+  catch (e) {
+    const err = e as { message?: string };
+    hud.showToast(`房间邀请码无效：${err?.message || '未知错误'}`, 'error', 5);
+    return;
+  }
+  net.roomId = invite.roomId;
+  net.roomHostUid = invite.host.uid;
+  net.roomCapacity = invite.capacity;
+  net.roomScope = invite.scope;
+  if (net.session) {
+    net.session.roomId = invite.roomId;
+    net.session.gameIndex = invite.gameIndex;
+  }
+  hud.setNetBusy(true);
+  try {
+    const join = await net.peer.createJoinOfferCode();
+    netRefreshPhase('spectator-join-ready', '', join);
+    hud.showToast('加入请求已生成，发回房主；收到回执后贴回浮层', 'info', 4);
+  } catch (e) {
+    const err = e as { message?: string };
+    hud.showToast(`生成加入请求失败：${err?.message || '未知错误'}`, 'error', 5);
+  } finally { hud.setNetBusy(false); }
+}
+
+/** 观众：粘贴房主为本人生成的回执，ICE 连通后自动进入只读观战。 */
+async function netAcceptJoinAnswer(code: string): Promise<void> {
+  if (!net.peer || net.halted) return;
+  hud.setNetBusy(true);
+  try {
+    await net.peer.acceptJoinAnswerCode(code);
+    netRefreshPhase('spectator-answer-accepted', '');
+    hud.showToast('房主回执已确认，等待连接', 'info', 3);
+  } catch (e) {
+    const err = e as { message?: string };
+    hud.showToast(`观战回执无效：${err?.message || '未知错误'}`, 'error', 5);
+  } finally { hud.setNetBusy(false); }
+}
+
 async function netAnswer(): Promise<void> {
   if (!net.peer || net.halted) return;
   const code = hud.getNetCode().trim();
-  if (!isSignalText(code)) { hud.showToast('请先粘贴创建者发来的对局码', 'warn'); return; }
+  if (!isSignalText(code)) {
+    hud.showToast(net.modeRole === 'spectator' ? '请先粘贴房主发来的房间邀请码' : '请先粘贴创建者发来的对局码', 'warn');
+    return;
+  }
+  if (net.modeRole === 'spectator') { await netJoinByInvite(code); return; }
   try { await net.peer.acceptOfferCode(code); }
   catch (e) { onNetError(e, '对局码无效或建连失败'); return; }
   hud.setNetBusy(true);
@@ -2083,6 +2163,8 @@ async function netConnect(): Promise<void> {
   if (!net.peer || net.halted) return;
   const code = hud.getNetCode().trim();
   if (!isSignalText(code)) { hud.showToast('请先粘贴对方发来的对局码', 'warn'); return; }
+  if (net.modeRole === 'spectator') { await netAcceptJoinAnswer(code); return; }
+
   hud.setNetBusy(true);
   try {
     await net.peer.acceptAnswerCode(code);
@@ -2135,7 +2217,7 @@ async function netReconnect(): Promise<void> {
     onChatMessage: onChatWire,
     onChatOpen: () => { if (net.chatSession) flushChatWires(net.chatSession.start()); },
     onIce: onNetIce
-  }, 'qin-move', true);
+  }, role === 'spectator' ? 'qin-spectator' : 'qin-move', true);
   // 换控制器 = 换一条干净的事件总线：避免重连后 net:move 监听器叠加导致重复发包
   const freshCtrl = new MatchController(gs, {
     onAcceptedMove: (m: MovePayload) => applyMove(m.from, m.to, { fromRemote: true })
@@ -2147,7 +2229,7 @@ async function netReconnect(): Promise<void> {
   net.disconnected = false;
   net.halted = false;
   wireNetSession(fresh, freshCtrl);
-  netRefreshPhase(role === 'host' ? 'host-input' : 'guest-await-input', '');
+  netRefreshPhase(role === 'host' ? 'host-input' : role === 'spectator' ? 'spectator-await-invite' : 'guest-await-input', '');
 
   hud.setNetBusy(true);
   try {
@@ -2161,8 +2243,8 @@ async function netReconnect(): Promise<void> {
       if (!isSignalText(code)) { hud.showToast('请先粘贴创建者重连发来的对局码', 'warn'); return; }
       await peer.acceptOfferCode(code);
       const answer = await peer.createAnswerCode();
-      netRefreshPhase('guest-code-ready', '', answer);
-      hud.showToast('重连对局码已生成，发给对方', 'info', 4);
+      netRefreshPhase(role === 'spectator' ? 'spectator-answer-accepted' : 'guest-code-ready', '', answer);
+      hud.showToast(role === 'spectator' ? '观战重连回执已生成，发回房主' : '重连对局码已生成，发给对方', 'info', 4);
     }
   } catch (e) {
     onNetError(e, '重连握手失败');
@@ -2172,59 +2254,99 @@ async function netReconnect(): Promise<void> {
   }
 }
 
-/** host 为每个观众另开一条 data channel：独立 session/peer，生成专用观战码。 */
-async function netSpectatorOffer(): Promise<void> {
+/** host：生成房间邀请码（可群发，跨下一局稳定）。容量仅建议，不设硬上限。 */
+async function netRoomInvite(): Promise<void> {
   const ms = net.matchSession;
-  if (net.modeRole !== 'host' || !ms || !net.controller) {
-    hud.showToast('只有房主可以生成观战码', 'warn'); return;
+  if (net.modeRole !== 'host' || !ms || !net.roomId) {
+    hud.showToast('只有房主可以生成房间邀请码', 'warn'); return;
   }
-  const id = `sp-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}`;
-  const session = new SignalingSession({
-    role: 'host', gameIndex: ms.gameIndex,
-    nickname: net.session?.nickname || ms.hostName, sessionId: id
+  if (!net.identity) {
+    hud.showToast('请先设置身份（生成或恢复恢复码）再生成房间邀请码', 'warn', 4); return;
+  }
+  net.roomHostUid = net.identity.uid;
+  const invite = createRoomInvite({
+    roomId: net.roomId,
+    host: { uid: net.identity.uid, uidShort: net.identity.uidShort, nickname: net.session?.nickname || ms.hostName },
+    gameIndex: ms.gameIndex,
+    capacity: net.roomCapacity,
+    scope: net.roomScope
   });
-  // host 侧为该观众建独立 E2EE 会话：握手 + 解密观众 relay + 重加密扇出。
-  // 观战码是 host 亲手发出的带外信任根，观众链路无需 SAS 比对（见 chatSession.isTrusted）。
+  netRefreshPhase('host-await-join', '', invite);
+  hud.showToast(`房间邀请码已生成（建议 ${net.roomCapacity} 席，不限人数）；可群发，收到加入请求后贴回浮层`, 'info', 4.5);
+}
+
+/** host：粘贴一位观众的加入请求，为 TA 单独生成回执码；可反复处理多人。 */
+async function netAcceptJoin(): Promise<void> {
+  const ms = net.matchSession;
+  if (net.modeRole !== 'host' || !ms || !net.controller || !net.roomId || net.halted) {
+    hud.showToast('只有房主可以接入观众', 'warn'); return;
+  }
+  const code = hud.getNetCode().trim();
+  if (!isSignalText(code)) { hud.showToast('请先粘贴观众发来的加入请求', 'warn'); return; }
+  let msg;
+  try { msg = decodeSignalMessage(code); }
+  catch (e) {
+    const err = e as { message?: string };
+    hud.showToast(`加入请求无效：${err?.message || '未知错误'}`, 'error', 5); return;
+  }
+  if (msg.kind !== 'join' || msg.role !== 'spectator' || msg.roomId !== net.roomId) {
+    hud.showToast('这不是本房间的观众加入请求，已忽略', 'warn', 4); return;
+  }
+  // 同一观众重发请求：回收旧链路，避免重复扇出。
+  const old = net.spectators.find(s => s.id === msg.sessionId);
+  if (old) dropSpectatorLink(old);
+
+  const session = new SignalingSession({
+    role: 'host', gameIndex: msg.gameIndex, roomId: net.roomId,
+    nickname: net.session?.nickname || ms.hostName,
+    sessionId: msg.sessionId, uid: net.identity?.uid
+  });
   const specChat = new ChatSession({
     role: 'host', identity: net.identity, nick: net.session?.nickname || ms.hostName,
     gameIndex: ms.gameIndex, initiator: true,
     trustedUids: net.trustedUids, store: net.chatStore
   });
-  const link: NetSpectator = { id, session, peer: null as unknown as NetPeer, ready: false, chatSession: specChat };
+  const link: NetSpectator = {
+    id: msg.sessionId, session, peer: null as unknown as NetPeer, ready: false,
+    uid: msg.uid ?? null, uidShort: msg.uidShort ?? null, chatSession: specChat
+  };
   const peer = new NetPeer(session, {
     onMessage: () => { hud.showToast('观战席只读，已忽略上行消息', 'warn', 2); },
     onChatMessage: (text) => {
       const out = specChat.onWire(text);
       for (const m of out.messages) relaySpectatorMessage(m, link);
-      // 握手帧（hello/kem）原路回给该观众，让观众侧完成会话建立。
       for (const w of out.wires) peer.sendChat(w);
     },
     onChatOpen: () => {
-      // qin-chat 就绪：host 作为发起方发 hello 启动与观众的握手。
       const out = specChat.start();
       for (const w of out.wires) peer.sendChat(w);
     },
     onIce: (kind) => {
       if (kind === 'connected') {
+        try { if (session.state === 'joinAnswerReady') session.markConnected(); }
+        catch (e) { /* 已连接：幂等 */ }
         link.ready = true;
         peer.send(encodeMatchWire({ t: 'session', s: ms.buildSnapshot(gs), from: 'host' }));
-        hud.showToast('一位观众已加入（只读）', 'success', 3);
-      } else link.ready = false;
+        hud.showToast(`一位观众已加入（当前 ${net.spectators.filter(s => s.ready).length} 席，只读）`, 'success', 3);
+      } else if (net.modeRole === 'host' && dropSpectatorLink(link)) {
+        hud.showToast('观众连接失败，席位已回收，可重新处理加入请求', 'warn', 4);
+      }
     }
-  }, 'qin-spectator', true); // T-IM：观战 peer 也开 qin-chat，承载双向 E2EE 会话
+  }, 'qin-spectator', true);
   link.peer = peer;
   net.spectators.push(link);
   wireSpectatorSession(link);
   hud.setNetBusy(true);
   try {
-    const code = await peer.createOfferCode();
-    netRefreshPhase('host-code-ready', '', code);
-    hud.showToast('观战对局码已生成，发给观众加入（只读）', 'info', 4);
+    await peer.acceptJoinOfferCode(code);
+    const answer = await peer.createJoinAnswerCode();
+    netRefreshPhase('host-join-answer-ready', '', answer);
+    hud.showToast(`回执已生成，发回该观众（第 ${net.spectators.length} 位）`, 'info', 4);
   } catch (e) {
-    onNetError(e, '生成观战码失败');
-  } finally {
-    hud.setNetBusy(false);
-  }
+    dropSpectatorLink(link);
+    const err = e as { message?: string };
+    hud.showToast(`生成观战回执失败：${err?.message || '未知错误'}`, 'error', 5);
+  } finally { hud.setNetBusy(false); }
 }
 
 function netLeave(): void {
@@ -2232,6 +2354,10 @@ function netLeave(): void {
   if (net.peer) net.peer.close();
   for (const sp of net.spectators) sp.peer.close();
   net.spectators.length = 0;
+  net.roomId = null;
+  net.roomHostUid = null;
+  net.roomCapacity = DEFAULT_ROOM_CAPACITY;
+  net.roomScope = 'open';
   net.chatSession = null;           // T-IM：会话密钥仅内存，离开即弃
   hud.resetChat();
   hud.setChatEnabled(false, '请先进入联机对局并设置身份');
@@ -2386,6 +2512,7 @@ async function boot(): Promise<void> {
     onNetOffer: () => { void netOffer(); },
     onNetAnswer: () => { void netAnswer(); },
     onNetConnect: () => { void netConnect(); },
+    onNetJoin: () => { void netAcceptJoin(); },
     onNetCopy: () => netCopy(),
     onNetLeave: () => netLeave(),
     onNetClose: () => hud.closeNetPanel(),
@@ -2398,7 +2525,7 @@ async function boot(): Promise<void> {
     },
     // T-003：重连 / 观战码 / 开下一局（观众按钮由 HUD 隐藏，逻辑侧再 gate 一次）
     onNetReconnect: () => { void netReconnect(); },
-    onNetSpectator: () => { void netSpectatorOffer(); },
+    onNetSpectator: () => { void netRoomInvite(); },
     onNetNextGame: () => netNextGame(),
     // T-IM：即时通讯语义回调（UI 只派发，逻辑在 main/net 层）
     onChatSend: (text: string) => netSendChat(text),
@@ -2659,12 +2786,12 @@ async function boot(): Promise<void> {
       applyMove, rebuildPieces, doReset, doUndo, doResign, toggleAI, setDifficulty, previewMove,
       restoreToMove,   // T-009：棋谱跳步恢复（QA 真机直接调用 / 断言）
       // T-002：联机调试句柄（QA 双标签 / 权限断言用；不写 UI 状态）
-      get net() { return { ...net, queue: net.queue.slice(), spectators: net.spectators.map(s => ({ id: s.id, ready: s.ready })) }; },
+      get net() { return { ...net, queue: net.queue.slice(), spectators: net.spectators.map(s => ({ id: s.id, ready: s.ready, uid: s.uid })) }; },
       netBegin, netLeave, netOffer, netAnswer, netConnect, toggleNetPanel,
       // T-006：帧泵可观察 / 可手动驱动，供 QA 验证「无 done() 也能消费队列」。
       flushNetQueue, pumpNetQueueFrame, shouldPumpNetQueue,
       // T-003：真源/战绩/重连/观战/轮红调试句柄（QA 只读断言用）
-      netReconnect, netSpectatorOffer, netNextGame, netResign, netExchangeScore,
+      netReconnect, netRoomInvite, netAcceptJoin, netNextGame, netResign, netExchangeScore,
       netRequestUndo, netClearUndoPending, undoSend, undoRequestCtx,
       applySnapshotWire, startNextGameLocal, seatOwnerName,
       get gameIndex() { return net.matchSession ? net.matchSession.gameIndex : null; },

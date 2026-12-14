@@ -1,0 +1,117 @@
+/**
+ * check-room.mjs —— 房间邀请码链路门禁（L1）
+ *
+ * 覆盖：邀请码往返 / 默认建议 10 席但不限人数 / 关系域扩展位 /
+ *       邀请码 → 加入请求 → 房主回执 → 双方 connected / 错房间拒绝。
+ */
+import assert from 'node:assert/strict';
+import {
+  createRoomInvite, decodeRoomInvite, createRoomId, roomIdOf,
+  DEFAULT_ROOM_CAPACITY
+} from '../src/net/room.ts';
+import { SignalingSession, decodeSignalMessage, encodeSignalMessage } from '../src/net/signaling.ts';
+
+let pass = 0;
+function ok(name, fn) {
+  try { fn(); pass++; console.log('  ✅ ' + name); }
+  catch (e) { console.error('  ❌ ' + name + '\n     ' + (e.stack || e.message)); process.exitCode = 1; }
+}
+
+const HOST_UID = 'a'.repeat(32);
+const SPEC_UID = 'b'.repeat(32);
+const roomId = createRoomId(() => new Uint8Array(16).fill(7));
+const invite = createRoomInvite({
+  roomId,
+  host: { uid: HOST_UID, uidShort: HOST_UID.slice(0, 8), nickname: '房主' },
+  gameIndex: 1
+});
+
+console.log('── T-IM/ROOM · 房间邀请码门禁 ──');
+
+ok('邀请码往返：roomId / host uid / 默认建议 10 席 / scope=open', () => {
+  const v = decodeRoomInvite(invite);
+  assert.equal(v.roomId, roomId);
+  assert.equal(v.host.uid, HOST_UID);
+  assert.equal(v.host.uidShort, HOST_UID.slice(0, 8));
+  assert.equal(v.capacity, DEFAULT_ROOM_CAPACITY);
+  assert.equal(v.scope, 'open');
+  assert.equal(roomIdOf(invite), roomId);
+});
+
+ok('容量只是建议：可写 99，不设硬上限', () => {
+  const v = decodeRoomInvite(createRoomInvite({
+    roomId, host: { uid: HOST_UID }, gameIndex: 1, capacity: 99
+  }));
+  assert.equal(v.capacity, 99);
+});
+
+ok('关系域扩展位保留：friends/group 可写入并读回', () => {
+  const v = decodeRoomInvite(createRoomInvite({
+    roomId, host: { uid: HOST_UID }, gameIndex: 1, scope: 'group',
+    ext: { graph: { scope: 'group', groupId: 'grp-1', friendUids: [SPEC_UID] } }
+  }));
+  assert.equal(v.scope, 'group');
+  assert.equal(v.ext.graph.groupId, 'grp-1');
+});
+
+ok('普通对局码不能冒充房间邀请码', () => {
+  const legacy = encodeSignalMessage({
+    v: 2, kind: 'offer', role: 'host', gameIndex: 1,
+    nickname: '房主', sessionId: 's1', sdp: 'v=0'
+  });
+  assert.throws(() => decodeRoomInvite(legacy), /房间邀请码/);
+});
+
+function handshake(nth) {
+  const specSid = `spec-${nth}`;
+  const spectator = new SignalingSession({
+    role: 'spectator', gameIndex: 1, nickname: `观众${nth}`,
+    sessionId: specSid, roomId, uid: SPEC_UID
+  });
+  const host = new SignalingSession({
+    role: 'host', gameIndex: 1, nickname: '房主',
+    sessionId: specSid, roomId, uid: HOST_UID
+  });
+  const join = spectator.createJoinOffer('v=0 join');
+  const joinMsg = decodeSignalMessage(join);
+  assert.equal(joinMsg.kind, 'join');
+  assert.equal(joinMsg.roomId, roomId);
+  assert.equal(joinMsg.uid, SPEC_UID);
+
+  host.acceptJoinOffer(join);
+  const answer = host.createJoinAnswer('v=0 answer');
+  const answerMsg = decodeSignalMessage(answer);
+  assert.equal(answerMsg.kind, 'join-answer');
+  assert.equal(answerMsg.roomId, roomId);
+  assert.equal(answerMsg.sessionId, specSid, '回执一对一绑定到该观众');
+
+  spectator.acceptJoinAnswer(answer);
+  assert.equal(spectator.state, 'joinAnswerReceived');
+  assert.equal(host.state, 'joinAnswerReady');
+  spectator.markConnected();
+  host.markConnected();
+  assert.equal(spectator.state, 'connected');
+  assert.equal(host.state, 'connected');
+}
+
+ok('三步握手：邀请码 → 加入请求 → 房主回执 → 双方 connected', () => {
+  handshake(1);
+});
+
+ok('不设上限：第 11 位观众仍可完成握手（默认建议 10）', () => {
+  for (let i = 0; i < 11; i++) handshake(i + 2);
+});
+
+ok('错房间加入请求被拒', () => {
+  const spectator = new SignalingSession({
+    role: 'spectator', gameIndex: 1, nickname: '观众',
+    sessionId: 'spec-x', roomId: 'other-room', uid: SPEC_UID
+  });
+  const join = spectator.createJoinOffer('v=0 join');
+  const host = new SignalingSession({
+    role: 'host', gameIndex: 1, nickname: '房主', roomId, uid: HOST_UID
+  });
+  assert.throws(() => host.acceptJoinOffer(join), /房间不匹配/);
+});
+
+console.log(`\nROOM: ${pass} passed`);

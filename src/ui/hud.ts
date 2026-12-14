@@ -57,7 +57,12 @@ export const NET_PHASES = [
   'host-input',
   'host-code-ready',
   'host-await-peer',
+  'host-await-join',
+  'host-join-answer-ready',
   'guest-await-input',
+  'spectator-await-invite',
+  'spectator-join-ready',
+  'spectator-answer-accepted',
   'guest-code-ready',
   'connected',
   'disconnected'
@@ -134,11 +139,32 @@ const NET_PHASE_TABLE: Record<NetPhase, PhaseBase> = {
     shareLabel: '把这段发给对方', shareVisible: true, copyText: '复制发给对方', copyVisible: true,
     modalVisible: true
   },
+  'host-await-join': {
+    label: '把观众发来的加入请求贴到这里', buttonText: '生成回执', buttonAction: 'join', buttonDisabled: false,
+    codeVisible: true, codeEditable: true, placeholder: '把观众发来的加入请求贴到这里', statusWord: '等待观众加入请求',
+    seatsVisible: false, rolesVisible: false,
+    shareLabel: '房间邀请码（可群发）', shareVisible: true, copyText: '复制邀请码', copyVisible: true,
+    modalVisible: true
+  },
+  'host-join-answer-ready': {
+    label: '把这段发回该观众', buttonText: '复制回执', buttonAction: 'copy', buttonDisabled: false,
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '回执已生成，发回该观众',
+    seatsVisible: false, rolesVisible: false,
+    shareLabel: '把这段发回该观众', shareVisible: true, copyText: '复制回执', copyVisible: false,
+    modalVisible: true
+  },
   'guest-await-input': {
     label: '把对方发来的贴到这里', buttonText: '加入对局', buttonAction: 'answer', buttonDisabled: false,
     codeVisible: true, codeEditable: true, placeholder: '把对方发来的贴到这里', statusWord: '等待粘贴对局码',
     seatsVisible: false, rolesVisible: false,
     shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
+    modalVisible: true
+  },
+  'spectator-await-invite': {
+    label: '把房主发来的房间邀请码贴到这里', buttonText: '生成加入请求', buttonAction: 'answer', buttonDisabled: false,
+    codeVisible: true, codeEditable: true, placeholder: '把房主发来的房间邀请码贴到这里', statusWord: '等待粘贴房间邀请码',
+    seatsVisible: false, rolesVisible: false,
+    shareLabel: '把这段发回房主', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
     modalVisible: true
   },
   'guest-code-ready': {
@@ -147,6 +173,20 @@ const NET_PHASE_TABLE: Record<NetPhase, PhaseBase> = {
     seatsVisible: false, rolesVisible: false,
     shareLabel: '把这段发给对方', shareVisible: true, copyText: '复制发给对方', copyVisible: false,
     modalVisible: true
+  },
+  'spectator-join-ready': {
+    label: '把这段发回房主', buttonText: '复制加入请求', buttonAction: 'copy', buttonDisabled: false,
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '加入请求已生成，发回房主',
+    seatsVisible: false, rolesVisible: false,
+    shareLabel: '把这段发回房主', shareVisible: true, copyText: '复制加入请求', copyVisible: false,
+    modalVisible: true
+  },
+  'spectator-answer-accepted': {
+    label: '房主回执已确认', buttonText: '', buttonAction: '', buttonDisabled: true,
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '已确认回执，等待连接',
+    seatsVisible: false, rolesVisible: false,
+    shareLabel: '把这段发回房主', shareVisible: false, copyText: '复制加入请求', copyVisible: false,
+    modalVisible: false
   },
   connected: {
     label: '对局信息', buttonText: '已连接', buttonAction: '', buttonDisabled: true,
@@ -581,7 +621,7 @@ export class HUD {
       this.btnNetPrimary.addEventListener('click', () => {
         const actionMap: Record<string, string> = {
           offer: 'onNetOffer', answer: 'onNetAnswer',
-          connect: 'onNetConnect', copy: 'onNetCopy'
+          connect: 'onNetConnect', copy: 'onNetCopy', join: 'onNetJoin'
         };
         const action = String((this.btnNetPrimary as HTMLElement).dataset.netAction || '');
         const cb = actionMap[action];

@@ -133,4 +133,25 @@ ok('sendChat / isChatOpen 独立于主通道', () => {
   assert.deepEqual(chChat.sent, ['hello']);
 });
 
+ok('观战 label 路由：qin-spectator 被接受，qin-move 被忽略', () => {
+  const got = [];
+  const peer = new NetPeer(fakeSession(), {
+    onMessage: (t) => got.push(t), onIce() {}
+  }, 'qin-spectator', false);
+  const pc = peer.ensurePc();
+  pc.fire('datachannel', { channel: new FakeChannel('qin-move') });
+  const spectatorChannel = new FakeChannel('qin-spectator');
+  pc.fire('datachannel', { channel: spectatorChannel });
+  spectatorChannel.fire('message', 'SNAPSHOT');
+  assert.deepEqual(got, ['SNAPSHOT'], '观战端必须收 qin-spectator，不能被 qin-move 标签挡掉');
+});
+
+await okAsync('观战 offer 建 qin-spectator + qin-chat 两条通道', async () => {
+  const peer = new NetPeer(fakeSession(), {
+    onMessage() {}, onChatMessage() {}, onIce() {}
+  }, 'qin-spectator', true);
+  await peer.createOfferCode();
+  assert.deepEqual(peer.pc.channels.map(c => c.label).sort(), ['qin-chat', 'qin-spectator']);
+});
+
 console.log(`\nDUALCHANNEL: ${pass} passed（异步断言已在本进程内完成）`);

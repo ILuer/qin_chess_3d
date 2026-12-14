@@ -23,6 +23,9 @@ export type SigState =
   | 'offerReady'
   | 'offerReceived'
   | 'answerReady'
+  | 'joinOfferReady'      // 观众：已生成加入请求（SDP offer）
+  | 'joinAnswerReady'     // 房主：已生成给该观众的回执（SDP answer）
+  | 'joinAnswerReceived'  // 观众：已收到房主回执，等 ICE
   | 'connected'
   | 'disconnected'
   | 'failed';
@@ -32,6 +35,10 @@ export type SigAction =
   | 'acceptOffer'
   | 'createAnswer'
   | 'acceptAnswer'
+  | 'createJoinOffer'
+  | 'acceptJoinOffer'
+  | 'createJoinAnswer'
+  | 'acceptJoinAnswer'
   | 'markConnected'
   | 'drop';
 
@@ -44,7 +51,9 @@ export type SignalErrorCode =
   | 'ILLEGAL_TRANSITION'
   | 'DIVERGENCE';
 
-export const SIG_VERSION = 1;
+/** v1=legacy offer/answer；v2=房间邀请码/加入请求/回执（兼容读 v1）。 */
+export const SIG_VERSION = 2;
+export const SIG_LEGACY_VERSION = 1;
 /** 连接码文本前缀：让 UI 能可靠辨认"这是一段 Qin 信令码"，也防误贴普通文本。 */
 export const CODE_PREFIX = 'QINSIG1.';
 /** 会话级起始值；执红轮换的真源在 match.ts 的 MatchSession，这里只是连接码默认镜像。 */
@@ -103,15 +112,30 @@ export class StunPool {
   }
 }
 
-/** SDP 连接码的结构化消息：role / gameIndex / 昵称 均为冻结字段。 */
+/**
+ * 连接码的结构化消息。v1 只有 offer/answer；v2 增加房间邀请码链路。
+ * roomId / uid / ext 为未来好友、群关系预留：只存引用与作用域，不存隐私材料。
+ */
 export interface SignalMessage {
   v: number;
-  kind: 'offer' | 'answer';
+  kind: 'offer' | 'answer' | 'invite' | 'join' | 'join-answer';
   role: Role;
   gameIndex: number;
   nickname: string;
   sessionId: string;
   sdp: string;
+  /** invite/join/join-answer 的房间标识；invite 时与 sessionId 同值。 */
+  roomId?: string;
+  /** 建议席位数（默认 10，非硬上限）。 */
+  capacity?: number;
+  /** 稳定身份引用：完整 uid + 显示短码；未来好友/群关系以 uid 为唯一键。 */
+  uid?: string;
+  uidShort?: string;
+  /** 预留给 v2.x 签名邀请码：base64url(ML-DSA pk/sig)，当前不验签。 */
+  signPk?: string;
+  sig?: string;
+  /** 预留扩展位：ext.graph.scope = open|friends|group；解析时只做 JSON 白名单化。 */
+  ext?: Record<string, unknown>;
 }
 
 // ---------------------------------------------------------------------------
@@ -148,14 +172,34 @@ export function sanitizeNickname(raw: unknown): string {
   return s.slice(0, NICKNAME_MAX_LEN);
 }
 
+const MESSAGE_KINDS: ReadonlyArray<string> = ['offer', 'answer', 'invite', 'join', 'join-answer'];
+const ROOM_KINDS: ReadonlyArray<string> = ['invite', 'join', 'join-answer'];
+
+/** ext 只过 JSON 一层，防原型污染/函数注入；未来关系域字段在此保持可演进。 */
+function normalizeExt(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  try { return JSON.parse(JSON.stringify(raw)) as Record<string, unknown>; }
+  catch (e) { return undefined; }
+}
+
 /** 校验并重建消息（固定字段顺序，保证 文本→消息 往返字段全等）。 */
 function normalizeMessage(raw: unknown): SignalMessage {
   if (!raw || typeof raw !== 'object') {
     throw new SignalError('INVALID_MESSAGE', '信令消息不是对象');
   }
   const r = raw as Record<string, unknown>;
-  if (Number(r.v) !== SIG_VERSION) throw new SignalError('INVALID_MESSAGE', '信令版本不匹配');
-  if (r.kind !== 'offer' && r.kind !== 'answer') throw new SignalError('INVALID_MESSAGE', 'kind 非法');
+  const v = Number(r.v);
+  if (v !== SIG_VERSION && v !== SIG_LEGACY_VERSION) {
+    throw new SignalError('INVALID_MESSAGE', '信令版本不匹配');
+  }
+  const kind = r.kind;
+  if (typeof kind !== 'string' || !MESSAGE_KINDS.includes(kind)) {
+    throw new SignalError('INVALID_MESSAGE', 'kind 非法');
+  }
+  // v1 永远只表示老 offer/answer；房间链路必须 v2，避免老端误读。
+  if (v === SIG_LEGACY_VERSION && ROOM_KINDS.includes(kind)) {
+    throw new SignalError('INVALID_MESSAGE', '房间码需要 v2');
+  }
   if (r.role !== 'host' && r.role !== 'guest' && r.role !== 'spectator') {
     throw new SignalError('INVALID_MESSAGE', 'role 非法');
   }
@@ -165,17 +209,38 @@ function normalizeMessage(raw: unknown): SignalMessage {
   if (typeof r.sessionId !== 'string' || !r.sessionId.trim()) {
     throw new SignalError('INVALID_MESSAGE', 'sessionId 非法');
   }
-  if (typeof r.sdp !== 'string' || !r.sdp.trim()) {
-    throw new SignalError('INVALID_MESSAGE', 'sdp 非法');
+  const sdp = typeof r.sdp === 'string' ? r.sdp : '';
+  // invite 只是房间描述，不携带 SDP；其余三类必须有 SDP。
+  if (!ROOM_KINDS.includes(kind) || kind !== 'invite') {
+    if (!sdp.trim()) throw new SignalError('INVALID_MESSAGE', 'sdp 非法');
   }
+  const roomId = typeof r.roomId === 'string' && r.roomId.trim() ? r.roomId : undefined;
+  if (ROOM_KINDS.includes(kind) && !roomId) {
+    throw new SignalError('INVALID_MESSAGE', 'roomId 非法');
+  }
+  const capacity = Number.isInteger(r.capacity) && (r.capacity as number) > 0
+    ? r.capacity as number : undefined;
+  const uid = typeof r.uid === 'string' && /^[0-9a-f]{32}$/.test(r.uid) ? r.uid : undefined;
+  const uidShort = typeof r.uidShort === 'string' && r.uidShort.length <= 8 ? r.uidShort : undefined;
+  const signPk = typeof r.signPk === 'string' && r.signPk ? r.signPk : undefined;
+  const sig = typeof r.sig === 'string' && r.sig ? r.sig : undefined;
+  const ext = normalizeExt(r.ext);
+
   return {
-    v: SIG_VERSION,
-    kind: r.kind,
+    v,
+    kind: kind as SignalMessage['kind'],
     role: r.role,
     gameIndex: r.gameIndex as number,
     nickname: sanitizeNickname(r.nickname),
     sessionId: r.sessionId,
-    sdp: r.sdp
+    sdp,
+    ...(roomId ? { roomId } : {}),
+    ...(capacity ? { capacity } : {}),
+    ...(uid ? { uid } : {}),
+    ...(uidShort ? { uidShort } : {}),
+    ...(signPk ? { signPk } : {}),
+    ...(sig ? { sig } : {}),
+    ...(ext ? { ext } : {})
   };
 }
 
@@ -242,7 +307,7 @@ function newSessionId(): string {
 
 type TransitionTable = Record<Role, Partial<Record<SigState, Partial<Record<SigAction, SigState>>>>>;
 
-/** 只需收 answer 的一方（guest / spectator）走同一条 offer→answer 握手。 */
+/** 只需收 answer 的一方（guest / 老 spectator）走同一条 offer→answer 握手。 */
 const ANSWERER_STATES: Partial<Record<SigState, Partial<Record<SigAction, SigState>>>> = {
   idle: { acceptOffer: 'offerReceived' },
   offerReceived: { createAnswer: 'answerReady' },
@@ -254,16 +319,27 @@ const ANSWERER_STATES: Partial<Record<SigState, Partial<Record<SigAction, SigSta
   failed: { acceptOffer: 'offerReceived' }
 };
 
+/** 观众改走「邀请码 → 加入请求 → 房主回执」；老 offer→answer 仍保留兼容。 */
+const SPECTATOR_STATES: Partial<Record<SigState, Partial<Record<SigAction, SigState>>>> = {
+  ...ANSWERER_STATES,
+  idle: { ...ANSWERER_STATES.idle, createJoinOffer: 'joinOfferReady' },
+  joinOfferReady: { acceptJoinAnswer: 'joinAnswerReceived' },
+  joinAnswerReceived: { markConnected: 'connected' }
+};
+
 const TRANSITIONS: TransitionTable = {
   host: {
-    idle: { createOffer: 'offerReady' },
+    idle: { createOffer: 'offerReady', acceptJoinOffer: 'offerReceived' },
     offerReady: { acceptAnswer: 'connected' },
+    // 房间链路：收观众加入请求 → 出回执 → ICE 连通
+    offerReceived: { createJoinAnswer: 'joinAnswerReady' },
+    joinAnswerReady: { markConnected: 'connected' },
     connected: { drop: 'disconnected' },
     disconnected: { createOffer: 'offerReady' },
     failed: { createOffer: 'offerReady' }
   },
   guest: ANSWERER_STATES,
-  spectator: ANSWERER_STATES
+  spectator: SPECTATOR_STATES
 };
 
 export type SignalEvent =
@@ -280,6 +356,8 @@ export interface SessionStateView {
   gameIndex: number;
   nickname: string;
   sessionId: string;
+  roomId: string | null;
+  uid: string | null;
   localCode: string | null;
 }
 
@@ -291,13 +369,22 @@ export class SignalingSession {
   gameIndex: number;
   nickname: string;
   sessionId: string;
+  roomId: string | null;
+  uid: string | null;
   localCode: string | null = null;
   remoteMessage: SignalMessage | null = null;
 
   private localMessage: SignalMessage | null = null;
   private listeners = new Map<SignalEvent, Set<(payload: unknown) => void>>();
 
-  constructor(opts: { role: Role; gameIndex?: number; nickname?: string; sessionId?: string }) {
+  constructor(opts: {
+    role: Role;
+    gameIndex?: number;
+    nickname?: string;
+    sessionId?: string;
+    roomId?: string;
+    uid?: string;
+  }) {
     if (opts.role !== 'host' && opts.role !== 'guest' && opts.role !== 'spectator') {
       throw new SignalError('INVALID_MESSAGE', '未知角色');
     }
@@ -307,6 +394,8 @@ export class SignalingSession {
     this.nickname = sanitizeNickname(opts.nickname ?? '玩家');
     this.sessionId = typeof opts.sessionId === 'string' && opts.sessionId.trim()
       ? opts.sessionId : newSessionId();
+    this.roomId = typeof opts.roomId === 'string' && opts.roomId.trim() ? opts.roomId : null;
+    this.uid = typeof opts.uid === 'string' && /^[0-9a-f]{32}$/.test(opts.uid) ? opts.uid : null;
   }
 
   // —— 语义事件（对外唯一出口） ——
@@ -335,6 +424,8 @@ export class SignalingSession {
       gameIndex: this.gameIndex,
       nickname: this.nickname,
       sessionId: this.sessionId,
+      roomId: this.roomId,
+      uid: this.uid,
       localCode: this.localCode
     };
   }
@@ -411,6 +502,82 @@ export class SignalingSession {
       throw new SignalError('INVALID_MESSAGE', 'answer 与本地会话不匹配');
     }
     this.transition('acceptAnswer', 'connected');
+    this.remoteMessage = msg;
+  }
+
+  // —— 房间邀请码链路（v2）：邀请码 → 加入请求 → 房主回执 ——
+
+  /** spectator：以已接收的房间邀请码为根，生成自己的加入请求（含 SDP offer）。 */
+  createJoinOffer(sdp = ''): string {
+    if (this.role !== 'spectator' || !this.roomId) {
+      throw new SignalError('INVALID_MESSAGE', '观众尚未取得房间邀请码');
+    }
+    this.transition('createJoinOffer', 'joinOfferReady');
+    const msg: SignalMessage = {
+      v: SIG_VERSION,
+      kind: 'join',
+      role: 'spectator',
+      gameIndex: this.gameIndex,
+      nickname: this.nickname,
+      sessionId: this.sessionId,
+      sdp,
+      roomId: this.roomId,
+      ...(this.uid ? { uid: this.uid, uidShort: this.uid.slice(0, 8) } : {})
+    };
+    this.localMessage = msg;
+    this.localCode = encodeSignalMessage(msg);
+    return this.localCode;
+  }
+
+  /** host：粘贴观众加入请求；校验 roomId 后把会话真源切到该观众。 */
+  acceptJoinOffer(code: string): void {
+    const msg = decodeSignalMessage(code);
+    if (this.role !== 'host' || msg.kind !== 'join' || msg.role !== 'spectator') {
+      throw new SignalError('INVALID_MESSAGE', '这不是观众的加入请求');
+    }
+    if (!msg.roomId || msg.roomId !== this.roomId) {
+      throw new SignalError('INVALID_MESSAGE', '加入请求与房间不匹配');
+    }
+    this.transition('acceptJoinOffer', 'offerReceived');
+    this.remoteMessage = msg;
+    this.gameIndex = msg.gameIndex;
+    this.sessionId = msg.sessionId;
+    this.uid = msg.uid ?? null;
+  }
+
+  /** host：为已接收的加入请求生成回执（含 SDP answer）。 */
+  createJoinAnswer(sdp = ''): string {
+    const remote = this.remoteMessage;
+    if (this.role !== 'host' || !remote || remote.kind !== 'join') {
+      throw new IllegalTransitionError(this.role, this.state, 'createJoinAnswer');
+    }
+    this.transition('createJoinAnswer', 'joinAnswerReady');
+    const msg: SignalMessage = {
+      v: SIG_VERSION,
+      kind: 'join-answer',
+      role: 'host',
+      gameIndex: this.gameIndex,
+      nickname: this.nickname,
+      sessionId: this.sessionId,       // 观众 sessionId：一对一回执
+      sdp,
+      roomId: remote.roomId!,
+      ...(this.uid ? { uid: this.uid, uidShort: this.uid.slice(0, 8) } : {})
+    };
+    this.localMessage = msg;
+    this.localCode = encodeSignalMessage(msg);
+    return this.localCode;
+  }
+
+  /** spectator：粘贴房主回执；房间/会话/局号三项全匹配才推进。 */
+  acceptJoinAnswer(code: string): void {
+    const msg = decodeSignalMessage(code);
+    if (this.role !== 'spectator' || msg.kind !== 'join-answer' || msg.role !== 'host') {
+      throw new SignalError('INVALID_MESSAGE', '这不是房主发来的观战回执');
+    }
+    if (msg.roomId !== this.roomId || msg.sessionId !== this.sessionId || msg.gameIndex !== this.gameIndex) {
+      throw new SignalError('INVALID_MESSAGE', '观战回执与本地会话不匹配');
+    }
+    this.transition('acceptJoinAnswer', 'joinAnswerReceived');
     this.remoteMessage = msg;
   }
 
@@ -585,15 +752,34 @@ export class NetPeer {
     });
   }
 
-  /** host：建数据通道（含独立 qin-chat，若启用）+ 生成 offer 连接码。 */
-  async createOfferCode(): Promise<string> {
-    const pc = this.ensurePc();
+  /** 主通道 + 可选 qin-chat 只建一次，三条握手链路共用。 */
+  private ensureChannels(pc: RTCPeerConnection): void {
     if (!this.channel) this.attachChannel(pc.createDataChannel(this.channelLabel));
     if (this.enableChat && !this.chatChannel) this.attachChannel(pc.createDataChannel(CHAT_CHANNEL_LABEL));
+  }
+
+  /** 本地 offer SDP：收集完 ICE 才交给状态机编码。 */
+  private async localOfferSdp(): Promise<string> {
+    const pc = this.ensurePc();
+    this.ensureChannels(pc);
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     await waitIceGathering(pc);
-    return this.session.createOffer(pc.localDescription?.sdp || offer.sdp || '');
+    return pc.localDescription?.sdp || offer.sdp || '';
+  }
+
+  /** 本地 answer SDP：收集完 ICE 才交给状态机编码。 */
+  private async localAnswerSdp(): Promise<string> {
+    const pc = this.ensurePc();
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    await waitIceGathering(pc);
+    return pc.localDescription?.sdp || answer.sdp || '';
+  }
+
+  /** host：建数据通道（含独立 qin-chat，若启用）+ 生成 offer 连接码。 */
+  async createOfferCode(): Promise<string> {
+    return this.session.createOffer(await this.localOfferSdp());
   }
 
   /** guest / spectator：粘贴 offer 码 → 设置远端描述。 */
@@ -605,17 +791,39 @@ export class NetPeer {
 
   /** guest / spectator：生成 answer 连接码（含已收集完 ICE 的 SDP）。 */
   async createAnswerCode(): Promise<string> {
-    const pc = this.ensurePc();
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-    await waitIceGathering(pc);
-    return this.session.createAnswer(pc.localDescription?.sdp || answer.sdp || '');
+    return this.session.createAnswer(await this.localAnswerSdp());
   }
 
   /** host：粘贴 answer 码 → 设置远端描述。 */
   async acceptAnswerCode(code: string): Promise<void> {
     const msg = decodeSignalMessage(code);
     this.session.acceptAnswer(code);
+    await this.ensurePc().setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+  }
+
+  // —— v2 房间邀请码链路 ——
+
+  /** spectator：生成加入请求码（自己的 SDP offer，绑定房间邀请码）。 */
+  async createJoinOfferCode(): Promise<string> {
+    return this.session.createJoinOffer(await this.localOfferSdp());
+  }
+
+  /** host：粘贴观众的加入请求 → 设置远端描述。 */
+  async acceptJoinOfferCode(code: string): Promise<void> {
+    const msg = decodeSignalMessage(code);
+    this.session.acceptJoinOffer(code);
+    await this.ensurePc().setRemoteDescription({ type: 'offer', sdp: msg.sdp });
+  }
+
+  /** host：生成该观众的回执码（SDP answer）。 */
+  async createJoinAnswerCode(): Promise<string> {
+    return this.session.createJoinAnswer(await this.localAnswerSdp());
+  }
+
+  /** spectator：粘贴房主回执 → 设置远端描述。 */
+  async acceptJoinAnswerCode(code: string): Promise<void> {
+    const msg = decodeSignalMessage(code);
+    this.session.acceptJoinAnswer(code);
     await this.ensurePc().setRemoteDescription({ type: 'answer', sdp: msg.sdp });
   }
 
