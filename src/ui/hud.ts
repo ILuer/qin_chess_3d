@@ -275,6 +275,7 @@ export class HUD {
   gameoverChatReason: any;
   _imUnread: number;
   _bubbleDragged: boolean;                      // 气泡刚被拖拽：抑制随后的 click 误展开
+  _bubbleAnchor: { x: number; y: number } | null; // 气泡逻辑左上角坐标；脱离 display 状态，供面板锚定
   _imSeatMap: Record<string, 'red' | 'black' | 'spectator'>;  // from(role) → 绝对阵营
   _imDanmakuOn: boolean;
   _netPrimaryDisabledByPhase: boolean; // setNetBusy(false) 时据此恢复，不覆盖阶段禁用态
@@ -419,6 +420,7 @@ export class HUD {
     this.gameoverChatReason = $('#gameover-chat-reason');
     this._imUnread = 0;
     this._bubbleDragged = false;
+    this._bubbleAnchor = null;
     this._imSeatMap = { host: 'red', guest: 'black', spectator: 'spectator' };
     // reduced-motion 时强制关弹幕，尊重系统无障碍设置。
     const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -1579,7 +1581,16 @@ export class HUD {
   private syncDockAffordance(): void {
     const online = !!this.imDock?.classList.contains('is-visible');
     const collapsed = !!this.imDock?.classList.contains('is-collapsed');
-    if (this.imBubble) this.imBubble.classList.toggle('is-visible', online && collapsed);
+    const showBubble = online && collapsed;
+    if (this.imBubble) {
+      this.imBubble.classList.toggle('is-visible', showBubble);
+      // 气泡此刻可见、rect 有效：首次出现时补采锚点，供后续面板展开定位。
+      // （展开态气泡 display:none，若那时才读 rect 会得到全 0 → 面板跑到左上角。）
+      if (showBubble && !this._bubbleAnchor) {
+        const r = (this.imBubble as HTMLElement).getBoundingClientRect();
+        if (r.width > 0 || r.height > 0) this._bubbleAnchor = { x: r.left, y: r.top };
+      }
+    }
     this.refreshBubble();
   }
 
@@ -1618,6 +1629,7 @@ export class HUD {
     this.imBubble.style.top = `${cy}px`;
     this.imBubble.style.right = 'auto';   // 覆盖 CSS 默认 right/bottom 锚定
     this.imBubble.style.bottom = 'auto';
+    this._bubbleAnchor = { x: cx, y: cy };
   }
 
   /** 气泡全屏拖拽：pointer 事件统一鼠标/触屏；超过阈值才算拖，抬头抬手抑制 click。 */
@@ -1659,20 +1671,26 @@ export class HUD {
     b.addEventListener('pointercancel', end);
   }
 
-  /** 面板锚定到气泡附近：气泡偏下则面板在上，偏上则面板在下；水平居中后 clamp 进视口。 */
+  /** 面板锚定到气泡附近：气泡偏下则面板在上，偏上则面板在下；水平居中后 clamp 进视口。
+   *  关键：展开时气泡被 display:none，实时 rect 全 0 会把面板钉到左上角。
+   *  因此只读缓存的逻辑锚点（拖拽/恢复/首次显示时采集），首次则按 CSS 默认右下角推算。 */
   private anchorDockToBubble(): void {
     const d = this.imDock as HTMLElement | null;
-    const b = this.imBubble as HTMLElement | null;
-    if (!d || !b) return;
-    // 用 requestAnimationFrame 确保面板已布局（is-visible 刚切换）
+    if (!d) return;
+    const vw = window.innerWidth || 0, vh = window.innerHeight || 0;
+    // 气泡 CSS 默认 right:14/bottom:60、46×46；首次进入联机时用它推算，避免读到隐藏元素的 0 rect。
+    const a = this._bubbleAnchor ?? {
+      x: Math.max(6, vw - 14 - 46),
+      y: Math.max(6, vh - 60 - 46)
+    };
+    const bw = 46, bh = 46;
+    const bx = a.x + bw / 2, by = a.y + bh / 2;
+    // 用 requestAnimationFrame 确保面板已布局（is-visible 刚切换，offsetWidth/Height 有效）
     const doAnchor = () => {
-      const br = b.getBoundingClientRect();
       const dw = d.offsetWidth, dh = d.offsetHeight;
-      const vw = window.innerWidth || 0, vh = window.innerHeight || 0;
       const gap = 10, pad = 8;
-      const bx = br.left + br.width / 2, by = br.top + br.height / 2;
       let left = bx - dw / 2;
-      let top = by < vh / 2 ? br.bottom + gap : br.top - dh - gap; // 气泡偏上→面板在下；偏下→面板在上
+      let top = by < vh / 2 ? a.y + bh + gap : a.y - dh - gap; // 气泡偏上→面板在下；偏下→面板在上
       left = Math.max(pad, Math.min(left, Math.max(pad, vw - dw - pad)));
       top = Math.max(pad, Math.min(top, Math.max(pad, vh - dh - pad)));
       d.style.right = 'auto';   // 覆盖移动端 CSS 的 left/right/bottom 通栏锚定
