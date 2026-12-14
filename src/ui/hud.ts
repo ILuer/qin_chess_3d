@@ -1417,8 +1417,10 @@ export class HUD {
       this.restoreBubblePos();
       this.bindBubbleDrag();
       this.imBubble.addEventListener('click', () => {
-        if (this._bubbleDragged) { this._bubbleDragged = false; return; } // 拖拽后的 click 不当作展开
-        this.showDock(true);
+        if (this._bubbleDragged) { this._bubbleDragged = false; return; } // 拖拽后的 click 不当作切换
+        // 气泡联机态常驻，点击 toggle：收起态→展开，展开态→收起。
+        if (this.imDock?.classList.contains('is-collapsed')) this.showDock(true);
+        else this.toggleDock();
       });
     }
 
@@ -1557,14 +1559,18 @@ export class HUD {
    */
   showDock(visible: boolean): void {
     if (!this.imDock) return;
+    // 先移除 is-collapsed 再加 is-visible：CSS 中 .is-collapsed(display:none) 定义在后、同权重胜出，
+    // 顺序反了会让面板此刻仍是 display:none → offsetWidth/Height 为 0，锚定与动画都读到错误尺寸。
+    if (visible) this.imDock.classList.remove('is-collapsed');
     this.imDock.classList.toggle('is-visible', visible);
     this.imDock.setAttribute('aria-hidden', visible ? 'false' : 'true');
     if (visible) {
-      this.imDock.classList.remove('is-collapsed');
       this._imApplyCaret?.(true);
       this._imUnread = 0;
       this.refreshChatBadge();
-      this.anchorDockToBubble();  // 面板展开时锚定到气泡附近，跟随其拖拽位置
+      // 同步锚定到气泡旁：气泡常驻可见、rect 有效，无需 rAF 等待，也就不存在"先出现在默认位再跳过去"。
+      this.anchorDockToBubble();
+      this.playDockOpenAnim();
     }
     this.syncDockAffordance();
   }
@@ -1577,16 +1583,13 @@ export class HUD {
     this.syncDockAffordance();
   }
 
-  /** 面板/气泡互斥同步：气泡仅在「联机态 且 面板收起」时出现。 */
+  /** 气泡在联机态常驻（点击可 toggle 面板）：既是收起态的唤起入口，也是展开态的收起入口。 */
   private syncDockAffordance(): void {
     const online = !!this.imDock?.classList.contains('is-visible');
-    const collapsed = !!this.imDock?.classList.contains('is-collapsed');
-    const showBubble = online && collapsed;
     if (this.imBubble) {
-      this.imBubble.classList.toggle('is-visible', showBubble);
-      // 气泡此刻可见、rect 有效：首次出现时补采锚点，供后续面板展开定位。
-      // （展开态气泡 display:none，若那时才读 rect 会得到全 0 → 面板跑到左上角。）
-      if (showBubble && !this._bubbleAnchor) {
+      this.imBubble.classList.toggle('is-visible', online);
+      // 气泡常驻可见、rect 始终有效：首次显示时补采锚点兜底。
+      if (online && !this._bubbleAnchor) {
         const r = (this.imBubble as HTMLElement).getBoundingClientRect();
         if (r.width > 0 || r.height > 0) this._bubbleAnchor = { x: r.left, y: r.top };
       }
@@ -1678,33 +1681,43 @@ export class HUD {
     const d = this.imDock as HTMLElement | null;
     if (!d) return;
     const vw = window.innerWidth || 0, vh = window.innerHeight || 0;
-    // 气泡 CSS 默认 right:14/bottom:60、46×46；首次进入联机时用它推算，避免读到隐藏元素的 0 rect。
-    const a = this._bubbleAnchor ?? {
-      x: Math.max(6, vw - 14 - 46),
-      y: Math.max(6, vh - 60 - 46)
-    };
-    const bw = 46, bh = 46;
+    // 气泡联机态常驻可见，实时 rect 有效（旧实现读隐藏气泡的 0 rect 才需缓存兜底）。
+    const b = this.imBubble as HTMLElement | null;
+    const br = b ? b.getBoundingClientRect() : null;
+    const a = br && (br.width > 0 || br.height > 0)
+      ? { x: br.left, y: br.top, w: br.width, h: br.height }
+      : (() => { const p = this._bubbleAnchor ?? { x: Math.max(6, vw - 14 - 46), y: Math.max(6, vh - 60 - 46) }; return { x: p.x, y: p.y, w: 46, h: 46 }; })();
+    const bw = a.w || 46, bh = a.h || 46;
     const bx = a.x + bw / 2, by = a.y + bh / 2;
-    // 用 requestAnimationFrame 确保面板已布局（is-visible 刚切换，offsetWidth/Height 有效）
-    const doAnchor = () => {
-      const dw = d.offsetWidth, dh = d.offsetHeight;
-      const gap = 10, pad = 8;
-      let left = bx - dw / 2;
-      let top = by < vh / 2 ? a.y + bh + gap : a.y - dh - gap; // 气泡偏上→面板在下；偏下→面板在上
-      left = Math.max(pad, Math.min(left, Math.max(pad, vw - dw - pad)));
-      top = Math.max(pad, Math.min(top, Math.max(pad, vh - dh - pad)));
-      d.style.right = 'auto';   // 覆盖移动端 CSS 的 left/right/bottom 通栏锚定
-      d.style.bottom = 'auto';
-      d.style.left = `${Math.round(left)}px`;
-      d.style.top = `${Math.round(top)}px`;
-      // 展开动画的原点朝向气泡：面板在气泡上方→原点靠底边，在下方→靠顶边；
-      // 水平按气泡中心落在面板上的相对位置，让面板像从气泡那一角长出来。
-      const ox = Math.max(0, Math.min(1, (bx - left) / Math.max(1, dw)));
-      const oy = by < vh / 2 ? 1 : 0; // 气泡偏上→面板在下→原点顶边(0%)；气泡偏下→面板在上→原点底边(100%)
-      d.style.setProperty('--im-origin-x', `${(ox * 100).toFixed(1)}%`);
-      d.style.setProperty('--im-origin-y', oy ? '100%' : '0%');
-    };
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(doAnchor); else doAnchor();
+    // 同步定位：showDock 已先切 is-visible（display:flex），offset 尺寸此刻即有效，
+    // 不能再等 rAF——否则动画已在默认左下角开播，之后才瞬移到气泡旁。
+    const dw = d.offsetWidth, dh = d.offsetHeight;
+    const gap = 10, pad = 8;
+    let left = bx - dw / 2;
+    let top = by < vh / 2 ? a.y + bh + gap : a.y - dh - gap; // 气泡偏上→面板在下；偏下→面板在上
+    left = Math.max(pad, Math.min(left, Math.max(pad, vw - dw - pad)));
+    top = Math.max(pad, Math.min(top, Math.max(pad, vh - dh - pad)));
+    d.style.right = 'auto';   // 覆盖移动端 CSS 的 left/right/bottom 通栏锚定
+    d.style.bottom = 'auto';
+    d.style.left = `${Math.round(left)}px`;
+    d.style.top = `${Math.round(top)}px`;
+    // 动画原点设为朝向气泡的那条边：面板在气泡上方→底边(100%)；在下方→顶边(0%)。
+    // 旧实现把这对值写反，导致面板从远离气泡的一侧展开，看起来方向相反。
+    const ox = Math.max(0, Math.min(1, (bx - left) / Math.max(1, dw)));
+    const originY = by < vh / 2 ? '0%' : '100%';
+    d.style.setProperty('--im-origin-x', `${(ox * 100).toFixed(1)}%`);
+    d.style.setProperty('--im-origin-y', originY);
+  }
+
+  /** 面板展开动效：定位完成后触发，从朝向气泡的边 scale+fade 长出，无位置位移。 */
+  private playDockOpenAnim(): void {
+    const d = this.imDock as HTMLElement | null;
+    if (!d || typeof d.animate !== 'function') return;
+    if (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    d.animate(
+      [{ opacity: 0, transform: 'scale(.86)' }, { opacity: 1, transform: 'scale(1)' }],
+      { duration: 170, easing: 'cubic-bezier(.2,.75,.3,1)' }
+    );
   }
 
   /** 弹幕总线：三色 + 自己边框 + 60 字截断 + 点击回溯；reduced-motion/开关关闭时不飞。 */

@@ -844,12 +844,8 @@ canvas.game-canvas {
      展开动效改为从气泡那一侧 scale+fade 长出，原点由 JS 按气泡相对位置注入。 */
   transform-origin: var(--im-origin-x, 50%) var(--im-origin-y, 100%);
 }
-.im-dock.is-visible { display: flex; animation: im-dock-pop .17s var(--ease); } /* 仅联机态挂载；从气泡侧展开 */
-@keyframes im-dock-pop {
-  from { opacity: 0; transform: scale(.82); }
-  to   { opacity: 1; transform: scale(1); }
-}
-.im-dock.is-collapsed { display: none; }            /* 收起＝整块消失，不留条幅；由气泡唯一唤起 */
+.im-dock.is-visible { display: flex; }               /* 仅联机态挂载；展开动效由 JS 在锚定后精确触发 */
+.im-dock.is-collapsed { display: none; }             /* 收起＝整块消失，不留条幅；由气泡唯一唤起 */
 .im-dock-head {
   display: flex; align-items: center; gap: 7px;
   padding: 8px 10px; border-bottom: 1px solid var(--hairline); cursor: pointer;
