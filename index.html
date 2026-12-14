@@ -178,7 +178,6 @@
       <symbol id="ic-list" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
       <symbol id="ic-chat" viewBox="0 0 24 24"><path d="M4 5h16v11H8l-4 4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
       <symbol id="ic-shield" viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
-      <symbol id="ic-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
       <symbol id="ic-book" viewBox="0 0 24 24"><path d="M4 5h7v15H4zM13 5h7v15h-7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
       <symbol id="ic-chevron-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
       <symbol id="ic-chevron-right" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
@@ -330,19 +329,10 @@
       <div class="net-seats" id="net-seats" hidden></div>
       <div class="net-actions">
         <button id="btn-net-modal-reopen" class="btn" type="button" hidden>重新打开对局码</button>
+        <button id="btn-net-reconnect" class="btn" type="button" hidden>重连（换一条线路重走握手）</button>
+        <button id="btn-net-spectator" class="btn" type="button" hidden>生成观战码</button>
         <button id="btn-net-leave" class="btn btn-danger" type="button">离开对局</button>
       </div>
-      <details class="net-advanced">
-        <summary>
-          <svg class="fn-icon" aria-hidden="true"><use href="#ic-gear"/></svg>
-          <span>高级选项</span>
-          <svg class="state-caret" data-icon-open="#ic-chevron-down" data-icon-closed="#ic-chevron-right" aria-hidden="true"><use href="#ic-chevron-right"/></svg>
-        </summary>
-        <div class="net-advanced-body">
-          <button id="btn-net-reconnect" class="btn" type="button" hidden>重连（换一条线路重走握手）</button>
-          <button id="btn-net-spectator" class="btn" type="button" hidden>生成观战码</button>
-        </div>
-      </details>
       <p class="net-hint">按提示在浮层内完成对局码交换；连上后这里会显示双方昵称、座位与胜场。身份与聊天在左下角「联机会话」面板。</p>
     </div>
   </div>

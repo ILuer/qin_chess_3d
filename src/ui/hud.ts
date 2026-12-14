@@ -1423,7 +1423,7 @@ export class HUD {
 
   /** 状态箭头：<details>/dock 开合时把 <use> 切到对应图标（语义：↓展开 / →收起）。 */
   private bindStateCarets(): void {
-    const details = $$('.im-identity, .net-advanced');
+    const details = $$('.im-identity');
     for (const d of details) {
       d.addEventListener('toggle', () => {
         const caret = d.querySelector(':scope > summary .state-caret use');
