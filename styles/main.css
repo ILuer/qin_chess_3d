@@ -840,9 +840,10 @@ canvas.game-canvas {
   background: rgba(16,17,21,.94); border: 1px solid var(--hairline);
   border-radius: var(--r-md); box-shadow: 0 12px 36px rgba(0,0,0,.5);
   overflow: hidden;
+  transition: left .18s var(--ease), top .18s var(--ease); /* 锚定到气泡时平滑跟随 */
 }
 .im-dock.is-visible { display: flex; }              /* 仅联机态挂载：单机态 DOM 不可见 */
-.im-dock.is-collapsed .im-dock-body { display: none; }
+.im-dock.is-collapsed { display: none; }            /* 收起＝整块消失，不留条幅；由气泡唯一唤起 */
 .im-dock-head {
   display: flex; align-items: center; gap: 7px;
   padding: 8px 10px; border-bottom: 1px solid var(--hairline); cursor: pointer;
@@ -918,15 +919,18 @@ canvas.game-canvas {
   .danmaku-layer { display: none !important; }   /* 无障碍降级：不飞，消息仍在抽屉记录 */
 }
 
-/* —— 手机端气泡按钮：唤起联机会话 —— */
+/* —— 气泡按钮：联机收起态唯一入口，全屏可拖拽；PC/移动一致 —— */
 .im-bubble {
   position: fixed; right: 14px; bottom: 60px; z-index: 35;
   width: 46px; height: 46px; border-radius: 50%; display: none;
-  align-items: center; justify-content: center; cursor: pointer;
+  align-items: center; justify-content: center; cursor: grab;
+  touch-action: none; user-select: none; -webkit-user-select: none; /* 拖拽不触发页面滚动/选中 */
   background: rgba(201,162,39,.85); border: 1px solid var(--accent, #c8a35a); color: #0a0b0e;
+  box-shadow: 0 4px 14px rgba(0,0,0,.4);
 }
 .im-bubble.is-visible { display: flex; }
-.im-bubble .fn-icon { width: 22px; height: 22px; color: #0a0b0e; }
+.im-bubble.is-dragging { cursor: grabbing; z-index: 42; background: rgba(232,207,114,.95); }
+.im-bubble .fn-icon { width: 22px; height: 22px; color: #0a0b0e; pointer-events: none; }
 .im-bubble-count {
   position: absolute; top: -4px; right: -4px; min-width: 16px; height: 16px; padding: 0 4px;
   border-radius: 999px; background: #d8483a; color: #fff; font-size: 10px; line-height: 16px; text-align: center;
@@ -1015,15 +1019,8 @@ canvas.game-canvas {
   #move-log .panel-header { gap: 4px; }
   .move-log-tools { gap: 4px; }
   .btn-mini { padding: 0 7px; font-size: 11px; height: 24px; }
-  /* 手机端：联机会话改为底部抽屉，气泡可唤起；弹幕细带压在顶带下方 */
-  .im-dock { left: 8px; right: 8px; bottom: 8px; width: auto; max-width: none; max-height: 58vh; z-index: 40; }
-  .im-dock.is-collapsed { transform: translateY(calc(100% - 40px)); }
-  .im-bubble { display: none; }             /* 由 .is-visible 控制，避免与桌面冲突 */
-  .im-bubble.is-visible { display: flex; }
+  /* 手机端：联机会话为浮层（跟随气泡锚定，固定宽度）；收起即整块消失，由气泡唤起 */
+  .im-dock { width: min(340px, 92vw); max-width: 92vw; max-height: 58vh; z-index: 40; }
   .danmaku-layer { top: 58px; height: 30px; }
   .danmaku-item { font-size: 11.5px; padding: 1px 6px; }
-}
-@media (min-width: 769px) {
-  /* 桌面端气泡始终隐藏（停靠面板常驻） */
-  .im-bubble { display: none !important; }
 }

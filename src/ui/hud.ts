@@ -274,6 +274,7 @@ export class HUD {
   gameoverChatSend: any;
   gameoverChatReason: any;
   _imUnread: number;
+  _bubbleDragged: boolean;                      // 气泡刚被拖拽：抑制随后的 click 误展开
   _imSeatMap: Record<string, 'red' | 'black' | 'spectator'>;  // from(role) → 绝对阵营
   _imDanmakuOn: boolean;
   _netPrimaryDisabledByPhase: boolean; // setNetBusy(false) 时据此恢复，不覆盖阶段禁用态
@@ -417,6 +418,7 @@ export class HUD {
     this.gameoverChatSend = $('#gameover-chat-send');
     this.gameoverChatReason = $('#gameover-chat-reason');
     this._imUnread = 0;
+    this._bubbleDragged = false;
     this._imSeatMap = { host: 'red', guest: 'black', spectator: 'spectator' };
     // reduced-motion 时强制关弹幕，尊重系统无障碍设置。
     const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -1408,11 +1410,15 @@ export class HUD {
       if (!this._imDanmakuOn && this.danmakuLayer) this.danmakuLayer.textContent = '';
     });
 
-    // —— 手机气泡：唤起/收起联机会话 ——
-    if (this.imBubble) this.imBubble.addEventListener('click', () => {
-      const open = !this.imDock?.classList.contains('is-visible') || this.imDock?.classList.contains('is-collapsed');
-      if (open) { this.showDock(true); } else { this.toggleDock(); }
-    });
+    // —— 气泡：联机收起态的唯一唤起入口，可全屏拖拽，位置持久化 ——
+    if (this.imBubble) {
+      this.restoreBubblePos();
+      this.bindBubbleDrag();
+      this.imBubble.addEventListener('click', () => {
+        if (this._bubbleDragged) { this._bubbleDragged = false; return; } // 拖拽后的 click 不当作展开
+        this.showDock(true);
+      });
+    }
 
     // —— 终局内嵌聊天：发送走同一语义回调 ——
     if (this.gameoverChatSend) this.gameoverChatSend.addEventListener('click', () => this.submitGameoverChat());
@@ -1543,7 +1549,10 @@ export class HUD {
     this._imSeatMap = { host: map.host, guest: map.guest, spectator: 'spectator' };
   }
 
-  /** 联机会话面板显隐（仅联机态调用）：单机态永远隐藏，杜绝堆叠遮挡。 */
+  /**
+   * 联机会话面板显隐（仅联机态调用）：单机态永远隐藏，杜绝堆叠遮挡。
+   * 面板与气泡互斥——联机展开时显示面板、隐藏气泡；收起时整块消失、只留气泡。
+   */
   showDock(visible: boolean): void {
     if (!this.imDock) return;
     this.imDock.classList.toggle('is-visible', visible);
@@ -1553,17 +1562,125 @@ export class HUD {
       this._imApplyCaret?.(true);
       this._imUnread = 0;
       this.refreshChatBadge();
-      this.refreshBubble();
+      this.anchorDockToBubble();  // 面板展开时锚定到气泡附近，跟随其拖拽位置
     }
-    if (this.imBubble) this.imBubble.classList.toggle('is-visible', visible);
-    this.refreshBubble();
+    this.syncDockAffordance();
   }
 
+  /** 收起面板＝整块消失；气泡接管为唯一入口（带未读角标）。 */
   private toggleDock(): void {
     if (!this.imDock) return;
     const collapsed = this.imDock.classList.toggle('is-collapsed');
     this._imApplyCaret?.(!collapsed);
+    this.syncDockAffordance();
+  }
+
+  /** 面板/气泡互斥同步：气泡仅在「联机态 且 面板收起」时出现。 */
+  private syncDockAffordance(): void {
+    const online = !!this.imDock?.classList.contains('is-visible');
+    const collapsed = !!this.imDock?.classList.contains('is-collapsed');
+    if (this.imBubble) this.imBubble.classList.toggle('is-visible', online && collapsed);
     this.refreshBubble();
+  }
+
+  /** 恢复气泡位置（localStorage，不涉私钥；仅 UX 偏好）。 */
+  private restoreBubblePos(): void {
+    if (!this.imBubble) return;
+    let raw: string | null = null;
+    try { raw = typeof localStorage !== 'undefined' ? localStorage.getItem('qin-im-bubble-pos') : null; } catch (e) { /* 隐私模式降级 */ }
+    if (!raw) return;
+    try {
+      const p = JSON.parse(raw) as { x?: number, y?: number };
+      if (typeof p.x === 'number' && typeof p.y === 'number' && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+        this.placeBubble(p.x, p.y);
+      }
+    } catch (e) { /* 坏数据忽略，回默认位置 */ }
+  }
+
+  /** 保存气泡位置。 */
+  private saveBubblePos(): void {
+    if (!this.imBubble) return;
+    const r = this.imBubble.getBoundingClientRect();
+    try { localStorage.setItem('qin-im-bubble-pos', JSON.stringify({ x: Math.round(r.left), y: Math.round(r.top) })); } catch (e) { /* 降级 */ }
+  }
+
+  /** 把气泡放到视口内的指定左上角（clamp 边界）。 */
+  private placeBubble(x: number, y: number): void {
+    if (!this.imBubble) return;
+    const w = this.imBubble.offsetWidth || 46;
+    const h = this.imBubble.offsetHeight || 46;
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    const pad = 6;
+    const cx = Math.max(pad, Math.min(x, Math.max(pad, vw - w - pad)));
+    const cy = Math.max(pad, Math.min(y, Math.max(pad, vh - h - pad)));
+    this.imBubble.style.left = `${cx}px`;
+    this.imBubble.style.top = `${cy}px`;
+    this.imBubble.style.right = 'auto';   // 覆盖 CSS 默认 right/bottom 锚定
+    this.imBubble.style.bottom = 'auto';
+  }
+
+  /** 气泡全屏拖拽：pointer 事件统一鼠标/触屏；超过阈值才算拖，抬头抬手抑制 click。 */
+  private bindBubbleDrag(): void {
+    const b = this.imBubble as HTMLElement | null;
+    if (!b) return;
+    let dragging = false;
+    let moved = false;
+    let sx = 0, sy = 0;   // 指针按下起点
+    let ox = 0, oy = 0;   // 指针在气泡内的偏移
+    b.addEventListener('pointerdown', (ev: PointerEvent) => {
+      if (ev.button !== 0 && ev.pointerType === 'mouse') return;
+      dragging = true; moved = false;
+      this._bubbleDragged = false; // 新一轮手势：清掉上次的抑制标志
+      sx = ev.clientX; sy = ev.clientY;
+      const r = b.getBoundingClientRect();
+      ox = ev.clientX - r.left; oy = ev.clientY - r.top;
+      b.classList.add('is-dragging');
+      try { b.setPointerCapture(ev.pointerId); } catch (e) { /* 降级 */ }
+      ev.preventDefault();
+    });
+    b.addEventListener('pointermove', (ev: PointerEvent) => {
+      if (!dragging) return;
+      if (!moved && Math.abs(ev.clientX - sx) + Math.abs(ev.clientY - sy) < 4) return; // 阈值：防抖点击
+      moved = true;
+      const x = ev.clientX - ox, y = ev.clientY - oy;
+      this.placeBubble(x, y);
+      // 面板若已展开则实时跟随；收起态仅移动气泡本身
+      if (this.imDock?.classList.contains('is-visible') && !this.imDock.classList.contains('is-collapsed')) this.anchorDockToBubble();
+    });
+    const end = (ev: PointerEvent) => {
+      if (!dragging) return;
+      dragging = false;
+      b.classList.remove('is-dragging');
+      try { b.releasePointerCapture(ev.pointerId); } catch (e) { /* 降级 */ }
+      if (moved) { this._bubbleDragged = true; this.saveBubblePos(); }
+    };
+    b.addEventListener('pointerup', end);
+    b.addEventListener('pointercancel', end);
+  }
+
+  /** 面板锚定到气泡附近：气泡偏下则面板在上，偏上则面板在下；水平居中后 clamp 进视口。 */
+  private anchorDockToBubble(): void {
+    const d = this.imDock as HTMLElement | null;
+    const b = this.imBubble as HTMLElement | null;
+    if (!d || !b) return;
+    // 用 requestAnimationFrame 确保面板已布局（is-visible 刚切换）
+    const doAnchor = () => {
+      const br = b.getBoundingClientRect();
+      const dw = d.offsetWidth, dh = d.offsetHeight;
+      const vw = window.innerWidth || 0, vh = window.innerHeight || 0;
+      const gap = 10, pad = 8;
+      const bx = br.left + br.width / 2, by = br.top + br.height / 2;
+      let left = bx - dw / 2;
+      let top = by < vh / 2 ? br.bottom + gap : br.top - dh - gap; // 气泡偏上→面板在下；偏下→面板在上
+      left = Math.max(pad, Math.min(left, Math.max(pad, vw - dw - pad)));
+      top = Math.max(pad, Math.min(top, Math.max(pad, vh - dh - pad)));
+      d.style.right = 'auto';   // 覆盖移动端 CSS 的 left/right/bottom 通栏锚定
+      d.style.bottom = 'auto';
+      d.style.left = `${Math.round(left)}px`;
+      d.style.top = `${Math.round(top)}px`;
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(doAnchor); else doAnchor();
   }
 
   /** 弹幕总线：三色 + 自己边框 + 60 字截断 + 点击回溯；reduced-motion/开关关闭时不飞。 */
@@ -1650,6 +1767,7 @@ export class HUD {
 
   private refreshChatBadge(): void {
     if (this.imChatCount) this.imChatCount.textContent = `(${this._imUnread})`;
+    this.refreshBubble(); // 收起态气泡角标同步，确保唯一入口能提示未读
   }
 }
 
