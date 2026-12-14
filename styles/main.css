@@ -252,6 +252,7 @@ canvas.game-canvas {
   color: var(--text-dim); vertical-align: -2px;
 }
 .move-log-collapse .fn-icon { color: var(--accent, #c8a35a); }
+#move-log.is-collapsed .move-log-tools,
 #move-log.is-collapsed .move-log-scroll,
 #move-log.is-collapsed .move-log-empty { display: none; }
 #move-log.is-collapsed { max-height: none; }
@@ -675,10 +676,19 @@ canvas.game-canvas {
  *     导出面板 z=75（帮助70 / 结算80 之间）；复盘条 z=55（控制栏上方）
  * ========================================================================= */
 
-/* —— move-log 头部工具按钮（复盘 / 导出棋谱） —— */
-#move-log .panel-header { display: flex; align-items: center; gap: 8px; }
-#move-log .panel-header .move-log-collapse { flex: 1 1 0; min-width: 0; width: auto; }
-.move-log-tools { display: inline-flex; gap: 6px; flex: 0 0 auto; }
+/* —— move-log 头部：仅折叠按钮，标题文字绝不换行 —— */
+#move-log .panel-header {
+  display: flex; align-items: center;
+  letter-spacing: 1px; /* 覆盖 panel-header 的 2px，给四字标题让出宽度 */
+}
+#move-log .panel-header .move-log-collapse { flex: 1 1 auto; width: auto; gap: 6px; }
+.move-log-collapse span { white-space: nowrap; }
+/* —— 复盘 / 导出棋谱：内容区顶部独立一行，两等分铺满；折叠时随记录一起隐藏 —— */
+.move-log-tools {
+  display: flex; gap: 6px;
+  padding: 6px 8px 2px;
+}
+.move-log-tools .btn-mini { flex: 1 1 0; padding: 0 6px; font-size: 11px; }
 .btn-mini {
   display: inline-flex; align-items: center; justify-content: center; gap: 4px;
   height: 26px; min-width: 26px;
