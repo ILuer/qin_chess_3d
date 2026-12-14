@@ -172,6 +172,21 @@
   <link rel="stylesheet" href="styles/main.css" />
 </head>
 <body>
+  <!-- 图示精灵：功能图标 + 状态箭头，全部 inline SVG，禁文本符号/emoji（IM-UE 契约） -->
+  <svg class="icon-sprite" aria-hidden="true" width="0" height="0" style="position:absolute">
+    <defs>
+      <symbol id="ic-list" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+      <symbol id="ic-chat" viewBox="0 0 24 24"><path d="M4 5h16v11H8l-4 4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
+      <symbol id="ic-shield" viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
+      <symbol id="ic-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+      <symbol id="ic-book" viewBox="0 0 24 24"><path d="M4 5h7v15H4zM13 5h7v15h-7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
+      <symbol id="ic-chevron-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="ic-chevron-right" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="ic-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+      <symbol id="ic-send" viewBox="0 0 24 24"><path d="M3 12l18-8-6 18-3-7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
+    </defs>
+  </svg>
+
   <!-- 3D 画布容器（WebGL 渲染器将 canvas 注入此处） -->
   <div id="canvas-container"></div>
 
@@ -204,7 +219,9 @@
   <section id="move-log">
     <header class="panel-header">
       <button class="move-log-collapse" type="button" aria-expanded="true">
-        对局记录 <span class="collapse-caret" aria-hidden="true">▾</span>
+        <svg class="fn-icon" aria-hidden="true"><use href="#ic-list"/></svg>
+        <span>对局记录</span>
+        <svg class="state-caret" data-icon-open="#ic-chevron-down" data-icon-closed="#ic-chevron-right" aria-hidden="true"><use href="#ic-chevron-down"/></svg>
       </button>
       <span class="move-log-tools">
         <button id="btn-review" class="btn btn-mini" type="button" disabled title="复盘（双击某步着法可跳转进入）">复盘</button>
@@ -263,6 +280,17 @@
       <p class="game-over-detail"></p>
       <div class="game-over-stats"></div>
       <p class="game-over-next" hidden></p>
+      <!-- 局间窗口（观战可发言）：聊天条内嵌在终局面板，避免遮罩挡住输入 -->
+      <div class="gameover-chat" id="gameover-chat" hidden>
+        <div class="gameover-chat-log" id="gameover-chat-log" aria-live="polite"></div>
+        <div class="gameover-chat-compose">
+          <input id="gameover-chat-input" class="net-input" type="text" maxlength="280" autocomplete="off" placeholder="局间寒暄…" />
+          <button id="gameover-chat-send" class="btn" type="button" aria-label="发送">
+            <svg class="fn-icon" aria-hidden="true"><use href="#ic-send"/></svg>
+          </button>
+        </div>
+        <p class="gameover-chat-reason" id="gameover-chat-reason"></p>
+      </div>
       <div class="game-over-actions">
         <button id="btn-review-gameover" class="btn" type="button">复盘本局</button>
         <button id="btn-net-next" class="btn btn-primary" type="button" hidden>开下一局</button>
@@ -273,7 +301,9 @@
 
   <!-- 帮助面板（UI-FIX-123：有关闭按钮 + 遮罩点击关闭 + Esc 关闭） -->
   <div class="help-backdrop" aria-hidden="true"></div>
-  <button class="help-toggle btn" type="button" aria-expanded="false">规则 ?</button>
+  <button class="help-toggle btn" type="button" aria-expanded="false" aria-label="规则说明">
+    <svg class="fn-icon" aria-hidden="true"><use href="#ic-book"/></svg><span>规则</span>
+  </button>
   <aside class="help-panel" aria-hidden="true">
     <button class="help-close" type="button" aria-label="关闭">×</button>
     <div class="help-content"></div>
@@ -303,14 +333,37 @@
         <button id="btn-net-leave" class="btn btn-danger" type="button">离开对局</button>
       </div>
       <details class="net-advanced">
-        <summary>高级选项</summary>
+        <summary>
+          <svg class="fn-icon" aria-hidden="true"><use href="#ic-gear"/></svg>
+          <span>高级选项</span>
+          <svg class="state-caret" data-icon-open="#ic-chevron-down" data-icon-closed="#ic-chevron-right" aria-hidden="true"><use href="#ic-chevron-right"/></svg>
+        </summary>
         <div class="net-advanced-body">
           <button id="btn-net-reconnect" class="btn" type="button" hidden>重连（换一条线路重走握手）</button>
           <button id="btn-net-spectator" class="btn" type="button" hidden>生成观战码</button>
         </div>
       </details>
+      <p class="net-hint">按提示在浮层内完成对局码交换；连上后这里会显示双方昵称、座位与胜场。身份与聊天在左下角「联机会话」面板。</p>
+    </div>
+  </div>
+
+  <!-- 联机会话面板：仅联机态显示，左下角停靠；身份/连接/SAS/聊天在此，四角固定 UI 不受影响。 -->
+  <section id="im-dock" class="im-dock" aria-hidden="true">
+    <header class="im-dock-head">
+      <svg class="fn-icon" aria-hidden="true"><use href="#ic-chat"/></svg>
+      <span class="im-dock-title">联机会话</span>
+      <span id="im-identity-badge" class="im-identity-badge">未设置</span>
+      <button id="im-dock-toggle" class="im-dock-toggle" type="button" aria-expanded="true" aria-label="收起联机会话">
+        <svg class="state-caret" data-icon-open="#ic-chevron-down" data-icon-closed="#ic-chevron-right" aria-hidden="true"><use href="#ic-chevron-down"/></svg>
+      </button>
+    </header>
+    <div class="im-dock-body">
       <details class="im-identity">
-        <summary>身份<span id="im-identity-badge" class="im-identity-badge">未设置</span></summary>
+        <summary>
+          <svg class="fn-icon" aria-hidden="true"><use href="#ic-shield"/></svg>
+          <span>身份</span>
+          <svg class="state-caret" data-icon-open="#ic-chevron-down" data-icon-closed="#ic-chevron-right" aria-hidden="true"><use href="#ic-chevron-right"/></svg>
+        </summary>
         <div class="im-identity-body">
           <p class="im-hint">私钥由你自持：恢复码仅在本机内存派生身份，项目不上传、不保存。丢失恢复码即失去身份，请离线抄写保管。</p>
           <div class="im-identity-actions">
@@ -325,26 +378,38 @@
           </div>
         </div>
       </details>
-      <details class="im-chat">
-        <summary>聊天 <span id="im-chat-count" class="im-chat-count">(0)</span></summary>
-        <div class="im-chat-body">
-          <div id="im-sas" class="im-sas" hidden>
-            <div class="im-sas-label">请与对方核对以下安全码（首次）</div>
-            <div id="im-sas-code" class="im-sas-code"></div>
-            <div class="im-sas-note"></div>
-            <button id="im-sas-confirm" class="btn" type="button">安全码一致，确认信任</button>
-          </div>
-          <div id="im-chat-log" class="im-chat-log" aria-live="polite"></div>
-          <div class="im-chat-quick" id="im-chat-quick"></div>
-          <div class="im-chat-compose">
-            <input id="im-chat-input" class="net-input" type="text" maxlength="280" autocomplete="off" placeholder="输入消息…" />
-            <button id="im-chat-send" class="btn" type="button">发送</button>
-          </div>
+      <div id="im-sas" class="im-sas" hidden>
+        <div class="im-sas-label">请与对方核对以下安全码（首次）</div>
+        <div id="im-sas-code" class="im-sas-code"></div>
+        <div class="im-sas-note"></div>
+        <button id="im-sas-confirm" class="btn" type="button">安全码一致，确认信任</button>
+      </div>
+      <div class="im-chat">
+        <div class="im-chat-headbar">
+          <svg class="fn-icon" aria-hidden="true"><use href="#ic-chat"/></svg>
+          <span>聊天</span>
+          <span id="im-chat-count" class="im-chat-count">(0)</span>
+          <button id="im-danmaku-toggle" class="im-danmaku-toggle btn btn-mini" type="button" aria-pressed="true">弹幕 开</button>
         </div>
-      </details>
-      <p class="net-hint">按提示在浮层内完成对局码交换；连上后这里会显示双方昵称、座位与胜场。</p>
+        <div id="im-chat-log" class="im-chat-log" aria-live="polite"></div>
+        <div class="im-chat-quick" id="im-chat-quick"></div>
+        <div class="im-chat-compose">
+          <input id="im-chat-input" class="net-input" type="text" maxlength="280" autocomplete="off" placeholder="输入消息…" />
+          <button id="im-chat-send" class="btn" type="button" aria-label="发送">
+            <svg class="fn-icon" aria-hidden="true"><use href="#ic-send"/></svg>
+          </button>
+        </div>
+        <p id="im-chat-reason" class="im-chat-reason"></p>
+      </div>
     </div>
-  </div>
+  </section>
+
+  <!-- 手机端：弹幕细带 + 唤起联机会话的气泡按钮（仅联机态显示） -->
+  <div id="danmaku-layer" class="danmaku-layer" aria-hidden="true"></div>
+  <button id="im-bubble" class="im-bubble" type="button" aria-label="打开联机会话" aria-expanded="false">
+    <svg class="fn-icon" aria-hidden="true"><use href="#ic-chat"/></svg>
+    <span id="im-bubble-count" class="im-bubble-count" hidden>0</span>
+  </button>
 
   <!-- 对局码浮层：发码 / 贴码 / 复制在此闭环，按阶段自动弹出，可关闭、可重开，Esc 可关。 -->
   <div id="net-code-modal-backdrop" class="net-modal-backdrop" aria-hidden="true"></div>

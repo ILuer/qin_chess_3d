@@ -246,13 +246,14 @@ canvas.game-canvas {
   font: inherit; color: inherit; letter-spacing: inherit;
 }
 .move-log-collapse:hover { color: var(--parchment); }
-.collapse-caret {
-  font-size: 11px; color: var(--text-dim);
-  transition: transform .2s var(--ease);
+/* 图示语义（IM-UE 契约）：功能图标 + 状态箭头，全部 inline SVG，无文本符号/旋转 */
+.fn-icon, .state-caret {
+  width: 14px; height: 14px; flex: 0 0 14px;
+  color: var(--text-dim); vertical-align: -2px;
 }
+.move-log-collapse .fn-icon { color: var(--accent, #c8a35a); }
 #move-log.is-collapsed .move-log-scroll,
 #move-log.is-collapsed .move-log-empty { display: none; }
-#move-log.is-collapsed .collapse-caret { transform: rotate(-90deg); }
 #move-log.is-collapsed { max-height: none; }
 .move-log-scroll {
   overflow-y: auto;
@@ -822,21 +823,40 @@ canvas.game-canvas {
 .net-advanced { margin-top: 10px; border-top: 1px solid var(--hairline); padding-top: 6px; }
 .net-advanced summary { font-size: 11.5px; color: var(--text-dim); cursor: pointer; list-style: none; }
 .net-advanced summary::-webkit-details-marker { display: none; }
-.net-advanced summary::before { content: '▸ '; }
-.net-advanced[open] summary::before { content: '▾ '; }
 .net-advanced-body { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 8px; }
 .net-advanced-body .btn { font-size: 11.5px; }
 .net-hint { margin: 10px 0 0; font-size: 11px; color: var(--text-dim); line-height: 1.6; }
 
-/* —— T-IM：身份 + 聊天抽屉（嵌在联机面板内，不新增顶层浮层）—— */
-.im-identity, .im-chat { margin-top: 10px; border-top: 1px solid var(--hairline); padding-top: 6px; }
-.im-identity summary, .im-chat summary { font-size: 11.5px; color: var(--text-dim); cursor: pointer; list-style: none; display: flex; align-items: center; gap: 6px; }
-.im-identity summary::-webkit-details-marker, .im-chat summary::-webkit-details-marker { display: none; }
-.im-identity summary::before, .im-chat summary::before { content: '▸ '; }
-.im-identity[open] summary::before, .im-chat[open] summary::before { content: '▾ '; }
+/* —— T-IM：联机会话停靠面板（仅联机态显示；左下角停靠，四角固定 UI 不变）—— */
+.im-dock {
+  position: fixed; left: 14px; bottom: 14px; z-index: 34;
+  width: 300px; max-width: 92vw; max-height: 62vh;
+  display: none; flex-direction: column;
+  background: rgba(16,17,21,.94); border: 1px solid var(--hairline);
+  border-radius: var(--r-md); box-shadow: 0 12px 36px rgba(0,0,0,.5);
+  overflow: hidden;
+}
+.im-dock.is-visible { display: flex; }              /* 仅联机态挂载：单机态 DOM 不可见 */
+.im-dock.is-collapsed .im-dock-body { display: none; }
+.im-dock-head {
+  display: flex; align-items: center; gap: 7px;
+  padding: 8px 10px; border-bottom: 1px solid var(--hairline); cursor: pointer;
+}
+.im-dock-head .fn-icon { color: var(--accent, #c8a35a); }
+.im-dock-title { font-size: 12px; font-weight: 600; letter-spacing: .06em; }
 .im-identity-badge { margin-left: auto; font-size: 10.5px; color: var(--accent, #c8a35a); font-family: ui-monospace, Menlo, Consolas, monospace; }
-.im-chat-count { font-size: 10.5px; color: var(--text-dim); }
-.im-identity-body, .im-chat-body { padding-top: 8px; }
+.im-dock-toggle {
+  width: 22px; height: 22px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  background: none; border: 1px solid var(--hairline); border-radius: 5px; color: var(--text-dim); cursor: pointer;
+}
+.im-dock-body { padding: 8px 10px 10px; overflow-y: auto; }
+.im-identity { margin: 0 0 8px; border-bottom: 1px solid var(--hairline); padding-bottom: 6px; }
+.im-identity summary { font-size: 11.5px; color: var(--text-dim); cursor: pointer; list-style: none; display: flex; align-items: center; gap: 6px; }
+.im-identity summary::-webkit-details-marker { display: none; }
+.im-identity summary .state-caret { margin-left: auto; }
+.im-identity[open] > summary .state-caret use,
+.net-advanced[open] > summary .state-caret use { href: #ic-chevron-down; }
+.im-identity-body { padding-top: 8px; }
 .im-hint { margin: 0 0 8px; font-size: 10.5px; color: var(--text-dim); line-height: 1.55; }
 .im-identity-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .im-identity-actions .btn { font-size: 11.5px; }
@@ -848,11 +868,21 @@ canvas.game-canvas {
 .im-sas-code { margin: 4px 0; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 16px; letter-spacing: 2px; font-weight: 700; color: var(--accent, #c8a35a); word-break: break-all; }
 .im-sas-note { font-size: 10px; color: var(--text-dim); line-height: 1.5; margin-bottom: 6px; }
 .im-sas .btn { font-size: 11px; }
+.im-chat-headbar { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-dim); margin-bottom: 6px; }
+.im-chat-headbar .fn-icon { color: var(--accent, #c8a35a); }
+.im-chat-count { font-size: 10.5px; color: var(--text-dim); }
+.im-danmaku-toggle { margin-left: auto; font-size: 10.5px; padding: 2px 7px; }
 .im-chat-log { height: 168px; overflow-y: auto; border: 1px solid var(--hairline); border-radius: 6px; padding: 6px 8px; background: rgba(0,0,0,.12); }
-.im-chat-row { margin-bottom: 8px; }
+.im-chat-row { margin-bottom: 8px; cursor: pointer; }
 .im-chat-head { font-size: 10px; color: var(--text-dim); margin-bottom: 1px; }
 .im-chat-text { font-size: 12px; line-height: 1.5; color: var(--text); word-break: break-word; }
-.im-chat-row.is-mine .im-chat-head { color: var(--accent, #c8a35a); }
+.im-chat-row.is-mine .im-chat-head { color: #e8cf72; }
+/* 三色语义：红方暖色 / 黑方冷色 / 观战灰；自己额外加边框 + 我 */
+.im-chat-row.seat-red .im-chat-head { color: #e8a24a; }
+.im-chat-row.seat-black .im-chat-head { color: #6fa8dc; }
+.im-chat-row.seat-spectator .im-chat-head { color: #9aa0a6; }
+.im-chat-row.is-mine .im-chat-text { border-left: 2px solid #e8cf72; padding-left: 6px; }
+.im-chat-row.is-highlight { background: rgba(201,162,39,.14); border-radius: 5px; }
 .im-chat-notice { font-size: 10.5px; color: var(--text-dim); font-style: italic; margin: 6px 0; border-left: 2px solid var(--hairline); padding-left: 6px; }
 .im-chat-quick { display: flex; flex-wrap: wrap; gap: 5px; margin: 8px 0; }
 .im-chip { font-size: 10.5px; padding: 3px 7px; border: 1px solid var(--hairline); border-radius: 999px; background: transparent; color: var(--text-dim); cursor: pointer; }
@@ -861,6 +891,50 @@ canvas.game-canvas {
 .im-chat-compose .net-input { flex: 1; min-width: 0; }
 .im-chat-compose .btn { font-size: 11.5px; }
 .im-chat-compose .net-input:disabled, .im-chat-compose .btn:disabled { opacity: .5; cursor: not-allowed; }
+.im-chat-reason { margin: 6px 0 0; font-size: 10.5px; color: var(--status-warning, #e0a83a); min-height: 1em; }
+
+/* —— 弹幕覆盖层：pointer-events:none，不挡点击；三色 + 自己边框 —— */
+.danmaku-layer {
+  position: fixed; left: 0; right: 0; top: 76px; height: 132px; z-index: 33;
+  pointer-events: none; overflow: hidden; display: none;
+}
+.danmaku-layer.is-visible { display: block; }
+.danmaku-item {
+  position: absolute; white-space: nowrap; left: 100%;
+  font-size: 13px; line-height: 1.6; padding: 2px 8px; border-radius: 999px;
+  background: rgba(10,11,14,.55); will-change: transform;
+  animation: dm-fly linear forwards;
+}
+.danmaku-item.seat-red { color: #f0b060; }
+.danmaku-item.seat-black { color: #8fc0f0; }
+.danmaku-item.seat-spectator { color: #b5bac1; }
+.danmaku-item.is-mine { border: 1px solid #e8cf72; }
+@keyframes dm-fly { from { transform: translateX(0); } to { transform: translateX(calc(-100vw - 100%)); } }
+@media (prefers-reduced-motion: reduce) {
+  .danmaku-layer { display: none !important; }   /* 无障碍降级：不飞，消息仍在抽屉记录 */
+}
+
+/* —— 手机端气泡按钮：唤起联机会话 —— */
+.im-bubble {
+  position: fixed; right: 14px; bottom: 60px; z-index: 35;
+  width: 46px; height: 46px; border-radius: 50%; display: none;
+  align-items: center; justify-content: center; cursor: pointer;
+  background: rgba(201,162,39,.85); border: 1px solid var(--accent, #c8a35a); color: #0a0b0e;
+}
+.im-bubble.is-visible { display: flex; }
+.im-bubble .fn-icon { width: 22px; height: 22px; color: #0a0b0e; }
+.im-bubble-count {
+  position: absolute; top: -4px; right: -4px; min-width: 16px; height: 16px; padding: 0 4px;
+  border-radius: 999px; background: #d8483a; color: #fff; font-size: 10px; line-height: 16px; text-align: center;
+}
+
+/* —— 终局面板内嵌聊天条 —— */
+.gameover-chat { margin: 0 0 14px; text-align: left; border-top: 1px solid var(--hairline); padding-top: 10px; }
+.gameover-chat[hidden] { display: none; }
+.gameover-chat-log { max-height: 84px; overflow-y: auto; font-size: 11.5px; line-height: 1.5; margin-bottom: 6px; }
+.gameover-chat-compose { display: flex; gap: 6px; }
+.gameover-chat-compose .net-input { flex: 1; min-width: 0; }
+.gameover-chat-reason { margin: 4px 0 0; font-size: 10px; color: var(--status-warning, #e0a83a); min-height: 1em; }
 
 /* —— 对局码浮层：承载全部码操作，盖在联机面板之上 —— */
 .net-modal-backdrop {
@@ -937,4 +1011,15 @@ canvas.game-canvas {
   #move-log .panel-header { gap: 4px; }
   .move-log-tools { gap: 4px; }
   .btn-mini { padding: 0 7px; font-size: 11px; height: 24px; }
+  /* 手机端：联机会话改为底部抽屉，气泡可唤起；弹幕细带压在顶带下方 */
+  .im-dock { left: 8px; right: 8px; bottom: 8px; width: auto; max-width: none; max-height: 58vh; z-index: 40; }
+  .im-dock.is-collapsed { transform: translateY(calc(100% - 40px)); }
+  .im-bubble { display: none; }             /* 由 .is-visible 控制，避免与桌面冲突 */
+  .im-bubble.is-visible { display: flex; }
+  .danmaku-layer { top: 58px; height: 30px; }
+  .danmaku-item { font-size: 11.5px; padding: 1px 6px; }
+}
+@media (min-width: 769px) {
+  /* 桌面端气泡始终隐藏（停靠面板常驻） */
+  .im-bubble { display: none !important; }
 }

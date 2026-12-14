@@ -53,14 +53,25 @@ export class ChatSession {
   private sas: string | null = null;
   private peer: { uid: string; nick: string; signPk: Uint8Array; kemPk: Uint8Array } | null = null;
   private seq = 0;
-  private peerSeq = 0;
+  /** 按发送者 uid 分别记最后序号：host 中转多方消息时避免单一计数误杀后到的帧。 */
+  private peerSeq = new Map<string, number>();
+  /** relay 帧不带 seq，host 侧按接收顺序分配独立序号。 */
+  private relaySeq = 0;
 
   constructor(private readonly opt: ChatSessionOptions) {}
 
   get isReady(): boolean { return this.state === 'ready' && !!this.sessionKey; }
   get sasCode(): string | null { return this.sas; }
   get peerUid(): string | null { return this.peer?.uid ?? null; }
-  get isTrusted(): boolean { return !!this.peer && this.opt.trustedUids.has(this.peer.uid); }
+  /**
+   * 观战链路的带外信任根是 host 亲手发出的观战码：观众只连 host，
+   * 无需 SAS 人眼比对（否则并发多个观众会产生多个 SAS，UI 无法一一展示）。
+   * KEM 会话仍建立、文本仍 AES-GCM 加密；这里只放宽 TOFU 的「已确认」门槛。
+   */
+  get isTrusted(): boolean {
+    if (this.opt.role === 'spectator') return this.isReady && !!this.peer;
+    return !!this.peer && this.opt.trustedUids.has(this.peer.uid);
+  }
   /** 是否已完成「首次 SAS 确认」（信任已记入表）。 */
   get canSend(): boolean { return this.isReady && this.isTrusted; }
 
@@ -76,6 +87,22 @@ export class ChatSession {
       this.state = 'hello-sent';
     }
     return out;
+  }
+
+  /**
+   * host 中转出口：把一条已收到的消息（明文在本模块内）用「本链路会话密钥」重加密成
+   * 标准 chat 帧，供宿主转发给 guest / 其他观战席。明文不出本模块，只产出密文 wire。
+   * 仅 host 侧且会话 ready 时可用；观众UID/昵称由调用方从已验签的源消息透传。
+   */
+  relayChat(src: { from: Role; uid: string; nick: string; seq: number; gameIndex: number; ts: number; text: string }): string | null {
+    if (this.opt.role !== 'host' || !this.isReady || !this.sessionKey) return null;
+    const text = sanitizeChat(src.text);
+    if (!text) return null;
+    const w: ChatWire = {
+      v: 1, t: 'chat', from: src.from, uid: src.uid, nick: src.nick,
+      seq: src.seq, gameIndex: src.gameIndex, ts: src.ts, ct: sealChat(this.sessionKey, text)
+    };
+    return encodeChatWire(w);
   }
 
   /** 收到一条 qin-chat 文本；坏帧静默忽略并出 notice，绝不影响棋局。 */
@@ -109,6 +136,19 @@ export class ChatSession {
       out.events.push({ kind: 'notice', text: '请先核对并确认对方安全码后再发言' }); return out;
     }
     const ct = sealChat(this.sessionKey, text);
+    // 观战席只与 host 有一条会话：发 relay 帧让 host 解密后用各链路会话重加密扇出。
+    // 其余角色（host/guest）直发标准 chat 帧。
+    if (this.opt.role === 'spectator') {
+      const w: ChatWire = { v: 1, t: 'relay', from: 'spectator', ct };
+      out.wires.push(encodeChatWire(w));
+      const local: ChatMessage = {
+        from: 'spectator', uid: this.opt.identity!.uid, uidShort: this.opt.identity!.uid.slice(0, 8),
+        nick: this.opt.nick, text, seq: this.seq++, gameIndex: this.opt.gameIndex,
+        ts: Date.now(), mine: true
+      };
+      if (this.opt.store.add(local)) out.messages.push(local);
+      return out;
+    }
     const w: ChatWire = {
       v: 1, t: 'chat', from: this.opt.role,
       uid: this.opt.identity!.uid, nick: this.opt.nick,
@@ -224,17 +264,33 @@ export class ChatSession {
     catch (e) { out.events.push({ kind: 'notice', text: '收到无法解密的聊天消息，已忽略' }); return out; }
     text = sanitizeChat(text);
     if (!text) return out;
-    if (w.seq < this.peerSeq) return out; // 乱序旧帧丢弃
-    this.peerSeq = w.seq;
+    // 乱序旧帧按「同一发送者」丢弃；不同 uid（host 中转的观战消息）各自独立计数。
+    const last = this.peerSeq.get(w.uid) ?? -1;
+    if (w.seq <= last) return out;
+    this.peerSeq.set(w.uid, w.seq);
     const msg = this.toMessage(w, text, w.uid === this.opt.identity?.uid);
     if (this.opt.store.add(msg)) out.messages.push(msg);
     return out;
   }
 
-  /** host 转发的观战消息：结构同 chat，from=spectator。 */
+  /**
+   * host 侧收到观战席 relay 帧：用本链路会话密钥解开明文，还原成一条来源=spectator
+   * 的消息交给宿主扇出。观众身份（uid/nick）由观战码带外绑定，不在此帧里伪造。
+   * 非 host 收到 relay 一律忽略（观众/客人无中转职责）。
+   */
   private onRelay(w: Extract<ChatWire, { t: 'relay' }>, out: ChatSessionOut): ChatSessionOut {
-    // 复用 chat 处理（relay 帧无 uid/nick 字段，这里仅占位提示；实际转发走 chat 帧）。
-    void w; void out;
+    if (this.opt.role !== 'host' || !this.isReady || !this.sessionKey || !this.peer) return out;
+    let text: string;
+    try { text = openChat(this.sessionKey, w.ct); }
+    catch (e) { out.events.push({ kind: 'notice', text: '观战消息无法解密，已忽略' }); return out; }
+    text = sanitizeChat(text);
+    if (!text) return out;
+    const msg: ChatMessage = {
+      from: 'spectator', uid: this.peer.uid, uidShort: this.peer.uid.slice(0, 8),
+      nick: this.peer.nick, text, seq: this.relaySeq++, gameIndex: this.opt.gameIndex,
+      ts: Date.now(), mine: false
+    };
+    if (this.opt.store.add(msg)) out.messages.push(msg);
     return out;
   }
 

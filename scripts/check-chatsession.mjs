@@ -17,6 +17,7 @@ function ok(name, fn) {
 
 const idHost = deriveIdentity('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about');
 const idGuest = deriveIdentity('legal winner thank year wave sausage worth useful legal winner thank yellow');
+const idSpec = deriveIdentity('zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong');
 const gateReady = { connected: true, halted: false, ready: true, inInterGame: false };
 
 function make(opts) {
@@ -124,6 +125,43 @@ ok('未设置身份：会话不可用并提示', () => {
   const out = host.start();
   assert.equal(out.wires.length, 0);
   assert.ok(out.events.some(e => e.text.includes('未设置身份')));
+});
+
+ok('观战 relay 中转：观众→host→guest 解密往返、身份保留、明文不上线', () => {
+  // 两条链路：host↔guest（主）+ host↔spectator（观众席），host 各自持有独立会话。
+  const hMain = make({ role: 'host', identity: idHost, initiator: true });
+  const guest = make({ role: 'guest', identity: idGuest, initiator: false });
+  const hSpec = make({ role: 'host', identity: idHost, initiator: true });
+  const spec = make({ role: 'spectator', identity: idSpec, initiator: false });
+  pump(hMain, guest); pump(hSpec, spec);
+  hMain.confirmTrust(); guest.confirmTrust();
+
+  // 观众局间发言 → 产出 relay 帧（不是 chat 帧），明文不上线。
+  const gate = { ...gateReady, inInterGame: true };
+  const fromSpec = spec.send('大家好，我是观众', gate);
+  assert.equal(fromSpec.wires.length, 1);
+  assert.equal(decodeChatWire(fromSpec.wires[0]).t, 'relay');
+  assert.notEqual(fromSpec.wires[0].includes('大家好'), true);
+
+  // host 观众链路收到 relay → 解密成来源=spectator 的消息。
+  const atHost = hSpec.onWire(fromSpec.wires[0]);
+  assert.equal(atHost.messages.length, 1, 'host 解出观众消息');
+  const m = atHost.messages[0];
+  assert.equal(m.from, 'spectator');
+  assert.equal(m.text, '大家好，我是观众');
+  assert.equal(m.mine, false);
+
+  // host 用 host↔guest 主会话把消息重加密成 chat 帧 → guest 可解，身份保留。
+  const relayWire = hMain.relayChat(m);
+  assert.ok(relayWire, 'host 产出中转 chat 帧');
+  assert.notEqual(relayWire.includes('大家好'), true, '中转仍为密文');
+  const atGuest = guest.onWire(relayWire);
+  assert.equal(atGuest.messages.length, 1, 'guest 收到中转消息');
+  assert.equal(atGuest.messages[0].text, '大家好，我是观众');
+  assert.equal(atGuest.messages[0].from, 'spectator', '来源身份保留为观战');
+
+  // 非 host 的 relayChat 一律拒绝（观众无中转职责）。
+  assert.equal(spec.relayChat(m), null);
 });
 
 console.log(`\nCHATSESSION: ${pass} passed`);

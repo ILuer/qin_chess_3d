@@ -260,7 +260,22 @@ export class HUD {
   imChatSas: any;
   imChatSasConfirm: any;
   imChatCount: any;
+  imDock: any;
+  imDockToggle: any;
+  imDockHead: any;
+  danmakuLayer: any;
+  imBubble: any;
+  imBubbleCount: any;
+  danmakuToggle: any;
+  imChatReason: any;
+  gameoverChat: any;
+  gameoverChatLog: any;
+  gameoverChatInput: any;
+  gameoverChatSend: any;
+  gameoverChatReason: any;
   _imUnread: number;
+  _imSeatMap: Record<string, 'red' | 'black' | 'spectator'>;  // from(role) → 绝对阵营
+  _imDanmakuOn: boolean;
   _netPrimaryDisabledByPhase: boolean; // setNetBusy(false) 时据此恢复，不覆盖阶段禁用态
   /** T-005：码交互浮层（发码/贴码/复制全在此闭环，主面板只留昵称与交互入口） */
   netModal: any;
@@ -387,7 +402,31 @@ export class HUD {
     this.imChatSas = $('#im-sas');
     this.imChatSasConfirm = $('#im-sas-confirm');
     this.imChatCount = $('#im-chat-count');
+    // —— 停靠面板 / 弹幕 / 手机气泡 / 终局内嵌聊天 ——
+    this.imDock = $('#im-dock');
+    this.imDockHead = $('.im-dock-head');
+    this.imDockToggle = $('#im-dock-toggle');
+    this.danmakuLayer = $('#danmaku-layer');
+    this.imBubble = $('#im-bubble');
+    this.imBubbleCount = $('#im-bubble-count');
+    this.danmakuToggle = $('#im-danmaku-toggle');
+    this.imChatReason = $('#im-chat-reason');
+    this.gameoverChat = $('#gameover-chat');
+    this.gameoverChatLog = $('#gameover-chat-log');
+    this.gameoverChatInput = $('#gameover-chat-input');
+    this.gameoverChatSend = $('#gameover-chat-send');
+    this.gameoverChatReason = $('#gameover-chat-reason');
     this._imUnread = 0;
+    this._imSeatMap = { host: 'red', guest: 'black', spectator: 'spectator' };
+    // reduced-motion 时强制关弹幕，尊重系统无障碍设置。
+    const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    let saved: string | null = null;
+    try { saved = typeof localStorage !== 'undefined' ? localStorage.getItem('qin-danmaku-on') : null; } catch (e) { /* 隐私模式降级 */ }
+    this._imDanmakuOn = reduced ? false : saved !== '0';
+    if (this.danmakuToggle) {
+      this.danmakuToggle.textContent = this._imDanmakuOn ? '弹幕 开' : '弹幕 关';
+      this.danmakuToggle.setAttribute('aria-pressed', this._imDanmakuOn ? 'true' : 'false');
+    }
     this.wireIMEvents();
 
     // —— T-005：码交互浮层 ——
@@ -1342,10 +1381,7 @@ export class HUD {
     if (this.imChatSasConfirm) this.imChatSasConfirm.addEventListener('click', () => {
       this.opts.onChatConfirmTrust?.();
     });
-    if (this.imChatToggle) this.imChatToggle.addEventListener('toggle', () => {
-      if ((this.imChatToggle as HTMLDetailsElement).open) this._imUnread = 0;
-      this.refreshChatBadge();
-    });
+    // im-chat 现为常驻面板（非 details），消息可见即清除未读；由 showDock / 面板点击触发。
     // 快捷短语 chip：事件委托，textContent 读取，绝不 innerHTML。
     if (this.imChatQuick) this.imChatQuick.addEventListener('click', (ev: Event) => {
       const chip = (ev.target as HTMLElement)?.closest('[data-phrase]');
@@ -1354,7 +1390,55 @@ export class HUD {
       if (!phrase) return;
       if (this.imChatInput) { this.imChatInput.value = phrase; this.imChatInput.focus(); }
     });
+
+    // —— 停靠面板折叠 / 状态箭头同步 ——
+    if (this.imDockToggle) this.imDockToggle.addEventListener('click', () => this.toggleDock());
+    if (this.imDockHead) this.imDockHead.addEventListener('click', (ev: Event) => {
+      if ((ev.target as HTMLElement).closest('button, input, summary, a')) return;
+      this.toggleDock();
+    });
+    this.bindStateCarets();
+
+    // —— 弹幕开关（持久化，不涉私钥）——
+    if (this.danmakuToggle) this.danmakuToggle.addEventListener('click', () => {
+      this._imDanmakuOn = !this._imDanmakuOn;
+      try { localStorage.setItem('qin-danmaku-on', this._imDanmakuOn ? '1' : '0'); } catch (e) { /* 降级 */ }
+      this.danmakuToggle.textContent = this._imDanmakuOn ? '弹幕 开' : '弹幕 关';
+      this.danmakuToggle.setAttribute('aria-pressed', this._imDanmakuOn ? 'true' : 'false');
+      if (!this._imDanmakuOn && this.danmakuLayer) this.danmakuLayer.textContent = '';
+    });
+
+    // —— 手机气泡：唤起/收起联机会话 ——
+    if (this.imBubble) this.imBubble.addEventListener('click', () => {
+      const open = !this.imDock?.classList.contains('is-visible') || this.imDock?.classList.contains('is-collapsed');
+      if (open) { this.showDock(true); } else { this.toggleDock(); }
+    });
+
+    // —— 终局内嵌聊天：发送走同一语义回调 ——
+    if (this.gameoverChatSend) this.gameoverChatSend.addEventListener('click', () => this.submitGameoverChat());
+    if (this.gameoverChatInput) this.gameoverChatInput.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); this.submitGameoverChat(); }
+    });
   }
+
+  /** 状态箭头：<details>/dock 开合时把 <use> 切到对应图标（语义：↓展开 / →收起）。 */
+  private bindStateCarets(): void {
+    const details = $$('.im-identity, .net-advanced');
+    for (const d of details) {
+      d.addEventListener('toggle', () => {
+        const caret = d.querySelector(':scope > summary .state-caret use');
+        if (caret) caret.setAttribute('href', d.open ? '#ic-chevron-down' : '#ic-chevron-right');
+      });
+    }
+    const apply = (open: boolean): void => {
+      const use = this.imDockToggle?.querySelector('use');
+      if (use) use.setAttribute('href', open ? '#ic-chevron-down' : '#ic-chevron-right');
+      if (this.imDockToggle) this.imDockToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (this.imBubble) this.imBubble.setAttribute('aria-expanded', open ? 'true' : 'false');
+    };
+    this._imApplyCaret = apply;
+  }
+  private _imApplyCaret: ((open: boolean) => void) | null = null;
 
   private submitChat(): void {
     const input = this.imChatInput as HTMLInputElement | null;
@@ -1371,27 +1455,51 @@ export class HUD {
     this.imIdentityBadge.textContent = short ? `#${short}` : '未设置';
   }
 
-  /** 追加一条消息（纯 textContent）。 */
-  appendChatMessage(m: { from: string; uidShort: string; nick: string; text: string; mine?: boolean }): void {
+  /** 追加一条消息（纯 textContent）；按绝对阵营着色，点击可高亮（配合弹幕回溯）。 */
+  appendChatMessage(m: { from: string; uidShort: string; nick: string; text: string; mine?: boolean; seq?: number }): void {
     if (!this.imChatList) return;
     const empty = this.imChatList.querySelector('.im-chat-empty');
     if (empty) empty.remove();
     const row = document.createElement('div');
-    row.className = 'im-chat-row' + (m.mine ? ' is-mine' : '');
+    const seat = this._imSeatMap[m.from] || 'spectator';
+    row.className = `im-chat-row seat-${seat}` + (m.mine ? ' is-mine' : '');
+    if (typeof m.seq === 'number') row.dataset.seq = String(m.seq);
+    row.dataset.uid = String(m.uidShort);
     const head = document.createElement('div');
     head.className = 'im-chat-head';
-    head.textContent = `${m.nick} · #${m.uidShort}${m.from === 'spectator' ? ' · 观战' : ''}`;
+    const seatTag = seat === 'red' ? '红方' : seat === 'black' ? '黑方' : '观战';
+    head.textContent = `${m.nick} · #${m.uidShort} · ${seatTag}${m.mine ? ' · 我' : ''}`;
     const body = document.createElement('div');
     body.className = 'im-chat-text';
     body.textContent = m.text; // 纯文本，杜绝 HTML 注入
     row.appendChild(head);
     row.appendChild(body);
+    // 点击高亮：弹幕回溯时复用同一高亮类。
+    row.addEventListener('click', () => {
+      for (const r of this.imChatList.querySelectorAll('.im-chat-row.is-highlight')) r.classList.remove('is-highlight');
+      row.classList.add('is-highlight');
+    });
     this.imChatList.appendChild(row);
     this.imChatList.scrollTop = this.imChatList.scrollHeight;
-    if (!(this.imChatToggle as HTMLDetailsElement | null)?.open) {
-      this._imUnread++;
-      this.refreshChatBadge();
+    this._imUnread++;
+    this.refreshChatBadge();
+  }
+
+  /** 弹幕回溯：按 uidShort + seq 定位抽屉里的对应记录并高亮、打开联机会话。 */
+  private highlightChatRecord(uidShort: string, seq: number | null): void {
+    if (!this.imChatList) return;
+    const rows = Array.from(this.imChatList.querySelectorAll('.im-chat-row')) as HTMLElement[];
+    let target: HTMLElement | null = null;
+    if (seq != null) target = rows.find(r => r.dataset.seq === String(seq) && r.dataset.uid === uidShort) || null;
+    if (!target) target = rows.slice().reverse().find(r => r.dataset.uid === uidShort) || null;
+    for (const r of rows) r.classList.remove('is-highlight');
+    if (target) {
+      target.classList.add('is-highlight');
+      target.scrollIntoView({ block: 'nearest' });
     }
+    this.showDock(true);
+    this._imUnread = 0;
+    this.refreshChatBadge();
   }
 
   /** 追加一条系统提示（SAS / 错误 / 门禁原因）。 */
@@ -1426,12 +1534,102 @@ export class HUD {
       (this.imChatSend as HTMLButtonElement).disabled = !enabled;
       (this.imChatSend as HTMLButtonElement).title = reason || '';
     }
+    // 触屏无 hover：禁用原因必须在输入区旁可见（title 不足以传达）。
+    if (this.imChatReason) this.imChatReason.textContent = enabled ? '' : (reason || '');
+  }
+
+  /** 注入本局绝对阵营映射（host/guest 谁执红由 gameIndex 派生，观战恒灰）。 */
+  setChatSeats(map: { host: 'red' | 'black'; guest: 'red' | 'black' }): void {
+    this._imSeatMap = { host: map.host, guest: map.guest, spectator: 'spectator' };
+  }
+
+  /** 联机会话面板显隐（仅联机态调用）：单机态永远隐藏，杜绝堆叠遮挡。 */
+  showDock(visible: boolean): void {
+    if (!this.imDock) return;
+    this.imDock.classList.toggle('is-visible', visible);
+    this.imDock.setAttribute('aria-hidden', visible ? 'false' : 'true');
+    if (visible) {
+      this.imDock.classList.remove('is-collapsed');
+      this._imApplyCaret?.(true);
+      this._imUnread = 0;
+      this.refreshChatBadge();
+      this.refreshBubble();
+    }
+    if (this.imBubble) this.imBubble.classList.toggle('is-visible', visible);
+    this.refreshBubble();
+  }
+
+  private toggleDock(): void {
+    if (!this.imDock) return;
+    const collapsed = this.imDock.classList.toggle('is-collapsed');
+    this._imApplyCaret?.(!collapsed);
+    this.refreshBubble();
+  }
+
+  /** 弹幕总线：三色 + 自己边框 + 60 字截断 + 点击回溯；reduced-motion/开关关闭时不飞。 */
+  pushDanmaku(m: { from: string; uidShort: string; nick: string; text: string; mine?: boolean; seq?: number }): void {
+    if (!this._imDanmakuOn || !this.danmakuLayer) return;
+    const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduced) return;
+    const seat = this._imSeatMap[m.from] || 'spectator';
+    const full = String(m.text || '');
+    const text = full.length > 60 ? full.slice(0, 60) + '…' : full;
+    const item = document.createElement('div');
+    item.className = `danmaku-item seat-${seat}` + (m.mine ? ' is-mine' : '');
+    item.textContent = `${m.nick}：${text}${m.mine ? '（我）' : ''}`;
+    // 轨道错峰：同屏最多 8 条，超出移除最早一条。
+    const lanes = this.danmakuLayer.childElementCount;
+    if (lanes >= 8) this.danmakuLayer.firstElementChild?.remove();
+    const top = (lanes % 4) * 30 + 4;
+    item.style.top = `${top}px`;
+    item.style.animationDuration = `${9 + (lanes % 3)}s`;
+    item.dataset.uid = String(m.uidShort);
+    if (typeof m.seq === 'number') item.dataset.seq = String(m.seq);
+    item.addEventListener('click', () => this.highlightChatRecord(String(m.uidShort), typeof m.seq === 'number' ? m.seq : null));
+    item.addEventListener('animationend', () => item.remove());
+    this.danmakuLayer.appendChild(item);
+  }
+
+  /** 终局内嵌聊天条显隐 + 禁用原因可见文字（替代 title，触屏可见）。 */
+  showGameoverChat(show: boolean, reason: string): void {
+    if (this.gameoverChat) this.gameoverChat.hidden = !show;
+    if (this.gameoverChatReason) this.gameoverChatReason.textContent = reason || '';
+    if (this.gameoverChatInput) {
+      (this.gameoverChatInput as HTMLInputElement).disabled = !show || !!(reason && !reason.includes('可发言'));
+    }
+    if (this.gameoverChatSend) (this.gameoverChatSend as HTMLButtonElement).disabled = !show;
+  }
+
+  appendGameoverChatLine(text: string): void {
+    if (!this.gameoverChatLog) return;
+    const line = document.createElement('div');
+    line.className = 'im-chat-notice';
+    line.textContent = text;
+    this.gameoverChatLog.appendChild(line);
+    this.gameoverChatLog.scrollTop = this.gameoverChatLog.scrollHeight;
+  }
+
+  private submitGameoverChat(): void {
+    const input = this.gameoverChatInput as HTMLInputElement | null;
+    if (!input || !input.value.trim()) return;
+    this.opts.onChatSend?.(input.value);
+    input.value = '';
+  }
+
+  private refreshBubble(): void {
+    if (!this.imBubbleCount) return;
+    const show = this._imUnread > 0;
+    this.imBubbleCount.hidden = !show;
+    if (show) this.imBubbleCount.textContent = String(this._imUnread);
   }
 
   /** 重置聊天区（离开对局时）。 */
   resetChat(): void {
     if (this.imChatList) this.imChatList.textContent = '';
     if (this.imChatSas) this.imChatSas.hidden = true;
+    if (this.danmakuLayer) this.danmakuLayer.textContent = '';
+    if (this.gameoverChatLog) this.gameoverChatLog.textContent = '';
+    this.showDock(false);
     this._imUnread = 0;
     this.refreshChatBadge();
   }

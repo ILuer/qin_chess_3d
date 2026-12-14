@@ -132,6 +132,7 @@ interface NetSpectator {
   session: SignalingSession;
   peer: NetPeer;
   ready: boolean;
+  chatSession: ChatSession | null;    // host↔该观众 的独立 E2EE 会话（解密 relay / 扇出 chat）
 }
 interface NetRuntime {
   modeRole: Role | null;              // 已选角色：host / guest / spectator
@@ -980,6 +981,7 @@ function onGameOver(): void {
     if (panelShown) return;
     panelShown = true;
     hud.showGameOver(lastGameOverInfo);
+    refreshChatGate();   // 面板显示后再判定局间聊天条（观战可发言）
   };
   if (routSequence && !reviewActive) {
     const pieces: any[] = [];
@@ -1308,18 +1310,45 @@ function chatGateCtx(): ChatGateCtx {
   };
 }
 
-/** 把 ChatSession 产出的 wire 发到主链路；host 同时扇出给观战席。 */
+/** 把 ChatSession 产出的 wire 只发主链路（握手帧不扇出；观众各自有独立会话握手）。 */
 function flushChatWires(out: ChatSessionOut): void {
-  for (const w of out.wires) {
-    net.peer?.sendChat(w);
-    netFanoutChatToSpectators(w);
+  for (const w of out.wires) net.peer?.sendChat(w);
+}
+
+/**
+ * host 把一条「已解密」的消息用每个观战席各自的会话密钥重新加密后扇出。
+ * 明文只在 host 内存中转，绝不上线裸奔；观众用自己链路的 key 可解。
+ */
+function fanoutChatToSpectators(m: import('./net/chat.ts').ChatMessage): void {
+  if (net.modeRole !== 'host') return;
+  for (const sp of net.spectators) {
+    if (!sp.ready || !sp.chatSession?.isReady) continue;
+    const wire = sp.chatSession.relayChat({
+      from: m.from, uid: m.uid, nick: m.nick,
+      seq: m.seq, gameIndex: m.gameIndex, ts: m.ts, text: m.text
+    });
+    if (wire) sp.peer.sendChat(wire);
   }
 }
 
-/** 把聊天帧广播给所有观战席（用各自 chat 通道）。 */
-function netFanoutChatToSpectators(text: string): void {
+/** host 收到观众 relay 后：把消息回送到 guest（主会话重加密）+ 扇出其余观众 + 本地展示。 */
+function relaySpectatorMessage(m: import('./net/chat.ts').ChatMessage, fromSp: NetSpectator): void {
   if (net.modeRole !== 'host') return;
-  for (const sp of net.spectators) if (sp.ready) sp.peer.sendChat(text);
+  hud.appendChatMessage(m);
+  hud.pushDanmaku(m);
+  if (gameOver) hud.appendGameoverChatLine(`${m.nick}（观战）：${m.text}`);
+  if (net.chatSession?.isReady) {
+    const toGuest = net.chatSession.relayChat(m);
+    if (toGuest) net.peer?.sendChat(toGuest);
+  }
+  for (const sp of net.spectators) {
+    if (sp === fromSp || !sp.ready || !sp.chatSession?.isReady) continue;
+    const wire = sp.chatSession.relayChat({
+      from: m.from, uid: m.uid, nick: m.nick,
+      seq: m.seq, gameIndex: m.gameIndex, ts: m.ts, text: m.text
+    });
+    if (wire) sp.peer.sendChat(wire);
+  }
 }
 
 /** 消费会话事件：SAS 提示上 HUD；信任确认后落盘（TOFU）。 */
@@ -1338,8 +1367,13 @@ function onChatWire(text: string): void {
   if (!net.chatSession) return;
   const out = net.chatSession.onWire(text);
   handleChatEvents(out);
-  for (const m of out.messages) hud.appendChatMessage(m);
-  // 被动方握手会产生回 hello / kem / 消息，原路发回并扇出。
+  for (const m of out.messages) {
+    hud.appendChatMessage(m);
+    hud.pushDanmaku(m);                 // 同一消息流 → 弹幕轨道
+    if (gameOver) hud.appendGameoverChatLine(`${m.nick}：${m.text}`);
+    if (net.modeRole === 'host') fanoutChatToSpectators(m); // host 中转给观众
+  }
+  // 被动方握手会产生回 hello / kem，原路发回（不扇出：观众各自握手）。
   flushChatWires(out);
   refreshChatGate();
 }
@@ -1349,7 +1383,12 @@ function netSendChat(raw: string): void {
   if (!net.chatSession) { hud.showToast('请先进入联机对局', 'warn'); return; }
   const out = net.chatSession.send(raw, chatGateCtx());
   handleChatEvents(out);
-  for (const m of out.messages) hud.appendChatMessage(m);
+  for (const m of out.messages) {
+    hud.appendChatMessage(m);
+    hud.pushDanmaku(m);
+    if (gameOver) hud.appendGameoverChatLine(`${m.nick}：${m.text}`);
+    if (net.modeRole === 'host') fanoutChatToSpectators(m);
+  }
   flushChatWires(out);
 }
 
@@ -1378,14 +1417,26 @@ function identityRestore(mnemonic: string): string {
   return net.identity.uidShort;
 }
 
-/** 刷新聊天输入禁用态（拼接门禁原因 + 身份/信任前置）。 */
+/** 刷新聊天输入禁用态（拼接门禁原因 + 身份/信任前置），并同步终局内嵌聊天条。 */
 function refreshChatGate(): void {
   const gate = chatGateCtx();
-  let enabled = canChat(net.modeRole || 'spectator', gate);
-  let reason = chatDisabledReason(net.modeRole || 'spectator', gate);
+  const role = net.modeRole || 'spectator';
+  let enabled = canChat(role, gate);
+  let reason = chatDisabledReason(role, gate);
   if (enabled && !net.identity) { enabled = false; reason = '请先设置身份（生成或恢复恢复码）'; }
   if (enabled && !net.chatSession?.isTrusted) { enabled = false; reason = '请与对方核对并确认安全码'; }
   hud.setChatEnabled(enabled, reason);
+  // 观战席的局间发言窗口落在终局面板里：面板打开且可发言时显示内嵌聊天条。
+  const gameOverVisible = !!(hud.gameOver && hud.gameOver.classList.contains('is-visible'));
+  hud.showGameoverChat(gameOverVisible && role === 'spectator', reason || (enabled ? '可发言' : ''));
+}
+
+/** 把本局 host/guest 的绝对阵营色同步给 HUD（红黑按 gameIndex 轮换）。 */
+function syncChatSeats(): void {
+  const ms = net.matchSession;
+  if (!ms) return;
+  const h = ms.mySeat('host'), g = ms.mySeat('guest');
+  if (h && g) hud.setChatSeats({ host: h as 'red' | 'black', guest: g as 'red' | 'black' });
 }
 
 /** 收到走法信封：MatchController 权威预校验 → 唯一落子入口（不在这里落子）。 */
@@ -1415,6 +1466,7 @@ function applySnapshotWire(raw: unknown): boolean {
   net.controller.replaceGame(gs);
   renderGs = gs;
   net.mySeat = ms.mySeat(net.modeRole!);
+  syncChatSeats();   // 快照回放（重连）：同步绝对阵营色
   net.gameRecorded = ms.records.some(rec => rec.gameIndex === ms.gameIndex);
   gameOver = gs.isGameOver();
   net.queue.length = 0;
@@ -1746,6 +1798,7 @@ function resetBoardForMatch(side: string, ms: MatchSession): void {
   net.halted = false;
   net.queue.length = 0;
   net.mySeat = ms.mySeat(net.modeRole!);
+  syncChatSeats();   // 下一局座位轮换：同步弹幕/记录的绝对阵营色
   if (routSequence && routSequence.active) routSequence.abort();
   if (combatDirector && combatDirector.isBusy) combatDirector.abort();
   if (sceneSys && sceneSys.clearCombatLight) sceneSys.clearCombatLight();
@@ -1972,7 +2025,9 @@ function netBegin(role: Role): void {
   hud.setNetNicknameLocked(true);   // 观众同样不可改昵称（只读判据之一）
   hud.setNetBusy(false);
   hud.openNetPanel();
-  hud.resetChat();                  // T-IM：新对局重置聊天视图（记录本身保留）
+  hud.resetChat();                  // T-IM：新对局重置聊天视图（记录本身保留），并隐藏停靠面板
+  hud.showDock(true);               // L1：仅联机态挂载停靠面板；单机态 DOM 不可见
+  syncChatSeats();
   refreshChatGate();
   netRefreshPhase(role === 'host' ? 'host-input' : 'guest-await-input', '');
   // 🔴 T-006 Bug1：进入联机立刻复位到标准初始局面（第 1 局红先），两台机器 startFen 一致。
@@ -2128,11 +2183,27 @@ async function netSpectatorOffer(): Promise<void> {
     role: 'host', gameIndex: ms.gameIndex,
     nickname: net.session?.nickname || ms.hostName, sessionId: id
   });
-  const link: NetSpectator = { id, session, peer: null as unknown as NetPeer, ready: false };
+  // host 侧为该观众建独立 E2EE 会话：握手 + 解密观众 relay + 重加密扇出。
+  // 观战码是 host 亲手发出的带外信任根，观众链路无需 SAS 比对（见 chatSession.isTrusted）。
+  const specChat = new ChatSession({
+    role: 'host', identity: net.identity, nick: net.session?.nickname || ms.hostName,
+    gameIndex: ms.gameIndex, initiator: true,
+    trustedUids: net.trustedUids, store: net.chatStore
+  });
+  const link: NetSpectator = { id, session, peer: null as unknown as NetPeer, ready: false, chatSession: specChat };
   const peer = new NetPeer(session, {
     onMessage: () => { hud.showToast('观战席只读，已忽略上行消息', 'warn', 2); },
-    // 观众上行聊天本轮不开放（只读）；收到也忽略，绝不进会话状态机。
-    onChatMessage: () => { hud.showToast('观战席对局中禁言', 'warn', 2); },
+    onChatMessage: (text) => {
+      const out = specChat.onWire(text);
+      for (const m of out.messages) relaySpectatorMessage(m, link);
+      // 握手帧（hello/kem）原路回给该观众，让观众侧完成会话建立。
+      for (const w of out.wires) peer.sendChat(w);
+    },
+    onChatOpen: () => {
+      // qin-chat 就绪：host 作为发起方发 hello 启动与观众的握手。
+      const out = specChat.start();
+      for (const w of out.wires) peer.sendChat(w);
+    },
     onIce: (kind) => {
       if (kind === 'connected') {
         link.ready = true;
@@ -2140,7 +2211,7 @@ async function netSpectatorOffer(): Promise<void> {
         hud.showToast('一位观众已加入（只读）', 'success', 3);
       } else link.ready = false;
     }
-  }, 'qin-spectator', true); // T-IM：观战 peer 也开 qin-chat，供 host 只读扇出
+  }, 'qin-spectator', true); // T-IM：观战 peer 也开 qin-chat，承载双向 E2EE 会话
   link.peer = peer;
   net.spectators.push(link);
   wireSpectatorSession(link);
