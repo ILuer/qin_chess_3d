@@ -484,9 +484,16 @@ function waitIceGathering(pc: RTCPeerConnection): Promise<void> {
   });
 }
 
+/** 独立 IM 通道标签：与主通道 qin-move 共用同一 PC / 同一次 SDP 握手 / 同一份连接码。 */
+export const CHAT_CHANNEL_LABEL = 'qin-chat';
+
 export interface NetPeerHooks {
   /** 数据通道收到纯文本（走法信封） */
   onMessage: (text: string) => void;
+  /** T-IM：qin-chat 通道收到纯文本（聊天信封）。未启用双通道时不会触发。 */
+  onChatMessage?: (text: string) => void;
+  /** T-IM：qin-chat 通道打开（可开始发握手帧）。 */
+  onChatOpen?: () => void;
   /** ICE / 数据通道连通性结论，交给状态机与 UI */
   onIce: (kind: 'connected' | 'failed', detail: string) => void;
 }
@@ -503,14 +510,18 @@ export class NetPeer {
   private stunUrls: ReadonlyArray<string> = STUN_SERVERS;
   private pc: RTCPeerConnection | null = null;
   private channel: RTCDataChannel | null = null;
+  /** T-IM：同一 PC 上的第二条 DataChannel（qin-chat），默认不创建（零回归）。 */
+  private chatChannel: RTCDataChannel | null = null;
+  private readonly enableChat: boolean;
   private stopWatch: (() => void) | null = null;
   private hooks: NetPeerHooks;
   private closing = false;
 
-  constructor(session: SignalingSession, hooks: NetPeerHooks, channelLabel = 'qin-move') {
+  constructor(session: SignalingSession, hooks: NetPeerHooks, channelLabel = 'qin-move', enableChat = false) {
     this.session = session;
     this.hooks = hooks;
     this.channelLabel = channelLabel;
+    this.enableChat = enableChat;
   }
 
   private ensurePc(): RTCPeerConnection {
@@ -544,22 +555,41 @@ export class NetPeer {
     return url;
   }
 
+  /**
+   * 按 label 把一条 DataChannel 挂到正确槽位（T-IM 双通道）。
+   * - 主通道（qin-move / qin-spectator）：驱动 ICE 状态 + onMessage。
+   * - qin-chat（仅 enableChat 时接受）：onChatMessage；不重复上报 ICE。
+   * 未知 label / 未启用 chat 的通道一律忽略，杜绝串帧。
+   */
   private attachChannel(ch: RTCDataChannel): void {
-    if (this.channel && this.channel !== ch) return;
-    this.channel = ch;
-    ch.addEventListener('open', () => this.hooks.onIce('connected', ''));
+    const isChat = ch.label === CHAT_CHANNEL_LABEL;
+    if (isChat) {
+      if (!this.enableChat || this.chatChannel) return;
+      this.chatChannel = ch;
+    } else {
+      if (ch.label !== this.channelLabel || this.channel) return;
+      this.channel = ch;
+    }
+    const textOf = (ev: any): string => typeof ev.data === 'string' ? ev.data : String(ev.data ?? '');
+    ch.addEventListener('open', () => {
+      if (isChat) this.hooks.onChatOpen?.();
+      // 只有主通道驱动连通性结论，避免第二条通道重复触发 connected/failed。
+      else this.hooks.onIce('connected', '');
+    });
     ch.addEventListener('message', (ev: any) => {
-      this.hooks.onMessage(typeof ev.data === 'string' ? ev.data : String(ev.data ?? ''));
+      if (isChat) this.hooks.onChatMessage?.(textOf(ev));
+      else this.hooks.onMessage(textOf(ev));
     });
     ch.addEventListener('close', () => {
-      if (!this.closing) this.hooks.onIce('failed', '数据通道已关闭');
+      if (!isChat && !this.closing) this.hooks.onIce('failed', '数据通道已关闭');
     });
   }
 
-  /** host：建数据通道 + 生成 offer 连接码。 */
+  /** host：建数据通道（含独立 qin-chat，若启用）+ 生成 offer 连接码。 */
   async createOfferCode(): Promise<string> {
     const pc = this.ensurePc();
     if (!this.channel) this.attachChannel(pc.createDataChannel(this.channelLabel));
+    if (this.enableChat && !this.chatChannel) this.attachChannel(pc.createDataChannel(CHAT_CHANNEL_LABEL));
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     await waitIceGathering(pc);
@@ -589,22 +619,34 @@ export class NetPeer {
     await this.ensurePc().setRemoteDescription({ type: 'answer', sdp: msg.sdp });
   }
 
-  /** 发一条纯文本；通道未开返回 false（调用方 toast，不静默丢步）。 */
+  /** 发一条纯文本（主通道）；通道未开返回 false（调用方 toast，不静默丢步）。 */
   send(text: string): boolean {
-    const ch = this.channel;
+    return this.sendOn(this.channel, text);
+  }
+
+  /** T-IM：在独立 qin-chat 通道发一条纯文本；未开返回 false。 */
+  sendChat(text: string): boolean {
+    return this.sendOn(this.chatChannel, text);
+  }
+
+  private sendOn(ch: RTCDataChannel | null, text: string): boolean {
     if (!ch || ch.readyState !== 'open') return false;
     ch.send(text);
     return true;
   }
 
   get isOpen(): boolean { return !!this.channel && this.channel.readyState === 'open'; }
+  /** T-IM：chat 通道是否就绪（与棋局通道独立判定）。 */
+  get isChatOpen(): boolean { return !!this.chatChannel && this.chatChannel.readyState === 'open'; }
 
   close(): void {
     this.closing = true;
     try { if (this.channel) this.channel.close(); } catch (e) { /* 忽略 */ }
+    try { if (this.chatChannel) this.chatChannel.close(); } catch (e) { /* 忽略 */ }
     try { if (this.pc) this.pc.close(); } catch (e) { /* 忽略 */ }
     if (this.stopWatch) { this.stopWatch(); this.stopWatch = null; }
     this.channel = null;
+    this.chatChannel = null;
     this.pc = null;
   }
 }

@@ -828,6 +828,40 @@ canvas.game-canvas {
 .net-advanced-body .btn { font-size: 11.5px; }
 .net-hint { margin: 10px 0 0; font-size: 11px; color: var(--text-dim); line-height: 1.6; }
 
+/* —— T-IM：身份 + 聊天抽屉（嵌在联机面板内，不新增顶层浮层）—— */
+.im-identity, .im-chat { margin-top: 10px; border-top: 1px solid var(--hairline); padding-top: 6px; }
+.im-identity summary, .im-chat summary { font-size: 11.5px; color: var(--text-dim); cursor: pointer; list-style: none; display: flex; align-items: center; gap: 6px; }
+.im-identity summary::-webkit-details-marker, .im-chat summary::-webkit-details-marker { display: none; }
+.im-identity summary::before, .im-chat summary::before { content: '▸ '; }
+.im-identity[open] summary::before, .im-chat[open] summary::before { content: '▾ '; }
+.im-identity-badge { margin-left: auto; font-size: 10.5px; color: var(--accent, #c8a35a); font-family: ui-monospace, Menlo, Consolas, monospace; }
+.im-chat-count { font-size: 10.5px; color: var(--text-dim); }
+.im-identity-body, .im-chat-body { padding-top: 8px; }
+.im-hint { margin: 0 0 8px; font-size: 10.5px; color: var(--text-dim); line-height: 1.55; }
+.im-identity-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.im-identity-actions .btn { font-size: 11.5px; }
+.im-mnemonic { margin-top: 8px; padding: 8px; border: 1px dashed var(--hairline); border-radius: 6px; }
+.im-mnemonic-text { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.7; word-break: break-word; color: var(--text); user-select: all; }
+.im-field-label { display: block; margin: 8px 0 4px; font-size: 10.5px; color: var(--text-dim); }
+.im-sas { margin-bottom: 8px; padding: 8px; border: 1px solid var(--hairline); border-radius: 6px; }
+.im-sas-label { font-size: 10.5px; color: var(--text-dim); }
+.im-sas-code { margin: 4px 0; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 16px; letter-spacing: 2px; font-weight: 700; color: var(--accent, #c8a35a); word-break: break-all; }
+.im-sas-note { font-size: 10px; color: var(--text-dim); line-height: 1.5; margin-bottom: 6px; }
+.im-sas .btn { font-size: 11px; }
+.im-chat-log { height: 168px; overflow-y: auto; border: 1px solid var(--hairline); border-radius: 6px; padding: 6px 8px; background: rgba(0,0,0,.12); }
+.im-chat-row { margin-bottom: 8px; }
+.im-chat-head { font-size: 10px; color: var(--text-dim); margin-bottom: 1px; }
+.im-chat-text { font-size: 12px; line-height: 1.5; color: var(--text); word-break: break-word; }
+.im-chat-row.is-mine .im-chat-head { color: var(--accent, #c8a35a); }
+.im-chat-notice { font-size: 10.5px; color: var(--text-dim); font-style: italic; margin: 6px 0; border-left: 2px solid var(--hairline); padding-left: 6px; }
+.im-chat-quick { display: flex; flex-wrap: wrap; gap: 5px; margin: 8px 0; }
+.im-chip { font-size: 10.5px; padding: 3px 7px; border: 1px solid var(--hairline); border-radius: 999px; background: transparent; color: var(--text-dim); cursor: pointer; }
+.im-chip:hover { color: var(--text); border-color: var(--accent, #c8a35a); }
+.im-chat-compose { display: flex; gap: 6px; }
+.im-chat-compose .net-input { flex: 1; min-width: 0; }
+.im-chat-compose .btn { font-size: 11.5px; }
+.im-chat-compose .net-input:disabled, .im-chat-compose .btn:disabled { opacity: .5; cursor: not-allowed; }
+
 /* —— 对局码浮层：承载全部码操作，盖在联机面板之上 —— */
 .net-modal-backdrop {
   position: fixed; inset: 0; z-index: 79;

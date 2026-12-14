@@ -244,6 +244,23 @@ export class HUD {
   btnNetSpectator: any;     // T-003：host 生成观战码
   btnNetNext: any;          // T-003：终局面板「开下一局」（仅 host 可见）
   gameOverNext: any;        // T-003：「下一局由 X 执红先走」
+  // —— T-IM：身份 + 聊天抽屉 ——
+  imIdentityBadge: any;
+  imIdGenerate: any;
+  imIdRestore: any;
+  imMnemonicBox: any;
+  imMnemonicText: any;
+  imMnemonicInput: any;
+  imMnemonicConfirm: any;
+  imChatToggle: any;
+  imChatList: any;
+  imChatInput: any;
+  imChatSend: any;
+  imChatQuick: any;
+  imChatSas: any;
+  imChatSasConfirm: any;
+  imChatCount: any;
+  _imUnread: number;
   _netPrimaryDisabledByPhase: boolean; // setNetBusy(false) 时据此恢复，不覆盖阶段禁用态
   /** T-005：码交互浮层（发码/贴码/复制全在此闭环，主面板只留昵称与交互入口） */
   netModal: any;
@@ -353,6 +370,25 @@ export class HUD {
     this.btnNetSpectator = $('#btn-net-spectator');
     this.btnNetNext = $('#btn-net-next');
     this.gameOverNext = $('.game-over-next');
+
+    // —— T-IM：身份 + 聊天抽屉 ——
+    this.imIdentityBadge = $('#im-identity-badge');
+    this.imIdGenerate = $('#im-id-generate');
+    this.imIdRestore = $('#im-id-restore');
+    this.imMnemonicBox = $('#im-mnemonic-box');
+    this.imMnemonicText = $('#im-mnemonic-text');
+    this.imMnemonicInput = $('#im-mnemonic-input');
+    this.imMnemonicConfirm = $('#im-mnemonic-confirm');
+    this.imChatToggle = document.querySelector('.im-chat');
+    this.imChatList = $('#im-chat-log');
+    this.imChatQuick = $('#im-chat-quick');
+    this.imChatInput = $('#im-chat-input');
+    this.imChatSend = $('#im-chat-send');
+    this.imChatSas = $('#im-sas');
+    this.imChatSasConfirm = $('#im-sas-confirm');
+    this.imChatCount = $('#im-chat-count');
+    this._imUnread = 0;
+    this.wireIMEvents();
 
     // —— T-005：码交互浮层 ——
     this.netModal = $('#net-code-modal');
@@ -1267,6 +1303,155 @@ export class HUD {
     this.setCheck(checked && !gs.isGameOver(), gs.sideToMove);
     this.renderMoveLog(gs.getMoveLog(), extra.activeIndex != null ? extra.activeIndex : gs.history.length - 1);
     this.renderCaptured(gs.captured);
+  }
+
+  // —— T-IM：即时通讯 UI（纯 textContent，禁 innerHTML）——
+
+  /** 绑定身份入口 + 聊天输入/快捷短语/SAS 确认；只派发语义回调，逻辑在 main。 */
+  private wireIMEvents(): void {
+    if (this.imIdGenerate) this.imIdGenerate.addEventListener('click', () => {
+      const m = this.opts.onIdentityGenerate?.();
+      if (m && this.imMnemonicText) {
+        this.imMnemonicText.textContent = String(m);
+        if (this.imMnemonicBox) this.imMnemonicBox.hidden = false;
+      }
+    });
+    if (this.imIdRestore) this.imIdRestore.addEventListener('click', () => {
+      if (this.imMnemonicBox) this.imMnemonicBox.hidden = false;
+      if (this.imMnemonicText) this.imMnemonicText.textContent = '（在下方输入框粘贴恢复码后点「确认恢复」）';
+    });
+    if (this.imMnemonicConfirm) this.imMnemonicConfirm.addEventListener('click', () => {
+      const raw = String(this.imMnemonicInput?.value || '').trim();
+      if (!raw) { this.showToast('请先输入 12 词恢复码', 'warn'); return; }
+      try {
+        const short = this.opts.onIdentityRestore?.(raw);
+        if (short) {
+          this.setIdentityBadge(short);
+          if (this.imMnemonicBox) this.imMnemonicBox.hidden = true;
+          if (this.imMnemonicInput) this.imMnemonicInput.value = '';
+          this.showToast('身份已恢复（仅本机内存）', 'success');
+        }
+      } catch (e) {
+        this.showToast((e as Error)?.message || '恢复码无效', 'error');
+      }
+    });
+    if (this.imChatSend) this.imChatSend.addEventListener('click', () => this.submitChat());
+    if (this.imChatInput) this.imChatInput.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); this.submitChat(); }
+    });
+    if (this.imChatSasConfirm) this.imChatSasConfirm.addEventListener('click', () => {
+      this.opts.onChatConfirmTrust?.();
+    });
+    if (this.imChatToggle) this.imChatToggle.addEventListener('toggle', () => {
+      if ((this.imChatToggle as HTMLDetailsElement).open) this._imUnread = 0;
+      this.refreshChatBadge();
+    });
+    // 快捷短语 chip：事件委托，textContent 读取，绝不 innerHTML。
+    if (this.imChatQuick) this.imChatQuick.addEventListener('click', (ev: Event) => {
+      const chip = (ev.target as HTMLElement)?.closest('[data-phrase]');
+      if (!chip) return;
+      const phrase = String((chip as HTMLElement).dataset.phrase || '');
+      if (!phrase) return;
+      if (this.imChatInput) { this.imChatInput.value = phrase; this.imChatInput.focus(); }
+    });
+  }
+
+  private submitChat(): void {
+    const input = this.imChatInput as HTMLInputElement | null;
+    if (!input) return;
+    const text = input.value;
+    if (!text.trim()) return;
+    this.opts.onChatSend?.(text);
+    input.value = '';
+  }
+
+  /** 身份徽标：一行「短码」，克制表达。 */
+  setIdentityBadge(short: string | null): void {
+    if (!this.imIdentityBadge) return;
+    this.imIdentityBadge.textContent = short ? `#${short}` : '未设置';
+  }
+
+  /** 追加一条消息（纯 textContent）。 */
+  appendChatMessage(m: { from: string; uidShort: string; nick: string; text: string; mine?: boolean }): void {
+    if (!this.imChatList) return;
+    const empty = this.imChatList.querySelector('.im-chat-empty');
+    if (empty) empty.remove();
+    const row = document.createElement('div');
+    row.className = 'im-chat-row' + (m.mine ? ' is-mine' : '');
+    const head = document.createElement('div');
+    head.className = 'im-chat-head';
+    head.textContent = `${m.nick} · #${m.uidShort}${m.from === 'spectator' ? ' · 观战' : ''}`;
+    const body = document.createElement('div');
+    body.className = 'im-chat-text';
+    body.textContent = m.text; // 纯文本，杜绝 HTML 注入
+    row.appendChild(head);
+    row.appendChild(body);
+    this.imChatList.appendChild(row);
+    this.imChatList.scrollTop = this.imChatList.scrollHeight;
+    if (!(this.imChatToggle as HTMLDetailsElement | null)?.open) {
+      this._imUnread++;
+      this.refreshChatBadge();
+    }
+  }
+
+  /** 追加一条系统提示（SAS / 错误 / 门禁原因）。 */
+  appendChatNotice(text: string): void {
+    if (!this.imChatList) return;
+    const row = document.createElement('div');
+    row.className = 'im-chat-notice';
+    row.textContent = text;
+    this.imChatList.appendChild(row);
+    this.imChatList.scrollTop = this.imChatList.scrollHeight;
+  }
+
+  /** SAS 展示：4×4 等宽分组 + 首次确认按钮；trusted=true 时只提示已信任。 */
+  setChatSas(sas: string, trusted: boolean): void {
+    if (!this.imChatSas) return;
+    this.imChatSas.hidden = !sas;
+    const code = this.imChatSas.querySelector('.im-sas-code');
+    const note = this.imChatSas.querySelector('.im-sas-note');
+    const btn = this.imChatSasConfirm;
+    if (code) code.textContent = sas || '';
+    if (note) note.textContent = trusted ? '已信任该棋友（自动加密）' : '请通过语音/其他 App 与对方逐字核对，一致后确认';
+    if (btn) (btn as HTMLElement).hidden = trusted;
+  }
+
+  /** 禁用态：输入/发送置灰，title 给原因（纯语义，不弹窗）。 */
+  setChatEnabled(enabled: boolean, reason: string): void {
+    if (this.imChatInput) {
+      (this.imChatInput as HTMLInputElement).disabled = !enabled;
+      (this.imChatInput as HTMLInputElement).title = reason || '';
+    }
+    if (this.imChatSend) {
+      (this.imChatSend as HTMLButtonElement).disabled = !enabled;
+      (this.imChatSend as HTMLButtonElement).title = reason || '';
+    }
+  }
+
+  /** 重置聊天区（离开对局时）。 */
+  resetChat(): void {
+    if (this.imChatList) this.imChatList.textContent = '';
+    if (this.imChatSas) this.imChatSas.hidden = true;
+    this._imUnread = 0;
+    this.refreshChatBadge();
+  }
+
+  /** 渲染快捷短语 chip（textContent）。 */
+  setChatQuickPhrases(phrases: ReadonlyArray<string>): void {
+    if (!this.imChatQuick) return;
+    this.imChatQuick.textContent = '';
+    for (const p of phrases) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'im-chip';
+      chip.dataset.phrase = p;
+      chip.textContent = p;
+      this.imChatQuick.appendChild(chip);
+    }
+  }
+
+  private refreshChatBadge(): void {
+    if (this.imChatCount) this.imChatCount.textContent = `(${this._imUnread})`;
   }
 }
 

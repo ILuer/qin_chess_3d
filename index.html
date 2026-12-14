@@ -309,6 +309,39 @@
           <button id="btn-net-spectator" class="btn" type="button" hidden>生成观战码</button>
         </div>
       </details>
+      <details class="im-identity">
+        <summary>身份<span id="im-identity-badge" class="im-identity-badge">未设置</span></summary>
+        <div class="im-identity-body">
+          <p class="im-hint">私钥由你自持：恢复码仅在本机内存派生身份，项目不上传、不保存。丢失恢复码即失去身份，请离线抄写保管。</p>
+          <div class="im-identity-actions">
+            <button id="im-id-generate" class="btn" type="button">生成恢复码</button>
+            <button id="im-id-restore" class="btn" type="button">用恢复码恢复</button>
+          </div>
+          <div id="im-mnemonic-box" class="im-mnemonic" hidden>
+            <div id="im-mnemonic-text" class="im-mnemonic-text"></div>
+            <label for="im-mnemonic-input" class="im-field-label">请逐词抄写后，重新输入以确认</label>
+            <input id="im-mnemonic-input" class="net-input" type="text" autocomplete="off" placeholder="输入 12 个英文词，空格分隔" />
+            <button id="im-mnemonic-confirm" class="btn" type="button">确认设置身份</button>
+          </div>
+        </div>
+      </details>
+      <details class="im-chat">
+        <summary>聊天 <span id="im-chat-count" class="im-chat-count">(0)</span></summary>
+        <div class="im-chat-body">
+          <div id="im-sas" class="im-sas" hidden>
+            <div class="im-sas-label">请与对方核对以下安全码（首次）</div>
+            <div id="im-sas-code" class="im-sas-code"></div>
+            <div class="im-sas-note"></div>
+            <button id="im-sas-confirm" class="btn" type="button">安全码一致，确认信任</button>
+          </div>
+          <div id="im-chat-log" class="im-chat-log" aria-live="polite"></div>
+          <div class="im-chat-quick" id="im-chat-quick"></div>
+          <div class="im-chat-compose">
+            <input id="im-chat-input" class="net-input" type="text" maxlength="280" autocomplete="off" placeholder="输入消息…" />
+            <button id="im-chat-send" class="btn" type="button">发送</button>
+          </div>
+        </div>
+      </details>
       <p class="net-hint">按提示在浮层内完成对局码交换；连上后这里会显示双方昵称、座位与胜场。</p>
     </div>
   </div>

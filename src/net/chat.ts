@@ -1,0 +1,230 @@
+/**
+ * chat.ts —— 即时通讯纯逻辑（T-IM-A2 / 契约 §3）
+ *
+ * 独立 qin-chat 通道协议；绝不进 MatchController，棋局帧也绝不进这里。
+ * 线上三段：hello（交换身份公钥）/ kem（封装会话密钥）/ chat（AES 密文）。
+ * 文本在发送端清洗+加密，密文上线的 `ct` 是 base64url，明文不裸奔。
+ *
+ * 纪律：不 import three、不碰 DOM（存储层用可注入 Storage 接口）、node 可直接断言。
+ */
+
+import type { Role } from './signaling.js';
+import { gcm } from '@noble/ciphers/aes.js';
+import { bytesToBase64Url, base64UrlToBytes, concatBytes } from './bin.js';
+
+export const CHAT_VERSION = 1;
+export const CHAT_MAX_TEXT = 280;                 // 单条文本上限，防刷屏
+export const CHAT_STORE_KEY = 'qin-chat-history-v1';
+export const CHAT_STORE_LIMIT = 300;              // 环形缓冲上限
+export const CHAT_BLOCKLIST: ReadonlyArray<string> = ['广告', '赌博', '外挂'];
+
+/** 线上帧（全部 base64url 携带二进制；文本已加密，ct 为密文）。 */
+export type ChatWire =
+  | { v: number; t: 'hello'; from: Role; uid: string; nick: string; sp: string; kp: string; sig: string }
+  | { v: number; t: 'kem'; from: Role; ct: string }
+  | { v: number; t: 'relay'; from: Role; ct: string }
+  | { v: number; t: 'chat'; from: Role; uid: string; nick: string; seq: number; gameIndex: number; ts: number; ct: string };
+
+/** 解密后的展示消息（本地视图）。 */
+export interface ChatMessage {
+  from: Role;
+  uid: string;
+  uidShort: string;
+  nick: string;
+  text: string;
+  seq: number;
+  gameIndex: number;
+  ts: number;
+  mine: boolean;
+}
+
+function isRole(v: unknown): v is Role {
+  return v === 'host' || v === 'guest' || v === 'spectator';
+}
+
+/** 严格编码：拒绝非法字段，坏数据不上线（对称于 encodeMatchWire 的纪律）。 */
+export function encodeChatWire(w: ChatWire): string {
+  const clean = normalizeChatWire(w);
+  if (!clean) throw new Error('聊天帧字段非法');
+  return JSON.stringify(clean);
+}
+
+/** 坏帧返回 null，由调用方 toast/忽略，绝不静默执行。 */
+export function decodeChatWire(text: string): ChatWire | null {
+  let raw: unknown;
+  try { raw = JSON.parse(String(text ?? '')); } catch (e) { return null; }
+  return normalizeChatWire(raw);
+}
+
+function normalizeChatWire(raw: unknown): ChatWire | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  if (Number(o.v) !== CHAT_VERSION || !isRole(o.from)) return null;
+  // base64url 严格性由 base64UrlToBytes 验证；这里先做字符集合法性预检。
+  const b64ok = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]+$/.test(v);
+  const uidOk = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{32}$/.test(v);
+  switch (o.t) {
+    case 'hello':
+      if (!uidOk(o.uid) || typeof o.nick !== 'string' || !b64ok(o.sp) || !b64ok(o.kp) || !b64ok(o.sig)) return null;
+      if (o.nick.length > 40) return null;
+      return { v: CHAT_VERSION, t: 'hello', from: o.from, uid: o.uid, nick: o.nick, sp: o.sp, kp: o.kp, sig: o.sig };
+    case 'kem':
+    case 'relay':
+      if (!b64ok(o.ct)) return null;
+      return { v: CHAT_VERSION, t: o.t, from: o.from, ct: o.ct };
+    case 'chat':
+      if (!uidOk(o.uid) || typeof o.nick !== 'string' || o.nick.length > 40) return null;
+      if (!Number.isInteger(o.seq) || (o.seq as number) < 0) return null;
+      if (!Number.isInteger(o.gameIndex) || (o.gameIndex as number) < 1) return null;
+      if (!Number.isFinite(o.ts) || (o.ts as number) < 0) return null;
+      if (!b64ok(o.ct)) return null;
+      return { v: CHAT_VERSION, t: 'chat', from: o.from, uid: o.uid, nick: o.nick,
+        seq: o.seq as number, gameIndex: o.gameIndex as number, ts: o.ts as number, ct: o.ct };
+    default: return null;
+  }
+}
+
+/** base64url 字段安全取出（归一化已保证合法，失败即坏帧）。 */
+export function wireBytes(w: ChatWire, field: 'sp' | 'kp' | 'sig' | 'ct'): Uint8Array {
+  const v = (w as unknown as Record<string, unknown>)[field];
+  if (typeof v !== 'string') throw new Error('字段不是 base64url');
+  return base64UrlToBytes(v);
+}
+
+/** 文本清洗：控制字符剥离 + 空白归一 + blocklist 打码 + 长度上限。返回空串表示拒发。 */
+export function sanitizeChat(raw: unknown): string {
+  let s = typeof raw === 'string' ? raw : '';
+  s = s.replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim();
+  for (const word of CHAT_BLOCKLIST) {
+    if (word && s.includes(word)) s = s.split(word).join('*'.repeat(word.length));
+  }
+  return s.slice(0, CHAT_MAX_TEXT);
+}
+
+/** 快捷短语（秦风，克制 6 条）。 */
+export const CHAT_QUICK_PHRASES: ReadonlyArray<string> = [
+  '请指教', '好棋', '承让', '再来一局', '认输了', '手下留情'
+];
+
+/** 发言门禁上下文（唯一真源由 main 注入，门禁本身纯函数）。 */
+export interface ChatGateCtx {
+  connected: boolean;
+  halted: boolean;
+  ready: boolean;
+  /** 观战专用：处于「对局结束且已记账、下一局未开始」的局间窗口。 */
+  inInterGame: boolean;
+}
+
+/**
+ * canChat：统一判据。观战对局中禁言，仅局间可发言（契约 D-IM3）。
+ * 负样本（未连接/停局/未就绪/观战对局中/局间已关）全部 false。
+ */
+export function canChat(role: Role, ctx: ChatGateCtx): boolean {
+  if (!ctx.connected || ctx.halted || !ctx.ready) return false;
+  if (role === 'spectator') return ctx.inInterGame;
+  return true;
+}
+
+/** 门禁禁用原因（UI title 用；可发言返回空串）。 */
+export function chatDisabledReason(role: Role, ctx: ChatGateCtx): string {
+  if (!ctx.connected) return '尚未连接对端';
+  if (ctx.halted) return '对局已停止';
+  if (!ctx.ready) return '数据通道未就绪';
+  if (role === 'spectator' && !ctx.inInterGame) return '观战席对局中禁言，局间方可发言';
+  return '';
+}
+
+/** 可注入 Storage：node 测试传内存实现；浏览器传 window.localStorage。 */
+export interface ChatStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+/**
+ * 聊天记录环形缓冲（按 uid+seq 去重，ts 排序）。
+ * 🔴 C3 存储加密：落盘前用 identity.storageKey（AES-256-GCM）加密，
+ *    无 key 时只在内存保留、绝不写明文。旧版明文记录一律忽略（不兼容即丢弃）。
+ */
+export class ChatStore {
+  private messages: ChatMessage[] = [];
+  private seen = new Set<string>();
+  private encKey: Uint8Array | null = null;
+
+  constructor(private readonly storage: ChatStorage | null = null, encKey: Uint8Array | null = null) {
+    this.encKey = encKey;
+    if (encKey) this.load();
+  }
+
+  /** 身份派生完成后注入存储 key 并重读加密历史（冷启动恢复路径）。 */
+  setStorageKey(encKey: Uint8Array): void {
+    this.encKey = encKey;
+    this.load();
+  }
+
+  private key(m: ChatMessage): string { return `${m.uid}:${m.from}:${m.seq}`; }
+
+  add(m: ChatMessage): boolean {
+    const k = this.key(m);
+    if (this.seen.has(k)) return false;
+    this.seen.add(k);
+    this.messages.push(m);
+    if (this.messages.length > CHAT_STORE_LIMIT) {
+      const dropped = this.messages.splice(0, this.messages.length - CHAT_STORE_LIMIT);
+      for (const d of dropped) this.seen.delete(this.key(d));
+    }
+    this.messages.sort((a, b) => a.ts - b.ts || a.seq - b.seq);
+    this.persist();
+    return true;
+  }
+
+  list(): ReadonlyArray<ChatMessage> { return this.messages.slice(); }
+  size(): number { return this.messages.length; }
+
+  clear(): void {
+    this.messages = [];
+    this.seen.clear();
+    try { this.storage?.removeItem(CHAT_STORE_KEY); } catch (e) { /* 静默降级 */ }
+  }
+
+  private load(): void {
+    if (!this.storage || !this.encKey) return;
+    try {
+      const blob = this.storage.getItem(CHAT_STORE_KEY);
+      if (!blob) return;
+      const raw = base64UrlToBytes(blob);
+      if (raw.length < 12 + 16) return; // nonce + GCM tag 最小长度
+      const nonce = raw.subarray(0, 12);
+      const pt = gcm(this.encKey, nonce).decrypt(raw.subarray(12));
+      const arr = JSON.parse(new TextDecoder().decode(pt));
+      if (!Array.isArray(arr)) return;
+      for (const item of arr) {
+        if (!item || typeof item !== 'object') continue;
+        const m = item as Record<string, unknown>;
+        if (typeof m.uid !== 'string' || typeof m.text !== 'string' || !isRole(m.from)) continue;
+        this.add({
+          from: m.from,
+          uid: m.uid,
+          uidShort: typeof m.uidShort === 'string' ? m.uidShort : m.uid.slice(0, 8),
+          nick: typeof m.nick === 'string' ? m.nick : '玩家',
+          text: sanitizeChat(m.text).slice(0, CHAT_MAX_TEXT),
+          seq: Number.isInteger(m.seq) ? (m.seq as number) : 0,
+          gameIndex: Number.isInteger(m.gameIndex) ? (m.gameIndex as number) : 1,
+          ts: Number.isFinite(m.ts) ? (m.ts as number) : 0,
+          mine: !!m.mine
+        });
+      }
+    } catch (e) { /* 坏 JSON / 不可用 → 静默降级为空 */ }
+  }
+
+  private persist(): void {
+    if (!this.storage || !this.encKey) return; // 无 key 绝不写明文
+    try {
+      const nonce = new Uint8Array(12);
+      crypto.getRandomValues(nonce);
+      const pt = new TextEncoder().encode(JSON.stringify(this.messages));
+      const ct = gcm(this.encKey, nonce).encrypt(pt);
+      this.storage.setItem(CHAT_STORE_KEY, bytesToBase64Url(concatBytes(nonce, ct)));
+    } catch (e) { /* 隐私模式配额拒绝 → 静默降级，功能降为内存态 */ }
+  }
+}

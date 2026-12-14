@@ -56,6 +56,14 @@ import {
   SignalingSession, NetPeer, isSignalText,
   type Role, type SignalErrorCode
 } from './net/signaling.ts';
+// T-IM：P2P 即时通讯（身份根 + E2EE 会话 + 本地存储 + 双通道）
+import {
+  generateMnemonic, isValidMnemonic, deriveIdentity, type IdentityKeys
+} from './identity.ts';
+import { ChatSession, type ChatSessionOut } from './chatSession.ts';
+import {
+  ChatStore, canChat, chatDisabledReason, CHAT_QUICK_PHRASES, type ChatMessage, type ChatGateCtx
+} from './net/chat.ts';
 import {
   MatchController, encodeMoveWire, decodeMoveWire, type MovePayload,
   MatchSession, encodeMatchWire, decodeMatchWire, normalizeSnapshot,
@@ -144,14 +152,47 @@ interface NetRuntime {
   undoPending: UndoPending | null;    // T-008：悔棋挂起态唯一真源（不另存第二份）
   undoTimer: ReturnType<typeof setTimeout> | null; // 无应答兜底定时器（只服务于 undoPending）
   uiPhase: NetPhase;                  // T-004：联机面板阶段（唯一交给 HUD 的刷新入参）
+  // —— T-IM：即时通讯 ——
+  identity: IdentityKeys | null;      // 用户自持身份根；仅内存，永不落盘（C1）
+  chatStore: ChatStore;               // 本机聊天记录（跨刷新保留，本机视图）
+  chatSession: ChatSession | null;    // host↔guest 的 E2EE 会话
+  trustedUids: Set<string>;           // SAS 首次确认后按 uid 记住（TOFU）
 }
+// —— T-IM：本机存储适配（隐私模式静默降级为内存态，游戏照常运行）——
+function imStorage(): Storage | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const probe = '__qin_im_probe__';
+    window.localStorage.setItem(probe, '1');
+    window.localStorage.removeItem(probe);
+    return window.localStorage;
+  } catch (e) { return null; }
+}
+const TRUSTED_UIDS_KEY = 'qin-chat-trusted-v1';
+function loadTrustedUids(): Set<string> {
+  const out = new Set<string>();
+  try {
+    const raw = imStorage()?.getItem(TRUSTED_UIDS_KEY);
+    if (!raw) return out;
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr)) for (const u of arr) if (typeof u === 'string' && /^[0-9a-f]{32}$/.test(u)) out.add(u);
+  } catch (e) { /* 坏数据 → 空信任表 */ }
+  return out;
+}
+function persistTrustedUids(): void {
+  try { imStorage()?.setItem(TRUSTED_UIDS_KEY, JSON.stringify([...net.trustedUids])); }
+  catch (e) { /* 静默降级 */ }
+}
+
 const net: NetRuntime = {
   modeRole: null, session: null, peer: null, controller: null,
   mySeat: null, ready: false, halted: false, queue: [], prevAiEnabled: true,
   matchSession: null, spectators: [], disconnected: false,
   pendingSnapshot: null, gameRecorded: false, lastScoreDigest: null,
   undoPending: null, undoTimer: null,
-  uiPhase: 'idle'
+  uiPhase: 'idle',
+  identity: null, chatStore: new ChatStore(imStorage()), chatSession: null,
+  trustedUids: loadTrustedUids()
 };
 /**
  * 挂起期间没有应答就解锁：对端标签被关闭 / 切后台 / 通道假活时，
@@ -902,6 +943,7 @@ function onGameOver(): void {
     net.matchSession.recordGame(gs, 'board');
     netExchangeScore();
   }
+  refreshChatGate();   // T-IM：终局后观战进入局间窗口，开放发言
   const winner = gs.winner;
   const tone = winner === humanSide ? 'win' : (winner ? 'lose' : 'draw');
   SFX.play(winner ? (winner === humanSide ? 'win' : 'lose') : 'start');
@@ -1249,6 +1291,101 @@ function pumpNetQueueFrame(): void {
 function netFanoutToSpectators(text: string): void {
   if (net.modeRole !== 'host') return;
   for (const sp of net.spectators) if (sp.ready) sp.peer.send(text);
+}
+
+// ---------------------------------------------------------------------------
+// T-IM：即时通讯（独立 qin-chat 通道，棋局协议保持封闭）
+// ---------------------------------------------------------------------------
+
+/** 观战门禁上下文：对局中禁言，局间窗口（已终局+已记账+未开下局）可发言。 */
+function chatGateCtx(): ChatGateCtx {
+  const ms = net.matchSession;
+  return {
+    connected: !!net.peer?.isOpen || net.spectators.some(s => s.ready),
+    halted: net.halted,
+    ready: net.ready,
+    inInterGame: !!ms && gameOver && net.gameRecorded
+  };
+}
+
+/** 把 ChatSession 产出的 wire 发到主链路；host 同时扇出给观战席。 */
+function flushChatWires(out: ChatSessionOut): void {
+  for (const w of out.wires) {
+    net.peer?.sendChat(w);
+    netFanoutChatToSpectators(w);
+  }
+}
+
+/** 把聊天帧广播给所有观战席（用各自 chat 通道）。 */
+function netFanoutChatToSpectators(text: string): void {
+  if (net.modeRole !== 'host') return;
+  for (const sp of net.spectators) if (sp.ready) sp.peer.sendChat(text);
+}
+
+/** 消费会话事件：SAS 提示上 HUD；信任确认后落盘（TOFU）。 */
+function handleChatEvents(out: ChatSessionOut): void {
+  for (const e of out.events) {
+    if (e.kind === 'ready' && e.sas) {
+      hud.setChatSas(e.sas, !!e.trusted);
+    } else {
+      hud.appendChatNotice(e.text);
+    }
+  }
+}
+
+/** 收到 qin-chat 文本：只进聊天状态机，绝不进 MatchController。 */
+function onChatWire(text: string): void {
+  if (!net.chatSession) return;
+  const out = net.chatSession.onWire(text);
+  handleChatEvents(out);
+  for (const m of out.messages) hud.appendChatMessage(m);
+  // 被动方握手会产生回 hello / kem / 消息，原路发回并扇出。
+  flushChatWires(out);
+  refreshChatGate();
+}
+
+/** 本地发送聊天（由 HUD 回调触发）。 */
+function netSendChat(raw: string): void {
+  if (!net.chatSession) { hud.showToast('请先进入联机对局', 'warn'); return; }
+  const out = net.chatSession.send(raw, chatGateCtx());
+  handleChatEvents(out);
+  for (const m of out.messages) hud.appendChatMessage(m);
+  flushChatWires(out);
+}
+
+/** 用户点「确认安全码」：记 uid 入信任表并解禁发送。 */
+function netConfirmChatTrust(): void {
+  if (!net.chatSession) return;
+  const ev = net.chatSession.confirmTrust();
+  persistTrustedUids();
+  hud.appendChatNotice(ev.text);
+  hud.setChatSas(net.chatSession.sasCode || '', true);
+  refreshChatGate();
+}
+
+/** 身份：生成 12 词恢复码（仅返回给 UI 展示，待用户抄写确认后才派生）。 */
+function identityGenerateMnemonic(): string {
+  return generateMnemonic();
+}
+
+/** 身份：用恢复码派生身份（仅内存）。返回短 UID 或抛错由 UI 捕获。 */
+function identityRestore(mnemonic: string): string {
+  if (!isValidMnemonic(mnemonic)) throw new Error('恢复码无效（词表或校验和不匹配）');
+  net.identity = deriveIdentity(mnemonic);
+  net.chatStore.setStorageKey(net.identity.storageKey); // C3：用身份派生 key 重读加密历史
+  hud.setIdentityBadge(net.identity.uidShort);
+  refreshChatGate();
+  return net.identity.uidShort;
+}
+
+/** 刷新聊天输入禁用态（拼接门禁原因 + 身份/信任前置）。 */
+function refreshChatGate(): void {
+  const gate = chatGateCtx();
+  let enabled = canChat(net.modeRole || 'spectator', gate);
+  let reason = chatDisabledReason(net.modeRole || 'spectator', gate);
+  if (enabled && !net.identity) { enabled = false; reason = '请先设置身份（生成或恢复恢复码）'; }
+  if (enabled && !net.chatSession?.isTrusted) { enabled = false; reason = '请与对方核对并确认安全码'; }
+  hud.setChatEnabled(enabled, reason);
 }
 
 /** 收到走法信封：MatchController 权威预校验 → 唯一落子入口（不在这里落子）。 */
@@ -1622,6 +1759,7 @@ function resetBoardForMatch(side: string, ms: MatchSession): void {
   hud.startTimer();
   syncControls();
   netStatusUpdate();
+  refreshChatGate();   // T-IM：新局开始，关闭观战局间发言窗口
   hud.showToast(`第 ${ms.gameIndex} 局开始：${seatOwnerName(ms.redSeat())}执红先走`, 'success', 3);
 }
 
@@ -1721,6 +1859,7 @@ function onNetIce(kind: 'connected' | 'failed', detail: string): void {
     }
     netStatusUpdate();
     syncControls();
+    refreshChatGate();
     if (!wasReady) hud.showToast('联机已连接，可以开始走子', 'success', 3);
   } else {
     // 通道关闭 = 可重连断线态；ICE/STUN 全失败 = 停局 + 明确错误态
@@ -1808,7 +1947,21 @@ function netBegin(role: Role): void {
   net.controller = new MatchController(gs, {
     onAcceptedMove: (m: MovePayload) => applyMove(m.from, m.to, { fromRemote: true })
   });
-  net.peer = new NetPeer(net.session, { onMessage: onNetWire, onIce: onNetIce });
+  // T-IM：建立 host↔guest 的 E2EE 会话（host 先发 hello）。
+  net.chatSession = new ChatSession({
+    role, identity: net.identity, nick: nickname,
+    gameIndex: net.matchSession.gameIndex, initiator: role === 'host',
+    trustedUids: net.trustedUids, store: net.chatStore
+  });
+  net.peer = new NetPeer(net.session, {
+    onMessage: onNetWire,
+    onChatMessage: onChatWire,
+    onChatOpen: () => {
+      // chat 通道就绪：发起方开握手；被动方静默等对方 hello。
+      if (net.chatSession) flushChatWires(net.chatSession.start());
+    },
+    onIce: onNetIce
+  }, 'qin-move', true); // T-IM：启用独立 qin-chat 通道（同一 PC / 同一次握手）
   wireNetSession(net.session, net.controller);
 
   aiEnabled = false;
@@ -1819,6 +1972,8 @@ function netBegin(role: Role): void {
   hud.setNetNicknameLocked(true);   // 观众同样不可改昵称（只读判据之一）
   hud.setNetBusy(false);
   hud.openNetPanel();
+  hud.resetChat();                  // T-IM：新对局重置聊天视图（记录本身保留）
+  refreshChatGate();
   netRefreshPhase(role === 'host' ? 'host-input' : 'guest-await-input', '');
   // 🔴 T-006 Bug1：进入联机立刻复位到标准初始局面（第 1 局红先），两台机器 startFen 一致。
   // controller 上面用旧 gs 创建，resetBoardForMatch 内 replaceGame 指向新 gs，杜绝两个棋盘。
@@ -1914,7 +2069,18 @@ async function netReconnect(): Promise<void> {
   const nickname = net.session.nickname;
   const sessionId = net.session.sessionId;
   const fresh = new SignalingSession({ role, gameIndex: ms.gameIndex, nickname, sessionId });
-  const peer = new NetPeer(fresh, { onMessage: onNetWire, onIce: onNetIce });
+  // T-IM：重连重建 E2EE 会话（双方重新握手，SAS 沿用信任表 TOFU）。
+  net.chatSession = new ChatSession({
+    role, identity: net.identity, nick: nickname,
+    gameIndex: ms.gameIndex, initiator: role === 'host',
+    trustedUids: net.trustedUids, store: net.chatStore
+  });
+  const peer = new NetPeer(fresh, {
+    onMessage: onNetWire,
+    onChatMessage: onChatWire,
+    onChatOpen: () => { if (net.chatSession) flushChatWires(net.chatSession.start()); },
+    onIce: onNetIce
+  }, 'qin-move', true);
   // 换控制器 = 换一条干净的事件总线：避免重连后 net:move 监听器叠加导致重复发包
   const freshCtrl = new MatchController(gs, {
     onAcceptedMove: (m: MovePayload) => applyMove(m.from, m.to, { fromRemote: true })
@@ -1965,6 +2131,8 @@ async function netSpectatorOffer(): Promise<void> {
   const link: NetSpectator = { id, session, peer: null as unknown as NetPeer, ready: false };
   const peer = new NetPeer(session, {
     onMessage: () => { hud.showToast('观战席只读，已忽略上行消息', 'warn', 2); },
+    // 观众上行聊天本轮不开放（只读）；收到也忽略，绝不进会话状态机。
+    onChatMessage: () => { hud.showToast('观战席对局中禁言', 'warn', 2); },
     onIce: (kind) => {
       if (kind === 'connected') {
         link.ready = true;
@@ -1972,7 +2140,7 @@ async function netSpectatorOffer(): Promise<void> {
         hud.showToast('一位观众已加入（只读）', 'success', 3);
       } else link.ready = false;
     }
-  }, 'qin-spectator');
+  }, 'qin-spectator', true); // T-IM：观战 peer 也开 qin-chat，供 host 只读扇出
   link.peer = peer;
   net.spectators.push(link);
   wireSpectatorSession(link);
@@ -1993,6 +2161,9 @@ function netLeave(): void {
   if (net.peer) net.peer.close();
   for (const sp of net.spectators) sp.peer.close();
   net.spectators.length = 0;
+  net.chatSession = null;           // T-IM：会话密钥仅内存，离开即弃
+  hud.resetChat();
+  hud.setChatEnabled(false, '请先进入联机对局并设置身份');
   net.modeRole = null;
   net.session = null;
   net.peer = null;
@@ -2157,10 +2328,19 @@ async function boot(): Promise<void> {
     // T-003：重连 / 观战码 / 开下一局（观众按钮由 HUD 隐藏，逻辑侧再 gate 一次）
     onNetReconnect: () => { void netReconnect(); },
     onNetSpectator: () => { void netSpectatorOffer(); },
-    onNetNextGame: () => netNextGame()
+    onNetNextGame: () => netNextGame(),
+    // T-IM：即时通讯语义回调（UI 只派发，逻辑在 main/net 层）
+    onChatSend: (text: string) => netSendChat(text),
+    onChatConfirmTrust: () => netConfirmChatTrust(),
+    onIdentityGenerate: () => identityGenerateMnemonic(),
+    onIdentityRestore: (m: string) => identityRestore(m)
   });
   // T-009：昵称启动回填（HUD 输入框来自设置真源，不再是空框）
   hud.setNetNickname(getSettings().nickname);
+  // T-IM：快捷短语 chip + 初始门禁禁用态
+  hud.setChatQuickPhrases(CHAT_QUICK_PHRASES);
+  hud.setIdentityBadge(null);
+  hud.setChatEnabled(false, '请先进入联机对局并设置身份');
 
   // 全局错误兜底（绝不白屏）
   window.addEventListener('error', onFatal);
