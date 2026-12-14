@@ -840,9 +840,15 @@ canvas.game-canvas {
   background: rgba(16,17,21,.94); border: 1px solid var(--hairline);
   border-radius: var(--r-md); box-shadow: 0 12px 36px rgba(0,0,0,.5);
   overflow: hidden;
-  transition: left .18s var(--ease), top .18s var(--ease); /* 锚定到气泡时平滑跟随 */
+  /* 位置由 JS 瞬时锚定到气泡旁，不做 left/top 过渡（否则会从旧位置横向飞入）。
+     展开动效改为从气泡那一侧 scale+fade 长出，原点由 JS 按气泡相对位置注入。 */
+  transform-origin: var(--im-origin-x, 50%) var(--im-origin-y, 100%);
 }
-.im-dock.is-visible { display: flex; }              /* 仅联机态挂载：单机态 DOM 不可见 */
+.im-dock.is-visible { display: flex; animation: im-dock-pop .17s var(--ease); } /* 仅联机态挂载；从气泡侧展开 */
+@keyframes im-dock-pop {
+  from { opacity: 0; transform: scale(.82); }
+  to   { opacity: 1; transform: scale(1); }
+}
 .im-dock.is-collapsed { display: none; }            /* 收起＝整块消失，不留条幅；由气泡唯一唤起 */
 .im-dock-head {
   display: flex; align-items: center; gap: 7px;

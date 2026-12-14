@@ -1697,6 +1697,12 @@ export class HUD {
       d.style.bottom = 'auto';
       d.style.left = `${Math.round(left)}px`;
       d.style.top = `${Math.round(top)}px`;
+      // 展开动画的原点朝向气泡：面板在气泡上方→原点靠底边，在下方→靠顶边；
+      // 水平按气泡中心落在面板上的相对位置，让面板像从气泡那一角长出来。
+      const ox = Math.max(0, Math.min(1, (bx - left) / Math.max(1, dw)));
+      const oy = by < vh / 2 ? 1 : 0; // 气泡偏上→面板在下→原点顶边(0%)；气泡偏下→面板在上→原点底边(100%)
+      d.style.setProperty('--im-origin-x', `${(ox * 100).toFixed(1)}%`);
+      d.style.setProperty('--im-origin-y', oy ? '100%' : '0%');
     };
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(doAnchor); else doAnchor();
   }
