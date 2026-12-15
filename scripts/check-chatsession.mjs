@@ -1,8 +1,8 @@
 /**
  * check-chatsession.mjs —— T-IM-A4 E2EE 会话状态机门禁（L1）
  *
- * 覆盖：hello→kem 握手双方同 SAS / 未确认信任禁发 / 确认后可发 / 消息往返 /
- *       伪造身份签名拒绝 / 坏帧不影响 / 观战门禁 / MITM 换公钥 SAS 不一致。
+ * 覆盖：hello→kem 握手双方同 SAS / 握手即可发（TOFU，SAS 可选核验）/ 消息加密往返 /
+ *       标记核验只影响徽章不影响收发 / 伪造身份签名拒绝 / 坏帧不影响 / 观战门禁 / MITM SAS 不一致。
  */
 import assert from 'node:assert/strict';
 import { ChatSession } from '../src/chatSession.ts';
@@ -62,20 +62,18 @@ ok('两实例握手：双方得到相同的 SAS', () => {
   assert.equal(host.isReady && guest.isReady, true);
 });
 
-ok('未确认信任禁发，确认后可发；消息加密上线且往返', () => {
+ok('握手即可发（TOFU）；SAS 核验可选，消息加密上线且往返', () => {
   const trusted = new Set();
   const hostStore = new ChatStore(null), guestStore = new ChatStore(null);
   const host = make({ role: 'host', identity: idHost, initiator: true, trustedUids: trusted, store: hostStore });
   const guest = make({ role: 'guest', identity: idGuest, initiator: false, trustedUids: trusted, store: guestStore });
   pump(host, guest);
 
-  const before = host.send('你好', gateReady);
-  assert.equal(before.wires.length, 0, '信任前禁发');
-
-  host.confirmTrust();
-  guest.confirmTrust();
+  // 未核验 SAS 也能发言（死锁修复点）：会话密钥建立即可，加密不受影响。
+  assert.equal(host.canSend, true, '握手后即可发，无需 SAS 核验');
+  assert.equal(host.isVerified, false, '此时对方尚未核验');
   const sent = host.send('你好', gateReady);
-  assert.equal(sent.wires.length, 1, '信任后可发');
+  assert.equal(sent.wires.length, 1, '未核验也能发');
   const wire = decodeChatWire(sent.wires[0]);
   assert.equal(wire.t, 'chat');
   assert.notEqual(wire.ct.includes('你好'), true, '明文不上线');
@@ -86,6 +84,71 @@ ok('未确认信任禁发，确认后可发；消息加密上线且往返', () =
   assert.equal(guestStore.list().length, 1, '落库');
   // 同一帧重投去重
   assert.equal(guest.onWire(sent.wires[0]).messages.length, 0);
+
+  // 标记核验：写 uid 入信任表 + 徽章变化，但发送能力不变（核验非门槛）。
+  host.confirmTrust();
+  assert.equal(host.isVerified, true, '核验后徽章为已核验');
+  assert.equal(trusted.has(idGuest.uid), true, 'uid 入信任表');
+  const after = host.send(' again', gateReady);
+  assert.equal(after.wires.length, 1, '核验不影响继续发言');
+});
+
+ok('身份迟到不死锁：同一实例 construct 无身份 → setIdentity → kick 补发握手（真实代码路径）', () => {
+  const trusted = new Set();
+  const host = make({ role: 'host', identity: idHost, initiator: true, trustedUids: trusted });
+  // 被动方先以无身份构造（模拟用户先进对局、后设恢复码），真实代码不会重建实例。
+  const guest = make({ role: 'guest', identity: null, initiator: false, trustedUids: trusted });
+  const hello = host.start().wires;
+
+  // 无身份收到 hello：不抛异常、不产生 kem，但记住对方身份。
+  const waitOut = guest.onWire(hello[0]);
+  assert.equal(waitOut.wires.length, 0, '无身份不产生握手帧');
+  assert.equal(guest.isReady, false, '尚未就绪');
+
+  // 🔴 真实路径：只注入身份、不重建实例；kick 必须用同一实例续接完成握手。
+  guest.setIdentity(idGuest);
+  const g1 = guest.kick();
+  assert.equal(g1.wires.length, 2, '注入身份后 kick 回 hello+kem');
+  assert.equal(guest.isReady, true, '被动方就绪');
+
+  // 发起方消费 hello+kem 完成握手，双方 SAS 一致。
+  let hostSas = null;
+  for (const w of g1.wires) {
+    const o = host.onWire(w);
+    for (const e of o.events) if (e.kind === 'ready') hostSas = e.sas;
+  }
+  assert.equal(hostSas, guest.sasCode, '双方 SAS 一致');
+  assert.equal(host.isReady, true, '发起方就绪');
+});
+
+ok('握手帧重发不漂移 SAS：通道未 open 首帧丢弃后原样重发仍得同一会话密钥', () => {
+  const host = make({ role: 'host', identity: idHost, initiator: true });
+  const guest = make({ role: 'guest', identity: idGuest, initiator: false });
+
+  // host 首帧 hello 被"通道未 open"丢弃（只 kick 不发）。
+  const h1 = host.kick().wires;
+  assert.equal(h1.length, 1);
+  // 看门狗重发：拿到缓存的同一帧。
+  const h2 = host.kick().wires;
+  assert.equal(h2.length, 1, '未 ready 时重发 hello');
+  assert.equal(h2[0], h1[0], '重发的是缓存的同一帧（非重新签名）');
+
+  // guest 收到 hello → 回 hello+kem；kem 首帧同样"丢弃"，被动方 ready 后重发缓存帧。
+  const g1 = [];
+  for (const w of h2) g1.push(...guest.onWire(w).wires);
+  assert.equal(g1.length, 2);
+  const g2 = [];
+  for (const w of h2) g2.push(...guest.onWire(w).wires);  // 收到重发 hello → 回缓存 hello+kem
+  assert.equal(g2.length, 2, '被动方 ready 后收到重发 hello 回缓存两帧');
+  assert.deepEqual(g2, g1, '重发帧字节一致，SAS 不漂移');
+
+  let hostSas = null;
+  for (const w of g2) {
+    const o = host.onWire(w);
+    for (const e of o.events) if (e.kind === 'ready') hostSas = e.sas;
+  }
+  assert.equal(hostSas, guest.sasCode, '重发后双方 SAS 仍一致');
+  assert.equal(host.isReady, true);
 });
 
 ok('伪造身份签名（UID 与公钥不匹配）被拒', () => {

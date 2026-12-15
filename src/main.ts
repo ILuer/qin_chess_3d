@@ -1330,6 +1330,28 @@ function flushChatWires(out: ChatSessionOut): void {
 }
 
 /**
+ * 驱动所有 chat 会话的握手（幂等 + 可重发）。
+ * kick() 产出的是缓存帧：通道尚未 open 时 sendChat 静默失败，但帧缓存在会话内，
+ * 下次调用原样重发，不重新封装 → SAS/会话密钥不变。看门狗每 ~1s 调一次直到 ready。
+ */
+function driveChatHandshake(): void {
+  if (!net.identity) return;                 // 无身份：等 identityRestore 注入后再驱动
+  if (net.chatSession && !net.chatSession.isReady) {
+    const out = net.chatSession.kick();
+    handleChatEvents(out);
+    flushChatWires(out);
+  }
+  for (const sp of net.spectators) {
+    if (!sp.chatSession || sp.chatSession.isReady) continue;
+    const out = sp.chatSession.kick();
+    for (const e of out.events) {
+      if (e.kind !== 'ready') hud.appendChatNotice(e.text);
+    }
+    for (const w of out.wires) sp.peer.sendChat(w);
+  }
+}
+
+/**
  * host 把一条「已解密」的消息用每个观战席各自的会话密钥重新加密后扇出。
  * 明文只在 host 内存中转，绝不上线裸奔；观众用自己链路的 key 可解。
  */
@@ -1369,10 +1391,9 @@ function relaySpectatorMessage(m: import('./net/chat.ts').ChatMessage, fromSp: N
 function handleChatEvents(out: ChatSessionOut): void {
   for (const e of out.events) {
     if (e.kind === 'ready' && e.sas) {
-      hud.setChatSas(e.sas, !!e.trusted);
-    } else {
-      hud.appendChatNotice(e.text);
+      hud.setChatSas(e.sas, !!e.trusted);  // SAS 卡片：可选核验，不再阻断发言
     }
+    hud.appendChatNotice(e.text);          // 就绪/提示一律入消息流，用户看得到状态
   }
 }
 
@@ -1406,7 +1427,7 @@ function netSendChat(raw: string): void {
   flushChatWires(out);
 }
 
-/** 用户点「确认安全码」：记 uid 入信任表并解禁发送。 */
+/** 用户点「标记为已核验」：记 uid 入信任表，仅更新徽章；不影响收发。 */
 function netConfirmChatTrust(): void {
   if (!net.chatSession) return;
   const ev = net.chatSession.confirmTrust();
@@ -1427,6 +1448,12 @@ function identityRestore(mnemonic: string): string {
   net.identity = deriveIdentity(mnemonic);
   net.chatStore.setStorageKey(net.identity.storageKey); // C3：用身份派生 key 重读加密历史
   hud.setIdentityBadge(net.identity.uidShort);
+  // 🔴 死锁根因：chatSession 在 netBegin 时构造，若当时无身份，构造快照 opt.identity 恒为 null，
+  // 旧的 kick() 因此永远 return，"加密会话建立中"卡死。必须把身份注入到已存在的会话实例。
+  // 主会话 + 所有观战会话都注入（host 侧每条观众链路各持一个 ChatSession）。
+  if (net.chatSession) net.chatSession.setIdentity(net.identity);
+  for (const sp of net.spectators) sp.chatSession?.setIdentity(net.identity);
+  driveChatHandshake();   // 身份就绪后立即驱动；通道未 open 也不丢（缓存帧由看门狗重发）
   refreshChatGate();
   return net.identity.uidShort;
 }
@@ -1438,7 +1465,11 @@ function refreshChatGate(): void {
   let enabled = canChat(role, gate);
   let reason = chatDisabledReason(role, gate);
   if (enabled && !net.identity) { enabled = false; reason = '请先设置身份（生成或恢复恢复码）'; }
-  if (enabled && !net.chatSession?.isTrusted) { enabled = false; reason = '请与对方核对并确认安全码'; }
+  // SAS 核验为可选，不再作为发言门槛（旧逻辑在此处常驻"请核对安全码"造成死锁）。
+  // 会话密钥尚未建立时给准确状态，而不是让用户去找一个可能还没出现的安全码。
+  if (enabled && net.chatSession && !net.chatSession.isReady) {
+    enabled = false; reason = '加密会话建立中…';
+  }
   hud.setChatEnabled(enabled, reason);
   // 观战席的局间发言窗口落在终局面板里：面板打开且可发言时显示内嵌聊天条。
   const gameOverVisible = !!(hud.gameOver && hud.gameOver.classList.contains('is-visible'));
@@ -2043,7 +2074,8 @@ function netBegin(role: Role): void {
     onChatMessage: onChatWire,
     onChatOpen: () => {
       // chat 通道就绪：发起方开握手；被动方静默等对方 hello。
-      if (net.chatSession) flushChatWires(net.chatSession.start());
+      // 用 kick（幂等）而非 start：身份若尚未就绪，等 identityRestore 后续接，不会漏发 hello。
+      if (net.chatSession) flushChatWires(net.chatSession.kick());
     },
     onIce: onNetIce
     // 观战端必须收 host 的 qin-spectator 主通道；否则 label 不匹配会被 NetPeer 丢帧/误判未连接。
@@ -2215,7 +2247,7 @@ async function netReconnect(): Promise<void> {
   const peer = new NetPeer(fresh, {
     onMessage: onNetWire,
     onChatMessage: onChatWire,
-    onChatOpen: () => { if (net.chatSession) flushChatWires(net.chatSession.start()); },
+    onChatOpen: () => { if (net.chatSession) flushChatWires(net.chatSession.kick()); },
     onIce: onNetIce
   }, role === 'spectator' ? 'qin-spectator' : 'qin-move', true);
   // 换控制器 = 换一条干净的事件总线：避免重连后 net:move 监听器叠加导致重复发包
@@ -2318,7 +2350,7 @@ async function netAcceptJoin(): Promise<void> {
       for (const w of out.wires) peer.sendChat(w);
     },
     onChatOpen: () => {
-      const out = specChat.start();
+      const out = specChat.kick();
       for (const w of out.wires) peer.sendChat(w);
     },
     onIce: (kind) => {
@@ -2897,6 +2929,8 @@ function startLoop(): void {
   let last = performance.now();
   let loopErrCount = 0;
   let lastLoopErrAt = 0;
+  // T-IM 看门狗：每 ~1s 幂等重驱 chat 握手，兜住"首帧在通道 open 前被丢弃"的时序死锁。
+  let chatHandshakeAt = 0;
   // T-011：悔棋按钮刷新的"busy 下降沿"影子状态。
   // 根因：走子收尾 done() 在 CombatDirector 的 onComplete 内触发，此刻 _state 尚未归 IDLE，
   // isBusy 仍为 true ⇒ canRequestUndo 因 busy 拒绝 ⇒ 按钮被刷灰；随后 _state 归 IDLE 但无人再刷新。
@@ -2906,6 +2940,15 @@ function startLoop(): void {
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
     try {
+    // T-IM 握手看门狗：联机态且尚未 ready 时每秒幂等重发缓存握手帧，直到会话就绪。
+    // 会话一旦 ready，driveChatHandshake 内全部跳过，零开销。
+    if (now - chatHandshakeAt > 1000) {
+      chatHandshakeAt = now;
+      if (net.modeRole && net.identity && (
+        (net.chatSession && !net.chatSession.isReady) ||
+        net.spectators.some(s => s.chatSession && !s.chatSession.isReady)
+      )) driveChatHandshake();
+    }
     // ★ timeScale 集成：hitstop 期间 worldDt=0 ⇒ 世界冻（补间/粒子/相机）；屏震走墙钟 rawDt
     // 🔴 59 §7.2：终局 GroupBeat 直接驱动棋子，角色世界时间归零；粒子/旗/光尘另走 envDt。
     const routActive = !!(routSequence && routSequence.active);

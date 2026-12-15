@@ -1562,16 +1562,20 @@ export class HUD {
     this.imChatList.scrollTop = this.imChatList.scrollHeight;
   }
 
-  /** SAS 展示：4×4 等宽分组 + 首次确认按钮；trusted=true 时只提示已信任。 */
-  setChatSas(sas: string, trusted: boolean): void {
+  /** SAS 展示（可选核验）：4×4 等宽分组 + 核验按钮；verified=true 时只显示已核验徽章。 */
+  setChatSas(sas: string, verified: boolean): void {
     if (!this.imChatSas) return;
     this.imChatSas.hidden = !sas;
     const code = this.imChatSas.querySelector('.im-sas-code');
     const note = this.imChatSas.querySelector('.im-sas-note');
+    const label = this.imChatSas.querySelector('.im-sas-label');
     const btn = this.imChatSasConfirm;
     if (code) code.textContent = sas || '';
-    if (note) note.textContent = trusted ? '已信任该棋友（自动加密）' : '请通过语音/其他 App 与对方逐字核对，一致后确认';
-    if (btn) (btn as HTMLElement).hidden = trusted;
+    if (label) label.textContent = verified ? '该棋友身份已核验' : '可选核验 · 与对方核对安全码';
+    if (note) note.textContent = verified
+      ? '已核对并通过语音/其他 App 确认，消息始终端到端加密'
+      : '消息已加密、可直接发言；如需确认对方身份，逐字核对后点下方按钮';
+    if (btn) (btn as HTMLElement).hidden = verified;
   }
 
   /** 禁用态：输入/发送置灰，title 给原因（纯语义，不弹窗）。 */

@@ -2,8 +2,10 @@
  * chatSession.ts —— 一条 qin-chat 链路的 E2EE 会话状态机（T-IM-A4 / 契约 §7）
  *
  * 信任边界：用户间交互。握手 hello(签名身份) → kem(封装会话密钥) → 双方同 SAS。
- * SAS 首次人眼比对后按 uid 记入信任表（TOFU），同 UID 后续静默。
- * KEM 不自带认证 → 未确认信任前禁止发送（安全第一），接收仍放行以便看到对端。
+ * 会话密钥建立即可发言（TOFU）：消息全程 AES-256-GCM 加密，加密强度与是否核验 SAS 无关。
+ * SAS 是密码学上唯一的带外认证锚点，但在本产品降级为「可选核验」：
+ *   愿意核对的人可比对 SAS 并把 uid 记入信任表（下次显示已核验徽章），不核对也能聊天。
+ * 把 SAS 从发言硬门禁解绑，避免「提示核对但看不到码 → 既不能聊也点不了确认」的死锁。
  *
  * 纯逻辑：不 import three、不碰 DOM；send 不触网，只产出 wire 交调用方发。
  * 每条链路（host↔guest / host↔spectator）各持一个实例，互不共享会话密钥。
@@ -23,7 +25,8 @@ import { utf8Encode, bytesToBase64Url } from './net/bin.js';
 
 export interface ChatSessionOptions {
   role: Role;
-  identity: IdentityKeys | null;   // 未设置身份 → 会话不可用（UI 提示设置）
+  /** 构造时可为空；setIdentity() 后注入（先进对局后设恢复码的真实时序）。 */
+  identity: IdentityKeys | null;
   nick: string;
   gameIndex: number;
   /** 由谁先发 hello：host 侧 true；guest / spectator false。 */
@@ -57,35 +60,82 @@ export class ChatSession {
   private peerSeq = new Map<string, number>();
   /** relay 帧不带 seq，host 侧按接收顺序分配独立序号。 */
   private relaySeq = 0;
+  /**
+   * 握手帧缓存（🔴 重发锁）：hello / kem 一旦算出就缓存原帧。
+   * DataChannel 尚未 open 时 sendChat 会静默失败，必须能原样重发同一帧——
+   * 绝不能重新封装 kem（换共享密钥会让双方 SAS 漂移）。
+   */
+  private cachedHello: string | null = null;
+  private cachedKem: string | null = null;
 
   constructor(private readonly opt: ChatSessionOptions) {}
+
+  /**
+   * 身份后置注入：用户可先进对局、后设置恢复码。注入后由 kick() 续接握手。
+   * 幂等：同一身份重复注入无害。
+   */
+  setIdentity(identity: IdentityKeys): void { this.opt.identity = identity; }
 
   get isReady(): boolean { return this.state === 'ready' && !!this.sessionKey; }
   get sasCode(): string | null { return this.sas; }
   get peerUid(): string | null { return this.peer?.uid ?? null; }
   /**
-   * 观战链路的带外信任根是 host 亲手发出的观战码：观众只连 host，
-   * 无需 SAS 人眼比对（否则并发多个观众会产生多个 SAS，UI 无法一一展示）。
-   * KEM 会话仍建立、文本仍 AES-GCM 加密；这里只放宽 TOFU 的「已确认」门槛。
+   * 对方 uid 是否已通过 SAS 带外核验并记入信任表（仅用于 UI「已核验」徽章，不再是发言门槛）。
+   * 观战链路的带外信任根是 host 亲手发出的观战码：观众只连 host，无需 SAS 人眼比对
+   * （否则并发多个观众会产生多个 SAS，UI 无法一一展示），故恒视为已核验。
    */
-  get isTrusted(): boolean {
+  get isVerified(): boolean {
     if (this.opt.role === 'spectator') return this.isReady && !!this.peer;
     return !!this.peer && this.opt.trustedUids.has(this.peer.uid);
   }
-  /** 是否已完成「首次 SAS 确认」（信任已记入表）。 */
-  get canSend(): boolean { return this.isReady && this.isTrusted; }
+  /** 发言门槛：会话密钥建立即可。加密强度与 SAS 核验与否无关（TOFU）。 */
+  get canSend(): boolean { return this.isReady; }
 
-  /** 初始化：发起方发 hello；被动方静默等待。 */
+  /**
+   * 初始化：等价于 kick()，保留旧调用点兼容。
+   * 身份缺失时额外给出提示（kick 本身静默，避免看门狗刷屏）。
+   */
   start(): ChatSessionOut {
-    const out = this.empty();
-    if (!this.opt.identity) {
+    const out = this.kick();
+    if (!this.opt.identity && !out.wires.length) {
       out.events.push({ kind: 'notice', text: '未设置身份，聊天不可用（请先在身份入口生成或恢复恢复码）' });
+    }
+    return out;
+  }
+
+  /**
+   * 握手驱动（可重复调用，幂等发送、可重发）：解开「先建对局后设身份」与
+   * 「通道尚未 open 导致首帧静默丢弃」两类死锁。
+   *
+   * - 身份未就绪：不发帧；由 setIdentity() 后再次 kick 续接。
+   * - 发起方（host）：idle → 生成并缓存 hello；hello-sent/await-kem → 重发缓存的同一帧。
+   *   await-kem 不回退（不能退回 hello-sent，否则永远收不到 kem）。
+   * - 被动方（guest/观众）：收到 hello 记下 peer 后，若有身份则完成握手；
+   *   ready 后收到重发 hello 会重发缓存的 hello+kem（同一会话密钥，SAS 不变）。
+   * - ready 后：不发任何帧。
+   *
+   * 所有帧都来自缓存，重发绝不重新封装/重新签名出不同的密钥或 SAS。
+   */
+  kick(): ChatSessionOut {
+    const out = this.empty();
+    if (!this.opt.identity || this.state === 'ready') return out;
+
+    if (this.opt.initiator) {
+      // 发起方：尚无 hello → 生成缓存；已有 → 原样重发。状态保持 await-kem 不回退。
+      if (!this.cachedHello) {
+        this.cachedHello = encodeChatWire(this.helloWire());
+        if (this.state === 'idle') this.state = 'hello-sent';
+      }
+      out.wires.push(this.cachedHello);
       return out;
     }
-    if (this.opt.initiator) {
-      out.wires.push(encodeChatWire(this.helloWire()));
-      this.state = 'hello-sent';
+
+    // 被动方：没收到对方 hello（无 peer）时静默等待，由 onHello 驱动。
+    if (!this.peer) return out;
+    if (this.state === 'idle' || this.state === 'hello-sent') {
+      this.guestFinishHandshake(out);
     }
+    // await-kem 对被动方不会出现；ready 已在上方返回。
     return out;
   }
 
@@ -132,9 +182,7 @@ export class ChatSession {
     if (!this.isReady || !this.sessionKey) {
       out.events.push({ kind: 'notice', text: '加密会话尚未建立，请稍候' }); return out;
     }
-    if (!this.isTrusted) {
-      out.events.push({ kind: 'notice', text: '请先核对并确认对方安全码后再发言' }); return out;
-    }
+    // SAS 核验为可选：会话就绪即可发言，消息始终 AES-256-GCM 加密。
     const ct = sealChat(this.sessionKey, text);
     // 观战席只与 host 有一条会话：发 relay 帧让 host 解密后用各链路会话重加密扇出。
     // 其余角色（host/guest）直发标准 chat 帧。
@@ -159,11 +207,14 @@ export class ChatSession {
     return out;
   }
 
-  /** 用户点「确认安全码」：把对方 uid 记入信任 → 解禁发送。 */
+  /**
+   * 用户核对 SAS 后点「标记为已核验」：把对方 uid 记入信任表，仅用于徽章/后续提示。
+   * 不调用也不影响收发——核验是可选增强，不是发言前置条件。
+   */
   confirmTrust(): ChatSessionEvent {
     if (!this.peer) return { kind: 'notice', text: '对方身份尚未就绪' };
     this.opt.trustedUids.add(this.peer.uid);
-    return { kind: 'notice', text: '已确认安全码，此后与该棋友通信将自动信任' };
+    return { kind: 'notice', text: '已标记该棋友身份（本次安全码已核对），下次连接将显示已核验' };
   }
 
   // —— 供 host 做跨链路转发：解/加密载荷（会话密钥不出模块）——
@@ -203,33 +254,48 @@ export class ChatSession {
       out.events.push({ kind: 'notice', text: '对方身份数据非法，已拒绝' });
       return out;
     }
-    // 被动方回自己的 hello（让对端也能验我方身份）。
-    // KEM 角色固定：只有「收到 hello 且在等待」的一方封装并发 kem；
-    // 发起方只收 kem 并解封装，避免双方各封装一次得到两个不同共享密钥。
-    if (!this.opt.initiator && this.state === 'idle') {
-      out.wires.push(encodeChatWire(this.helloWire()));
+    // 发起方：已发 hello 收到对方 hello → 转入等 kem；这里只记录对方身份，不封装。
+    if (this.opt.initiator && (this.state === 'idle' || this.state === 'hello-sent')) {
+      this.state = 'await-kem';
+      return out;
     }
-    if (this.state === 'idle' || this.state === 'hello-sent') {
-      if (!this.opt.identity) return out;
-      if (!this.opt.initiator) {
-        // 被动方：用对方公钥封装 → 自己立刻得到 sharedSecret/sessionKey/sas，发 kem 给对方。
-        const est = establishSession(this.peer.kemPk);
-        this.sessionKey = est.sessionKey;
-        this.sas = est.sas;
-        this.state = 'ready';
-        out.wires.push(encodeChatWire({ v: 1, t: 'kem', from: this.opt.role, ct: bytesToBase64Url(est.kemCt) }));
-        const trusted = this.isTrusted;
-        out.events.push({
-          kind: 'ready',
-          text: trusted ? '加密聊天已就绪（已信任该棋友）' : '请与对方核对安全码（首次），确认后方可发言',
-          sas: est.sas, trusted
-        });
-      } else {
-        // 发起方：已发 hello，等对方 kem；这里只记录对方身份，不封装。
-        this.state = 'await-kem';
-      }
+    // 被动方 ready 后收到发起方重发的 hello → 原样回缓存的 hello+kem，帮对端拿到 kem。
+    // 🔴 关键：绝不重新封装（否则共享密钥/SAS 漂移）。
+    if (!this.opt.initiator && this.state === 'ready') {
+      if (this.cachedHello) out.wires.push(this.cachedHello);
+      if (this.cachedKem) out.wires.push(this.cachedKem);
+      return out;
+    }
+    // 被动方：身份尚未就绪时不能封装，先记下 peer，等 setIdentity() 后由 kick() 续接完成握手。
+    if (!this.opt.identity) return out;
+    if (!this.opt.initiator && (this.state === 'idle' || this.state === 'hello-sent')) {
+      this.guestFinishHandshake(out);
     }
     return out;
+  }
+
+  /**
+   * 被动方完成握手：回自己的 hello（让对端验我方身份）+ 用对方公钥封装 → 立即得到
+   * sharedSecret/sessionKey/sas，发 kem 给对方。KEM 角色固定，只有被动方封装。
+   * 缓存两帧：首帧因 DataChannel 未 open 被丢弃时，kick/onHello 可原样重发。
+   */
+  private guestFinishHandshake(out: ChatSessionOut): void {
+    if (!this.opt.identity || !this.peer) return;
+    if (!this.cachedHello) this.cachedHello = encodeChatWire(this.helloWire());
+    if (!this.cachedKem) {
+      const est = establishSession(this.peer.kemPk);
+      this.sessionKey = est.sessionKey;
+      this.sas = est.sas;
+      this.cachedKem = encodeChatWire({ v: 1, t: 'kem', from: this.opt.role, ct: bytesToBase64Url(est.kemCt) });
+      this.state = 'ready';
+      const trusted = this.isVerified;
+      out.events.push({
+        kind: 'ready',
+        text: trusted ? '加密聊天已就绪（该棋友已核验）' : '加密聊天已就绪，可直接发言；如需核验身份可与对方核对下方安全码',
+        sas: est.sas, trusted
+      });
+    }
+    out.wires.push(this.cachedHello, this.cachedKem);
   }
 
   private onKem(w: Extract<ChatWire, { t: 'kem' }>, out: ChatSessionOut): ChatSessionOut {
@@ -244,10 +310,10 @@ export class ChatSession {
       this.sessionKey = acc.sessionKey;
       this.sas = acc.sas;
       this.state = 'ready';
-      const trusted = this.isTrusted;
+      const trusted = this.isVerified;
       out.events.push({
         kind: 'ready',
-        text: trusted ? '加密聊天已就绪（已信任该棋友）' : '请与对方核对安全码（首次），确认后方可发言',
+        text: trusted ? '加密聊天已就绪（该棋友已核验）' : '加密聊天已就绪，可直接发言；如需核验身份可与对方核对下方安全码',
         sas: acc.sas,
         trusted
       });
