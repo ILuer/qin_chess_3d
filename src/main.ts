@@ -2532,10 +2532,18 @@ async function netQuickRoom(): Promise<void> {
   if (net.modeRole !== 'host' || !net.peer) {
     hud.showToast('请先创建对局再开启快速房间', 'warn'); return;
   }
-  if (net.signalTransport) { hud.showToast('快速房间已开启', 'info'); return; }
+  if (net.signalTransport) {
+    // 幂等重入也必须「可恢复」：重新出二维码/链接并展开联机面板，
+    // 而不是只弹一句 toast 就什么都不做（曾导致二维码被关后点按钮无反应）。
+    hud.openNetPanel();
+    showQuickRoomPanel('guest', true);
+    hud.showToast('快速房间已开启，房间二维码已重新显示', 'info', 3);
+    return;
+  }
   net.roomSecret = net.roomSecret || createRoomSecret();
   net.signalUrl = await selectBestSignalBroker();
   startSignalTransport('host');
+  hud.openNetPanel();                     // 二维码在常驻面板，确保面板可见
   showQuickRoomPanel('guest', true);      // 立即出二维码/链接，对方可先扫码订阅
   void netOffer();                        // offer 码生成后经信令自动发布
 }
@@ -2999,6 +3007,7 @@ async function boot(): Promise<void> {
     onNetOfflineCode: () => {
       const link = netOfflineRoomLink();
       if (!link) { hud.showToast('请先创建对局再生成房间链接', 'warn'); return; }
+      hud.openNetPanel();
       showQuickRoomPanel('guest', false);
       hud.showToast('离线房间链接已生成：对方扫码/点链接后按浮层换码', 'info', 4);
     },

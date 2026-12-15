@@ -333,7 +333,25 @@
         <button id="btn-net-spectator" class="btn" type="button" hidden>房间邀请码</button>
         <button id="btn-net-leave" class="btn btn-danger" type="button">离开对局</button>
       </div>
-      <p class="net-hint">按提示在浮层内完成对局码交换；连上后这里会显示双方昵称、座位与胜场。身份与聊天在左下角「联机会话」面板。</p>
+      <!-- 房间分享区常驻联机面板：生命周期与对局码浮层完全解耦。
+           浮层按握手阶段自动开关，二维码/链接必须在整个对局期随时可看可分享，
+           因此绝不放进浮层（曾导致 signal-connecting 关浮层时二维码一起消失）。 -->
+      <div id="net-quick" class="net-quick" hidden>
+        <div class="net-quick-row">
+          <button id="btn-net-quick" class="btn" type="button">开启快速房间（一键连接）</button>
+          <button id="btn-net-offline-code" class="btn" type="button">离线房间链接</button>
+        </div>
+        <div id="net-qr-box" class="net-qr-box" hidden>
+          <img id="net-qr-img" class="net-qr-img" alt="房间二维码" />
+          <span id="net-qr-hint" class="net-qr-hint">手机扫码或复制链接发给对方</span>
+        </div>
+        <div id="net-link-field" class="net-field" hidden>
+          <label for="net-link">房间链接</label>
+          <textarea id="net-link" class="net-code" rows="2" readonly spellcheck="false"></textarea>
+          <button id="btn-net-link-copy" class="btn net-copy-btn" type="button">复制房间链接</button>
+        </div>
+      </div>
+      <p class="net-hint">联机面板常驻显示房间二维码与链接，可随时扫码邀请对方或观众。手动换码在对局码浮层内完成；身份与聊天在左下角「联机会话」面板。</p>
     </div>
   </div>
 
@@ -430,22 +448,6 @@
       <div id="net-code-field" class="net-field net-receive" hidden>
         <label id="net-code-label" for="net-code">把对方发来的贴到这里</label>
         <textarea id="net-code" class="net-code" rows="3" spellcheck="false" placeholder=""></textarea>
-      </div>
-      <!-- 快速房间：公共信令一键连通 / 离线房间扫码点链接；二维码为 <img data URL>，不碰 innerHTML -->
-      <div id="net-quick" class="net-quick" hidden>
-        <div class="net-quick-row">
-          <button id="btn-net-quick" class="btn" type="button">开启快速房间（一键连接）</button>
-          <button id="btn-net-offline-code" class="btn" type="button">离线房间链接</button>
-        </div>
-        <div id="net-qr-box" class="net-qr-box" hidden>
-          <img id="net-qr-img" class="net-qr-img" alt="房间二维码" />
-          <span id="net-qr-hint" class="net-qr-hint">手机扫码或复制链接发给对方</span>
-        </div>
-        <div id="net-link-field" class="net-field" hidden>
-          <label for="net-link">房间链接</label>
-          <textarea id="net-link" class="net-code" rows="2" readonly spellcheck="false"></textarea>
-          <button id="btn-net-link-copy" class="btn net-copy-btn" type="button">复制房间链接</button>
-        </div>
       </div>
       <div class="net-status" id="net-modal-status">未选择角色</div>
     </div>

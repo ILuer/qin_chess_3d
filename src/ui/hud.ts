@@ -107,6 +107,13 @@ export interface NetPhaseView {
   copyVisible: boolean;
   /** 码浮层在本阶段是否自动弹出 */
   modalVisible: boolean;
+  /**
+   * 「重新打开对局码」按钮是否可见（独立真源，与 modalVisible 解耦）。
+   * 语义：本阶段浮层内承载了用户可能想再看一次的「对局码/发码内容」才显示。
+   * 🔴 二维码在常驻联机面板，不属于浮层内容，因此不进这个判断——
+   *   绝不能让「关浮层」把二维码或它的重开入口一起带走（历史 UX 事故根因）。
+   */
+  reopenVisible: boolean;
 }
 
 type PhaseBase = Omit<NetPhaseView, 'code' | 'shareCode' | 'status'> & { statusWord: string };
@@ -117,35 +124,35 @@ const NET_PHASE_TABLE: Record<NetPhase, PhaseBase> = {
     codeVisible: false, codeEditable: false, placeholder: '', statusWord: '未选择角色',
     seatsVisible: false, rolesVisible: true,
     shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
-    modalVisible: false
+    modalVisible: false, reopenVisible: false
   },
   'host-input': {
     label: '对局码', buttonText: '生成对局码', buttonAction: 'offer', buttonDisabled: false,
     codeVisible: false, codeEditable: false, placeholder: '', statusWord: '准备生成对局码',
     seatsVisible: false, rolesVisible: false,
     shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
-    modalVisible: true
+    modalVisible: true, reopenVisible: false
   },
   'host-code-ready': {
     label: '把这段发给对方', buttonText: '复制发给对方', buttonAction: 'copy', buttonDisabled: false,
     codeVisible: false, codeEditable: false, placeholder: '', statusWord: '对局码已生成，发给对方',
     seatsVisible: false, rolesVisible: false,
     shareLabel: '把这段发给对方', shareVisible: true, copyText: '复制发给对方', copyVisible: false,
-    modalVisible: true
+    modalVisible: true, reopenVisible: true
   },
   'host-await-peer': {
     label: '把对方发来的贴到这里', buttonText: '确认连接', buttonAction: 'connect', buttonDisabled: false,
     codeVisible: true, codeEditable: true, placeholder: '把对方发来的贴到这里', statusWord: '已发出确认，等待连接',
     seatsVisible: false, rolesVisible: false,
     shareLabel: '把这段发给对方', shareVisible: true, copyText: '复制发给对方', copyVisible: true,
-    modalVisible: true
+    modalVisible: true, reopenVisible: true
   },
   'host-await-join': {
     label: '把观众发来的加入请求贴到这里', buttonText: '生成回执', buttonAction: 'join', buttonDisabled: false,
     codeVisible: true, codeEditable: true, placeholder: '把观众发来的加入请求贴到这里', statusWord: '等待观众加入请求',
     seatsVisible: false, rolesVisible: false,
     shareLabel: '房间邀请码（可群发）', shareVisible: true, copyText: '复制邀请码', copyVisible: true,
-    modalVisible: true
+    modalVisible: true, reopenVisible: true
   },
   'host-join-answer-ready': {
     label: '把下一位观众的加入请求贴到这里', buttonText: '生成下一位回执', buttonAction: 'join', buttonDisabled: false,
@@ -153,28 +160,28 @@ const NET_PHASE_TABLE: Record<NetPhase, PhaseBase> = {
     statusWord: '回执已生成并发回；可继续贴下一位加入请求',
     seatsVisible: false, rolesVisible: false,
     shareLabel: '把这段回执发回该观众', shareVisible: true, copyText: '复制回执', copyVisible: true,
-    modalVisible: true
+    modalVisible: true, reopenVisible: true
   },
   'guest-await-input': {
     label: '把对方发来的贴到这里', buttonText: '加入对局', buttonAction: 'answer', buttonDisabled: false,
     codeVisible: true, codeEditable: true, placeholder: '把对方发来的贴到这里', statusWord: '等待粘贴对局码',
     seatsVisible: false, rolesVisible: false,
     shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
-    modalVisible: true
+    modalVisible: true, reopenVisible: true
   },
   'spectator-await-invite': {
     label: '把房主发来的房间邀请码贴到这里', buttonText: '生成加入请求', buttonAction: 'answer', buttonDisabled: false,
     codeVisible: true, codeEditable: true, placeholder: '把房主发来的房间邀请码贴到这里', statusWord: '等待粘贴房间邀请码',
     seatsVisible: false, rolesVisible: false,
     shareLabel: '把这段发回房主', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
-    modalVisible: true
+    modalVisible: true, reopenVisible: true
   },
   'guest-code-ready': {
     label: '把这段发给对方', buttonText: '复制发给对方', buttonAction: 'copy', buttonDisabled: false,
     codeVisible: false, codeEditable: false, placeholder: '', statusWord: '对局码已生成，发给对方',
     seatsVisible: false, rolesVisible: false,
     shareLabel: '把这段发给对方', shareVisible: true, copyText: '复制发给对方', copyVisible: false,
-    modalVisible: true
+    modalVisible: true, reopenVisible: true
   },
   'spectator-join-ready': {
     label: '把房主回复的回执贴到这里', buttonText: '确认回执', buttonAction: 'connect', buttonDisabled: false,
@@ -182,14 +189,14 @@ const NET_PHASE_TABLE: Record<NetPhase, PhaseBase> = {
     statusWord: '加入请求已生成并发回；收到回执后贴回此处即可观战',
     seatsVisible: false, rolesVisible: false,
     shareLabel: '把这段加入请求发回房主', shareVisible: true, copyText: '复制加入请求', copyVisible: true,
-    modalVisible: true
+    modalVisible: true, reopenVisible: true
   },
   'spectator-answer-accepted': {
     label: '房主回执已确认', buttonText: '', buttonAction: '', buttonDisabled: true,
     codeVisible: false, codeEditable: false, placeholder: '', statusWord: '已确认回执，等待连接',
     seatsVisible: false, rolesVisible: false,
     shareLabel: '把这段发回房主', shareVisible: false, copyText: '复制加入请求', copyVisible: false,
-    modalVisible: false
+    modalVisible: false, reopenVisible: false
   },
   /** 公共信令自动握手中：不需要任何手动贴码，浮层不弹输入码框。 */
   'signal-connecting': {
@@ -197,21 +204,21 @@ const NET_PHASE_TABLE: Record<NetPhase, PhaseBase> = {
     codeVisible: false, codeEditable: false, placeholder: '', statusWord: '正在通过公共信令自动连接，请稍候…',
     seatsVisible: true, rolesVisible: false,
     shareLabel: '', shareVisible: false, copyText: '', copyVisible: false,
-    modalVisible: false
+    modalVisible: false, reopenVisible: false
   },
   connected: {
     label: '对局信息', buttonText: '已连接', buttonAction: '', buttonDisabled: true,
     codeVisible: false, codeEditable: false, placeholder: '', statusWord: '已连接',
     seatsVisible: true, rolesVisible: false,
     shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
-    modalVisible: false
+    modalVisible: false, reopenVisible: false
   },
   disconnected: {
     label: '对局信息', buttonText: '已断线', buttonAction: '', buttonDisabled: true,
     codeVisible: false, codeEditable: false, placeholder: '', statusWord: '已断线（可在高级选项重连）',
     seatsVisible: true, rolesVisible: false,
     shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
-    modalVisible: false
+    modalVisible: false, reopenVisible: false
   }
 };
 
@@ -1384,7 +1391,10 @@ export class HUD {
       btn.textContent = view.copyText;
       btn.hidden = !view.copyVisible;
     }
-    if (this.btnNetModalReopen) (this.btnNetModalReopen as HTMLElement).hidden = !view.modalVisible;
+    // 🔴 重开入口按「浮层是否有可重看的码内容」显示，不跟 modalVisible 绑定。
+    // 信令/连接态 modalVisible=false 只表示不自动弹浮层，不代表用户失去了分享二维码的入口
+    // ——二维码现在常驻联机面板，与浮层生命周期彻底解耦。
+    if (this.btnNetModalReopen) (this.btnNetModalReopen as HTMLElement).hidden = !view.reopenVisible;
     // ⑥ 浮层按阶段弹出：换阶段清除「用户已关闭」；同阶段的重复刷新尊重用户选择。
     if (phase !== this._netModalPhase) {
       this._netModalPhase = phase;
@@ -1420,8 +1430,11 @@ export class HUD {
     }
     if (this.btnNetQuick) {
       const btn = this.btnNetQuick as HTMLButtonElement;
-      btn.disabled = s.quickEnabled === false;
-      if (s.quickEnabled === false) btn.textContent = '快速房间已开启';
+      // 🔴 房间已开启时按钮仍可点：语义从「开启」转为「重新显示二维码」。
+      // 禁用它曾导致二维码一旦被收起，用户点按钮毫无反应（UX 死胡同）。
+      // 点击走 netQuickRoom 幂等分支，重绘二维码并展开面板，始终给得出反馈。
+      btn.disabled = false;
+      btn.textContent = s.quickEnabled === false ? '重新显示房间二维码' : '开启快速房间（一键连接）';
     }
   }
 
