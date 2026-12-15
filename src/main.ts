@@ -75,9 +75,7 @@ import {
 } from './net/signalTransport.ts';
 // 公共信令网络质量择优：建房时并行 CONNECT→CONNACK 测速，最快节点写进房间链接
 import {
-  probeAll, rankBrokers, pickBestBroker, isCacheFresh,
-  encodeProbeCache, decodeProbeCache, PROBE_CACHE_KEY, PROBE_CACHE_TTL_MS,
-  brokerMenuItems, type BrokerProbe
+  probeAll, rankBrokers, brokerMenuItems, brokerLabel, type BrokerProbe
 } from './net/serviceProbe.ts';
 // T-IM：P2P 即时通讯（身份根 + E2EE 会话 + 本地存储 + 双通道）
 import {
@@ -187,6 +185,7 @@ interface NetRuntime {
   brokerProbes: BrokerProbe[] | null; // 最近一次网络质量探测结果（下拉菜单数据源）
   probeAt: number | null;             // 最近一次探测时间戳（提示"测于 xx:xx"）
   signalTransport: MqttSignalTransport | null; // 公共信令传输实例（可选）
+  signalLiveBroker: string | null;    // 实测连上的 broker（transport.onStatus 回写）；下拉显示的唯一真源
   publishedOfferCode: string | null;  // 已投递到信令层的 offer 码；同码不重复 publish（重连码不同会重发）
   disconnected: boolean;              // 断线态（可重连），区别于 halted 停局
   pendingSnapshot: SessionSnapshot | null; // 重连建连后由 host 推送的权威快照
@@ -231,7 +230,7 @@ const net: NetRuntime = {
   modeRole: null, session: null, peer: null, controller: null,
   mySeat: null, ready: false, halted: false, queue: [], prevAiEnabled: true,
   matchSession: null, spectators: [], roomId: null, roomHostUid: null,
-  roomCapacity: DEFAULT_ROOM_CAPACITY, roomScope: 'open', roomSecret: null, signalUrl: null, preferredBroker: null, brokerProbes: null, probeAt: null, signalTransport: null, publishedOfferCode: null, disconnected: false,
+  roomCapacity: DEFAULT_ROOM_CAPACITY, roomScope: 'open', roomSecret: null, signalUrl: null, preferredBroker: null, brokerProbes: null, probeAt: null, signalTransport: null, signalLiveBroker: null, publishedOfferCode: null, disconnected: false,
   pendingSnapshot: null, gameRecorded: false, lastScoreDigest: null,
   undoPending: null, undoTimer: null,
   uiPhase: 'idle',
@@ -1637,6 +1636,10 @@ function startSignalTransport(role: RoomLinkRole): void {
       },
       onStatus: (status) => {
         if (status === 'connected' || status === 'fallback') {
+          // 🔴 实测真源：把真正连上的 broker 回写菜单，覆盖「快检未响应」预估，
+          // 让下拉显示与下面的「已连接」toast 以同一事实说话，杜绝相悖提示。
+          net.signalLiveBroker = net.signalTransport?.activeBroker ?? net.signalUrl;
+          paintBrokerMenu();
           // 🔴 客人订阅成功后主动报到了 broker —— 房主若早发了 offer，收此请求会重发。
           // 不依赖 broker retained（实测公共 EMQX 的 QoS0 retained 不回放给晚订阅者）。
           if (role === 'guest') net.signalTransport?.publish(SIG_CTRL_HELLO);
@@ -1644,8 +1647,10 @@ function startSignalTransport(role: RoomLinkRole): void {
           if (role === 'host' && net.publishedOfferCode) net.signalTransport?.publish(net.publishedOfferCode);
         }
         if (status === 'connected') hud.showToast('公共信令已连接，等待对方加入', 'success', 3);
-        else if (status === 'fallback') hud.showToast('主信令不可用，已自动切换备用节点', 'warn', 3.5);
+        else if (status === 'fallback') hud.showToast('主信令未响应，已自动切换备用节点并连接', 'warn', 3.5);
         else if (status === 'failed') {
+          net.signalLiveBroker = null;   // 实测失败：清掉在线标记
+          paintBrokerMenu();
           // 全部 broker 失败：退出 signal-connecting（modalVisible=false），
           // 回退到对应角色的手动贴码阶段，浮层重新可用，不把用户锁死在空等待态。
           const fallback: NetPhase = role === 'host' ? HOST_AFTER_OFFER_PHASE
@@ -2501,26 +2506,33 @@ function showQuickRoomPanel(role: RoomLinkRole, quick: boolean): void {
   });
 }
 
+/** 当前探测轮次：递增用于丢弃过期回调（进入建房态的后台探测与点建房的重测可能重叠）。 */
+let probeRound = 0;
+
 /**
- * 读取探测结果：缓存新鲜（30min）直接复用；force=true 或缓存缺失时并行探测全部候选，
- * 成功写入 localStorage。返回 probes + 是否来自缓存 + 是否全部超时。
- * 只发 CONNECT/CONNACK，不碰房间 topic；客人不调用（节点由链接 sig 决定）。
+ * 一轮全新探测（无缓存）：先把全部候选以「检测中…」罗列到菜单，再逐节点回填实时质量，
+ * 整体硬超时到点强制结束，杜绝 UI 永久停在检测中。只发 CONNECT/CONNACK，不碰房间 topic。
+ * 客人不调用（节点由链接 sig 决定）。
  */
-async function loadProbeResults(force: boolean): Promise<{ probes: BrokerProbe[], fromCache: boolean }> {
-  const store = imStorage();
-  const now = Date.now();
-  if (!force && store) {
-    try {
-      const cache = decodeProbeCache(store.getItem(PROBE_CACHE_KEY));
-      if (isCacheFresh(cache, now)) return { probes: cache!.probes, fromCache: true };
-    } catch (e) { /* 缓存损坏则重新测速 */ }
-  }
-  const probes = await probeAll(DEFAULT_BROKERS, wsSocketFactory);
-  if (store) {
-    try { store.setItem(PROBE_CACHE_KEY, encodeProbeCache({ at: now, probes })); }
-    catch (e) { /* 隐私模式写盘失败：本次仍用测速结果，只是不缓存 */ }
-  }
-  return { probes, fromCache: false };
+async function loadProbeResults(): Promise<BrokerProbe[]> {
+  const round = ++probeRound;
+  // 先罗列：三态 rttMs=undefined 让每个候选立即显示「检测中…」，用户不必等测速完才看到列表。
+  net.brokerProbes = DEFAULT_BROKERS.map(url => ({ url, rttMs: undefined }));
+  net.probeAt = null;
+  paintBrokerMenu();
+  const probes = await probeAll(DEFAULT_BROKERS, wsSocketFactory, {
+    onProgress: (done) => {
+      if (round !== probeRound) return;   // 过期轮次的回调一律丢弃，防止旧结果污染新列表
+      net.brokerProbes = (net.brokerProbes || []).map(p => p.url === done.url ? done : p);
+      net.probeAt = Date.now();
+      paintBrokerMenu();                  // 每完成一个节点就刷新，实时显示网络质量
+    }
+  });
+  if (round !== probeRound) return net.brokerProbes || probes;  // 已被更新一轮接管
+  net.brokerProbes = probes;
+  net.probeAt = Date.now();
+  paintBrokerMenu();
+  return probes;
 }
 
 /** 当前应使用的节点：用户手选优先（须仍在候选内），否则取探测最快；全超时回退国内主节点。 */
@@ -2531,46 +2543,57 @@ function currentBrokerUrl(): string {
   return ranked[0] ?? DEFAULT_BROKERS[0];
 }
 
-/** 把探测结果渲染到下拉菜单：简称+实时延迟+质量，按质量排序，默认选中当前节点。 */
+/** 把探测结果渲染到下拉菜单：简称+快检延迟/状态，按质量排序，默认选中当前节点。 */
 function paintBrokerMenu(): void {
   const probes = net.brokerProbes || [];
-  const measured = probes.filter(p => p.rttMs !== null).length;
+  // rttMs=undefined 是「检测中」第三态，不能算作已测节点。
+  const completed = probes.filter(p => p.rttMs !== null && p.rttMs !== undefined).length;
+  const pending = probes.filter(p => p.rttMs === undefined).length;
+  const probing = pending > 0;            // 只要还有节点在测，按钮就显示「测速中…」并禁用防重入
   const locked = !!net.signalTransport;   // 建房后锁定，杜绝「选 A 连 B」
-  const selected = currentBrokerUrl();
+  const live = net.signalLiveBroker;      // 实测连上的节点（唯一真源），覆盖快检预估
+  const selected = live || currentBrokerUrl();
   const hhmm = net.probeAt ? new Date(net.probeAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : '';
+  let items = brokerMenuItems(probes);
   let hint: string;
-  if (probes.length === 0) hint = '正在检测各节点网络质量…';
-  else if (measured === 0) hint = `测于 ${hhmm} · 网络受限，各节点暂不可达，已默认选国内节点 · 可点「重新测速」`;
-  else hint = `测于 ${hhmm}${hhmm ? ' · ' : ''}延迟越低越流畅 · 双方自动使用同一节点${locked ? '（建房后已锁定）' : ''}`;
-  hud.setBrokerMenu(brokerMenuItems(probes), selected, { locked, hint });
+
+  if (live) {
+    // 实测口径：连上的节点置顶并标「● 实测在线」，其它节点保留快检信息但仅作参考。
+    items = items.map(it => it.url === live
+      ? { ...it, label: `● ${brokerLabel(it.url)} · 实测在线` }
+      : it);
+    hint = `实测已连接：${brokerLabel(live)} · 以实测为准（快检仅供建房前参考）`;
+  } else if (probing) {
+    hint = `正在快检网络质量：已完成 ${completed}/${probes.length}，结果实时刷新…`;
+  } else if (completed === 0) {
+    // 快检未响应不等于不可用：transport 会用更长超时 + 多节点回退实际尝试。
+    hint = `快检均无响应，建房时将自动逐个尝试全部节点（快检仅供参考）`;
+  } else {
+    hint = `快检 ${hhmm}${hhmm ? ' · ' : ''}延迟越低越流畅 · 双方自动使用同一节点${locked ? '（建房后已锁定）' : ''}`;
+  }
+  hud.setBrokerMenu(items, selected, { locked, hint, probing: live ? false : probing });
 }
 
 /**
- * 刷新（或首次填充）信令下拉菜单。房主进入建房态、点击「重新测速」时调用。
- * force=true 绕过缓存强制重测；探测期间先给即时反馈，完成后渲染。
+ * 刷新信令下拉菜单：每次调用都做一轮全新探测（无缓存），先把全部候选罗列为「检测中…」，
+ * 再逐节点回填实时质量。进入建房态（force=false 静默预填）、点「重新测速」（force=true 报结果）。
  */
 async function refreshBrokerMenu(force: boolean): Promise<void> {
-  if (!force && net.brokerProbes && net.probeAt && Date.now() - net.probeAt < PROBE_CACHE_TTL_MS) {
-    paintBrokerMenu();  // 内存里有新鲜结果，零等待
-    return;
-  }
-  if (force) hud.setBrokerMenu([], null, { hint: '正在重新检测各节点网络质量…', probing: true });
-  const { probes } = await loadProbeResults(force);
-  net.brokerProbes = probes;
-  net.probeAt = Date.now();
-  paintBrokerMenu();
+  if (net.signalTransport) return;        // 建房后节点已锁定，不再重测
+  const probes = await loadProbeResults();
   if (force) {
-    const measured = probes.filter(p => p.rttMs !== null).length;
-    hud.showToast(measured ? `测速完成：${measured} 个节点可用，已按质量排序` : '各节点均不可达，已默认选国内节点', measured ? 'info' : 'warn', 3);
+    const measured = probes.filter(p => p.rttMs !== null && p.rttMs !== undefined).length;
+    hud.showToast(measured ? `快检完成：${measured} 个节点有响应，已按延迟排序（建房时以实测为准）` : '快检均未响应，建房时将自动逐个尝试（快检仅供参考）', measured ? 'info' : 'warn', 3);
   }
 }
 
 /**
- * 建房时确定最终节点：确保有探测结果（房主进入建房态已后台探测，此处兜底），
- * 再按「手选优先 → 探测最快 → 国内主节点」返回。选出的节点写进房间链接 sig，客人沿用。
+ * 建房时确定最终节点：每次快速建房都重新探测一轮（用户明确要求实时质量、不缓存 30min），
+ * 探测结果先罗列后回填，再按「手选优先 → 探测最快 → 国内主节点」返回。
+ * 选出的节点写进房间链接 sig，客人沿用。
  */
 async function selectBestSignalBroker(): Promise<string> {
-  if (!net.brokerProbes || !net.probeAt) await refreshBrokerMenu(false);
+  await refreshBrokerMenu(false);
   const best = currentBrokerUrl();
   console.info(`[NET:signal] 建房选定节点：${best}${net.preferredBroker ? '（用户手选）' : '（探测择优）'}`);
   return best;
@@ -2875,6 +2898,7 @@ function netLeave(): void {
   net.spectators.length = 0;
   net.signalTransport?.stop();
   net.signalTransport = null;
+  net.signalLiveBroker = null;  // 清掉实测在线标记，下次建房回到快检预估口径
   net.publishedOfferCode = null;
   hud.setQuickRoom({ visible: false });
   net.roomId = null;

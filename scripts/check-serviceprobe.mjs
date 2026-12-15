@@ -1,20 +1,23 @@
 /**
- * check-serviceprobe.mjs —— 公共信令服务择优门禁
+ * check-serviceprobe.mjs —— 公共信令服务快检择优门禁
  *
- * 覆盖：CONNECT→CONNACK 测速计时 / CONNACK 拒绝判失败 / 建连异常与超时判失败 /
- *       只发 CONNECT 不订阅不发布 / 按 RTT 排序且失败排末尾 / 全失败回退 /
- *       缓存新鲜度与编解码坏数据 / 候选目录国内优先且全 WSS /
- *       SIGNAL_CODES 追加不破坏旧短码索引 / CSP 放行全部候选。
+ * 覆盖：CONNECT→CONNACK 测速计时 / CONNACK 拒绝判无响应 / 建连异常与超时 /
+ *       只发 CONNECT 不订阅不发布 / 三态（检测中/快检RTT/未响应）排序 /
+ *       逐节点 onProgress 实时回调 / 整体硬超时兜底 / 未响应不阻塞建连 /
+ *       候选目录国内优先且全 WSS / SIGNAL_CODES 旧短码兼容 / CSP 放行。
+ * 🔴 语义纪律：快检 null = 「未响应」而非「不可用」，实测连接为唯一真源；主流程无缓存。
  * 不触网（注入假 socket），node 可直接断言。
  */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  probeOneBroker, probeAll, rankBrokers, pickBestBroker, isCacheFresh,
-  encodeProbeCache, decodeProbeCache, PROBE_CONNECT_TIMEOUT_MS, PROBE_CACHE_TTL_MS,
+  probeOneBroker, probeAll, rankBrokers, pickBestBroker,
+  PROBE_CONNECT_TIMEOUT_MS, PROBE_OVERALL_TIMEOUT_MS,
   BROKER_LABELS, brokerLabel, signalQuality, brokerOptionLabel, brokerMenuItems
 } from '../src/net/serviceProbe.ts';
-import { DEFAULT_BROKERS } from '../src/net/signalTransport.ts';
+import {
+  DEFAULT_BROKERS, MqttSignalTransport
+} from '../src/net/signalTransport.ts';
 import {
   SIGNAL_CODES, encodeRoomCode, decodeRoomCode, ROOM_LINK_VERSION
 } from '../src/net/roomLink.ts';
@@ -30,7 +33,7 @@ async function okAsync(name, fn) {
   catch (e) { console.error('  ❌ ' + name + '\n     ' + (e.stack || e.message)); process.exitCode = 1; }
 }
 
-console.log('── 公共信令服务择优门禁 ──');
+console.log('── 公共信令服务快检择优门禁 ──');
 
 /** 假 socket：可配置建连即回 CONNACK / 回指定 code / 抛错 / 静默（超时）。 */
 function fakeSocket(behavior, clock) {
@@ -69,7 +72,7 @@ await okAsync('CONNACK(0) 测得 RTT（注入时钟），只发 CONNECT 不订�
   assert.ok(!ascii.includes('qin-chess'), '探测不得触碰房间 topic');
 });
 
-await okAsync('CONNACK 非 0（broker 拒绝）判为失败 null', async () => {
+await okAsync('CONNACK 非 0（broker 拒绝）判为未响应 null', async () => {
   const sockets = [];
   const p = probeOneBroker('wss://x.example/mqtt', () => { const s = fakeSocket('manual'); sockets.push(s); return s; });
   sockets[0].fireOpen();
@@ -77,7 +80,7 @@ await okAsync('CONNACK 非 0（broker 拒绝）判为失败 null', async () => {
   assert.equal((await p).rttMs, null);
 });
 
-await okAsync('建连抛错 / error 事件 / 超时 均判为失败 null', async () => {
+await okAsync('建连抛错 / error 事件 / 超时 均判为未响应 null', async () => {
   let r = await probeOneBroker('wss://bad.example/mqtt', () => { throw new Error('WS failed'); }, { connectTimeoutMs: 30 });
   assert.equal(r.rttMs, null, 'socketFactory 抛错');
   const sockets = [];
@@ -93,7 +96,7 @@ await okAsync('probeAll 并行：单个失败不影响其他结果', async () =>
   const sockets = [];
   const factory = () => { const s = fakeSocket('manual'); sockets.push(s); return s; };
   const pr = probeAll(['wss://a/mqtt', 'wss://b/mqtt'], factory, { connectTimeoutMs: 80 });
-  await new Promise(r => setTimeout(r, 0)); // 等 probeAll 同步创建完两个 socket
+  await new Promise(r => setTimeout(r, 0));
   assert.equal(sockets.length, 2, '两个节点各建一个 socket');
   sockets[0].fireOpen(); sockets[0].fireConnack(0);
   sockets[1].fireOpen(); sockets[1].fireError();
@@ -103,7 +106,46 @@ await okAsync('probeAll 并行：单个失败不影响其他结果', async () =>
   assert.equal(res[1].rttMs, null, '第二个失败');
 });
 
-ok('rankBrokers：RTT 升序，失败排末尾且保序', () => {
+await okAsync('probeAll onProgress 逐节点实时回调，完成一个报一个', async () => {
+  const sockets = [];
+  const factory = () => { const s = fakeSocket('manual'); sockets.push(s); return s; };
+  const seen = [];
+  const pr = probeAll(['wss://a/mqtt', 'wss://b/mqtt', 'wss://c/mqtt'], factory, {
+    connectTimeoutMs: 100,
+    onProgress: (r, done, total) => seen.push({ url: r.url, done, total })
+  });
+  await new Promise(r => setTimeout(r, 0));
+  // 逐个完成，验证回调按完成序触发且 done/total 正确
+  sockets[1].fireOpen(); sockets[1].fireConnack(0);
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(seen.length, 1, '完成第一个节点回调一次');
+  assert.equal(seen[0].url, 'wss://b/mqtt');
+  assert.deepEqual([seen[0].done, seen[0].total], [1, 3]);
+  sockets[0].fireOpen(); sockets[0].fireError();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(seen.length, 2, '完成第二个节点回调第二次');
+  sockets[2].fireOpen(); sockets[2].fireConnack(0);
+  const res = await pr;
+  assert.equal(res.length, 3);
+  assert.equal(seen.length, 3, '三个节点全部回调');
+  assert.deepEqual(seen.map(s => s.done), [1, 2, 3]);
+});
+
+await okAsync('probeAll 整体硬超时兜底：socket 静默挂起也不会永久卡住', async () => {
+  // 单节点超时设得很大，但整体 deadline 很短 → 必须到点强制结束
+  const factory = () => fakeSocket('silent');
+  const started = Date.now();
+  const res = await probeAll(['wss://hang1/mqtt', 'wss://hang2/mqtt'], factory, {
+    connectTimeoutMs: 5000,
+    overallTimeoutMs: 40
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(res.length, 2, '每个挂起节点都返回结果');
+  assert.ok(res.every(r => r.rttMs === null), '挂起节点记未响应');
+  assert.ok(elapsed < 800, `整体硬超时应在 ~40ms 结束，实际 ${elapsed}ms`);
+});
+
+ok('rankBrokers：RTT 升序，未响应排末尾且保序', () => {
   const ranked = rankBrokers([
     { url: 'wss://slow/mqtt', rttMs: 300 },
     { url: 'wss://fail1/mqtt', rttMs: null },
@@ -114,29 +156,32 @@ ok('rankBrokers：RTT 升序，失败排末尾且保序', () => {
   assert.deepEqual(ranked, ['wss://fast/mqtt', 'wss://mid/mqtt', 'wss://slow/mqtt', 'wss://fail1/mqtt', 'wss://fail2/mqtt']);
 });
 
-ok('pickBestBroker：最快者胜出；全失败保底返回首个候选（让 transport 继续回退）', () => {
-  // 全失败时 rankBrokers 仍按原序返回全部候选：首个即国内主节点，transport 仍有完整回退链。
+ok('rankBrokers 三态：检测中（undefined）排末尾，不干扰已测节点', () => {
+  const ranked = rankBrokers([
+    { url: 'wss://pending/mqtt', rttMs: undefined },
+    { url: 'wss://fast/mqtt', rttMs: 40 },
+    { url: 'wss://fail/mqtt', rttMs: null }
+  ]);
+  assert.equal(ranked[0], 'wss://fast/mqtt', '已测最快节点置顶');
+  // rest 保持输入静态序（国内优先）：pending 本就在 fail 之前，回填后仍维持该次序，不跳动。
+  assert.deepEqual(ranked.slice(1), ['wss://pending/mqtt', 'wss://fail/mqtt'], '未响应与检测中保持静态序在末尾');
+});
+
+ok('pickBestBroker：最快者胜出；全未响应/检测中保底返回首个候选', () => {
   const emptyAll = pickBestBroker([], DEFAULT_BROKERS[0]);
   assert.equal(emptyAll, DEFAULT_BROKERS[0], '空结果才用显式 fallback');
   const failed = pickBestBroker([
     { url: DEFAULT_BROKERS[0], rttMs: null },
-    { url: DEFAULT_BROKERS[1], rttMs: null }
+    { url: DEFAULT_BROKERS[1], rttMs: undefined }
   ], DEFAULT_BROKERS[0]);
-  assert.equal(failed, DEFAULT_BROKERS[0], '全失败保底为目录首节点（国内主）');
+  assert.equal(failed, DEFAULT_BROKERS[0], '全未响应保底为目录首节点（国内主）');
   assert.equal(pickBestBroker([{ url: 'wss://b', rttMs: 80 }, { url: 'wss://a', rttMs: 20 }], DEFAULT_BROKERS[0]), 'wss://a');
 });
 
-ok('缓存新鲜度与编解码坏数据', () => {
-  const now = 100000;
-  const probes = [{ url: 'wss://a', rttMs: 50 }];
-  assert.equal(isCacheFresh({ at: now - 1000, probes }, now), true);
-  assert.equal(isCacheFresh({ at: now - (PROBE_CACHE_TTL_MS + 1), probes }, now), false);
-  assert.equal(isCacheFresh({ at: now + 100, probes }, now), false, '未来时间戳不可信');
-  assert.equal(isCacheFresh(null, now), false);
-  const enc = encodeProbeCache({ at: now, probes });
-  assert.deepEqual(decodeProbeCache(enc), { at: now, probes });
-  assert.equal(decodeProbeCache('not-json'), null);
-  assert.equal(decodeProbeCache(JSON.stringify({ at: 'x', probes })), null);
+ok('超时常量：单节点快检短、整体兜底更短于用户可感等待', () => {
+  assert.ok(PROBE_CONNECT_TIMEOUT_MS >= 800 && PROBE_CONNECT_TIMEOUT_MS <= 2000, '单节点快检应在 ~1s 量级');
+  assert.ok(PROBE_OVERALL_TIMEOUT_MS >= PROBE_CONNECT_TIMEOUT_MS, '整体兜底不小于单节点超时');
+  assert.ok(PROBE_OVERALL_TIMEOUT_MS <= 5000, '整体兜底不超过 5s，杜绝永久等待');
 });
 
 ok('候选目录：国内节点优先、全部 WSS、含 443 穿透节点', () => {
@@ -186,7 +231,8 @@ ok('BROKER_LABELS 覆盖全部候选且简称非空', () => {
   assert.ok(brokerLabel('wss://unknown.example/mqtt').includes('unknown.example'), '未登记 url 回退为 host');
 });
 
-ok('signalQuality 分级边界（优/良/一般/较差/不可用）', () => {
+ok('signalQuality 分级边界（检测中/优/良/一般/较差/不可用）', () => {
+  assert.equal(signalQuality(undefined), '检测中');
   assert.equal(signalQuality(null), '不可用');
   assert.equal(signalQuality(79), '优');
   assert.equal(signalQuality(80), '良');
@@ -197,29 +243,58 @@ ok('signalQuality 分级边界（优/良/一般/较差/不可用）', () => {
   assert.equal(signalQuality(1200), '较差');
 });
 
-ok('brokerOptionLabel：简称 + 实时延迟 + 质量，失败标注不可用', () => {
+ok('brokerOptionLabel：三态文案，未响应不得写成「不可用」（避免与实测已连接相悖）', () => {
   const url = DEFAULT_BROKERS[0];
   const good = brokerOptionLabel({ url, rttMs: 53 });
   assert.ok(good.includes(BROKER_LABELS[url]), '含简称');
   assert.ok(good.includes('53ms'), '含延迟');
   assert.ok(good.includes('优'), '含质量');
-  const bad = brokerOptionLabel({ url, rttMs: null });
-  assert.ok(bad.includes('不可用'), '失败标注不可用');
+  const noResponse = brokerOptionLabel({ url, rttMs: null });
+  assert.ok(noResponse.includes('快检未响应'), '未响应标注快检口径');
+  assert.ok(!noResponse.includes('不可用'), '绝不断言不可用——实测可能照样连上');
+  const pending = brokerOptionLabel({ url, rttMs: undefined });
+  assert.ok(pending.includes('检测中'), '检测中态标注检测中');
 });
 
-ok('brokerMenuItems：按质量排序、失败排末尾、标签与 url 一一对应', () => {
+ok('brokerMenuItems：按质量排序、检测中/未响应排末尾、标签与 url 一一对应', () => {
   const items = brokerMenuItems([
     { url: 'wss://slow/mqtt', rttMs: 500 },
     { url: 'wss://fast/mqtt', rttMs: 20 },
     { url: 'wss://down/mqtt', rttMs: null },
+    { url: 'wss://wait/mqtt', rttMs: undefined },
     { url: 'wss://mid/mqtt', rttMs: 100 }
   ]);
-  assert.deepEqual(items.map(i => i.url), ['wss://fast/mqtt', 'wss://mid/mqtt', 'wss://slow/mqtt', 'wss://down/mqtt']);
+  assert.deepEqual(items.map(i => i.url), ['wss://fast/mqtt', 'wss://mid/mqtt', 'wss://slow/mqtt', 'wss://down/mqtt', 'wss://wait/mqtt']);
   assert.equal(items[0].quality, '优');
   assert.equal(items[1].quality, '良');
   assert.equal(items[2].quality, '较差');
   assert.equal(items[3].quality, '不可用');
+  assert.equal(items[4].quality, '检测中');
   assert.ok(items.every(i => i.label.includes('·')), '每条都有显示标签');
+});
+
+ok('MqttSignalTransport.activeBroker：仅实测 CONNACK 成功后返回当前 broker', () => {
+  const rid = 'a'.repeat(32), sec = 'A'.repeat(43);
+  const L = {};
+  const socket = {
+    send(d) { if (d[0] === 0x10) setTimeout(() => L.message?.forEach(cb => cb(new Uint8Array([0x20, 0x02, 0x00, 0x00]))), 0); },
+    close() { L.close?.forEach(cb => cb()); },
+    onOpen(cb) { (L.open ||= []).push(cb); },
+    onMessage(cb) { (L.message ||= []).push(cb); },
+    onClose(cb) { (L.close ||= []).push(cb); },
+    onError(cb) { (L.error ||= []).push(cb); }
+  };
+  const urls = ['wss://primary.example/mqtt', 'wss://backup.example/mqtt'];
+  const t = new MqttSignalTransport(rid, sec, 'host', { onFrame: () => {} }, () => socket, urls);
+  assert.equal(t.activeBroker, null, 'start 前无实测节点');
+  t.start();
+  assert.equal(t.activeBroker, null, 'CONNACK 前不算实测在线');
+  L.open?.forEach(cb => cb());
+  // CONNACK 在 send 里 setTimeout 回，等微任务+定时器
+  return new Promise(resolve => setTimeout(resolve, 5)).then(() => {
+    assert.equal(t.activeBroker, urls[0], '实测连上后返回首选 broker');
+    t.stop();
+  });
 });
 
 ok('DOM 契约：快速建房区含信令下拉 + 重新测速按钮 + 提示，且 HUD 用 DOM API 填充', () => {
@@ -238,12 +313,23 @@ ok('DOM 契约：快速建房区含信令下拉 + 重新测速按钮 + 提示，
   assert.ok(hud.includes('onNetBrokerSelect') && hud.includes('onNetSignalProbe'), 'HUD 需派发选择/测速回调');
 });
 
-ok('main 契约：建房锁定下拉 + 手选优先 + 建房态后台探测', () => {
+ok('main 契约：先罗列后检测 + 逐节点回填 + 实测覆盖 + 无缓存 + 建房锁定', () => {
   const main = readFileSync(process.cwd() + '/src/main.ts', 'utf8');
   assert.ok(main.includes('preferredBroker'), '需记录用户手选节点');
   assert.ok(main.includes('refreshBrokerMenu'), '需有刷新菜单入口');
   assert.ok(main.includes('paintBrokerMenu()'), '建房后需刷新菜单以锁定');
   assert.ok(main.includes('if (net.signalTransport)'), '回调里需再 gate 一次防绕过');
+  // 先罗列：DEFAULT_BROKERS.map 造 undefined=检测中 探针
+  assert.ok(/DEFAULT_BROKERS\.map\(url => \(\{ url, rttMs: undefined \}\)\)/.test(main), '先把候选罗列为检测中');
+  // 逐节点回填：onProgress 回调
+  assert.ok(main.includes('onProgress:'), '逐节点实时回填');
+  // 实测覆盖：signalLiveBroker 回写并置顶
+  assert.ok(main.includes('signalLiveBroker'), '需实测真源字段');
+  assert.ok(main.includes('activeBroker'), '从 transport 读实测节点');
+  assert.ok(main.includes('实测在线'), '实测节点菜单标注实测在线');
+  // 无缓存：不再读写探测缓存
+  assert.ok(!main.includes('PROBE_CACHE_KEY'), '不得再读写探测缓存');
+  assert.ok(!main.includes('isCacheFresh'), '不得再用 30min 缓存新鲜度');
 });
 
 console.log(`\n✓ check-serviceprobe 通过：${pass} passed`);

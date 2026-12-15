@@ -166,6 +166,14 @@ export class MqttSignalTransport {
 
   get self(): string { return this.selfId; }
 
+  /**
+   * 实测连上的 broker url（CONNACK 成功后才非空）。供上层把「实测在线」回写菜单，
+   * 让「网络质量显示」与「公共信令已连接」提示以同一个真源说话，杜绝相悖。
+   */
+  get activeBroker(): string | null {
+    return this.client?.isReady ? (this.brokers[this.brokerIdx] ?? null) : null;
+  }
+
   start(): void {
     this.stopped = false;
     this.brokerIdx = 0;
