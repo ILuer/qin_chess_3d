@@ -8,6 +8,17 @@
  */
 import assert from 'node:assert/strict';
 
+// 真实浏览器双栈收集的典型 SDP：1 条全局 IPv6 + 1 条私网 IPv4 + 1 条 mDNS。
+// 强制 IPv6 过滤后只剩全局 IPv6，本门禁沿用真实形态，避免桩 SDP 与契约脱节。
+const FAKE_SDP = [
+  'v=0',
+  'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+  'a=candidate:1 1 udp 2130706431 240e:3b1:4c2:900::5 54321 typ host',
+  'a=candidate:2 1 udp 2130706431 192.168.1.7 54322 typ host',
+  'a=candidate:3 1 udp 2130706431 abc-1234.local 54323 typ host',
+  'a=ice-ufrag:ABCD'
+].join('\r\n');
+
 // —— 极简 WebRTC stub ——
 class FakeChannel {
   constructor(label) {
@@ -31,10 +42,11 @@ class FakePc {
   addEventListener(ev, fn) { (this._listeners[ev] ||= []).push(fn); }
   fire(ev, data) { for (const fn of this._listeners[ev] || []) fn(data); }
   createDataChannel(label) { const ch = new FakeChannel(label); this.channels.push(ch); return ch; }
-  async createOffer() { return { sdp: 'v=0 fake', type: 'offer' }; }
+  // 模拟真实浏览器双栈收集后的 SDP：含全局 IPv6 host + 私网 IPv4 + mDNS，强制 IPv6 过滤后只剩前者。
+  async createOffer() { return { sdp: FAKE_SDP, type: 'offer' }; }
   async setLocalDescription(d) { this.ld = d; }
   async setRemoteDescription(d) { this.rd = d; }
-  async createAnswer() { return { sdp: 'v=0 answer', type: 'answer' }; }
+  async createAnswer() { return { sdp: FAKE_SDP, type: 'answer' }; }
   close() { this.closed = true; }
 }
 

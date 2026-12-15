@@ -2408,8 +2408,12 @@ function netBegin(role: Role): void {
 function onNetError(e: unknown, prefix: string): void {
   const err = e as { message?: string, code?: string };
   const detail = `${prefix}：${err?.message || '未知错误'}${err?.code ? `（${err.code}）` : ''}`;
-  hud.showToast(detail, 'error', 5);
-  netHalt(detail);
+  if (err?.code === 'NO_IPV6') {
+    hud.showToast('当前网络没有可用的 IPv6 地址；本版本仅支持 IPv6 直连，请开启 IPv6 或换网络', 'error', 8);
+  } else {
+    hud.showToast(detail, 'error', 5);
+  }
+  netHalt(detail, err?.code === 'NO_IPV6' ? 'NO_IPV6' : 'ICE_FAILED');
 }
 
 async function netOffer(): Promise<void> {

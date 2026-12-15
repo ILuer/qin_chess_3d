@@ -44,6 +44,7 @@ export type SigAction =
 
 export type SignalErrorCode =
   | 'NO_WEBRTC'
+  | 'NO_IPV6'
   | 'ICE_FAILED'
   | 'SDP_FAILED'
   | 'PEER_CLOSED'
@@ -649,6 +650,7 @@ export class SignalingSession {
 // ---------------------------------------------------------------------------
 
 import { netDiag } from './diagnostics.ts';
+import { filterSdpToGlobalIpv6 } from './ipv6.ts';
 
 /** 惰性构造原生 RTCPeerConnection；无 WebRTC 时抛 NO_WEBRTC，绝不用 TURN 兜底。 */
 export function createPeerConnection(stunUrls: ReadonlyArray<string> = STUN_SERVERS): RTCPeerConnection {
@@ -719,6 +721,20 @@ function waitIceGathering(pc: RTCPeerConnection, onDone?: (elapsedMs: number, ti
     handle = setTimeout(() => finish(true), ICE_GATHER_TIMEOUT_MS);
     pc.addEventListener('icegatheringstatechange', onChange);
   });
+}
+
+/**
+ * 强制 IPv6：ICE 收集完成后过滤本地 SDP，只保留全局单播 IPv6 候选。
+ * 无全局 IPv6 候选 → 抛 NO_IPV6，绝不退回 IPv4 / TURN。
+ * 远端 SDP 不过滤（不能替对端决定地址族）；对端 IPv4-only 时其候选在 ICE 层自然失败。
+ */
+function enforceIpv6LocalSdp(sdp: string): string {
+  const r = filterSdpToGlobalIpv6(sdp);
+  netDiag.setIpv6Filter(r.stats);
+  if (r.stats.globalV6 === 0) {
+    throw new SignalError('NO_IPV6', '当前网络没有可用的全局 IPv6 地址，无法建立纯 P2P 直连（本版本强制 IPv6）');
+  }
+  return r.sdp;
 }
 
 /** 独立 IM 通道标签：与主通道 qin-move 共用同一 PC / 同一次 SDP 握手 / 同一份连接码。 */
@@ -843,9 +859,13 @@ export class NetPeer {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     const sdp = pc.localDescription?.sdp || offer.sdp || '';
-    netDiag.setLocalSdp(sdp);
-    await waitIceGathering(pc, (ms, timedOut) => netDiag.gatheringDone(ms, timedOut));
-    return pc.localDescription?.sdp || sdp;
+    let gatherMs = 0, gatherTimedOut = false;
+    await waitIceGathering(pc, (ms, timedOut) => { gatherMs = ms; gatherTimedOut = timedOut; });
+    const gathered = pc.localDescription?.sdp || sdp;
+    const filtered = enforceIpv6LocalSdp(gathered);
+    netDiag.setLocalSdp(filtered);   // 诊断展示实际发出的 SDP（已强制 IPv6）
+    netDiag.gatheringDone(gatherMs, gatherTimedOut);
+    return filtered;
   }
 
   /** 本地 answer SDP：收集完 ICE 才交给状态机编码。 */
@@ -854,9 +874,13 @@ export class NetPeer {
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
     const sdp = pc.localDescription?.sdp || answer.sdp || '';
-    netDiag.setLocalSdp(sdp);
-    await waitIceGathering(pc, (ms, timedOut) => netDiag.gatheringDone(ms, timedOut));
-    return pc.localDescription?.sdp || sdp;
+    let gatherMs = 0, gatherTimedOut = false;
+    await waitIceGathering(pc, (ms, timedOut) => { gatherMs = ms; gatherTimedOut = timedOut; });
+    const gathered = pc.localDescription?.sdp || sdp;
+    const filtered = enforceIpv6LocalSdp(gathered);
+    netDiag.setLocalSdp(filtered);
+    netDiag.gatheringDone(gatherMs, gatherTimedOut);
+    return filtered;
   }
 
   /** 记录远端 SDP 候选，供诊断对比两端是否都拿到反射地址。 */

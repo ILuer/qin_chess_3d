@@ -24,6 +24,13 @@ export interface GatheringRecord {
   candidates: CandidateCounts;
 }
 
+/** 强制 IPv6 过滤统计：total 原始候选 / globalV6 保留 / dropped 剔除。 */
+export interface Ipv6FilterStats {
+  total: number;
+  globalV6: number;
+  dropped: number;
+}
+
 /** 从 SDP 文本统计候选类型（a=candidate:... typ <type>）。纯函数，可在 node 测。 */
 export function countSdpCandidates(sdp: string): CandidateCounts {
   const out: CandidateCounts = { host: 0, srflx: 0, prflx: 0, relay: 0 };
@@ -68,6 +75,7 @@ export class NetDiagnostics {
   private localSdp: string | null = null;
   private remoteSdp: string | null = null;
   private gathering: GatheringRecord | null = null;
+  private ipv6Filter: Ipv6FilterStats | null = null;
   private lastIceState = '-';
   private lastConnState = '-';
   private failure: string | null = null;
@@ -81,6 +89,7 @@ export class NetDiagnostics {
     this.localSdp = null;
     this.remoteSdp = null;
     this.gathering = null;
+    this.ipv6Filter = null;
     this.lastIceState = '-';
     this.lastConnState = '-';
     this.failure = null;
@@ -106,6 +115,16 @@ export class NetDiagnostics {
 
   setRemoteSdp(sdp: string): void {
     this.remoteSdp = sdp || '';
+  }
+
+  /** 强制 IPv6 过滤结果（在 SDP 出口记录；null=未走过滤路径，如纯逻辑测试）。 */
+  setIpv6Filter(stats: Ipv6FilterStats): void {
+    this.ipv6Filter = {
+      total: Math.max(0, stats.total | 0),
+      globalV6: Math.max(0, stats.globalV6 | 0),
+      dropped: Math.max(0, stats.dropped | 0)
+    };
+    this.log('ipv6', `原始候选 ${this.ipv6Filter.total} · 保留全局 IPv6 ${this.ipv6Filter.globalV6} · 剔除 ${this.ipv6Filter.dropped}`);
   }
 
   gatheringDone(elapsedMs: number, timedOut: boolean): void {
@@ -147,6 +166,7 @@ export class NetDiagnostics {
       connected: this.connected,
       stunTried: this.stunTried,
       gathering: this.gathering,
+      ipv6Filter: this.ipv6Filter,
       iceState: this.lastIceState,
       connState: this.lastConnState,
       localCandidates: local,
@@ -171,6 +191,10 @@ export class NetDiagnostics {
     const lc = s.localCandidates, rc = s.remoteCandidates;
     lines.push(`本端候选: host=${lc.host} srflx=${lc.srflx} prflx=${lc.prflx} relay=${lc.relay}`);
     lines.push(`对端候选: host=${rc.host} srflx=${rc.srflx} prflx=${rc.prflx} relay=${rc.relay}`);
+    if (s.ipv6Filter) {
+      const f = s.ipv6Filter;
+      lines.push(`IPv6 强制过滤: 原始=${f.total} 保留=${f.globalV6} 剔除=${f.dropped}`);
+    }
     lines.push(`判定: ${s.verdict}`);
     lines.push('--- 状态序列 ---');
     for (const e of s.events) {
