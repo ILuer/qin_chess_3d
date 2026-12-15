@@ -19,7 +19,8 @@ export const ROOM_SCOPES = ['open', 'friends', 'group'] as const;
 export type RoomScope = typeof ROOM_SCOPES[number];
 
 export interface RoomIdentityRef {
-  uid: string;                 // 完整 32 hex UID，关系域唯一键
+  /** 完整 32 hex UID，关系域唯一键；房主无身份时可省略，自动生成临时会话 uid 兜底。 */
+  uid?: string;
   uidShort?: string;           // 仅展示
   nickname?: string;
 }
@@ -59,17 +60,24 @@ export function createRoomId(rnd: RandomSource = defaultRandom): string {
   return bytesToHex(rnd(16));
 }
 
-/** host 生成房间邀请码（可群发；不含任何 SDP）。 */
+/**
+ * host 生成房间邀请码（可群发；不含任何 SDP）。
+ * 🔴 房主无身份时用临时会话 uid（32 hex 随机）兜底：观战看棋不依赖长期身份，
+ *    聊天仍要求房主设身份（由 ChatSession 门禁负责，见 main）；邀请码本身不再被身份卡住。
+ *    传入非法但非空的 uid 仍拒绝（防误传脏值）；只有缺省 / 空值才走临时 uid。
+ */
 export function createRoomInvite(input: CreateRoomInviteInput): string {
-  if (!isUid(input.host.uid)) {
+  const rawUid = input.host.uid;
+  if (rawUid !== undefined && rawUid !== '' && !isUid(rawUid)) {
     throw new SignalError('INVALID_MESSAGE', '房主 UID 非法，无法生成房间邀请码');
   }
+  const hostUid = isUid(rawUid) ? rawUid! : createRoomId(); // 临时 uid 与 roomId 同格式：16B 随机 hex
   const roomId = input.roomId && input.roomId.trim() ? input.roomId : createRoomId();
   const capacity = Number.isInteger(input.capacity) && (input.capacity as number) > 0
     ? input.capacity as number : DEFAULT_ROOM_CAPACITY;
   const scope = ROOM_SCOPES.includes(input.scope as RoomScope) ? input.scope as RoomScope : 'open';
   const uidShort = input.host.uidShort && input.host.uidShort.length <= 8
-    ? input.host.uidShort : input.host.uid.slice(0, 8);
+    ? input.host.uidShort : hostUid.slice(0, 8);
   const ext = { ...(input.ext || {}), graph: { ...((input.ext?.graph as object) || {}), scope } };
 
   const msg: SignalMessage = {
@@ -82,7 +90,7 @@ export function createRoomInvite(input: CreateRoomInviteInput): string {
     sdp: '',
     roomId,
     capacity,
-    uid: input.host.uid,
+    uid: hostUid,
     uidShort,
     ext
   };

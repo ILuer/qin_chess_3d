@@ -870,6 +870,16 @@ canvas.game-canvas {
 .im-mnemonic { margin-top: 8px; padding: 8px; border: 1px dashed var(--hairline); border-radius: 6px; }
 .im-mnemonic-text { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.7; word-break: break-word; color: var(--text); user-select: all; }
 .im-field-label { display: block; margin: 8px 0 4px; font-size: 10.5px; color: var(--text-dim); }
+.im-inline-check { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 10.5px; color: var(--text-dim); cursor: pointer; }
+.im-inline-check input { accent-color: var(--accent, #c8a35a); }
+/* 本机保险箱：快速解锁状态 + PIN 行，克制的次级块 */
+.im-vault { margin: 0 0 10px; padding: 8px; border: 1px solid var(--hairline); border-radius: 6px; }
+.im-vault-status { font-size: 10.5px; line-height: 1.5; color: var(--text-dim); margin-bottom: 6px; }
+.im-vault-row { display: flex; gap: 6px; align-items: center; }
+.im-vault-row .net-input { flex: 1 1 auto; min-width: 0; font-size: 11.5px; }
+.im-vault-row .btn { flex: 0 0 auto; font-size: 11.5px; white-space: nowrap; }
+.im-vault-secondary { margin-top: 6px; }
+.im-vault-secondary .btn { flex: 1 1 auto; }
 .im-sas { margin-bottom: 8px; padding: 8px; border: 1px solid var(--hairline); border-radius: 6px; }
 .im-sas-label { font-size: 10.5px; color: var(--text-dim); }
 .im-sas-code { margin: 4px 0; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 16px; letter-spacing: 2px; font-weight: 700; color: var(--accent, #c8a35a); word-break: break-all; }
@@ -979,6 +989,13 @@ canvas.game-canvas {
 }
 .net-modal-body .net-code { width: 100%; box-sizing: border-box; }
 .net-copy-btn { display: block; margin-top: 8px; }
+/* 快速房间：公共信令一键连接 / 离线二维码 */
+.net-quick { margin: 10px 0 14px; padding: 10px; border: 1px solid var(--hairline); border-radius: 8px; }
+.net-quick-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.net-quick-row .btn { flex: 1 1 auto; font-size: 12px; white-space: nowrap; }
+.net-qr-box { display: flex; flex-direction: column; align-items: center; gap: 6px; margin-top: 10px; }
+.net-qr-img { width: 160px; height: 160px; image-rendering: pixelated; background: #fff; border: 1px solid var(--hairline); border-radius: 6px; }
+.net-qr-hint { font-size: 11px; color: var(--text-dim); text-align: center; line-height: 1.5; }
 .net-modal-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 8px 14px 14px; }
 .net-modal [hidden] { display: none !important; }
 

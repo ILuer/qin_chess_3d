@@ -56,15 +56,32 @@ import {
   SignalingSession, NetPeer, isSignalText, decodeSignalMessage,
   type Role, type SignalErrorCode
 } from './net/signaling.ts';
+import { netDiag } from './net/diagnostics.ts';
 // T-IM/room：房间邀请码（可群发）+ 观众加入请求/房主回执（一对一）
 import {
   createRoomId, createRoomInvite, decodeRoomInvite, DEFAULT_ROOM_CAPACITY,
   type RoomScope
 } from './net/room.ts';
+// 房间链接/扫码紧凑码：点开链接自动进入对应角色，二维码供手机互扫
+import {
+  decodeRoomLink, decodeRoomCode, roomIdFromLink, encodeRoomLink, encodeRoomCode,
+  createRoomSecret, SIGNAL_CODES, type RoomLink, type RoomLinkRole
+} from './net/roomLink.ts';
+// 二维码渲染：紧凑码 → QR 矩阵 → SVG data URL（<img src>，不碰 innerHTML）
+import { encodeQr, qrToSvg } from './qr.ts';
+// 公共信令传输（可选）：房间 topic + 帧加密，把 SDP 码自动送到对端，零第三方运行时依赖
+import {
+  MqttSignalTransport, wsSocketFactory
+} from './net/signalTransport.ts';
 // T-IM：P2P 即时通讯（身份根 + E2EE 会话 + 本地存储 + 双通道）
 import {
   generateMnemonic, isValidMnemonic, deriveIdentity, type IdentityKeys
 } from './identity.ts';
+// T-IM/保险箱：助记词用设备派生密钥加密落本机，刷新后生物识别轻触 / PIN 快速恢复
+import {
+  hasVault, loadVault, createIdentityVault, unlockIdentityVault, clearVault,
+  isValidPin, type VaultKdf
+} from './identityVault.ts';
 import { ChatSession, type ChatSessionOut } from './chatSession.ts';
 import {
   ChatStore, canChat, chatDisabledReason, CHAT_QUICK_PHRASES, type ChatMessage, type ChatGateCtx
@@ -157,6 +174,9 @@ interface NetRuntime {
   roomHostUid: string | null;         // 邀请码签发者 UID（未来好友/群关系锚点）
   roomCapacity: number;               // 建议席位数（默认 10），非硬上限
   roomScope: RoomScope;               // open / friends / group：未来社交域扩展位
+  roomSecret: string | null;          // 会话临时密钥 base64url（信令帧 AES-GCM，非用户私钥）
+  signalUrl: string | null;           // 公共信令地址（wss://...）；null=离线手动换码
+  signalTransport: MqttSignalTransport | null; // 公共信令传输实例（可选）
   disconnected: boolean;              // 断线态（可重连），区别于 halted 停局
   pendingSnapshot: SessionSnapshot | null; // 重连建连后由 host 推送的权威快照
   gameRecorded: boolean;              // 本局是否已记账（认输/自然终局只记一次）
@@ -200,7 +220,7 @@ const net: NetRuntime = {
   modeRole: null, session: null, peer: null, controller: null,
   mySeat: null, ready: false, halted: false, queue: [], prevAiEnabled: true,
   matchSession: null, spectators: [], roomId: null, roomHostUid: null,
-  roomCapacity: DEFAULT_ROOM_CAPACITY, roomScope: 'open', disconnected: false,
+  roomCapacity: DEFAULT_ROOM_CAPACITY, roomScope: 'open', roomSecret: null, signalUrl: null, signalTransport: null, disconnected: false,
   pendingSnapshot: null, gameRecorded: false, lastScoreDigest: null,
   undoPending: null, undoTimer: null,
   uiPhase: 'idle',
@@ -1455,20 +1475,220 @@ function identityGenerateMnemonic(): string {
   return generateMnemonic();
 }
 
-/** 身份：用恢复码派生身份（仅内存）。返回短 UID 或抛错由 UI 捕获。 */
-function identityRestore(mnemonic: string): string {
-  if (!isValidMnemonic(mnemonic)) throw new Error('恢复码无效（词表或校验和不匹配）');
-  net.identity = deriveIdentity(mnemonic);
-  net.chatStore.setStorageKey(net.identity.storageKey); // C3：用身份派生 key 重读加密历史
-  hud.setIdentityBadge(net.identity.uidShort);
+/** 身份公共注入尾段：把已派生的 IdentityKeys 装进运行时并续接所有会话。 */
+function identityInstall(keys: IdentityKeys): string {
+  net.identity = keys;
+  net.chatStore.setStorageKey(keys.storageKey, keys.uid); // C3：按 uid 分片重读加密历史（换身份先清空，防串历史）
+  hud.setIdentityBadge(keys.uidShort);
   // 🔴 死锁根因：chatSession 在 netBegin 时构造，若当时无身份，构造快照 opt.identity 恒为 null，
   // 旧的 kick() 因此永远 return，"加密会话建立中"卡死。必须把身份注入到已存在的会话实例。
   // 主会话 + 所有观战会话都注入（host 侧每条观众链路各持一个 ChatSession）。
-  if (net.chatSession) net.chatSession.setIdentity(net.identity);
-  for (const sp of net.spectators) sp.chatSession?.setIdentity(net.identity);
+  if (net.chatSession) net.chatSession.setIdentity(keys);
+  for (const sp of net.spectators) sp.chatSession?.setIdentity(keys);
   driveChatHandshake();   // 身份就绪后立即驱动；通道未 open 也不丢（缓存帧由看门狗重发）
+  hud.setVaultState(vaultStateSnapshot());
   refreshChatGate();
-  return net.identity.uidShort;
+  return keys.uidShort;
+}
+
+/** 身份：用恢复码派生身份（仅内存）。返回短 UID 或抛错由 UI 捕获。 */
+function identityRestore(mnemonic: string): string {
+  if (!isValidMnemonic(mnemonic)) throw new Error('恢复码无效（词表或校验和不匹配）');
+  // 暂存规范化恢复码，仅供紧随其后的「记住本机」封装使用；不落盘，封装后立即清零。
+  identityMnemonicInMemory = mnemonic.replace(/\s+/g, ' ').trim().toLowerCase();
+  return identityInstall(deriveIdentity(mnemonic));
+}
+
+/** 保险箱状态：给 HUD 显示「本机已记住 / 可快速解锁 / 未记住」。 */
+function vaultStateSnapshot(): { has: boolean; kdf: VaultKdf | null; unlocked: boolean; uidShort: string | null } {
+  const rec = loadVault(imStorage());
+  return {
+    has: !!rec,
+    kdf: rec?.kdf ?? null,
+    unlocked: !!net.identity && !!rec && net.identity.uid === rec.uid,
+    uidShort: rec?.uidShort ?? null
+  };
+}
+
+/** 把当前（内存中的）身份写入本机保险箱：生物识别优先，无硬件降级 PIN。 */
+async function identityRemember(pin: string, preferBiometric: boolean): Promise<{ kdf: VaultKdf; downgraded: boolean }> {
+  if (!net.identity) throw new Error('请先设置身份再记住本机');
+  if (!identityMnemonicInMemory) throw new Error('恢复码仅暂存在本次设置流程中，请重新用恢复码设置身份后再记住本机');
+  try {
+    const res = await createIdentityVault(
+      identityMnemonicInMemory,
+      { uid: net.identity.uid, uidShort: net.identity.uidShort },
+      { storage: imStorage(), pin, preferBiometric }
+    );
+    hud.setVaultState(vaultStateSnapshot());
+    return { kdf: res.kdf, downgraded: res.downgraded };
+  } finally {
+    // 明文恢复码用完即弃：无论成功失败都从内存抹除，缩小驻留窗口。
+    identityMnemonicInMemory = '';
+  }
+}
+
+/** 快速解锁：读本机保险箱 → 生物识别轻触 / PIN → 派生身份并注入。 */
+async function identityQuickUnlock(pin: string): Promise<string> {
+  const rec = loadVault(imStorage());
+  if (!rec) throw new Error('本机没有已记住的身份');
+  const { mnemonic } = await unlockIdentityVault(imStorage(), { pin });
+  const keys = deriveIdentity(mnemonic);
+  if (keys.uid !== rec.uid) throw new Error('解锁出的身份与本机记录不一致');
+  return identityInstall(keys);
+}
+
+/** 忘记本机：清除保险箱 + 内存身份（聊天历史密文留待下次身份重设时用新 key 解不开，自动为空）。 */
+function identityForget(): void {
+  clearVault(imStorage());
+  net.identity = null;
+  identityMnemonicInMemory = '';
+  hud.setIdentityBadge(null);
+  hud.setVaultState(vaultStateSnapshot());
+  refreshChatGate();
+}
+
+/** 当前已确认的恢复码（仅内存，供「记住本机」封装；不落盘）。 */
+let identityMnemonicInMemory = '';
+
+// —— 房间链接：点开 / 扫码自动入房 ——
+
+/** 从当前地址栏解析 RoomLink：支持完整链接(#qin=<json>)与扫码紧凑码(#qin=Q1<...>)。 */
+function currentRoomLink(): RoomLink | null {
+  if (typeof window === 'undefined') return null;
+  const hash = window.location.hash || '';
+  const direct = decodeRoomLink(hash);
+  if (direct) return direct;
+  // 扫码紧凑码可能落在 #qin=Q1... 或 #code=Q1...
+  for (const part of hash.replace(/^#/, '').split('&')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    const v = part.slice(eq + 1);
+    const code = decodeRoomCode(v);
+    if (code) return code;
+  }
+  return null;
+}
+
+/**
+ * 点开房间链接 / 扫码后自动进入对应角色。
+ * 🔴 身份不是连接前置：无身份也能进房看棋/走棋，身份异步旁路（聊天需设身份）。
+ * link.role 是「生成者期望接收方扮演的角色」：guest=对战、spectator=观战。
+ */
+function enterFromRoomLink(link: RoomLink): void {
+  const role: RoomLinkRole = link.role === 'host' ? 'guest' : link.role; // 收到链接者不可能是 host
+  if (net.modeRole) {
+    hud.showToast('已在联机对局中，请先离开再点开新房间链接', 'warn', 4);
+    return;
+  }
+  netBegin(role);
+  // 把链接里的房间号 / 局号 / 信令地址接入当前会话，供码校验与后续信令层使用。
+  net.roomId = link.rid;
+  if (net.session) { net.session.roomId = link.rid; net.session.gameIndex = link.g; }
+  net.roomSecret = link.sec;                 // 会话临时密钥（信令帧加密用）
+  net.signalUrl = link.sig ?? null;          // 公共信令地址（可选）
+  if (link.nick) hud.setNetNickname(link.nick);
+  const how = link.sig ? '公共信令房间' : '离线房间';
+  hud.showToast(`已按链接进入${role === 'spectator' ? '观战' : '对战'}（${how}）`, 'info', 4);
+  // 有信令地址 → 启动公共信令，SDP 码自动送达，无需手动复制。
+  if (net.signalUrl) startSignalTransport(role);
+  // 消费 hash，避免刷新后重复自动入房
+  try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch (e) { /* 静默 */ }
+}
+
+/**
+ * 启动公共信令：以链接提供的 sig 为首选 broker，按房间号派生 topic 订阅。
+ * 收到的加密帧经 onAutoSignal 自动推进握手（host/guest 对战链路；观战仍需手动三步）。
+ */
+function startSignalTransport(role: RoomLinkRole): void {
+  if (!net.roomId || !net.roomSecret || !net.signalUrl || net.signalTransport) return;
+  const preferred = net.signalUrl;
+  const brokers = [preferred, ...Object.values(SIGNAL_CODES).filter(u => u !== preferred)];
+  net.signalTransport = new MqttSignalTransport(
+    net.roomId, net.roomSecret, role,
+    {
+      onFrame: (code) => void onAutoSignal(code),
+      onStatus: (status) => {
+        if (status === 'connected') hud.showToast('公共信令已连接，等待对方加入', 'success', 3);
+        else if (status === 'fallback') hud.showToast('主信令不可用，已自动切换备用节点', 'warn', 3.5);
+        else if (status === 'failed') hud.showToast('公共信令不可用，请改用浮层内手动换码', 'warn', 5);
+      }
+    },
+    wsSocketFactory,
+    brokers
+  );
+  net.signalTransport.start();
+}
+
+/** 公共信令自动搬运：把收到的信令码喂进现有握手流程，等价于用户手动贴码。 */
+async function onAutoSignal(code: string): Promise<void> {
+  if (!net.peer || net.halted) return;
+  const role = net.modeRole;
+  try {
+    const msg = decodeSignalMessage(code);
+    if (role === 'guest' && msg.kind === 'offer') {
+      await net.peer.acceptOfferCode(code);
+      const answer = await net.peer.createAnswerCode();
+      net.signalTransport?.publish(answer);       // 自动回执，无需手动贴回
+      netRefreshPhase('guest-code-ready', '', answer);
+      hud.showToast('已自动回应房主，正在建立连接…', 'info', 3);
+    } else if (role === 'host' && msg.kind === 'answer') {
+      await net.peer.acceptAnswerCode(code);
+      netRefreshPhase('connected');
+      netStatusUpdate();
+      hud.showToast('对方已加入，正在建立连接…', 'info', 3);
+    } else if (role === 'spectator' && msg.kind === 'join-answer') {
+      await netAcceptJoinAnswer(code);
+    } else if (role === 'host' && msg.kind === 'join') {
+      // 观众加入请求：走房主回执生成逻辑（复用 netAcceptJoin 的码，但来源是帧不来自输入框）
+      await netAutoAcceptSpectator(code);
+    } else {
+      return; // 非本角色关心的帧，忽略
+    }
+  } catch (e) {
+    console.warn('[signal] 自动握手帧处理失败', e);
+  }
+}
+
+/** 房主自动接入一位观众（信令版）：与 netAcceptJoin 同构，但码来自帧而非输入框。 */
+async function netAutoAcceptSpectator(code: string): Promise<void> {
+  const ms = net.matchSession;
+  if (!ms || !net.controller || !net.roomId || net.halted) return;
+  const msg = decodeSignalMessage(code);
+  if (msg.kind !== 'join' || msg.role !== 'spectator' || msg.roomId !== net.roomId) return;
+  const old = net.spectators.find(s => s.id === msg.sessionId);
+  if (old) dropSpectatorLink(old);
+  const session = new SignalingSession({
+    role: 'host', gameIndex: msg.gameIndex, roomId: net.roomId,
+    nickname: net.session?.nickname || ms.hostName,
+    sessionId: msg.sessionId, uid: net.identity?.uid
+  });
+  const specChat = new ChatSession({
+    role: 'host', identity: net.identity, nick: net.session?.nickname || ms.hostName,
+    gameIndex: msg.gameIndex, initiator: true,
+    trustedUids: net.trustedUids, store: net.chatStore
+  });
+  const link: NetSpectator = {
+    id: msg.sessionId, session, peer: null as unknown as NetPeer, ready: false,
+    uid: msg.uid ?? null, uidShort: msg.uidShort ?? null, chatSession: specChat
+  };
+  const peer = new NetPeer(session, {
+    onMessage: () => { hud.showToast('观战席只读，已忽略上行消息', 'warn', 2); },
+    onChatMessage: (text) => {
+      const out = specChat.onWire(text);
+      for (const m of out.messages) relaySpectatorMessage(m, link);
+      for (const w of out.wires) peer.sendChat(w);
+    },
+    onChatOpen: () => { const out = specChat.kick(); for (const w of out.wires) peer.sendChat(w); },
+    onIce: onNetIce
+  }, 'qin-spectator', true);
+  link.peer = peer;
+  net.spectators.push(link);
+  wireNetSession(session, net.controller);
+  await peer.acceptJoinOfferCode(code);
+  const answer = await peer.createJoinAnswerCode();
+  net.signalTransport?.publish(answer);
+  hud.showToast('一位观众已自动加入观战', 'info', 3);
 }
 
 /** 刷新聊天输入禁用态（拼接门禁原因 + 身份/信任前置），并同步终局内嵌聊天条。 */
@@ -2062,6 +2282,7 @@ function netBegin(role: Role): void {
   const nickname = typedNickname || getSettings().nickname || '玩家';
   saveSettings({ nickname });
   net.modeRole = role;
+  netDiag.reset(role);
   net.halted = false;
   net.ready = false;
   net.disconnected = false;
@@ -2070,7 +2291,8 @@ function netBegin(role: Role): void {
   net.lastScoreDigest = null;
   // 房间邀请码根：host 自建；观众从邀请码继承。跨下一局稳定，离场即弃。
   net.roomId = role === 'host' ? createRoomId() : null;
-  net.roomHostUid = role === 'host' ? (net.identity?.uid || null) : null;
+  // 房主 uid：有身份用真实 uid；无身份用临时会话 uid（与 roomId 同格式），供邀请码/关系域锚点使用。
+  net.roomHostUid = role === 'host' ? (net.identity?.uid || createRoomId()) : null;
   net.roomCapacity = DEFAULT_ROOM_CAPACITY;
   net.roomScope = 'open';
   // 🔴 唯一真源在此创建一次；座位颜色由它派生（奇数局房主红、偶数局客人红）
@@ -2111,10 +2333,13 @@ function netBegin(role: Role): void {
   hud.setNetBusy(false);
   hud.openNetPanel();
   hud.resetChat();                  // T-IM：新对局重置聊天视图（记录本身保留），并隐藏停靠面板
+  hud.setQuickRoom({ visible: false }); // 新对局：旧房间二维码/链接失效
   hud.showDock(true);               // L1：仅联机态挂载停靠面板；单机态 DOM 不可见
   syncChatSeats();
   refreshChatGate();
   netRefreshPhase(role === 'host' ? 'host-input' : role === 'spectator' ? 'spectator-await-invite' : 'guest-await-input', '');
+  // 房主在浮层里可选「快速房间（一键连接）」或「离线房间链接」，降低换码操作复杂度。
+  if (role === 'host') hud.setQuickRoom({ visible: true, quickEnabled: true });
   // 🔴 T-006 Bug1：进入联机立刻复位到标准初始局面（第 1 局红先），两台机器 startFen 一致。
   // controller 上面用旧 gs 创建，resetBoardForMatch 内 replaceGame 指向新 gs，杜绝两个棋盘。
   // 单机存档仍留在 localStorage：新 gs 没有 boot 时挂的 saveGame 钩子，联机落子不回写。
@@ -2141,12 +2366,80 @@ async function netOffer(): Promise<void> {
   hud.setNetBusy(true);
   try {
     const code = await net.peer.createOfferCode();
-    // 死状态机修复点：发码后落到可贴码 + 确认连接阶段，而不是只读的 host-code-ready。
-    // 同一浮层里既有「把这段发给对方」也有「把对方发来的贴到这里」。
-    netRefreshPhase(HOST_AFTER_OFFER_PHASE, '', code);
-    hud.showToast('对局码已生成，发给对方；收到对方的码后贴回浮层即可连接', 'info', 3.6);
+    if (net.signalTransport) {
+      // 快速房间：offer 码经加密帧自动发布；分享房间链接/二维码即可，无需手动贴码。
+      net.signalTransport.publish(code);
+      showQuickRoomPanel('guest', true);
+      netRefreshPhase(HOST_AFTER_OFFER_PHASE, '', ''); // 发码区留空，改由二维码区承载
+      hud.showToast('快速房间已就绪：把房间链接或二维码发给对方，对方点开即自动连接', 'info', 4.5);
+    } else {
+      // 离线：发码后落到可贴码 + 确认连接阶段。
+      netRefreshPhase(HOST_AFTER_OFFER_PHASE, '', code);
+      hud.showToast('对局码已生成，发给对方；收到对方的码后贴回浮层即可连接', 'info', 3.6);
+    }
   } catch (e) { onNetError(e, '生成对局码失败'); }
   finally { hud.setNetBusy(false); }
+}
+
+/** 房主构造自己的房间链接（含会话密钥与信令地址，放 #fragment，不上送服务器）。 */
+function buildMyRoomLink(role: RoomLinkRole): string | null {
+  if (!net.roomId || !net.roomSecret) return null;
+  try {
+    return encodeRoomLink(location.origin + location.pathname, {
+      v: 1, rid: net.roomId, sec: net.roomSecret,
+      g: net.matchSession?.gameIndex ?? 1, role,
+      ...(net.signalUrl ? { sig: net.signalUrl } : {})
+    });
+  } catch (e) { return null; }
+}
+
+/**
+ * 把房间链接与二维码交给 HUD：优先用紧凑码生成二维码（小、可扫）；
+ * 链接用完整版（点开自动入房）。任一失败都降级为纯链接，不阻塞联机。
+ */
+function showQuickRoomPanel(role: RoomLinkRole, quick: boolean): void {
+  const link = buildMyRoomLink(role);
+  let qrDataUrl: string | null = null;
+  if (link) {
+    const linkObj: RoomLink | null = decodeRoomLink(link);
+    if (linkObj) {
+      const code = encodeRoomCode(linkObj);
+      if (code) {
+        const qr = encodeQr(code);
+        if (qr) {
+          const svg = qrToSvg(qr);
+          qrDataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+        }
+      }
+    }
+  }
+  hud.setQuickRoom({
+    visible: true,
+    qrDataUrl,
+    link,
+    status: quick ? '公共信令已开启：对方扫码/点链接即自动连接' : '离线房间：对方扫码/点链接后按浮层换码',
+    quickEnabled: !net.signalTransport
+  });
+}
+
+/** 房主开启「快速房间」：生成会话密钥 + 启用公共信令 + 重建 offer 发布。 */
+async function netQuickRoom(): Promise<void> {
+  if (net.modeRole !== 'host' || !net.peer) {
+    hud.showToast('请先创建对局再开启快速房间', 'warn'); return;
+  }
+  if (net.signalTransport) { hud.showToast('快速房间已开启', 'info'); return; }
+  net.roomSecret = net.roomSecret || createRoomSecret();
+  net.signalUrl = SIGNAL_CODES.c ?? null; // 默认国内节点，失败自动回退其它
+  startSignalTransport('host');
+  showQuickRoomPanel('guest', true);      // 立即出二维码/链接，对方可先扫码订阅
+  void netOffer();                        // offer 码生成后经信令自动发布
+}
+
+/** 房主开启「离线快速房间」：生成会话密钥但不启用信令，仅产出可扫码的房间链接。 */
+function netOfflineRoomLink(): string | null {
+  if (!net.roomId) return null;
+  net.roomSecret = net.roomSecret || createRoomSecret();
+  return buildMyRoomLink('guest');
 }
 
 /** 观众：粘贴房间邀请码 → 生成自己的加入请求（一人一码，房主逐个回执）。 */
@@ -2223,10 +2516,10 @@ async function netConnect(): Promise<void> {
   hud.setNetBusy(true);
   try {
     await net.peer.acceptAnswerCode(code);
-    // 🔴 bug#2 修复根因：成功后必须走统一阶段刷新，不能只 toast
+    // SDP 交换成功 ≠ ICE 打通：这里只报"码已确认/正在连接"，真实连通由 onNetIce('connected') 报成功。
     netRefreshPhase('connected');
     netStatusUpdate();
-    hud.showToast('对局码已确认，连接已建立', 'success', 3);
+    hud.showToast('对局码已确认，正在建立连接…', 'info', 3);
   } catch (e) { onNetError(e, '对方发来的码无效或建连失败'); }
   finally { hud.setNetBusy(false); }
 }
@@ -2260,6 +2553,7 @@ async function netReconnect(): Promise<void> {
 
   const nickname = net.session.nickname;
   const sessionId = net.session.sessionId;
+  netDiag.reset(`${role}(重连)`);
   const fresh = new SignalingSession({ role, gameIndex: ms.gameIndex, nickname, sessionId });
   // T-IM：重连重建 E2EE 会话（双方重新握手，SAS 沿用信任表 TOFU）。
   net.chatSession = new ChatSession({
@@ -2315,19 +2609,26 @@ async function netRoomInvite(): Promise<void> {
   if (net.modeRole !== 'host' || !ms || !net.roomId) {
     hud.showToast('只有房主可以生成房间邀请码', 'warn'); return;
   }
-  if (!net.identity) {
-    hud.showToast('请先设置身份（生成或恢复恢复码）再生成房间邀请码', 'warn', 4); return;
-  }
-  net.roomHostUid = net.identity.uid;
+  // 🔴 无身份也能发观战邀请码：房主 uid 缺省时由 createRoomInvite 生成临时会话 uid 兜底。
+  //    观战看棋不依赖长期身份；聊天仍要求房主设身份（ChatSession 门禁），UI 明确提示。
   const invite = createRoomInvite({
     roomId: net.roomId,
-    host: { uid: net.identity.uid, uidShort: net.identity.uidShort, nickname: net.session?.nickname || ms.hostName },
+    host: {
+      uid: net.roomHostUid || undefined,
+      uidShort: net.identity?.uidShort,
+      nickname: net.session?.nickname || ms.hostName
+    },
     gameIndex: ms.gameIndex,
     capacity: net.roomCapacity,
     scope: net.roomScope
   });
   netRefreshPhase('host-await-join', '', invite);
-  hud.showToast(`房间邀请码已生成（建议 ${net.roomCapacity} 席，不限人数）；可群发，收到加入请求后贴回浮层`, 'info', 4.5);
+  hud.showToast(
+    net.identity
+      ? `房间邀请码已生成（建议 ${net.roomCapacity} 席，不限人数）；可群发，收到加入请求后贴回浮层`
+      : `观战邀请码已生成（未设身份：观众可看棋，聊天需房主先设置身份）`,
+    'info', 4.5
+  );
 }
 
 /** host：粘贴一位观众的加入请求，为 TA 单独生成回执码；可反复处理多人。 */
@@ -2409,8 +2710,13 @@ function netLeave(): void {
   if (net.peer) net.peer.close();
   for (const sp of net.spectators) sp.peer.close();
   net.spectators.length = 0;
+  net.signalTransport?.stop();
+  net.signalTransport = null;
+  hud.setQuickRoom({ visible: false });
   net.roomId = null;
   net.roomHostUid = null;
+  net.roomSecret = null;
+  net.signalUrl = null;
   net.roomCapacity = DEFAULT_ROOM_CAPACITY;
   net.roomScope = 'open';
   net.chatSession = null;           // T-IM：会话密钥仅内存，离开即弃
@@ -2582,17 +2888,30 @@ async function boot(): Promise<void> {
     onNetReconnect: () => { void netReconnect(); },
     onNetSpectator: () => { void netRoomInvite(); },
     onNetNextGame: () => netNextGame(),
+    // 快速房间 / 离线链接 / 二维码
+    onNetQuickRoom: () => { void netQuickRoom(); },
+    onNetOfflineCode: () => {
+      const link = netOfflineRoomLink();
+      if (!link) { hud.showToast('请先创建对局再生成房间链接', 'warn'); return; }
+      showQuickRoomPanel('guest', false);
+      hud.showToast('离线房间链接已生成：对方扫码/点链接后按浮层换码', 'info', 4);
+    },
+    onNetLinkCopy: (link: string) => { void hud.copyText(link); },
     // T-IM：即时通讯语义回调（UI 只派发，逻辑在 main/net 层）
     onChatSend: (text: string) => netSendChat(text),
     onChatConfirmTrust: () => netConfirmChatTrust(),
     onIdentityGenerate: () => identityGenerateMnemonic(),
-    onIdentityRestore: (m: string) => identityRestore(m)
+    onIdentityRestore: (m: string) => identityRestore(m),
+    onIdentityRemember: (pin: string, preferBio: boolean) => identityRemember(pin, preferBio),
+    onVaultUnlock: (pin: string) => identityQuickUnlock(pin),
+    onVaultForget: () => identityForget()
   });
   // T-009：昵称启动回填（HUD 输入框来自设置真源，不再是空框）
   hud.setNetNickname(getSettings().nickname);
   // T-IM：快捷短语 chip + 初始门禁禁用态
   hud.setChatQuickPhrases(CHAT_QUICK_PHRASES);
   hud.setIdentityBadge(null);
+  hud.setVaultState(vaultStateSnapshot()); // 保险箱状态：提示本机是否有可快速解锁的身份
   hud.setChatEnabled(false, '请先进入联机对局并设置身份');
 
   // 全局错误兜底（绝不白屏）
@@ -2827,6 +3146,10 @@ async function boot(): Promise<void> {
     // M4：读档恢复提示（遮罩淡出后可见）
     if (restoreToast) hud.showToast(restoreToast, 'info', 3.4);
 
+    // 房间链接 / 扫码：点开即进入对应角色（身份异步旁路，不阻塞连接）
+    const incomingLink = currentRoomLink();
+    if (incomingLink) enterFromRoomLink(incomingLink);
+
     // 调试句柄
     (window as any).__game = {
       // T-006：复位会换 gs 实例，调试句柄必须 getter 实时跟随，否则 QA 仍读到旧残局棋盘。
@@ -2848,6 +3171,9 @@ async function boot(): Promise<void> {
       // T-003：真源/战绩/重连/观战/轮红调试句柄（QA 只读断言用）
       netReconnect, netRoomInvite, netAcceptJoin, netNextGame, netResign, netExchangeScore,
       netRequestUndo, netClearUndoPending, undoSend, undoRequestCtx,
+      // 网络诊断：控制台执行 __game.netDiagText() 复制文本给我，无需抓包
+      netDiagSnapshot: () => netDiag.snapshot(),
+      netDiagText: () => netDiag.formatText(),
       applySnapshotWire, startNextGameLocal, seatOwnerName,
       get gameIndex() { return net.matchSession ? net.matchSession.gameIndex : null; },
       get redSeat() { return net.matchSession ? net.matchSession.redSeat() : null; },

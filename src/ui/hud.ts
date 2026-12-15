@@ -294,6 +294,13 @@ export class HUD {
   imMnemonicText: any;
   imMnemonicInput: any;
   imMnemonicConfirm: any;
+  imMnemonicRemember: any;
+  imVaultBox: any;
+  imVaultStatus: any;
+  imVaultPin: any;
+  imVaultUnlock: any;
+  imVaultRemember: any;
+  imVaultForget: any;
   imChatToggle: any;
   imChatList: any;
   imChatInput: any;
@@ -331,6 +338,16 @@ export class HUD {
   btnNetCopy: any;
   btnNetModalClose: any;
   btnNetModalReopen: any;
+  // 快速房间（公共信令 / 离线二维码）
+  netQuick: any;
+  btnNetQuick: any;
+  btnNetOfflineCode: any;
+  netQrBox: any;
+  netQrImg: any;
+  netQrHint: any;
+  netLinkField: any;
+  netLink: any;
+  btnNetLinkCopy: any;
   _netModalPhase: NetPhase | null;  // 阶段切换时重置「已关闭」，同一阶段内尊重用户关闭
   _netModalDismissed: boolean;
   /** T-008 悔棋确认浮层：只做语义回调，昵称等信息一律 textContent 写入。 */
@@ -438,6 +455,13 @@ export class HUD {
     this.imMnemonicText = $('#im-mnemonic-text');
     this.imMnemonicInput = $('#im-mnemonic-input');
     this.imMnemonicConfirm = $('#im-mnemonic-confirm');
+    this.imMnemonicRemember = $('#im-mnemonic-remember');
+    this.imVaultBox = $('#im-vault-box');
+    this.imVaultStatus = $('#im-vault-status');
+    this.imVaultPin = $('#im-vault-pin');
+    this.imVaultUnlock = $('#im-vault-unlock');
+    this.imVaultRemember = $('#im-vault-remember');
+    this.imVaultForget = $('#im-vault-forget');
     this.imChatToggle = document.querySelector('.im-chat');
     this.imChatList = $('#im-chat-log');
     this.imChatQuick = $('#im-chat-quick');
@@ -485,6 +509,15 @@ export class HUD {
     this.btnNetCopy = $('#btn-net-copy');
     this.btnNetModalClose = $('#btn-net-modal-close');
     this.btnNetModalReopen = $('#btn-net-modal-reopen');
+    this.netQuick = $('#net-quick');
+    this.btnNetQuick = $('#btn-net-quick');
+    this.btnNetOfflineCode = $('#btn-net-offline-code');
+    this.netQrBox = $('#net-qr-box');
+    this.netQrImg = $('#net-qr-img');
+    this.netQrHint = $('#net-qr-hint');
+    this.netLinkField = $('#net-link-field');
+    this.netLink = $('#net-link');
+    this.btnNetLinkCopy = $('#btn-net-link-copy');
     this._netModalPhase = null;
     this._netModalDismissed = false;
 
@@ -635,6 +668,10 @@ export class HUD {
     netBind(this.btnNetReconnect, 'onNetReconnect');
     netBind(this.btnNetSpectator, 'onNetSpectator');
     netBind(this.btnNetNext, 'onNetNextGame');
+    // 快速房间 / 离线链接 / 二维码
+    netBind(this.btnNetQuick, 'onNetQuickRoom');
+    netBind(this.btnNetOfflineCode, 'onNetOfflineCode');
+    if (this.btnNetLinkCopy) this.btnNetLinkCopy.addEventListener('click', () => this.copyRoomLink());
 
     // —— T-005：码浮层（表现层只管开关/焦点，业务动作仍派发语义回调） ——
     if (this.btnNetCopy) {
@@ -1343,6 +1380,40 @@ export class HUD {
     }
   }
 
+  /**
+   * 快速房间区：显隐 + 二维码（img src=data URL，绝不 innerHTML）+ 房间链接（textContent/value）。
+   * qrDataUrl 为 null 时表示紧凑码过长降级为纯链接。
+   */
+  setQuickRoom(s: { visible: boolean; qrDataUrl?: string | null; link?: string | null; status?: string; quickEnabled?: boolean }): void {
+    if (!this.netQuick) return;
+    (this.netQuick as HTMLElement).hidden = !s.visible;
+    if (!s.visible) return;
+    if (this.netQrBox) {
+      const showQr = !!s.qrDataUrl;
+      (this.netQrBox as HTMLElement).hidden = !showQr;
+      if (showQr && this.netQrImg) (this.netQrImg as HTMLImageElement).src = s.qrDataUrl!;
+      if (this.netQrHint) this.netQrHint.textContent = showQr
+        ? (s.status || '手机扫码或复制链接发给对方')
+        : '二维码不可用，请直接复制下方房间链接';
+    }
+    if (this.netLinkField) {
+      const showLink = !!s.link;
+      (this.netLinkField as HTMLElement).hidden = !showLink;
+      if (showLink && this.netLink) (this.netLink as HTMLTextAreaElement).value = s.link!;
+    }
+    if (this.btnNetQuick) {
+      const btn = this.btnNetQuick as HTMLButtonElement;
+      btn.disabled = s.quickEnabled === false;
+      if (s.quickEnabled === false) btn.textContent = '快速房间已开启';
+    }
+  }
+
+  private copyRoomLink(): void {
+    const link = this.netLink ? String((this.netLink as HTMLTextAreaElement).value || '') : '';
+    if (!link) { this.showToast('请先生成房间链接', 'warn'); return; }
+    this.opts.onNetLinkCopy?.(link);
+  }
+
   /** 座位列表：只写 textContent，昵称允许重名，靠座位标记 + 胜场区分。 */
   setNetSeats(entries: Array<{ name: string, seat: string, wins?: number }>): void {
     if (!this.netSeats) return;
@@ -1405,7 +1476,7 @@ export class HUD {
       if (this.imMnemonicBox) this.imMnemonicBox.hidden = false;
       if (this.imMnemonicText) this.imMnemonicText.textContent = '（在下方输入框粘贴恢复码后点「确认恢复」）';
     });
-    if (this.imMnemonicConfirm) this.imMnemonicConfirm.addEventListener('click', () => {
+    if (this.imMnemonicConfirm) this.imMnemonicConfirm.addEventListener('click', async () => {
       const raw = String(this.imMnemonicInput?.value || '').trim();
       if (!raw) { this.showToast('请先输入 12 词恢复码', 'warn'); return; }
       try {
@@ -1414,11 +1485,53 @@ export class HUD {
           this.setIdentityBadge(short);
           if (this.imMnemonicBox) this.imMnemonicBox.hidden = true;
           if (this.imMnemonicInput) this.imMnemonicInput.value = '';
-          this.showToast('身份已恢复（仅本机内存）', 'success');
+          // 勾选「记住本机」：优先生物识别，失败降级 PIN；要求先填 PIN 以防生物识别不可用。
+          if (this.imMnemonicRemember?.checked) {
+            const pin = String(this.imVaultPin?.value || '');
+            try {
+              const res = await this.opts.onIdentityRemember?.(pin, true);
+              if (res?.kdf === 'prf') this.showToast('身份已恢复并绑定到本机生物识别', 'success');
+              else if (res?.kdf === 'pin') this.showToast('生物识别不可用，已用 PIN 记住本机', 'success');
+            } catch (e) {
+              this.showToast(`身份已恢复，但记住本机失败：${(e as Error)?.message || ''}`, 'warn', 5);
+            }
+            if (this.imMnemonicRemember) this.imMnemonicRemember.checked = false;
+          } else {
+            this.showToast('身份已恢复（仅本机内存）', 'success');
+          }
         }
       } catch (e) {
         this.showToast((e as Error)?.message || '恢复码无效', 'error');
       }
+    });
+    // —— 本机保险箱：快速解锁 / 记住 / 忘记 ——
+    if (this.imVaultUnlock) this.imVaultUnlock.addEventListener('click', async () => {
+      const pin = String(this.imVaultPin?.value || '');
+      try {
+        const short = await this.opts.onVaultUnlock?.(pin);
+        if (short) {
+          this.setIdentityBadge(short);
+          if (this.imVaultPin) this.imVaultPin.value = '';
+          this.showToast('已快速解锁本机身份', 'success');
+        }
+      } catch (e) {
+        this.showToast((e as Error)?.message || '解锁失败', 'error', 5);
+      }
+    });
+    if (this.imVaultRemember) this.imVaultRemember.addEventListener('click', async () => {
+      const pin = String(this.imVaultPin?.value || '');
+      try {
+        const res = await this.opts.onIdentityRemember?.(pin, true);
+        if (res?.kdf === 'prf') this.showToast('已绑定到本机生物识别', 'success');
+        else if (res?.kdf === 'pin') this.showToast('已用 PIN 记住本机', 'success');
+        if (this.imVaultPin) this.imVaultPin.value = '';
+      } catch (e) {
+        this.showToast((e as Error)?.message || '记住本机失败', 'error', 5);
+      }
+    });
+    if (this.imVaultForget) this.imVaultForget.addEventListener('click', () => {
+      this.opts.onVaultForget?.();
+      this.showToast('已忘记本机身份（恢复码仍可重新设置）', 'info', 4);
     });
     if (this.imChatSend) this.imChatSend.addEventListener('click', () => this.submitChat());
     if (this.imChatInput) this.imChatInput.addEventListener('keydown', (ev: KeyboardEvent) => {
@@ -1508,6 +1621,27 @@ export class HUD {
   setIdentityBadge(short: string | null): void {
     if (!this.imIdentityBadge) return;
     this.imIdentityBadge.textContent = short ? `#${short}` : '未设置';
+  }
+
+  /** 本机保险箱状态：has=已记住；unlocked=当前身份即本机身份。文案一律 textContent。 */
+  setVaultState(s: { has: boolean; kdf: 'prf' | 'pin' | null; unlocked: boolean; uidShort: string | null }): void {
+    if (!this.imVaultBox) return;
+    this.imVaultBox.hidden = false; // 联机身份区常驻可见，状态文案随 has 变化
+    if (!this.imVaultStatus) return;
+    if (!s.has) {
+      this.imVaultStatus.textContent = '本机未记住身份 · 可用恢复码设置后勾选「记住本机」';
+      if (this.imVaultUnlock) this.imVaultUnlock.hidden = true;
+      if (this.imVaultRemember) this.imVaultRemember.hidden = false;
+      if (this.imVaultForget) this.imVaultForget.hidden = true;
+      return;
+    }
+    const how = s.kdf === 'prf' ? '生物识别' : 'PIN';
+    this.imVaultStatus.textContent = s.unlocked
+      ? `本机已记住（${how}）· #${s.uidShort || ''} · 已解锁`
+      : `本机已记住（${how}）· #${s.uidShort || ''} · 输入 PIN / 轻触生物识别解锁`;
+    if (this.imVaultUnlock) this.imVaultUnlock.hidden = s.unlocked;
+    if (this.imVaultRemember) this.imVaultRemember.hidden = true;
+    if (this.imVaultForget) this.imVaultForget.hidden = false;
   }
 
   /** 追加一条消息（纯 textContent）；按绝对阵营着色，点击可高亮（配合弹幕回溯）。 */

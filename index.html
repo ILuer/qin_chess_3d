@@ -356,6 +356,18 @@
         </summary>
         <div class="im-identity-body">
           <p class="im-hint">私钥由你自持：恢复码仅在本机内存派生身份，项目不上传、不保存。丢失恢复码即失去身份，请离线抄写保管。</p>
+          <!-- 本机快速解锁：生物识别轻触 / PIN；记住后刷新免输恢复码。凭据随设备，换设备请用恢复码。 -->
+          <div id="im-vault-box" class="im-vault" hidden>
+            <div id="im-vault-status" class="im-vault-status"></div>
+            <div class="im-vault-row">
+              <input id="im-vault-pin" class="net-input" type="password" inputmode="numeric" autocomplete="off" maxlength="32" placeholder="本机 PIN（6 位以上）" />
+              <button id="im-vault-unlock" class="btn" type="button">快速解锁</button>
+            </div>
+            <div class="im-vault-row im-vault-secondary">
+              <button id="im-vault-remember" class="btn" type="button">记住本机</button>
+              <button id="im-vault-forget" class="btn" type="button">忘记本机</button>
+            </div>
+          </div>
           <div class="im-identity-actions">
             <button id="im-id-generate" class="btn" type="button">生成恢复码</button>
             <button id="im-id-restore" class="btn" type="button">用恢复码恢复</button>
@@ -365,6 +377,7 @@
             <label for="im-mnemonic-input" class="im-field-label">请逐词抄写后，重新输入以确认</label>
             <input id="im-mnemonic-input" class="net-input" type="text" autocomplete="off" placeholder="输入 12 个英文词，空格分隔" />
             <button id="im-mnemonic-confirm" class="btn" type="button">确认设置身份</button>
+            <label class="im-inline-check"><input id="im-mnemonic-remember" type="checkbox" /> 记住本机（下次免输恢复码）</label>
           </div>
         </div>
       </details>
@@ -417,6 +430,22 @@
       <div id="net-code-field" class="net-field net-receive" hidden>
         <label id="net-code-label" for="net-code">把对方发来的贴到这里</label>
         <textarea id="net-code" class="net-code" rows="3" spellcheck="false" placeholder=""></textarea>
+      </div>
+      <!-- 快速房间：公共信令一键连通 / 离线房间扫码点链接；二维码为 <img data URL>，不碰 innerHTML -->
+      <div id="net-quick" class="net-quick" hidden>
+        <div class="net-quick-row">
+          <button id="btn-net-quick" class="btn" type="button">开启快速房间（一键连接）</button>
+          <button id="btn-net-offline-code" class="btn" type="button">离线房间链接</button>
+        </div>
+        <div id="net-qr-box" class="net-qr-box" hidden>
+          <img id="net-qr-img" class="net-qr-img" alt="房间二维码" />
+          <span id="net-qr-hint" class="net-qr-hint">手机扫码或复制链接发给对方</span>
+        </div>
+        <div id="net-link-field" class="net-field" hidden>
+          <label for="net-link">房间链接</label>
+          <textarea id="net-link" class="net-code" rows="2" readonly spellcheck="false"></textarea>
+          <button id="btn-net-link-copy" class="btn net-copy-btn" type="button">复制房间链接</button>
+        </div>
       </div>
       <div class="net-status" id="net-modal-status">未选择角色</div>
     </div>

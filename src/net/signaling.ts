@@ -604,6 +604,8 @@ export class SignalingSession {
 // WebRTC 薄适配（浏览器侧由 T-002 调用；node 侧只 import 不执行）
 // ---------------------------------------------------------------------------
 
+import { netDiag } from './diagnostics.ts';
+
 /** 惰性构造原生 RTCPeerConnection；无 WebRTC 时抛 NO_WEBRTC，绝不用 TURN 兜底。 */
 export function createPeerConnection(stunUrls: ReadonlyArray<string> = STUN_SERVERS): RTCPeerConnection {
   if (typeof RTCPeerConnection === 'undefined') {
@@ -612,41 +614,65 @@ export function createPeerConnection(stunUrls: ReadonlyArray<string> = STUN_SERV
   return new RTCPeerConnection({ iceServers: stunUrls.map(url => ({ urls: url })) });
 }
 
+/** disconnected 宽限窗口：多数短暂抖动会自行恢复；超时未恢复才升级为失败。 */
+export const ICE_DISCONNECT_GRACE_MS = 5000;
+
 /**
  * 监听 ICE 连通性，把结果回调给状态机。
  * T-002 接线约定：kind==='connected' → session.markConnected()；否则 → session.fail('ICE_FAILED', detail)。
+ * 关键：disconnected 是暂时态，给 5s 宽限（期间恢复则取消），避免「假成功→秒报错」；
+ * failed/closed 是确定失败，立即上报。
  */
 export function watchIce(
   pc: RTCPeerConnection,
   onOutcome: (kind: 'connected' | 'failed', detail: string) => void
 ): () => void {
+  let graceTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearGrace = () => { if (graceTimer !== null) { clearTimeout(graceTimer); graceTimer = null; } };
   const handler = () => {
     const s = pc.iceConnectionState;
-    if (s === 'connected' || s === 'completed') onOutcome('connected', '');
-    else if (s === 'failed' || s === 'disconnected' || s === 'closed') {
+    if (s === 'connected' || s === 'completed') {
+      clearGrace();
+      onOutcome('connected', '');
+    } else if (s === 'failed' || s === 'closed') {
+      clearGrace();
       onOutcome('failed', 'ICE 连接失败，请检查网络或换一个网络再试');
+    } else if (s === 'disconnected') {
+      clearGrace();
+      graceTimer = setTimeout(() => {
+        graceTimer = null;
+        if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
+          onOutcome('failed', 'ICE 连接中断且未能自动恢复，请检查网络或换一个网络再试');
+        }
+      }, ICE_DISCONNECT_GRACE_MS);
     }
   };
   pc.addEventListener('iceconnectionstatechange', handler);
-  return () => pc.removeEventListener('iceconnectionstatechange', handler);
+  return () => {
+    clearGrace();
+    pc.removeEventListener('iceconnectionstatechange', handler);
+  };
 }
 
 /** ICE 收集超时上限（毫秒）；超时仍允许建连尝试，由 ICE 状态兜底报错。 */
-const ICE_GATHER_TIMEOUT_MS = 8000;
+export const ICE_GATHER_TIMEOUT_MS = 8000;
 
-function waitIceGathering(pc: RTCPeerConnection): Promise<void> {
+function waitIceGathering(pc: RTCPeerConnection, onDone?: (elapsedMs: number, timedOut: boolean) => void): Promise<void> {
   return new Promise<void>((resolve) => {
-    if (pc.iceGatheringState === 'complete') { resolve(); return; }
+    if (pc.iceGatheringState === 'complete') { onDone?.(0, false); resolve(); return; }
+    const started = Date.now();
     let settled = false;
-    const finish = () => {
+    let handle: ReturnType<typeof setTimeout> | null = null;
+    const finish = (timedOut: boolean) => {
       if (settled) return;
       settled = true;
       pc.removeEventListener('icegatheringstatechange', onChange);
-      clearTimeout(timer);
+      if (handle !== null) clearTimeout(handle);
+      onDone?.(Date.now() - started, timedOut);
       resolve();
     };
-    const onChange = () => { if (pc.iceGatheringState === 'complete') finish(); };
-    const timer = setTimeout(finish, ICE_GATHER_TIMEOUT_MS);
+    const onChange = () => { if (pc.iceGatheringState === 'complete') finish(false); };
+    handle = setTimeout(() => finish(true), ICE_GATHER_TIMEOUT_MS);
     pc.addEventListener('icegatheringstatechange', onChange);
   });
 }
@@ -696,14 +722,19 @@ export class NetPeer {
     this.closing = false;
     const pc = createPeerConnection(this.stunUrls);
     this.pc = pc;
+    netDiag.setStunTried(this.stun.attempted || 1);
     this.stopWatch = watchIce(pc, (kind, detail) => {
       const tried = this.stun.attempted || 1;
+      if (kind === 'failed') netDiag.fail(detail);
       this.hooks.onIce(kind, kind === 'failed' ? `${detail}（已尝试 ${tried} 个免费 STUN）` : detail);
     });
+    pc.addEventListener('iceconnectionstatechange', () => netDiag.iceState(pc.iceConnectionState));
     pc.addEventListener('datachannel', (ev: any) => this.attachChannel(ev.channel));
     pc.addEventListener('connectionstatechange', () => {
+      netDiag.connState(pc.connectionState);
       if (this.closing) return;
       if (pc.connectionState === 'failed') {
+        netDiag.fail('connectionState=failed');
         this.hooks.onIce('failed', 'P2P 连接已断开，请检查网络或换一个网络再试');
       }
     });
@@ -740,8 +771,11 @@ export class NetPeer {
     const textOf = (ev: any): string => typeof ev.data === 'string' ? ev.data : String(ev.data ?? '');
     ch.addEventListener('open', () => {
       if (isChat) this.hooks.onChatOpen?.();
-      // 只有主通道驱动连通性结论，避免第二条通道重复触发 connected/failed。
-      else this.hooks.onIce('connected', '');
+      else {
+        // 只有主通道驱动连通性结论，避免第二条通道重复触发 connected/failed。
+        netDiag.markConnected();
+        this.hooks.onIce('connected', '');
+      }
     });
     ch.addEventListener('message', (ev: any) => {
       if (isChat) this.hooks.onChatMessage?.(textOf(ev));
@@ -764,8 +798,10 @@ export class NetPeer {
     this.ensureChannels(pc);
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    await waitIceGathering(pc);
-    return pc.localDescription?.sdp || offer.sdp || '';
+    const sdp = pc.localDescription?.sdp || offer.sdp || '';
+    netDiag.setLocalSdp(sdp);
+    await waitIceGathering(pc, (ms, timedOut) => netDiag.gatheringDone(ms, timedOut));
+    return pc.localDescription?.sdp || sdp;
   }
 
   /** 本地 answer SDP：收集完 ICE 才交给状态机编码。 */
@@ -773,8 +809,16 @@ export class NetPeer {
     const pc = this.ensurePc();
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
-    await waitIceGathering(pc);
-    return pc.localDescription?.sdp || answer.sdp || '';
+    const sdp = pc.localDescription?.sdp || answer.sdp || '';
+    netDiag.setLocalSdp(sdp);
+    await waitIceGathering(pc, (ms, timedOut) => netDiag.gatheringDone(ms, timedOut));
+    return pc.localDescription?.sdp || sdp;
+  }
+
+  /** 记录远端 SDP 候选，供诊断对比两端是否都拿到反射地址。 */
+  private noteRemoteSdp(code: string): void {
+    try { netDiag.setRemoteSdp(decodeSignalMessage(code).sdp); }
+    catch (e) { /* 解码失败由调用方处理，这里只不影响诊断 */ }
   }
 
   /** host：建数据通道（含独立 qin-chat，若启用）+ 生成 offer 连接码。 */
@@ -786,6 +830,7 @@ export class NetPeer {
   async acceptOfferCode(code: string): Promise<void> {
     const msg = decodeSignalMessage(code);
     this.session.acceptOffer(code);
+    this.noteRemoteSdp(code);
     await this.ensurePc().setRemoteDescription({ type: 'offer', sdp: msg.sdp });
   }
 
@@ -798,6 +843,7 @@ export class NetPeer {
   async acceptAnswerCode(code: string): Promise<void> {
     const msg = decodeSignalMessage(code);
     this.session.acceptAnswer(code);
+    this.noteRemoteSdp(code);
     await this.ensurePc().setRemoteDescription({ type: 'answer', sdp: msg.sdp });
   }
 
@@ -812,6 +858,7 @@ export class NetPeer {
   async acceptJoinOfferCode(code: string): Promise<void> {
     const msg = decodeSignalMessage(code);
     this.session.acceptJoinOffer(code);
+    this.noteRemoteSdp(code);
     await this.ensurePc().setRemoteDescription({ type: 'offer', sdp: msg.sdp });
   }
 
@@ -824,6 +871,7 @@ export class NetPeer {
   async acceptJoinAnswerCode(code: string): Promise<void> {
     const msg = decodeSignalMessage(code);
     this.session.acceptJoinAnswer(code);
+    this.noteRemoteSdp(code);
     await this.ensurePc().setRemoteDescription({ type: 'answer', sdp: msg.sdp });
   }
 

@@ -119,6 +119,34 @@ ok('C3 存储加密：无 key 绝不落明文；错 key 解不开；坏 blob 降
   assert.equal(new ChatStore(s, storeKeyA).list().length, 0);
 });
 
+ok('换身份 setStorageKey：先清空内存历史，绝不串到新身份视图', () => {
+  const s = new MemStore();
+  const uidA = 'a'.repeat(32), uidB = 'b'.repeat(32);
+  const store = new ChatStore(s, storeKeyA, uidA);
+  store.add({ from: 'host', uid: uidA, uidShort: uidA.slice(0, 8), nick, text: '甲的身份消息', seq: 1, gameIndex: 1, ts: 1, mine: false });
+  assert.equal(store.list().length, 1);
+  // 换到身份 B（不同 key + 不同 uid）→ 内存必须清空，且读不到 A 的密文
+  store.setStorageKey(storeKeyB, uidB);
+  assert.equal(store.list().length, 0, '换身份不串历史');
+  assert.equal(s.getItem('qin-chat-history-v1:' + uidA.slice(0, 8)) != null, true, 'A 的历史独立分片保留');
+  // 切回 A 能读回自己的历史
+  store.setStorageKey(storeKeyA, uidA);
+  assert.equal(store.list().length, 1, '切回身份 A 历史仍在');
+  assert.equal(store.list()[0].text, '甲的身份消息');
+});
+
+ok('load() 批量装载只写盘一次（非 O(n²)）', () => {
+  const s = new MemStore();
+  let writes = 0;
+  const counted = { getItem: (k) => s.getItem(k), removeItem: (k) => s.removeItem(k), setItem: (k, v) => { writes++; s.setItem(k, v); } };
+  const src = new ChatStore(s, storeKeyA);
+  for (let i = 1; i <= 20; i++) src.add({ from: 'host', uid, uidShort: uid.slice(0, 8), nick, text: 'm' + i, seq: i, gameIndex: 1, ts: i, mine: false });
+  writes = 0; // 只统计 load 阶段
+  const loaded = new ChatStore(counted, storeKeyA);
+  assert.equal(loaded.list().length, 20);
+  assert.equal(writes, 1, `load 阶段应只写盘 1 次，实际 ${writes}`);
+});
+
 console.log('── E2EE 会话门禁 ──');
 
 const kA = deriveIdentity('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about');

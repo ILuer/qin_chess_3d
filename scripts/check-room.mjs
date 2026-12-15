@@ -29,6 +29,24 @@ const invite = createRoomInvite({
 
 console.log('── T-IM/ROOM · 房间邀请码门禁 ──');
 
+ok('无身份房主：host uid 缺省时生成临时 32hex uid，邀请码仍有效', () => {
+  const code = createRoomInvite({
+    roomId, host: { nickname: '无身份房主' }, gameIndex: 1
+  });
+  const v = decodeRoomInvite(code);
+  assert.equal(v.roomId, roomId);
+  assert.equal(/^[0-9a-f]{32}$/.test(v.host.uid), true, '临时 uid 是合法 32hex');
+  assert.equal(v.host.uidShort, v.host.uid.slice(0, 8));
+  assert.equal(v.host.nickname, '无身份房主');
+});
+
+ok('非法非空 uid 仍被拒（脏值不静默兜底）', () => {
+  assert.throws(
+    () => createRoomInvite({ roomId, host: { uid: 'not-a-uid' }, gameIndex: 1 }),
+    /UID 非法/
+  );
+});
+
 ok('邀请码往返：roomId / host uid / 默认建议 10 席 / scope=open', () => {
   const v = decodeRoomInvite(invite);
   assert.equal(v.roomId, roomId);

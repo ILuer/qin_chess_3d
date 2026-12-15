@@ -10,7 +10,7 @@
 
 import type { Role } from './signaling.js';
 import { gcm } from '@noble/ciphers/aes.js';
-import { bytesToBase64Url, base64UrlToBytes, concatBytes } from './bin.js';
+import { bytesToBase64Url, base64UrlToBytes, concatBytes, equalBytes } from './bin.js';
 
 export const CHAT_VERSION = 1;
 export const CHAT_MAX_TEXT = 280;                 // 单条文本上限，防刷屏
@@ -150,15 +150,34 @@ export class ChatStore {
   private messages: ChatMessage[] = [];
   private seen = new Set<string>();
   private encKey: Uint8Array | null = null;
+  /** 按 uid 分片：换身份读写各自的密文，避免解不开旧 key 的历史被静默吞掉。 */
+  private shard = '';
+  /** load() 批量 add 期间抑制逐条 persist，避免 O(n²) 全量加密写盘。 */
+  private loading = false;
 
-  constructor(private readonly storage: ChatStorage | null = null, encKey: Uint8Array | null = null) {
+  constructor(private readonly storage: ChatStorage | null = null, encKey: Uint8Array | null = null, uid?: string) {
     this.encKey = encKey;
+    this.shard = typeof uid === 'string' && /^[0-9a-f]{32}$/.test(uid) ? uid.slice(0, 8) : '';
     if (encKey) this.load();
   }
 
-  /** 身份派生完成后注入存储 key 并重读加密历史（冷启动恢复路径）。 */
-  setStorageKey(encKey: Uint8Array): void {
+  /** 当前身份的落盘键（无分片时保持旧键名，兼容既有测试/数据）。 */
+  private storeKey(): string { return this.shard ? `${CHAT_STORE_KEY}:${this.shard}` : CHAT_STORE_KEY; }
+
+  /**
+   * 身份派生完成后注入存储 key 并重读加密历史（冷启动恢复路径）。
+   * 🔴 换 key（换身份）必须先清空内存，否则上一身份的历史会串进新身份视图；
+   *    同时切换 uid 分片键，各身份密文互不覆盖。
+   */
+  setStorageKey(encKey: Uint8Array, uid?: string): void {
+    const nextShard = typeof uid === 'string' && /^[0-9a-f]{32}$/.test(uid) ? uid.slice(0, 8) : '';
+    const keyChanged = !this.encKey || !equalKey(this.encKey, encKey) || nextShard !== this.shard;
+    if (keyChanged) {
+      this.messages = [];
+      this.seen.clear();
+    }
     this.encKey = encKey;
+    this.shard = nextShard;
     this.load();
   }
 
@@ -174,7 +193,7 @@ export class ChatStore {
       for (const d of dropped) this.seen.delete(this.key(d));
     }
     this.messages.sort((a, b) => a.ts - b.ts || a.seq - b.seq);
-    this.persist();
+    if (!this.loading) this.persist();   // load 批量装载时抑制逐条全量写盘
     return true;
   }
 
@@ -184,13 +203,15 @@ export class ChatStore {
   clear(): void {
     this.messages = [];
     this.seen.clear();
-    try { this.storage?.removeItem(CHAT_STORE_KEY); } catch (e) { /* 静默降级 */ }
+    try { this.storage?.removeItem(this.storeKey()); } catch (e) { /* 静默降级 */ }
   }
 
   private load(): void {
     if (!this.storage || !this.encKey) return;
+    this.loading = true;
+    let loaded = 0;
     try {
-      const blob = this.storage.getItem(CHAT_STORE_KEY);
+      const blob = this.storage.getItem(this.storeKey());
       if (!blob) return;
       const raw = base64UrlToBytes(blob);
       if (raw.length < 12 + 16) return; // nonce + GCM tag 最小长度
@@ -202,6 +223,7 @@ export class ChatStore {
         if (!item || typeof item !== 'object') continue;
         const m = item as Record<string, unknown>;
         if (typeof m.uid !== 'string' || typeof m.text !== 'string' || !isRole(m.from)) continue;
+        const before = this.messages.length;
         this.add({
           from: m.from,
           uid: m.uid,
@@ -213,8 +235,14 @@ export class ChatStore {
           ts: Number.isFinite(m.ts) ? (m.ts as number) : 0,
           mine: !!m.mine
         });
+        if (this.messages.length > before) loaded++;
       }
     } catch (e) { /* 坏 JSON / 不可用 → 静默降级为空 */ }
+    finally {
+      this.loading = false;
+      // 只在真正读入了消息时回写一次（规范化 seq/ts 等），避免 O(n²) 逐条写盘。
+      if (loaded > 0) this.persist();
+    }
   }
 
   private persist(): void {
@@ -224,7 +252,12 @@ export class ChatStore {
       crypto.getRandomValues(nonce);
       const pt = new TextEncoder().encode(JSON.stringify(this.messages));
       const ct = gcm(this.encKey, nonce).encrypt(pt);
-      this.storage.setItem(CHAT_STORE_KEY, bytesToBase64Url(concatBytes(nonce, ct)));
+      this.storage.setItem(this.storeKey(), bytesToBase64Url(concatBytes(nonce, ct)));
     } catch (e) { /* 隐私模式配额拒绝 → 静默降级，功能降为内存态 */ }
   }
+}
+
+/** Uint8Array 等值比较（定长 key，定长短路即可）。 */
+function equalKey(a: Uint8Array, b: Uint8Array): boolean {
+  return equalBytes(a, b);
 }

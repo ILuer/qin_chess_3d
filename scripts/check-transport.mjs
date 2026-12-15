@@ -1,0 +1,145 @@
+/**
+ * check-transport.mjs —— 公共信令传输层门禁
+ *
+ * 覆盖：MQTT 报文编解码 / 剩余长度 / 分包粘包 / 帧密封解封往返 /
+ *       篡改与错密钥拒绝 / envelope / 帧加密不含明文 SDP / 假 socket 端到端收发。
+ * 不触网（注入假 socket），node 可直接断言。
+ */
+import assert from 'node:assert/strict';
+import {
+  encodeRemainingLength, decodeRemainingLength, encodeConnect, encodeSubscribe,
+  encodePublish, encodePingReq, decodePacket, MqttClient
+} from '../src/net/mqtt.ts';
+import {
+  DEFAULT_BROKERS, deriveFrameKey, roomTopic, sealFrame, openFrame,
+  clientNonce, encodeEnvelope, decodeEnvelope, MqttSignalTransport
+} from '../src/net/signalTransport.ts';
+import { utf8Decode, utf8Encode } from '../src/net/bin.ts';
+
+let pass = 0;
+function ok(name, fn) {
+  try { fn(); pass++; console.log('  ✅ ' + name); }
+  catch (e) { console.error('  ❌ ' + name + '\n     ' + (e.stack || e.message)); process.exitCode = 1; }
+}
+const roomId = 'a'.repeat(32);
+const secret = 'A'.repeat(43); // base64url 32B 近似（deriveFrameKey 只需 ≥16B）
+const rnd = (fill) => (n) => new Uint8Array(n).fill(fill);
+
+console.log('── 公共信令传输层门禁 ──');
+
+ok('MQTT 剩余长度编解码往返（1/2/3 字节边界）', () => {
+  for (const n of [0, 1, 127, 128, 255, 256, 16383, 16384, 268435455]) {
+    const enc = encodeRemainingLength(n);
+    const dec = decodeRemainingLength(enc);
+    assert.deepEqual(dec, [n, enc.length], 'len=' + n);
+  }
+  assert.equal(decodeRemainingLength(new Uint8Array([0x80, 0x80, 0x80, 0x80])), null, '超 4 字节非法');
+});
+
+ok('CONNECT / SUBSCRIBE / PUBLISH / PING 报文类型正确', () => {
+  assert.equal(encodeConnect('qin')[0], 0x10);
+  assert.equal(encodeSubscribe('t')[0], 0x82);
+  assert.equal(encodePublish('t', utf8Encode('hi'))[0], 0x30);
+  assert.deepEqual(Array.from(encodePingReq()), [0xc0, 0x00]);
+  // CONNECT 里含 "MQTT"
+  assert.equal(utf8Decode(encodeConnect('cid')).includes('MQTT'), true);
+});
+
+ok('decodePacket 解析 PUBLISH 往返（topic + payload）', () => {
+  const pkt = encodePublish('qin-chess/v1/abc', utf8Encode('hello'));
+  const parsed = decodePacket(pkt);
+  assert.ok(parsed);
+  assert.equal(parsed.packet.type, 'publish');
+  if (parsed.packet.type === 'publish') {
+    assert.equal(parsed.packet.topic, 'qin-chess/v1/abc');
+    assert.equal(utf8Decode(parsed.packet.payload), 'hello');
+  }
+  assert.equal(parsed.total, pkt.length);
+});
+
+ok('decodePacket 处理 CONNACK / SUBACK / PINGRESP', () => {
+  assert.equal(decodePacket(new Uint8Array([0x20, 0x02, 0x00, 0x00]))?.packet.type, 'connack');
+  assert.equal(decodePacket(new Uint8Array([0x90, 0x03, 0x00, 0x01, 0x00]))?.packet.type, 'suback');
+  assert.equal(decodePacket(new Uint8Array([0xd0, 0x00]))?.packet.type, 'pingresp');
+});
+
+ok('帧密封→解封往返；密封文本不含明文 SDP', () => {
+  const sdp = 'v=0\r\no=- 123 456 IN IP4 192.168.1.7\r\na=candidate:1 1 udp 1 10.0.0.2 9999 typ host';
+  const sealed = sealFrame(secret, sdp, rnd(5));
+  assert.equal(sealed.includes('v=0'), false);
+  assert.equal(sealed.includes('192.168'), false);
+  assert.equal(openFrame(secret, sealed), sdp);
+});
+
+ok('错密钥 / 篡改帧一律拒绝', () => {
+  const sealed = sealFrame(secret, 'offer-sdp-code', rnd(6));
+  assert.throws(() => openFrame('B'.repeat(43), sealed), /认证失败|长度/);
+  const b = sealed.slice(0, -2) + (sealed.endsWith('A') ? 'B' : 'A') + 'A';
+  assert.throws(() => openFrame(secret, b), /认证失败|损坏/);
+});
+
+ok('房间 topic 稳定且不含房间明文；clientId 因角色而异', () => {
+  const t = roomTopic(roomId);
+  assert.equal(roomTopic(roomId), t);
+  assert.equal(t.includes(roomId), false);
+  assert.notEqual(clientNonce(roomId, 'host'), clientNonce(roomId, 'guest'));
+  assert.throws(() => roomTopic('bad'), /房间号非法/);
+});
+
+ok('envelope 往返 + 坏数据 null', () => {
+  const e = { from: 'abc', sealed: 'xyz', ts: 12345 };
+  assert.deepEqual(decodeEnvelope(encodeEnvelope(e)), e);
+  assert.equal(decodeEnvelope('not-base64'), null);
+});
+
+ok('默认 broker 列表含 cn 优先且均为 wss', () => {
+  assert.ok(DEFAULT_BROKERS.length >= 2);
+  assert.ok(DEFAULT_BROKERS[0].includes('broker-cn'));
+  assert.ok(DEFAULT_BROKERS.every(u => u.startsWith('wss://')));
+});
+
+/** 假 socket：成对连接，A 发 → B 收。 */
+function pairSockets() {
+  const aListeners = {}, bListeners = {};
+  const mk = (self, other) => ({
+    send(data) { setTimeout(() => other.listeners.message?.forEach(cb => cb(data)), 0); },
+    close() { self.listeners.close?.forEach(cb => cb()); },
+    onOpen(cb) { (self.listeners.open ||= []).push(cb); },
+    onMessage(cb) { (self.listeners.message ||= []).push(cb); },
+    onClose(cb) { (self.listeners.close ||= []).push(cb); },
+    onError(cb) { (self.listeners.error ||= []).push(cb); }
+  });
+  const a = { listeners: aListeners }, b = { listeners: bListeners };
+  a.socket = mk(a, b); b.socket = mk(b, a);
+  return { a: a.socket, b: b.socket, openA: () => a.listeners.open?.forEach(cb => cb()), openB: () => b.listeners.open?.forEach(cb => cb()) };
+}
+
+try {
+  const pair = pairSockets();
+  const received = [];
+  const topic = roomTopic(roomId);
+  const b = new MqttClient({
+    socket: pair.b, clientId: 'b',
+    onPublish: (t, payload) => {
+      if (t !== topic) return;
+      const env = decodeEnvelope(utf8Decode(payload));
+      if (env) received.push(openFrame(secret, env.sealed));
+    }
+  });
+  b.subscribe(topic);
+  pair.openB();
+  const a = new MqttClient({ socket: pair.a, clientId: 'a' });
+  pair.openA();
+  const env = encodeEnvelope({ from: 'a-client', sealed: sealFrame(secret, 'ANSWER-CODE-XYZ', rnd(7)), ts: Date.now() });
+  a.publish(topic, utf8Encode(env));
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(received.length, 1, 'B 应收到 1 条');
+  assert.equal(received[0], 'ANSWER-CODE-XYZ');
+  a.close(); b.close();
+  pass++; console.log('  ✅ MqttClient 端到端收发（假 socket）：A 发布 → B 解封收到明文码');
+} catch (e) {
+  console.error('  ❌ MqttClient 端到端收发\n     ' + (e.stack || e.message));
+  process.exitCode = 1;
+}
+
+console.log(`\n✓ check-transport 通过：${pass} passed`);

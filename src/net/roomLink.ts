@@ -1,0 +1,177 @@
+/**
+ * roomLink.ts —— 房间链接协议（点开即入房 / 扫码入房）
+ *
+ * 设计边界：
+ *  - 链接只携带【会话坐标】：房间号、临时信令密钥、信令地址、局号、角色提示。
+ *  - 绝不含 SDP 明文（SDP 走信令，且被 roomSecret 加密）；绝不含用户身份私钥/助记词。
+ *  - 全部放在 URL #fragment：浏览器不会把 fragment 发给服务器/公共 broker，零泄漏。
+ *
+ * 与宪法对齐：
+ *  - C4 零第三方：默认无 sig 时走离线手动换码；sig 仅可选公共信令，且不上传任何身份材料。
+ *  - roomSecret 是每次建房的临时对称密钥（非用户长期私钥），仅在链接 fragment 与本地内存存在。
+ *
+ * 纪律：不 import three、不碰 DOM（base url 由调用方传入）；node 可直接断言。
+ */
+
+import { bytesToBase64Url, base64UrlToBytes, hexToBytes, concatBytes } from './bin.js';
+
+export const ROOM_LINK_VERSION = 1;
+/** fragment 参数名，避免与其它 hash 路由冲突。 */
+export const ROOM_LINK_HASH_KEY = 'qin';
+
+/** 公共信令地址短码：二维码用单字节代替长 wss URL（v5 容量内）。 */
+export const SIGNAL_CODES: Record<string, string> = {
+  e: 'wss://broker.emqx.io:8084/mqtt',
+  c: 'wss://broker-cn.emqx.io:8084/mqtt',
+  h: 'wss://broker.hivemq.com:8884/mqtt'
+};
+/** 紧凑码前缀（扫码用，避与完整链接混淆）。 */
+export const ROOM_CODE_PREFIX = 'Q1';
+
+export type RoomLinkRole = 'host' | 'guest' | 'spectator';
+
+export interface RoomLink {
+  v: number;
+  rid: string;          // 房间号：32 hex
+  sec: string;          // 会话临时密钥：base64url 32B（信令帧 AES-GCM key）
+  g: number;            // gameIndex
+  role: RoomLinkRole;   // 生成者期望接收方扮演的角色（host 分享给观众 → spectator）
+  nick?: string;        // 房主昵称（展示用，可选）
+  /** 可选信令地址（wss://...）；缺省表示走离线手动换码。 */
+  sig?: string;
+}
+
+type RandomSource = (len: number) => Uint8Array;
+const defaultRandom: RandomSource = (len) => {
+  const b = new Uint8Array(len);
+  (globalThis.crypto as Crypto).getRandomValues(b);
+  return b;
+};
+
+/** 生成 32B 会话临时密钥（base64url）。 */
+export function createRoomSecret(rnd: RandomSource = defaultRandom): string {
+  return bytesToBase64Url(rnd(32));
+}
+
+function isRid(v: unknown): v is string {
+  return typeof v === 'string' && /^[0-9a-f]{32}$/.test(v);
+}
+function isRole(v: unknown): v is RoomLinkRole {
+  return v === 'host' || v === 'guest' || v === 'spectator';
+}
+
+/** 严格校验 RoomLink 字段；坏数据返回 null，绝不静默透传。 */
+export function normalizeRoomLink(raw: unknown): RoomLink | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (r.v !== ROOM_LINK_VERSION) return null;
+  if (!isRid(r.rid)) return null;
+  if (typeof r.sec !== 'string') return null;
+  try {
+    if (base64UrlToBytes(r.sec).length !== 32) return null;
+  } catch (e) { return null; }
+  if (!Number.isInteger(r.g) || (r.g as number) < 1) return null;
+  if (!isRole(r.role)) return null;
+  const nick = typeof r.nick === 'string' ? r.nick.slice(0, 24) : undefined;
+  let sig: string | undefined;
+  if (typeof r.sig === 'string' && /^wss:\/\/[^\s]+$/i.test(r.sig)) sig = r.sig.slice(0, 512);
+  return {
+    v: ROOM_LINK_VERSION, rid: r.rid, sec: r.sec, g: r.g as number, role: r.role,
+    ...(nick ? { nick } : {}), ...(sig ? { sig } : {})
+  };
+}
+
+/** 把 RoomLink 编码进 URL 的 #qin=<base64url(json)>；baseUrl 可含已有 hash（会被替换）。 */
+export function encodeRoomLink(baseUrl: string, link: RoomLink): string {
+  const clean = normalizeRoomLink(link);
+  if (!clean) throw new Error('房间链接字段非法');
+  const json = JSON.stringify(clean);
+  const payload = bytesToBase64Url(new TextEncoder().encode(json));
+  const cleanBase = String(baseUrl || '').split('#')[0];
+  return `${cleanBase}#${ROOM_LINK_HASH_KEY}=${payload}`;
+}
+
+/** 从 URL（或纯 fragment）解析 RoomLink；无 / 坏 → null。 */
+export function decodeRoomLink(url: string): RoomLink | null {
+  const s = String(url || '');
+  const hashIdx = s.indexOf('#');
+  const frag = hashIdx >= 0 ? s.slice(hashIdx + 1) : s;
+  const prefix = ROOM_LINK_HASH_KEY + '=';
+  let payload: string | null = null;
+  for (const part of frag.split('&')) {
+    if (part.startsWith(prefix)) { payload = part.slice(prefix.length); break; }
+  }
+  if (!payload) return null;
+  try {
+    const json = new TextDecoder().decode(base64UrlToBytes(payload));
+    return normalizeRoomLink(JSON.parse(json));
+  } catch (e) { return null; }
+}
+
+/** 仅取出房间号（对任意房间链接），便于 UI 快速展示；坏链接返回 null。 */
+export function roomIdFromLink(url: string): string | null {
+  return decodeRoomLink(url)?.rid ?? null;
+}
+
+// —— 紧凑码（扫码用）：把 RoomLink 压进 ~72 字符，落在 QR v5 容量内 ——
+// 布局(52B)：[ver:1][rid:16][sec:32][g:1][role:1][sigCode:1]
+// sigCode: 0=无, 1..N=SIGNAL_CODES 的键序, 255=不支持自定义（自定义地址请用完整链接）
+
+const SIG_CODES_ORDER = Object.keys(SIGNAL_CODES); // ['e','c','h']
+const ROLE_CODES: RoomLinkRole[] = ['host', 'guest', 'spectator'];
+
+/**
+ * 编码为扫码紧凑码。nick 与自定义 sig 不进二维码（昵称展示用可省，自定义地址走完整链接）。
+ * @returns Q1<base64url> 或 null（自定义 sig / 字段非法）
+ */
+export function encodeRoomCode(link: RoomLink): string | null {
+  const clean = normalizeRoomLink(link);
+  if (!clean) return null;
+  // 自定义 wss（非已知短码）不进紧凑码
+  let sigCode = 0;
+  if (clean.sig) {
+    const idx = SIG_CODES_ORDER.findIndex(k => SIGNAL_CODES[k] === clean.sig);
+    if (idx < 0) return null;
+    sigCode = idx + 1;
+  }
+  const roleIdx = ROLE_CODES.indexOf(clean.role);
+  const body = concatBytes(
+    new Uint8Array([ROOM_LINK_VERSION]),
+    hexToBytes(clean.rid),
+    base64UrlToBytes(clean.sec),
+    new Uint8Array([clean.g, roleIdx, sigCode])
+  );
+  return ROOM_CODE_PREFIX + bytesToBase64Url(body);
+}
+
+/** 解码扫码紧凑码；格式/校验非法一律返回 null。 */
+export function decodeRoomCode(code: string): RoomLink | null {
+  const s = String(code || '').trim();
+  if (!s.startsWith(ROOM_CODE_PREFIX)) return null;
+  try {
+    const body = base64UrlToBytes(s.slice(ROOM_CODE_PREFIX.length));
+    if (body.length !== 52) return null; // 1+16+32+1+1+1
+    let p = 0;
+    const ver = body[p++]!;
+    if (ver !== ROOM_LINK_VERSION) return null;
+    const ridBytes = body.subarray(p, p + 16); p += 16;
+    const rid = Array.from(ridBytes).map(b => b.toString(16).padStart(2, '0')).join('');
+    const sec = bytesToBase64Url(body.subarray(p, p + 32)); p += 32;
+    const g = body[p++]!;
+    const roleIdx = body[p++]!;
+    const sigCode = body[p++]!;
+    if (g < 1 || !ROLE_CODES[roleIdx]) return null;
+    if (sigCode >= 1 + SIG_CODES_ORDER.length) return null;
+    return normalizeRoomLink({
+      v: ROOM_LINK_VERSION, rid, sec, g, role: ROLE_CODES[roleIdx]!,
+      ...(sigCode > 0 ? { sig: SIGNAL_CODES[SIG_CODES_ORDER[sigCode - 1]!] } : {})
+    });
+  } catch (e) { return null; }
+}
+
+/** 把紧凑码还原成可点开的完整链接（baseUrl 由调用方给当前站点根）。 */
+export function roomCodeToLink(code: string, baseUrl: string): string | null {
+  const link = decodeRoomCode(code);
+  if (!link) return null;
+  return encodeRoomLink(baseUrl, link);
+}
