@@ -164,28 +164,43 @@ export interface SignalMessage {
  * @param msg 解码后的信令帧
  * @param role 本端角色
  * @param state 本端 SignalingSession.state
- * @param sessionId 本端会话 id
- * @param gameIndex 本端局号
+ * @param sessionId 本端会话 id（仅用于校验 host 收到的 answer）
+ * @param gameIndex 本端局号（仅用于校验 host 收到的 answer）
+ * @param roomId 当前房间号（room-kind 帧按房间作用域校验）
  * @returns true=可交给状态机；false=旧帧/重复帧/异会话，静默丢弃
+ *
+ * 🔴 配对语义不能一刀切：guest/spectator 在 idle 时还没有对端会话，
+ * acceptOffer/acceptJoinOffer 会把帧里的 sid/g 继承为本端会话真源。
+ * 若此时先拿本地随机 sid 去比对 offer，正常首帧会被误判「过期」丢弃
+ * （实测客人已连上 broker、收到 offer，却永远停在 signal-connecting）。
+ * 只有已建立会话的 host 收到 answer 时才做 sid/g 严格配对。
  */
 export function shouldHandleAutoFrame(
   msg: SignalMessage,
   role: Role,
   state: SigState,
   sessionId: string,
-  gameIndex: number
+  gameIndex: number,
+  roomId?: string | null
 ): boolean {
-  // 会话/局号不符：上一局、别的房间或旧会话的残留帧
-  if (msg.sessionId !== sessionId || msg.gameIndex !== gameIndex) return false;
-  // 房主只接受 answer，且必须处于已发 offer 的状态；idle 收到的一定是旧帧
   if (role === 'host') {
-    if (msg.kind === 'answer') return state === 'offerReady' || state === 'connected';
-    if (msg.kind === 'join') return true; // 观众加入请求不进对战状态机
+    // 房主只接受 answer，且必须处于已发 offer 的状态；idle 收到的一定是旧帧。
+    if (msg.kind === 'answer') {
+      if (msg.sessionId !== sessionId || msg.gameIndex !== gameIndex) return false;
+      return state === 'offerReady' || state === 'connected';
+    }
+    // 观众加入请求是房间作用域帧：sid 是观众的，不能拿 host 的 sid 比。
+    if (msg.kind === 'join') return !!roomId && msg.roomId === roomId;
     return false;
   }
-  // 客人/观众只接受 offer；已收过 offer（offerReceived 之后）的重复帧丢弃
-  if (role === 'guest') return msg.kind === 'offer' && state === 'idle';
-  if (role === 'spectator') return msg.kind === 'offer' && state === 'idle';
+  if (role === 'guest') {
+    return msg.kind === 'offer' && state === 'idle';
+  }
+  if (role === 'spectator') {
+    if (msg.kind === 'offer') return state === 'idle';
+    if (msg.kind === 'join-answer') return !!roomId && msg.roomId === roomId;
+    return false;
+  }
   return false;
 }
 

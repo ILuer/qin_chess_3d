@@ -1684,23 +1684,23 @@ async function onAutoSignal(code: string): Promise<void> {
   const role = net.modeRole;
   try {
     const msg = decodeSignalMessage(code);
-    console.info(`[NET:sig] 收到帧 kind=${msg?.kind ?? '?'} sid=${msg?.sessionId ?? '?'} g=${msg?.gameIndex ?? '?'}（当前 ${net.session?.state ?? 'idle'}）`);
+    console.info(`[NET:sig] 收到帧 kind=${msg?.kind ?? '?'} sid=${msg?.sessionId ?? '?'} g=${msg?.gameIndex ?? '?'} room=${msg?.roomId ?? '-'}（本机 ${net.session?.state ?? 'idle'} · sid=${net.session?.sessionId ?? '-'} · g=${net.matchSession?.gameIndex ?? '-'}）`);
 
-    // 🔴 状态门禁 + 会话配对校验：公共 broker 上的残留旧帧、重连残留、重复投递
+    // 🔴 状态门禁 + 分类配对校验：公共 broker 上的残留旧帧、重连残留、重复投递
     // 会把「过期帧」送进这里。若不看状态就 acceptAnswerCode，状态机在 idle 收到
     // answer 会抛 IllegalTransitionError（曾导致快速房间建连失败）。
-    // 纯函数集中规则，main 与门禁共用；观战 join/join-answer 链路不走对战门禁。
-    if (msg.kind === 'offer' || msg.kind === 'answer') {
-      const allowed = shouldHandleAutoFrame(
-        msg, role ?? 'guest',
-        net.session?.state ?? 'idle',
-        net.session?.sessionId ?? '',
-        net.matchSession?.gameIndex ?? 1
-      );
-      if (!allowed) { console.info(`[NET:sig] 帧被状态门禁丢弃（过期/配对不符）`); return; }
-    } else if (msg.sessionId !== net.session?.sessionId || msg.gameIndex !== net.matchSession?.gameIndex) {
-      console.info(`[NET:sig] 帧会话不符，丢弃`);
-      return; // join / invite 等：会话不符的残留帧同样丢弃
+    // 纯函数集中规则：host 的 answer 严格配对 sid/g；guest 的 offer 在 idle 直接受理
+    // 并继承帧内 sid/g；join/join-answer 按房间号配对。
+    const allowed = shouldHandleAutoFrame(
+      msg, role ?? 'guest',
+      net.session?.state ?? 'idle',
+      net.session?.sessionId ?? '',
+      net.matchSession?.gameIndex ?? 1,
+      net.roomId
+    );
+    if (!allowed) {
+      console.info(`[NET:sig] 帧被状态门禁丢弃（kind=${msg.kind} · 本机 ${net.session?.state ?? 'idle'} · sid=${net.session?.sessionId ?? '-'} · g=${net.matchSession?.gameIndex ?? '-'} · room=${net.roomId ?? '-'}）`);
+      return;
     }
 
     if (role === 'guest' && msg.kind === 'offer') {

@@ -218,4 +218,25 @@ ok('门禁：房主不处理 offer / 客人不处理 answer（角色错配）', 
   assert.equal(shouldHandleAutoFrame(frame('answer'), 'guest', 'idle', FRAME_SID, 1), false);
 });
 
+// —— 实测回归：客人 idle 时本地 sid 是随机值，首帧 offer 必须受理 ——
+ok('门禁：guest idle 收到不同 sid 的 offer 必须受理（实测丢弃根因）', () => {
+  const hostOffer = frame('offer', 'b3a063fc-11d8-45db-a5ab-ecf408f6308c', 1);
+  // 客人建局时自己生成随机 sid；acceptOffer 才继承房主 sid/g。
+  assert.equal(shouldHandleAutoFrame(hostOffer, 'guest', 'idle', 'guest-local-random-sid', 1), true);
+  // 已收过 offer 的重复帧仍要丢弃，避免 answer 二次生成打崩状态机。
+  assert.equal(shouldHandleAutoFrame(hostOffer, 'guest', 'offerReceived', 'b3a063fc-11d8-45db-a5ab-ecf408f6308c', 1), false);
+  // host 的 answer 仍严格配对，异会话/异局号不放松。
+  assert.equal(shouldHandleAutoFrame(frame('answer', 'b3a063fc-11d8-45db-a5ab-ecf408f6308c'), 'host', 'offerReady', 'b3a063fc-11d8-45db-a5ab-ecf408f6308c', 1), true);
+  assert.equal(shouldHandleAutoFrame(frame('answer', 'OTHER'), 'host', 'offerReady', FRAME_SID, 1), false);
+});
+
+ok('门禁：观战 join/join-answer 按房间号配对，不拿本地 sid 误杀', () => {
+  const join = { ...frame('join', 'spectator-random-sid', 1), role: 'spectator', roomId: 'R1' };
+  const joinAnswer = { ...frame('join-answer', 'spectator-random-sid', 1), roomId: 'R1' };
+  assert.equal(shouldHandleAutoFrame(join, 'host', 'connected', FRAME_SID, 1, 'R1'), true);
+  assert.equal(shouldHandleAutoFrame(join, 'host', 'connected', FRAME_SID, 1, 'R2'), false);
+  assert.equal(shouldHandleAutoFrame(joinAnswer, 'spectator', 'idle', 'spectator-random-sid', 1, 'R1'), true);
+  assert.equal(shouldHandleAutoFrame(joinAnswer, 'spectator', 'idle', 'spectator-random-sid', 1, 'R2'), false);
+});
+
 console.log(`\nROOM: ${pass} passed`);
