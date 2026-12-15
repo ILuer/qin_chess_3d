@@ -1625,6 +1625,7 @@ function startSignalTransport(role: RoomLinkRole): void {
     net.roomId, net.roomSecret, role,
     {
       onFrame: (code) => void onAutoSignal(code),
+      onDebug: (msg) => console.info(`[NET:sig] ${msg}`),
       onControl: (kind) => {
         // 客人上线后请求 offer：房主把已生成的 offer 再投一次，
         // 绕开 publishedOfferCode 去重（首次可能在客人订阅前就发过了）。
@@ -1683,6 +1684,7 @@ async function onAutoSignal(code: string): Promise<void> {
   const role = net.modeRole;
   try {
     const msg = decodeSignalMessage(code);
+    console.info(`[NET:sig] 收到帧 kind=${msg?.kind ?? '?'} sid=${msg?.sessionId ?? '?'} g=${msg?.gameIndex ?? '?'}（当前 ${net.session?.state ?? 'idle'}）`);
 
     // 🔴 状态门禁 + 会话配对校验：公共 broker 上的残留旧帧、重连残留、重复投递
     // 会把「过期帧」送进这里。若不看状态就 acceptAnswerCode，状态机在 idle 收到
@@ -1695,8 +1697,9 @@ async function onAutoSignal(code: string): Promise<void> {
         net.session?.sessionId ?? '',
         net.matchSession?.gameIndex ?? 1
       );
-      if (!allowed) return;
+      if (!allowed) { console.info(`[NET:sig] 帧被状态门禁丢弃（过期/配对不符）`); return; }
     } else if (msg.sessionId !== net.session?.sessionId || msg.gameIndex !== net.matchSession?.gameIndex) {
+      console.info(`[NET:sig] 帧会话不符，丢弃`);
       return; // join / invite 等：会话不符的残留帧同样丢弃
     }
 
@@ -2260,6 +2263,7 @@ function onNetWire(text: string): void {
 }
 
 function onNetIce(kind: 'connected' | 'failed', detail: string): void {
+  console.info(`[NET:ice] ${kind}：${detail}`);
   if (!netMode() || net.halted) return;
   if (kind === 'connected') {
     try {

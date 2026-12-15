@@ -135,6 +135,8 @@ export interface TransportEvents {
   /** 控制帧（如客人请求重发 offer），与信令码分开处理，不进 SignalingSession。 */
   onControl?: (kind: string) => void;
   onStatus?: (status: 'connecting' | 'connected' | 'fallback' | 'failed') => void;
+  /** 可选诊断：节点尝试/切换/帧收发的分层日志，由上层注入 console，transport 自身不碰 console。 */
+  onDebug?: (msg: string) => void;
 }
 
 /**
@@ -184,19 +186,27 @@ export class MqttSignalTransport {
   private tryBroker(): void {
     if (this.stopped) return;
     const url = this.brokers[this.brokerIdx];
-    if (!url) { this.events.onStatus?.('failed'); return; }
+    if (!url) {
+      this.events.onDebug?.(`全部 ${this.brokers.length} 个 broker 均失败 → 回退手动换码`);
+      this.events.onStatus?.('failed'); return;
+    }
+    const tag = `[broker ${this.brokerIdx + 1}/${this.brokers.length} ${url}]`;
+    this.events.onDebug?.(`${tag} 开始连接`);
     const topic = roomTopic(this.roomId);
     const socket = this.socketFactory(url);
     this.client = new MqttClient({
       socket,
       clientId: 'qin-' + this.selfId + '-' + Math.floor(Math.random() * 1e6),
+      onDebug: (event) => this.events.onDebug?.(`${tag} ${event}`),
       onStatus: (status) => {
         if (status === 'open') {
+          this.events.onDebug?.(`${tag} 实测连上并订阅 topic`);
           this.events.onStatus?.(this.brokerIdx === 0 ? 'connected' : 'fallback');
           this.flushQueue();
         } else if (status === 'error' || status === 'closed') {
           // MqttClient 已对同一连接的 error/close 去重，这里每个失败连接只会进来一次。
           if (!this.stopped) {
+            this.events.onDebug?.(`${tag} 失败，切换下一个节点`);
             const failed = this.client;
             this.client = null;
             try { failed?.close(); } catch (e) { /* 连接已断，close 失败无妨 */ }
@@ -211,10 +221,11 @@ export class MqttSignalTransport {
         if (!env || env.from === this.selfId) return; // 忽略自己发的（broker 回环）
         try {
           const plain = openFrame(this.roomSecret, env.sealed);
+          this.events.onDebug?.(`${tag} 收到帧：${plain === SIG_CTRL_HELLO ? 'HELLO' : plain.slice(0, 16) + '…'}`);
           if (plain === SIG_CTRL_HELLO) this.events.onControl?.(SIG_CTRL_HELLO);
           else this.events.onFrame(plain);
         }
-        catch (e) { /* 坏帧/错密钥丢弃，绝不把脏 SDP 交给上层 */ }
+        catch (e) { this.events.onDebug?.(`${tag} 丢弃坏帧/错密钥`); /* 绝不把脏 SDP 交给上层 */ }
       }
     });
     this.client.subscribe(topic);
@@ -233,11 +244,14 @@ export class MqttSignalTransport {
     };
     const topic = roomTopic(this.roomId);
     const payload = utf8Encode(encodeEnvelope(env));
+    const kind = plainSignalCode === SIG_CTRL_HELLO ? 'HELLO' : plainSignalCode.slice(0, 16) + '…';
     if (!this.client?.isReady) {
       // CONNECTING / 切换 broker 中：入 transport 层队列，跨节点切换不丢帧。
       this.queuedFrames.push({ topic, payload, retain });
+      this.events.onDebug?.(`发布帧 ${kind}：transport 未就绪，入队等待`);
       return true;
     }
+    this.events.onDebug?.(`发布帧 ${kind}：已发往 broker`);
     return this.client.publish(topic, payload, retain);
   }
 
@@ -246,6 +260,7 @@ export class MqttSignalTransport {
     if (!this.client?.isReady || this.queuedFrames.length === 0) return;
     const frames = this.queuedFrames;
     this.queuedFrames = [];
+    this.events.onDebug?.(`连接就绪，补发 ${frames.length} 条排队帧`);
     for (const f of frames) this.client.publish(f.topic, f.payload, f.retain);
   }
 

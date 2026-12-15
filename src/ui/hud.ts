@@ -201,7 +201,7 @@ const NET_PHASE_TABLE: Record<NetPhase, PhaseBase> = {
   /** 公共信令自动握手中：不需要任何手动贴码，浮层不弹输入码框。 */
   'signal-connecting': {
     label: '正在自动连接', buttonText: '', buttonAction: '', buttonDisabled: true,
-    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '正在通过公共信令自动连接，请稍候…',
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '信令已连接，正在自动连接对方（等对方扫码并完成直连握手）…',
     seatsVisible: true, rolesVisible: false,
     shareLabel: '', shareVisible: false, copyText: '', copyVisible: false,
     modalVisible: false, reopenVisible: false

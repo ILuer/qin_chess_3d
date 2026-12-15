@@ -145,6 +145,8 @@ export interface MqttClientOptions {
   connackTimeoutMs?: number;
   onPublish?: (topic: string, payload: Uint8Array) => void;
   onStatus?: (status: 'open' | 'closed' | 'error') => void;
+  /** 可选诊断回调：输出连接握手的关键事件。协议层不碰 console，由 transport 注入并加 broker 前缀。 */
+  onDebug?: (event: string) => void;
 }
 
 /**
@@ -175,27 +177,35 @@ export class MqttClient {
     // 否则上层永远停在第一个 broker，表现为"一直连不上、不切备用"。
     this.connectTimer = setTimeout(() => {
       this.connectTimer = null;
-      if (!this.ready && !this.closed) this.fail('error');
+      if (!this.ready && !this.closed) {
+        this.opt.onDebug?.('WS CONNECTING 超时（socket 卡在握手，未 open）');
+        this.fail('error');
+      }
     }, opt.connectTimeoutMs ?? 10000);
     opt.socket.onOpen(() => {
       if (this.connectTimer != null) { clearTimeout(this.connectTimer); this.connectTimer = null; }
       this.ready = true;
+      this.opt.onDebug?.('WS OPEN → 发 CONNECT');
       this.opt.socket.send(encodeConnect(opt.clientId, opt.keepaliveSec ?? 30));
       // 等 CONNACK 才订阅/补发；connackTimer 防止 broker 收到非法 CONNECT 后静默不回。
       this.connackTimer = setTimeout(() => {
         this.connackTimer = null;
-        if (!this.authorized && !this.closed) this.fail('error');
+        if (!this.authorized && !this.closed) {
+          this.opt.onDebug?.('CONNACK 超时（broker 收 CONNECT 后未回）');
+          this.fail('error');
+        }
       }, opt.connackTimeoutMs ?? 8000);
     });
     opt.socket.onMessage((data) => this.onData(data));
     opt.socket.onClose(() => {
+      this.opt.onDebug?.('WS CLOSE' + (this.authorized ? '' : '（握手未完成）'));
       this.ready = false;
       this.authorized = false;
       this.closed = true;
       this.stopTimers();
       if (!this.statusReported) { this.statusReported = true; this.opt.onStatus?.('closed'); }
     });
-    opt.socket.onError(() => this.fail('error'));
+    opt.socket.onError(() => { this.opt.onDebug?.('WS ERROR'); this.fail('error'); });
   }
 
   private fail(status: 'error'): void {
@@ -246,7 +256,11 @@ export class MqttClient {
   /** CONNACK 确认：先发 SUBSCRIBE、再补发队列，最后上报 open（顺序颠倒 broker 会丢帧）。 */
   private onConnack(returnCode: number): void {
     if (this.connackTimer != null) { clearTimeout(this.connackTimer); this.connackTimer = null; }
-    if (returnCode !== 0) { this.fail('error'); return; } // 非 0 = broker 拒绝（bad clientId/acl 等）
+    if (returnCode !== 0) { // 非 0 = broker 拒绝（bad clientId/acl 等）
+      this.opt.onDebug?.(`CONNACK 拒绝 rc=${returnCode}`);
+      this.fail('error'); return;
+    }
+    this.opt.onDebug?.('CONNACK OK → 发 SUBSCRIBE');
     this.authorized = true;
     if (this.topic) this.opt.socket.send(encodeSubscribe(this.topic));
     for (const pkt of this.pending) this.opt.socket.send(pkt);
