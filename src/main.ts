@@ -76,7 +76,8 @@ import {
 // 公共信令网络质量择优：建房时并行 CONNECT→CONNACK 测速，最快节点写进房间链接
 import {
   probeAll, rankBrokers, pickBestBroker, isCacheFresh,
-  encodeProbeCache, decodeProbeCache, PROBE_CACHE_KEY, PROBE_CACHE_TTL_MS
+  encodeProbeCache, decodeProbeCache, PROBE_CACHE_KEY, PROBE_CACHE_TTL_MS,
+  brokerMenuItems, type BrokerProbe
 } from './net/serviceProbe.ts';
 // T-IM：P2P 即时通讯（身份根 + E2EE 会话 + 本地存储 + 双通道）
 import {
@@ -182,6 +183,9 @@ interface NetRuntime {
   roomScope: RoomScope;               // open / friends / group：未来社交域扩展位
   roomSecret: string | null;          // 会话临时密钥 base64url（信令帧 AES-GCM，非用户私钥）
   signalUrl: string | null;           // 公共信令地址（wss://...）；null=离线手动换码
+  preferredBroker: string | null;     // 用户在快速建房下拉里手动选的节点；null=跟随探测择优（默认最快）
+  brokerProbes: BrokerProbe[] | null; // 最近一次网络质量探测结果（下拉菜单数据源）
+  probeAt: number | null;             // 最近一次探测时间戳（提示"测于 xx:xx"）
   signalTransport: MqttSignalTransport | null; // 公共信令传输实例（可选）
   publishedOfferCode: string | null;  // 已投递到信令层的 offer 码；同码不重复 publish（重连码不同会重发）
   disconnected: boolean;              // 断线态（可重连），区别于 halted 停局
@@ -227,7 +231,7 @@ const net: NetRuntime = {
   modeRole: null, session: null, peer: null, controller: null,
   mySeat: null, ready: false, halted: false, queue: [], prevAiEnabled: true,
   matchSession: null, spectators: [], roomId: null, roomHostUid: null,
-  roomCapacity: DEFAULT_ROOM_CAPACITY, roomScope: 'open', roomSecret: null, signalUrl: null, signalTransport: null, publishedOfferCode: null, disconnected: false,
+  roomCapacity: DEFAULT_ROOM_CAPACITY, roomScope: 'open', roomSecret: null, signalUrl: null, preferredBroker: null, brokerProbes: null, probeAt: null, signalTransport: null, publishedOfferCode: null, disconnected: false,
   pendingSnapshot: null, gameRecorded: false, lastScoreDigest: null,
   undoPending: null, undoTimer: null,
   uiPhase: 'idle',
@@ -2396,7 +2400,11 @@ function netBegin(role: Role): void {
   refreshChatGate();
   netRefreshPhase(role === 'host' ? 'host-input' : role === 'spectator' ? 'spectator-await-invite' : 'guest-await-input', '');
   // 房主在浮层里可选「快速房间（一键连接）」或「离线房间链接」，降低换码操作复杂度。
-  if (role === 'host') hud.setQuickRoom({ visible: true, quickEnabled: true });
+  if (role === 'host') {
+    hud.setQuickRoom({ visible: true, quickEnabled: true });
+    // UX：进入建房态即后台探测填菜单，用户看到下拉时数据已就位，点建房不再等待。
+    void refreshBrokerMenu(false);
+  }
   // 🔴 T-006 Bug1：进入联机立刻复位到标准初始局面（第 1 局红先），两台机器 startFen 一致。
   // controller 上面用旧 gs 创建，resetBoardForMatch 内 replaceGame 指向新 gs，杜绝两个棋盘。
   // 单机存档仍留在 localStorage：新 gs 没有 boot 时挂的 saveGame 钩子，联机落子不回写。
@@ -2494,36 +2502,77 @@ function showQuickRoomPanel(role: RoomLinkRole, quick: boolean): void {
 }
 
 /**
- * 选择最快的公共信令节点。
- * 缓存新鲜（30 分钟内）直接复用上次测速结果，零等待；否则并行探测全部候选的
- * CONNECT→CONNACK 往返，最快者胜出并写缓存；全部失败回退国内主节点。
- *
- * ⚠ 只有房主建房时调用：选出的节点写进房间链接 sig，客人沿用同一节点
- * （双方必须连同一个 broker 才能收到对方的密封帧），客人不二次探测。
+ * 读取探测结果：缓存新鲜（30min）直接复用；force=true 或缓存缺失时并行探测全部候选，
+ * 成功写入 localStorage。返回 probes + 是否来自缓存 + 是否全部超时。
+ * 只发 CONNECT/CONNACK，不碰房间 topic；客人不调用（节点由链接 sig 决定）。
  */
-async function selectBestSignalBroker(): Promise<string> {
+async function loadProbeResults(force: boolean): Promise<{ probes: BrokerProbe[], fromCache: boolean }> {
   const store = imStorage();
   const now = Date.now();
-  let ranked: string[] = [];
-  if (store) {
+  if (!force && store) {
     try {
       const cache = decodeProbeCache(store.getItem(PROBE_CACHE_KEY));
-      if (isCacheFresh(cache, now)) ranked = rankBrokers(cache!.probes);
+      if (isCacheFresh(cache, now)) return { probes: cache!.probes, fromCache: true };
     } catch (e) { /* 缓存损坏则重新测速 */ }
   }
-  if (ranked.length === 0) {
-    hud.showToast('正在检测最快的信令节点…', 'info', 2);
-    const probes = await probeAll(DEFAULT_BROKERS, wsSocketFactory);
-    ranked = rankBrokers(probes);
-    if (store) {
-      try { store.setItem(PROBE_CACHE_KEY, encodeProbeCache({ at: Date.now(), probes })); }
-      catch (e) { /* 隐私模式写盘失败：本次仍用测速结果，只是不缓存 */ }
-    }
-    const measured = probes.filter(p => p.rttMs !== null).length;
-    if (measured === 0) hud.showToast('信令节点测速均超时，已用国内节点重试', 'warn', 3);
+  const probes = await probeAll(DEFAULT_BROKERS, wsSocketFactory);
+  if (store) {
+    try { store.setItem(PROBE_CACHE_KEY, encodeProbeCache({ at: now, probes })); }
+    catch (e) { /* 隐私模式写盘失败：本次仍用测速结果，只是不缓存 */ }
   }
-  const best = ranked[0] ?? DEFAULT_BROKERS[0];
-  console.info(`[NET:signal] 信令节点择优：${best}${ranked.length > 1 ? ` · 回退序 ${ranked.slice(1).join(' → ')}` : ''}（缓存${PROBE_CACHE_TTL_MS / 60000}min）`);
+  return { probes, fromCache: false };
+}
+
+/** 当前应使用的节点：用户手选优先（须仍在候选内），否则取探测最快；全超时回退国内主节点。 */
+function currentBrokerUrl(): string {
+  const probes = net.brokerProbes || [];
+  const ranked = rankBrokers(probes);
+  if (net.preferredBroker && ranked.includes(net.preferredBroker)) return net.preferredBroker;
+  return ranked[0] ?? DEFAULT_BROKERS[0];
+}
+
+/** 把探测结果渲染到下拉菜单：简称+实时延迟+质量，按质量排序，默认选中当前节点。 */
+function paintBrokerMenu(): void {
+  const probes = net.brokerProbes || [];
+  const measured = probes.filter(p => p.rttMs !== null).length;
+  const locked = !!net.signalTransport;   // 建房后锁定，杜绝「选 A 连 B」
+  const selected = currentBrokerUrl();
+  const hhmm = net.probeAt ? new Date(net.probeAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : '';
+  let hint: string;
+  if (probes.length === 0) hint = '正在检测各节点网络质量…';
+  else if (measured === 0) hint = `测于 ${hhmm} · 网络受限，各节点暂不可达，已默认选国内节点 · 可点「重新测速」`;
+  else hint = `测于 ${hhmm}${hhmm ? ' · ' : ''}延迟越低越流畅 · 双方自动使用同一节点${locked ? '（建房后已锁定）' : ''}`;
+  hud.setBrokerMenu(brokerMenuItems(probes), selected, { locked, hint });
+}
+
+/**
+ * 刷新（或首次填充）信令下拉菜单。房主进入建房态、点击「重新测速」时调用。
+ * force=true 绕过缓存强制重测；探测期间先给即时反馈，完成后渲染。
+ */
+async function refreshBrokerMenu(force: boolean): Promise<void> {
+  if (!force && net.brokerProbes && net.probeAt && Date.now() - net.probeAt < PROBE_CACHE_TTL_MS) {
+    paintBrokerMenu();  // 内存里有新鲜结果，零等待
+    return;
+  }
+  if (force) hud.setBrokerMenu([], null, { hint: '正在重新检测各节点网络质量…', probing: true });
+  const { probes } = await loadProbeResults(force);
+  net.brokerProbes = probes;
+  net.probeAt = Date.now();
+  paintBrokerMenu();
+  if (force) {
+    const measured = probes.filter(p => p.rttMs !== null).length;
+    hud.showToast(measured ? `测速完成：${measured} 个节点可用，已按质量排序` : '各节点均不可达，已默认选国内节点', measured ? 'info' : 'warn', 3);
+  }
+}
+
+/**
+ * 建房时确定最终节点：确保有探测结果（房主进入建房态已后台探测，此处兜底），
+ * 再按「手选优先 → 探测最快 → 国内主节点」返回。选出的节点写进房间链接 sig，客人沿用。
+ */
+async function selectBestSignalBroker(): Promise<string> {
+  if (!net.brokerProbes || !net.probeAt) await refreshBrokerMenu(false);
+  const best = currentBrokerUrl();
+  console.info(`[NET:signal] 建房选定节点：${best}${net.preferredBroker ? '（用户手选）' : '（探测择优）'}`);
   return best;
 }
 
@@ -2543,6 +2592,7 @@ async function netQuickRoom(): Promise<void> {
   net.roomSecret = net.roomSecret || createRoomSecret();
   net.signalUrl = await selectBestSignalBroker();
   startSignalTransport('host');
+  paintBrokerMenu();                      // 建房后锁定下拉与测速，状态单一真源
   hud.openNetPanel();                     // 二维码在常驻面板，确保面板可见
   showQuickRoomPanel('guest', true);      // 立即出二维码/链接，对方可先扫码订阅
   void netOffer();                        // offer 码生成后经信令自动发布
@@ -2831,6 +2881,7 @@ function netLeave(): void {
   net.roomHostUid = null;
   net.roomSecret = null;
   net.signalUrl = null;
+  net.preferredBroker = null;   // 离场清除手动选择，下次建房重新以探测择优为默认
   net.roomCapacity = DEFAULT_ROOM_CAPACITY;
   net.roomScope = 'open';
   net.chatSession = null;           // T-IM：会话密钥仅内存，离开即弃
@@ -3004,6 +3055,13 @@ async function boot(): Promise<void> {
     onNetNextGame: () => netNextGame(),
     // 快速房间 / 离线链接 / 二维码
     onNetQuickRoom: () => { void netQuickRoom(); },
+    // 信令服务下拉：手选节点 / 重新测速（建房后 UI 已锁定，回调里再 gate 一次防绕过）
+    onNetBrokerSelect: (url: string) => {
+      if (net.signalTransport) { hud.showToast('房间已开启，信令节点已锁定；如需更换请离开对局重建', 'warn', 3); paintBrokerMenu(); return; }
+      net.preferredBroker = url;
+      paintBrokerMenu();
+    },
+    onNetSignalProbe: () => { if (!net.signalTransport) void refreshBrokerMenu(true); },
     onNetOfflineCode: () => {
       const link = netOfflineRoomLink();
       if (!link) { hud.showToast('请先创建对局再生成房间链接', 'warn'); return; }

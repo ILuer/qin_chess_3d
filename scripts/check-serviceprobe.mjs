@@ -11,7 +11,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   probeOneBroker, probeAll, rankBrokers, pickBestBroker, isCacheFresh,
-  encodeProbeCache, decodeProbeCache, PROBE_CONNECT_TIMEOUT_MS, PROBE_CACHE_TTL_MS
+  encodeProbeCache, decodeProbeCache, PROBE_CONNECT_TIMEOUT_MS, PROBE_CACHE_TTL_MS,
+  BROKER_LABELS, brokerLabel, signalQuality, brokerOptionLabel, brokerMenuItems
 } from '../src/net/serviceProbe.ts';
 import { DEFAULT_BROKERS } from '../src/net/signalTransport.ts';
 import {
@@ -175,6 +176,74 @@ ok('STUN 池：国内 B 站节点置顶、无已知死节点、全 stun:', () =>
   assert.ok(!STUN_SERVERS.some(s => s.includes('miwifi')), '小米节点已死，不得回归');
   assert.ok(!STUN_SERVERS.some(s => s.includes('stun.qq.com') || s.includes('hitv')), 'qq/芒果节点已死');
   assert.ok(STUN_SERVERS.every(s => s.startsWith('stun:')), '无 TURN');
+});
+
+ok('BROKER_LABELS 覆盖全部候选且简称非空', () => {
+  for (const url of DEFAULT_BROKERS) {
+    assert.ok(BROKER_LABELS[url], `缺少简称：${url}`);
+    assert.ok(brokerLabel(url).length > 0);
+  }
+  assert.ok(brokerLabel('wss://unknown.example/mqtt').includes('unknown.example'), '未登记 url 回退为 host');
+});
+
+ok('signalQuality 分级边界（优/良/一般/较差/不可用）', () => {
+  assert.equal(signalQuality(null), '不可用');
+  assert.equal(signalQuality(79), '优');
+  assert.equal(signalQuality(80), '良');
+  assert.equal(signalQuality(179), '良');
+  assert.equal(signalQuality(180), '一般');
+  assert.equal(signalQuality(399), '一般');
+  assert.equal(signalQuality(400), '较差');
+  assert.equal(signalQuality(1200), '较差');
+});
+
+ok('brokerOptionLabel：简称 + 实时延迟 + 质量，失败标注不可用', () => {
+  const url = DEFAULT_BROKERS[0];
+  const good = brokerOptionLabel({ url, rttMs: 53 });
+  assert.ok(good.includes(BROKER_LABELS[url]), '含简称');
+  assert.ok(good.includes('53ms'), '含延迟');
+  assert.ok(good.includes('优'), '含质量');
+  const bad = brokerOptionLabel({ url, rttMs: null });
+  assert.ok(bad.includes('不可用'), '失败标注不可用');
+});
+
+ok('brokerMenuItems：按质量排序、失败排末尾、标签与 url 一一对应', () => {
+  const items = brokerMenuItems([
+    { url: 'wss://slow/mqtt', rttMs: 500 },
+    { url: 'wss://fast/mqtt', rttMs: 20 },
+    { url: 'wss://down/mqtt', rttMs: null },
+    { url: 'wss://mid/mqtt', rttMs: 100 }
+  ]);
+  assert.deepEqual(items.map(i => i.url), ['wss://fast/mqtt', 'wss://mid/mqtt', 'wss://slow/mqtt', 'wss://down/mqtt']);
+  assert.equal(items[0].quality, '优');
+  assert.equal(items[1].quality, '良');
+  assert.equal(items[2].quality, '较差');
+  assert.equal(items[3].quality, '不可用');
+  assert.ok(items.every(i => i.label.includes('·')), '每条都有显示标签');
+});
+
+ok('DOM 契约：快速建房区含信令下拉 + 重新测速按钮 + 提示，且 HUD 用 DOM API 填充', () => {
+  const html = readFileSync(process.cwd() + '/index.html', 'utf8');
+  assert.ok(html.includes('id="net-signal-select"'), '缺少信令下拉 select');
+  assert.ok(html.includes('id="btn-net-signal-probe"'), '缺少重新测速按钮');
+  assert.ok(html.includes('id="net-signal-hint"'), '缺少测速提示');
+  const quickPos = html.indexOf('id="net-quick"');
+  const selectPos = html.indexOf('id="net-signal-select"');
+  assert.ok(quickPos >= 0 && selectPos > quickPos, '下拉必须位于快速建房区内');
+  const qrPos = html.indexOf('id="net-qr-box"');
+  assert.ok(selectPos < qrPos, '下拉应排在二维码之前（先选节点再出码）');
+  const hud = readFileSync(process.cwd() + '/src/ui/hud.ts', 'utf8');
+  assert.ok(hud.includes('setBrokerMenu'), 'HUD 需提供 setBrokerMenu');
+  assert.ok(hud.includes("document.createElement('option')"), '选项必须用 DOM API 创建');
+  assert.ok(hud.includes('onNetBrokerSelect') && hud.includes('onNetSignalProbe'), 'HUD 需派发选择/测速回调');
+});
+
+ok('main 契约：建房锁定下拉 + 手选优先 + 建房态后台探测', () => {
+  const main = readFileSync(process.cwd() + '/src/main.ts', 'utf8');
+  assert.ok(main.includes('preferredBroker'), '需记录用户手选节点');
+  assert.ok(main.includes('refreshBrokerMenu'), '需有刷新菜单入口');
+  assert.ok(main.includes('paintBrokerMenu()'), '建房后需刷新菜单以锁定');
+  assert.ok(main.includes('if (net.signalTransport)'), '回调里需再 gate 一次防绕过');
 });
 
 console.log(`\n✓ check-serviceprobe 通过：${pass} passed`);

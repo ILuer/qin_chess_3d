@@ -996,6 +996,19 @@ canvas.game-canvas {
 .net-qr-box { display: flex; flex-direction: column; align-items: center; gap: 6px; margin-top: 10px; }
 .net-qr-img { width: 160px; height: 160px; image-rendering: pixelated; background: #fff; border: 1px solid var(--hairline); border-radius: 6px; }
 .net-qr-hint { font-size: 11px; color: var(--text-dim); text-align: center; line-height: 1.5; }
+/* 信令服务下拉：窄条不遮挡棋盘；按实时质量排序，简称+延迟+质量标签 */
+.net-signal-field { margin: 10px 0 4px; gap: 6px; }
+.net-signal-field label { min-width: 52px; }
+.net-select {
+  flex: 1 1 auto; min-width: 0; max-width: 100%;
+  padding: 5px 6px; font-size: 12px;
+  color: var(--text); background: var(--surface, transparent);
+  border: 1px solid var(--hairline); border-radius: 6px;
+  font-family: var(--font-sans, inherit);
+}
+.net-select:disabled { opacity: .6; cursor: not-allowed; }
+.net-signal-field .net-copy-btn { flex: 0 0 auto; font-size: 11px; padding: 5px 8px; white-space: nowrap; }
+.net-signal-hint { margin: 2px 0 6px; font-size: 11px; color: var(--text-dim); line-height: 1.5; }
 .net-modal-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 8px 14px 14px; }
 .net-modal [hidden] { display: none !important; }
 

@@ -358,6 +358,9 @@ export class HUD {
   netQuick: any;
   btnNetQuick: any;
   btnNetOfflineCode: any;
+  netSignalSelect: any;      // 信令服务下拉（简称+实时质量，按质量排序）
+  btnNetSignalProbe: any;    // 重新测速
+  netSignalHint: any;        // 测速时间 / 降级提示
   netQrBox: any;
   netQrImg: any;
   netQrHint: any;
@@ -528,6 +531,9 @@ export class HUD {
     this.netQuick = $('#net-quick');
     this.btnNetQuick = $('#btn-net-quick');
     this.btnNetOfflineCode = $('#btn-net-offline-code');
+    this.netSignalSelect = $('#net-signal-select');
+    this.btnNetSignalProbe = $('#btn-net-signal-probe');
+    this.netSignalHint = $('#net-signal-hint');
     this.netQrBox = $('#net-qr-box');
     this.netQrImg = $('#net-qr-img');
     this.netQrHint = $('#net-qr-hint');
@@ -687,6 +693,13 @@ export class HUD {
     // 快速房间 / 离线链接 / 二维码
     netBind(this.btnNetQuick, 'onNetQuickRoom');
     netBind(this.btnNetOfflineCode, 'onNetOfflineCode');
+    netBind(this.btnNetSignalProbe, 'onNetSignalProbe');
+    if (this.netSignalSelect) {
+      this.netSignalSelect.addEventListener('change', () => {
+        const url = String((this.netSignalSelect as HTMLSelectElement).value || '');
+        if (url && this.opts.onNetBrokerSelect) this.opts.onNetBrokerSelect(url);
+      });
+    }
     if (this.btnNetLinkCopy) this.btnNetLinkCopy.addEventListener('click', () => this.copyRoomLink());
 
     // —— T-005：码浮层（表现层只管开关/焦点，业务动作仍派发语义回调） ——
@@ -1436,6 +1449,40 @@ export class HUD {
       btn.disabled = false;
       btn.textContent = s.quickEnabled === false ? '重新显示房间二维码' : '开启快速房间（一键连接）';
     }
+  }
+
+  /**
+   * 信令服务下拉：按实时网络质量排序，每项「简称 · 延迟 质量」。
+   * 🔴 用 createElement + textContent 填选项，绝不 innerHTML（XSS 纪律，与二维码/img 一致）。
+   * locked=true 时禁用选择与测速——建房后节点已写进房间链接，改选会造成「选 A 连 B」的不一致。
+   */
+  setBrokerMenu(items: Array<{ url: string, label: string }>, selectedUrl: string | null, opts: {
+    locked?: boolean; hint?: string; probing?: boolean
+  } = {}): void {
+    if (!this.netSignalSelect) return;
+    const sel = this.netSignalSelect as HTMLSelectElement;
+    // 清空旧选项（DOM API）
+    while (sel.firstChild) sel.removeChild(sel.firstChild);
+    if (!items.length) {
+      const o = document.createElement('option');
+      o.value = ''; o.textContent = '暂无可用节点';
+      sel.appendChild(o);
+    } else {
+      for (const it of items) {
+        const o = document.createElement('option');
+        o.value = it.url;
+        o.textContent = it.label;
+        if (it.url === selectedUrl) o.selected = true;
+        sel.appendChild(o);
+      }
+      if (selectedUrl && sel.value !== selectedUrl) sel.selectedIndex = 0;
+    }
+    sel.disabled = !!opts.locked;
+    if (this.btnNetSignalProbe) {
+      (this.btnNetSignalProbe as HTMLButtonElement).disabled = !!opts.locked || !!opts.probing;
+      (this.btnNetSignalProbe as HTMLButtonElement).textContent = opts.probing ? '测速中…' : '重新测速';
+    }
+    if (this.netSignalHint) (this.netSignalHint as HTMLElement).textContent = opts.hint || '';
   }
 
   private copyRoomLink(): void {

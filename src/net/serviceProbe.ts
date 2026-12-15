@@ -92,6 +92,44 @@ export function probeAll(
   return Promise.all(urls.map(url => probeOneBroker(url, socketFactory, opt)));
 }
 
+/**
+ * 公共信令服务简称目录（下拉菜单展示用）。
+ * 简称要短到能塞进 <option> 且不误导；国内节点标注「国内」，443 节点标注穿透用途。
+ * 🔴 key 必须与 DEFAULT_BROKERS / SIGNAL_CODES 的 url 完全一致，门禁会校验覆盖。
+ */
+export const BROKER_LABELS: Readonly<Record<string, string>> = {
+  'wss://broker-cn.emqx.io:8084/mqtt': 'EMQX 国内（上海）',
+  'wss://broker.codenow.cn:8084/mqtt': 'Bmob 国内',
+  'wss://broker.emqx.io:8084/mqtt': 'EMQX 国际（俄勒冈）',
+  'wss://mqtt.eclipseprojects.io:443/mqtt': 'Eclipse 443（防火墙穿透）',
+  'wss://broker.hivemq.com:8884/mqtt': 'HiveMQ 国际（法兰克福）'
+};
+
+/** 取服务简称；未登记的 url 回退为去掉协议前缀的 host，保证永不空白。 */
+export function brokerLabel(url: string): string {
+  return BROKER_LABELS[url] || url.replace(/^wss?:\/\//, '').replace(/\/.*$/, '');
+}
+
+/**
+ * RTT 质量分级：阈值按公共 broker 实测分布设定（国内 ~50ms / 国际 ~200-600ms）。
+ * 仅用于下拉菜单的「实时网络质量」标签，不影响择优排序（排序仍按裸 RTT）。
+ */
+export type SignalQuality = '优' | '良' | '一般' | '较差' | '不可用';
+export function signalQuality(rttMs: number | null): SignalQuality {
+  if (rttMs === null || !Number.isFinite(rttMs)) return '不可用';
+  if (rttMs < 80) return '优';
+  if (rttMs < 180) return '良';
+  if (rttMs < 400) return '一般';
+  return '较差';
+}
+
+/** 下拉菜单单条显示文本：简称 + 实时延迟 + 质量标签，例如「EMQX 国内（上海） · 53ms 优」。 */
+export function brokerOptionLabel(p: BrokerProbe): string {
+  const name = brokerLabel(p.url);
+  if (p.rttMs === null) return `${name} · 不可用`;
+  return `${name} · ${Math.round(p.rttMs)}ms ${signalQuality(p.rttMs)}`;
+}
+
 /** 按 RTT 升序排 url；失败（null）排末尾且保持原顺序，仍保留以便备用回退。 */
 export function rankBrokers(probes: readonly BrokerProbe[]): string[] {
   const good = probes
@@ -100,6 +138,33 @@ export function rankBrokers(probes: readonly BrokerProbe[]): string[] {
     .sort((a, b) => (a.rttMs as number) - (b.rttMs as number));
   const bad = probes.filter(p => p.rttMs === null);
   return [...good.map(p => p.url), ...bad.map(p => p.url)];
+}
+
+/**
+ * 按网络质量给探测结果排序，返回带显示标签的菜单项（成功在前按 RTT 升序、失败排末尾）。
+ * 供 HUD 下拉菜单直接消费——「按网络质量优劣排序」这一契约收敛在此纯函数。
+ */
+export interface BrokerMenuItem {
+  url: string;
+  label: string;       // 简称 · 实时延迟 · 质量
+  rttMs: number | null;
+  quality: SignalQuality;
+}
+export function brokerMenuItems(probes: readonly BrokerProbe[]): BrokerMenuItem[] {
+  const ranked = rankBrokers(probes);
+  const byUrl = new Map(probes.map(p => [p.url, p]));
+  const items: BrokerMenuItem[] = [];
+  for (const url of ranked) {
+    const p = byUrl.get(url);
+    if (!p) continue;
+    items.push({
+      url,
+      label: brokerOptionLabel(p),
+      rttMs: p.rttMs,
+      quality: signalQuality(p.rttMs)
+    });
+  }
+  return items;
 }
 
 /** 选最快节点；全部失败时回退到给定默认（国内节点）。 */

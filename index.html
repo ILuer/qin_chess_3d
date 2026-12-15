@@ -341,6 +341,13 @@
           <button id="btn-net-quick" class="btn" type="button">开启快速房间（一键连接）</button>
           <button id="btn-net-offline-code" class="btn" type="button">离线房间链接</button>
         </div>
+        <!-- 公共信令服务：按实时网络质量排序，显示简称+延迟；客人沿用房间链接里指定的节点 -->
+        <div id="net-signal-field" class="net-field net-signal-field">
+          <label for="net-signal-select">信令服务</label>
+          <select id="net-signal-select" class="net-select" aria-label="公共信令服务，按网络质量排序"></select>
+          <button id="btn-net-signal-probe" class="btn net-copy-btn" type="button">重新测速</button>
+        </div>
+        <div id="net-signal-hint" class="net-hint net-signal-hint">正在检测各节点网络质量…</div>
         <div id="net-qr-box" class="net-qr-box" hidden>
           <img id="net-qr-img" class="net-qr-img" alt="房间二维码" />
           <span id="net-qr-hint" class="net-qr-hint">手机扫码或复制链接发给对方</span>
