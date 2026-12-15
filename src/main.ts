@@ -178,6 +178,7 @@ interface NetRuntime {
   roomSecret: string | null;          // 会话临时密钥 base64url（信令帧 AES-GCM，非用户私钥）
   signalUrl: string | null;           // 公共信令地址（wss://...）；null=离线手动换码
   signalTransport: MqttSignalTransport | null; // 公共信令传输实例（可选）
+  publishedOfferCode: string | null;  // 已投递到信令层的 offer 码；同码不重复 publish（重连码不同会重发）
   disconnected: boolean;              // 断线态（可重连），区别于 halted 停局
   pendingSnapshot: SessionSnapshot | null; // 重连建连后由 host 推送的权威快照
   gameRecorded: boolean;              // 本局是否已记账（认输/自然终局只记一次）
@@ -221,7 +222,7 @@ const net: NetRuntime = {
   modeRole: null, session: null, peer: null, controller: null,
   mySeat: null, ready: false, halted: false, queue: [], prevAiEnabled: true,
   matchSession: null, spectators: [], roomId: null, roomHostUid: null,
-  roomCapacity: DEFAULT_ROOM_CAPACITY, roomScope: 'open', roomSecret: null, signalUrl: null, signalTransport: null, disconnected: false,
+  roomCapacity: DEFAULT_ROOM_CAPACITY, roomScope: 'open', roomSecret: null, signalUrl: null, signalTransport: null, publishedOfferCode: null, disconnected: false,
   pendingSnapshot: null, gameRecorded: false, lastScoreDigest: null,
   undoPending: null, undoTimer: null,
   uiPhase: 'idle',
@@ -2290,6 +2291,7 @@ function netBegin(role: Role): void {
   net.pendingSnapshot = null;
   net.gameRecorded = false;
   net.lastScoreDigest = null;
+  net.publishedOfferCode = null;     // 新会话：旧 offer 码失效，允许重新生成并投递
   // 房间邀请码根：host 自建；观众从邀请码继承。跨下一局稳定，离场即弃。
   net.roomId = role === 'host' ? createRoomId() : null;
   // 房主 uid：有身份用真实 uid；无身份用临时会话 uid（与 roomId 同格式），供邀请码/关系域锚点使用。
@@ -2369,7 +2371,12 @@ async function netOffer(): Promise<void> {
     const code = await net.peer.createOfferCode();
     if (net.signalTransport) {
       // 快速房间：offer 码经加密帧自动发布；分享房间链接/二维码即可，无需手动贴码。
-      net.signalTransport.publish(code);
+      // 幂等去重：建局时已发布过同一码（用户再点快速房间 / 并发 netOffer），
+      // 重复 publish 会让对方收到两份 offer 触发 ILLEGAL_TRANSITION；同码只投一次。
+      if (net.publishedOfferCode !== code) {
+        net.signalTransport.publish(code);
+        net.publishedOfferCode = code;
+      }
       showQuickRoomPanel('guest', true);
       netRefreshPhase(HOST_AFTER_OFFER_PHASE, '', ''); // 发码区留空，改由二维码区承载
       hud.showToast('快速房间已就绪：把房间链接或二维码发给对方，对方点开即自动连接', 'info', 4.5);
@@ -2713,6 +2720,7 @@ function netLeave(): void {
   net.spectators.length = 0;
   net.signalTransport?.stop();
   net.signalTransport = null;
+  net.publishedOfferCode = null;
   hud.setQuickRoom({ visible: false });
   net.roomId = null;
   net.roomHostUid = null;

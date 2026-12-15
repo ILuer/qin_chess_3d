@@ -29,6 +29,35 @@ const invite = createRoomInvite({
 
 console.log('── T-IM/ROOM · 房间邀请码门禁 ──');
 
+ok('host createOffer 幂等：建局已生成 offer 后点快速房间重复调用返回同码、不抛 ILLEGAL_TRANSITION', () => {
+  const host = new SignalingSession({ role: 'host', gameIndex: 1, nickname: '房主' });
+  const first = host.createOffer('v=0 first');
+  assert.equal(host.state, 'offerReady');
+  // 用不同 sdp 重复请求：必须返回第一次的码，状态不迁移、不抛
+  const second = host.createOffer('v=0 second-different-sdp');
+  assert.equal(second, first, '重复 createOffer 返回同一份已缓存码');
+  assert.equal(host.state, 'offerReady', '状态保持 offerReady');
+  assert.equal(decodeSignalMessage(first).sdp, 'v=0 first', 'sdp 未被第二次覆盖');
+});
+
+ok('并发 createOffer：两次几乎同时调用仍只有一次真实 transition，返回同码', () => {
+  const host = new SignalingSession({ role: 'host', gameIndex: 1 });
+  const codes = [];
+  let transitionEvents = 0;
+  host.on('net:signaling-state', () => { transitionEvents++; });
+  // 同步两次调用模拟并发（真实路径是两次 async netOffer 都 await 完 ICE 后进入）
+  codes.push(host.createOffer('sdp-A'));
+  codes.push(host.createOffer('sdp-B'));
+  assert.equal(codes[0], codes[1]);
+  assert.equal(transitionEvents, 1, '只发生一次状态迁移');
+});
+
+ok('负样本：guest 角色重复 createOffer 不被幂等掩盖（仍按各自状态机拒绝），证明幂等只针对 host offerReady', () => {
+  const guest = new SignalingSession({ role: 'guest', gameIndex: 1 });
+  // guest 没有 createOffer 的合法迁移；幂等守卫只在 host+offerReady 生效，这里不应误放行
+  assert.throws(() => guest.createOffer('x'), /非法信令迁移/);
+});
+
 ok('无身份房主：host uid 缺省时生成临时 32hex uid，邀请码仍有效', () => {
   const code = createRoomInvite({
     roomId, host: { nickname: '无身份房主' }, gameIndex: 1

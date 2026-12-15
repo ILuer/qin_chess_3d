@@ -120,6 +120,12 @@ export class MqttSignalTransport {
   private brokerIdx = 0;
   private stopped = false;
   private readonly selfId: string;
+  /**
+   * 尚未确认投递的信令码。跨 broker 切换时必须保留：
+   * 首节点 CONNECTING 期间 host 的 offer 已入队，若该节点失败切备用，
+   * 缓存在旧 MqttClient 里的帧会随之丢失 —— 队列放在 transport 层才不会丢。
+   */
+  private queuedFrames: Array<{ topic: string; payload: Uint8Array }> = [];
 
   constructor(
     private readonly roomId: string,
@@ -153,9 +159,13 @@ export class MqttSignalTransport {
       onStatus: (status) => {
         if (status === 'open') {
           this.events.onStatus?.(this.brokerIdx === 0 ? 'connected' : 'fallback');
+          this.flushQueue();
         } else if (status === 'error' || status === 'closed') {
+          // MqttClient 已对同一连接的 error/close 去重，这里每个失败连接只会进来一次。
           if (!this.stopped) {
-            this.client?.close();
+            const failed = this.client;
+            this.client = null;
+            try { failed?.close(); } catch (e) { /* 连接已断，close 失败无妨 */ }
             this.brokerIdx++;
             this.tryBroker();
           }
@@ -172,20 +182,35 @@ export class MqttSignalTransport {
     this.client.subscribe(topic);
   }
 
-  /** 发布一条信令码（内部密封）；返回是否成功投递到本地客户端。 */
+  /** 发布一条信令码（内部密封）；未连接时入队，OPEN 后补发，返回是否接受。 */
   publish(plainSignalCode: string): boolean {
-    if (!this.client || this.stopped) return false;
+    if (this.stopped) return false;
     const env: SignalEnvelope = {
       from: this.selfId,
       sealed: sealFrame(this.roomSecret, plainSignalCode),
       ts: Date.now()
     };
-    this.client.publish(roomTopic(this.roomId), utf8Encode(encodeEnvelope(env)));
-    return true;
+    const topic = roomTopic(this.roomId);
+    const payload = utf8Encode(encodeEnvelope(env));
+    if (!this.client?.isReady) {
+      // CONNECTING / 切换 broker 中：入 transport 层队列，跨节点切换不丢帧。
+      this.queuedFrames.push({ topic, payload });
+      return true;
+    }
+    return this.client.publish(topic, payload);
+  }
+
+  /** 连接就绪后把排队的帧按序投递。 */
+  private flushQueue(): void {
+    if (!this.client?.isReady || this.queuedFrames.length === 0) return;
+    const frames = this.queuedFrames;
+    this.queuedFrames = [];
+    for (const f of frames) this.client.publish(f.topic, f.payload);
   }
 
   stop(): void {
     this.stopped = true;
+    this.queuedFrames.length = 0;
     this.client?.close();
     this.client = null;
   }

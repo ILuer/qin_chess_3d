@@ -142,4 +142,107 @@ try {
   process.exitCode = 1;
 }
 
+/**
+ * 真实 WebSocket 语义的假 socket：CONNECTING 期间 send 抛 InvalidStateError，
+ * 只有 triggerOpen() 后才可发。用来锁死「OPEN 前不得 send」这条门禁。
+ */
+function gatedSocket() {
+  const listeners = {};
+  const sent = [];
+  let open = false;
+  return {
+    sent,
+    get open() { return open; },
+    send(data) {
+      if (!open) throw new Error("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.");
+      sent.push(data);
+    },
+    close() { listeners.close?.forEach(cb => cb()); },
+    onOpen(cb) { (listeners.open ||= []).push(cb); },
+    onMessage(cb) { (listeners.message ||= []).push(cb); },
+    onClose(cb) { (listeners.close ||= []).push(cb); },
+    onError(cb) { (listeners.error ||= []).push(cb); },
+    triggerOpen() { open = true; listeners.open?.forEach(cb => cb()); },
+    triggerError() { listeners.error?.forEach(cb => cb()); },
+    triggerClose() { open = false; listeners.close?.forEach(cb => cb()); }
+  };
+}
+
+ok('CONNECTING 期间 subscribe/publish 不 send；OPEN 后补发 CONNECT→SUBSCRIBE→PUBLISH', () => {
+  const s = gatedSocket();
+  const statuses = [];
+  const c = new MqttClient({ socket: s, clientId: 'qin-test', onStatus: (x) => statuses.push(x) });
+  // 连接前就订阅和发布 —— 旧实现会在这里抛 InvalidStateError
+  c.subscribe('qin-chess/v1/test');
+  assert.equal(c.publish('qin-chess/v1/test', utf8Encode('hello')), true, 'CONNECTING 期间发布应排队而非失败');
+  assert.equal(s.sent.length, 0, 'OPEN 前不得 send 任何字节');
+  s.triggerOpen();
+  assert.equal(statuses[0], 'open');
+  const types = s.sent.map(p => p[0]);
+  assert.deepEqual(types, [0x10, 0x82, 0x30], '顺序必须是 CONNECT→SUBSCRIBE→PUBLISH');
+  assert.equal(decodePacket(s.sent[2])?.packet.type, 'publish');
+  assert.equal(utf8Decode(decodePacket(s.sent[2]).packet.payload), 'hello');
+  c.close();
+});
+
+ok('MQTT 失败连接 error+close 只上报一次（真实 WebSocket 会连发两个事件）', () => {
+  const s = gatedSocket();
+  const statuses = [];
+  new MqttClient({ socket: s, clientId: 'qin-test', onStatus: (x) => statuses.push(x) });
+  s.triggerError();
+  s.triggerClose();
+  assert.equal(statuses.length, 1, 'error 与 close 只应上报一个失败状态');
+  assert.ok(statuses[0] === 'error' || statuses[0] === 'closed');
+});
+
+ok('MqttSignalTransport：首 broker 失败 → error+close 双事件只切一次、落到第二 broker', () => {
+  const urls = [];
+  const sockets = [];
+  const mk = (url) => {
+    urls.push(url);
+    const s = gatedSocket();
+    sockets.push(s);
+    return s;
+  };
+  const statuses = [];
+  const t = new MqttSignalTransport(
+    roomId, secret, 'host',
+    { onFrame: () => {}, onStatus: (x) => statuses.push(x) },
+    mk,
+    ['wss://a.example/mqtt', 'wss://b.example/mqtt', 'wss://c.example/mqtt']
+  );
+  t.start();
+  assert.equal(urls.length, 1, 'start 只连第一个 broker');
+  // CONNECTING 期间触发失败：error + close 连发，旧实现会切两次跳到第三个 broker
+  sockets[0].triggerError();
+  sockets[0].triggerClose();
+  assert.equal(urls.length, 2, 'error+close 只应切一次 broker');
+  assert.equal(urls[1], 'wss://b.example/mqtt');
+  assert.equal(statuses[0], 'connecting');
+  t.stop();
+});
+
+ok('首 broker CONNECTING 期间发布的 offer，切备用节点 OPEN 后仍补发（不随旧 client 丢失）', () => {
+  const sockets = [];
+  const mk = () => { const s = gatedSocket(); sockets.push(s); return s; };
+  const t = new MqttSignalTransport(roomId, secret, 'host', { onFrame: () => {} }, mk,
+    ['wss://a.example/mqtt', 'wss://b.example/mqtt']);
+  t.start();
+  // 首节点还在 CONNECTING 就生成并发布 offer
+  assert.equal(t.publish('OFFER-CODE-XYZ'), true);
+  assert.equal(sockets[0].sent.length, 0, 'CONNECTING 期间不得 send');
+  // 首节点失败 → error/close 双事件 → 只切一次到备用
+  sockets[0].triggerError();
+  sockets[0].triggerClose();
+  assert.equal(sockets.length, 2, '应只创建一个备用 socket');
+  // 备用节点 OPEN：CONNECT → SUBSCRIBE → 补发的 PUBLISH
+  sockets[1].triggerOpen();
+  const types = sockets[1].sent.map(p => p[0]);
+  assert.deepEqual(types, [0x10, 0x82, 0x30], '备用节点应补发 offer');
+  const parsed = decodePacket(sockets[1].sent[2]);
+  const env = decodeEnvelope(utf8Decode(parsed.packet.payload));
+  assert.equal(openFrame(secret, env.sealed), 'OFFER-CODE-XYZ');
+  t.stop();
+});
+
 console.log(`\n✓ check-transport 通过：${pass} passed`);

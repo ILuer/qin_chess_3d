@@ -443,8 +443,16 @@ export class SignalingSession {
 
   // —— 握手动作 ——
 
-  /** host：生成 offer 码（sdp 由薄适配层传入；纯逻辑测试可传桩串）。 */
+  /**
+   * host：生成 offer 码（sdp 由薄适配层传入；纯逻辑测试可传桩串）。
+   *
+   * 幂等：建局时 netBegin 已生成一次 offer（idle→offerReady），用户随后点
+   * 「开启快速房间」会再次触发 netOffer；若重复 transition，offerReady 只接受
+   * acceptAnswer，会抛 ILLEGAL_TRANSITION 并停局。同一会话重复求同一份码，
+   * 直接返回已缓存的 localCode —— 并发两次 netOffer 也安全。
+   */
   createOffer(sdp = ''): string {
+    if (this.state === 'offerReady' && this.localCode) return this.localCode;
     this.transition('createOffer', 'offerReady');
     const msg: SignalMessage = {
       v: SIG_VERSION,

@@ -140,35 +140,60 @@ export class MqttClient {
   private subscribed = false;
   private topic = '';
   private closed = false;
+  /** WebSocket 只在 OPEN 后才能 send；CONNECTING 期间任何 send 都会抛 InvalidStateError。 */
+  private ready = false;
+  /** CONNECTING 期间上层发出的 PUBLISH 先排队，OPEN 后按序补发（否则 host 的 offer 会丢）。 */
+  private pending: Uint8Array[] = [];
+  /** 真实 WebSocket 失败会先 error 后 close；只上报一次，避免上层切两次 broker。 */
+  private statusReported = false;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(private readonly opt: MqttClientOptions) {
     opt.socket.onOpen(() => {
-      this.opt.onStatus?.('open');
+      this.ready = true;
+      // 先发握手报文，再上报 open：上层 onStatus('open') 会补发排队的信令帧，
+      // 若顺序颠倒，PUBLISH 会跑到 CONNECT/SUBSCRIBE 之前，broker 会丢弃。
       this.opt.socket.send(encodeConnect(opt.clientId, opt.keepaliveSec ?? 30));
       if (this.topic) this.opt.socket.send(encodeSubscribe(this.topic));
+      for (const pkt of this.pending) this.opt.socket.send(pkt);
+      this.pending.length = 0;
+      this.opt.onStatus?.('open');
       const ka = (opt.keepaliveSec ?? 30) * 1000;
       this.pingTimer = setInterval(() => {
-        if (!this.closed) this.opt.socket.send(encodePingReq());
+        if (!this.closed && this.ready) this.opt.socket.send(encodePingReq());
       }, Math.max(5000, ka * 0.7));
     });
     opt.socket.onMessage((data) => this.onData(data));
-    opt.socket.onClose(() => { this.closed = true; this.stopPing(); this.opt.onStatus?.('closed'); });
-    opt.socket.onError(() => { this.opt.onStatus?.('error'); });
+    opt.socket.onClose(() => {
+      this.ready = false;
+      this.closed = true;
+      this.stopPing();
+      if (!this.statusReported) { this.statusReported = true; this.opt.onStatus?.('closed'); }
+    });
+    opt.socket.onError(() => {
+      if (!this.statusReported) { this.statusReported = true; this.opt.onStatus?.('error'); }
+    });
   }
 
-  /** 设置订阅 topic（连接前或连接后均可；连接后立刻发 SUBSCRIBE）。 */
+  /** 设置订阅 topic：OPEN 后立刻发 SUBSCRIBE；CONNECTING 时只记录，由 onOpen 补发。 */
   subscribe(topic: string): void {
     this.topic = topic;
-    if (!this.closed && this.opt.socket) this.opt.socket.send(encodeSubscribe(topic));
+    if (!this.closed && this.ready) this.opt.socket.send(encodeSubscribe(topic));
     this.subscribed = true;
   }
 
-  publish(topic: string, payload: Uint8Array): void {
-    if (!this.closed) this.opt.socket.send(encodePublish(topic, payload));
+  /** 发布：OPEN 后直发；CONNECTING 时排队等 onOpen 补发；已关闭返回 false。 */
+  publish(topic: string, payload: Uint8Array): boolean {
+    if (this.closed) return false;
+    const pkt = encodePublish(topic, payload);
+    if (!this.ready) { this.pending.push(pkt); return true; }
+    this.opt.socket.send(pkt);
+    return true;
   }
 
   get isSubscribed(): boolean { return this.subscribed; }
+  /** socket 已 OPEN 且未关闭；上层据此决定是否能真正投递帧（跨 broker 切换需要）。 */
+  get isReady(): boolean { return this.ready && !this.closed; }
 
   close(): void {
     this.closed = true;
