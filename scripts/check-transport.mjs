@@ -70,7 +70,7 @@ ok('decodePacket 解析 PUBLISH 往返（topic + payload）', () => {
   assert.equal(parsed.total, pkt.length);
 });
 
-ok('PUBLISH retain 标志位置位（后订阅者拿到房主早发的 offer）', () => {
+ok('PUBLISH retain 标志位可置位（报文编码能力；上层握手不依赖 retain）', () => {
   const normal = encodePublish('qin-chess/v1/t', utf8Encode('x'));
   const retained = encodePublish('qin-chess/v1/t', utf8Encode('x'), true);
   assert.equal(normal[0], 0x30, '普通 PUBLISH 固定头 0x30');

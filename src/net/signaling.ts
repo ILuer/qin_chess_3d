@@ -138,6 +138,42 @@ export interface SignalMessage {
   ext?: Record<string, unknown>;
 }
 
+/**
+ * 公共信令自动帧的状态门禁（纯函数，main.ts 与门禁共用）。
+ *
+ * 🔴 为什么需要：公共 broker 上的 retained 旧帧、重连残留、重复投递会把「过期帧」
+ * 送进自动握手。若不看状态就 acceptAnswerCode，状态机在 idle 收到 answer 会抛
+ * IllegalTransitionError（曾导致快速房间建连失败）。本函数把「帧是否应被当前
+ * 会话处理」收敛成一条可独立断言的规则——正常握手帧绝不会落在这些组合上。
+ *
+ * @param msg 解码后的信令帧
+ * @param role 本端角色
+ * @param state 本端 SignalingSession.state
+ * @param sessionId 本端会话 id
+ * @param gameIndex 本端局号
+ * @returns true=可交给状态机；false=旧帧/重复帧/异会话，静默丢弃
+ */
+export function shouldHandleAutoFrame(
+  msg: SignalMessage,
+  role: Role,
+  state: SigState,
+  sessionId: string,
+  gameIndex: number
+): boolean {
+  // 会话/局号不符：上一局、别的房间或旧会话的残留帧
+  if (msg.sessionId !== sessionId || msg.gameIndex !== gameIndex) return false;
+  // 房主只接受 answer，且必须处于已发 offer 的状态；idle 收到的一定是旧帧
+  if (role === 'host') {
+    if (msg.kind === 'answer') return state === 'offerReady' || state === 'connected';
+    if (msg.kind === 'join') return true; // 观众加入请求不进对战状态机
+    return false;
+  }
+  // 客人/观众只接受 offer；已收过 offer（offerReceived 之后）的重复帧丢弃
+  if (role === 'guest') return msg.kind === 'offer' && state === 'idle';
+  if (role === 'spectator') return msg.kind === 'offer' && state === 'idle';
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // 错误类型
 // ---------------------------------------------------------------------------

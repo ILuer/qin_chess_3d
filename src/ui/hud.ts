@@ -1260,6 +1260,14 @@ export class HUD {
 
   closeNetPanel(): void {
     if (!this.netPanel) return;
+    // 🔴 aria-hidden 前必须把焦点移出面板：否则焦点元素（如 btn-net-leave）
+    // 藏在 aria-hidden 子树里，Chrome 报 "Blocked aria-hidden ... retained focus"，
+    // 且辅助技术用户会失去焦点锚点。与 closeNetCodeModal 同一处理。
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (active && this.netPanel.contains && this.netPanel.contains(active as Node)
+        && typeof (active as HTMLElement).blur === 'function') {
+      (active as HTMLElement).blur();
+    }
     this.netPanel.classList.remove('is-visible');
     this.netPanel.setAttribute('aria-hidden', 'true');
   }

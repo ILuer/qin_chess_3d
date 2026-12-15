@@ -9,7 +9,7 @@ import {
   createRoomInvite, decodeRoomInvite, createRoomId, roomIdOf,
   DEFAULT_ROOM_CAPACITY
 } from '../src/net/room.ts';
-import { SignalingSession, decodeSignalMessage, encodeSignalMessage } from '../src/net/signaling.ts';
+import { SignalingSession, decodeSignalMessage, encodeSignalMessage, shouldHandleAutoFrame } from '../src/net/signaling.ts';
 import { computeNetPhaseView } from '../src/ui/hud.ts';
 
 let pass = 0;
@@ -188,6 +188,34 @@ ok('UI 闭环：公共信令自动握手阶段不弹贴码框（根治空浮层�
   assert.equal(v.modalVisible, false, '信令模式不该自动弹出对局码浮层');
   assert.equal(v.buttonAction, '', '无需用户点按钮');
   assert.equal(v.status.includes('自动连接'), true, '状态文字应说明正在自动连接');
+});
+
+// —— 公共信令自动帧状态门禁（根治 role=host state=idle action=acceptAnswer）——
+const FRAME_SID = 'S1';
+function frame(kind, sid = FRAME_SID, g = 1) {
+  return { v: 2, kind, role: kind === 'answer' ? 'guest' : 'host', gameIndex: g,
+    nickname: '', sessionId: sid, sdp: '' };
+}
+
+ok('门禁负样本：host 在 idle 收到 answer 必须丢弃（用户日志的确切报错）', () => {
+  assert.equal(shouldHandleAutoFrame(frame('answer'), 'host', 'idle', FRAME_SID, 1), false);
+  assert.equal(shouldHandleAutoFrame(frame('answer'), 'host', 'offerReady', FRAME_SID, 1), true);
+});
+
+ok('门禁负样本：异会话 / 异局号的残留帧必须丢弃', () => {
+  assert.equal(shouldHandleAutoFrame(frame('answer', 'OTHER'), 'host', 'offerReady', FRAME_SID, 1), false);
+  assert.equal(shouldHandleAutoFrame(frame('answer', FRAME_SID, 2), 'host', 'offerReady', FRAME_SID, 1), false);
+  assert.equal(shouldHandleAutoFrame(frame('offer', FRAME_SID, 1), 'guest', 'idle', FRAME_SID, 1), true);
+});
+
+ok('门禁负样本：guest 已收过 offer 后重复 offer 丢弃', () => {
+  assert.equal(shouldHandleAutoFrame(frame('offer'), 'guest', 'offerReceived', FRAME_SID, 1), false);
+  assert.equal(shouldHandleAutoFrame(frame('offer'), 'guest', 'answerReady', FRAME_SID, 1), false);
+});
+
+ok('门禁：房主不处理 offer / 客人不处理 answer（角色错配）', () => {
+  assert.equal(shouldHandleAutoFrame(frame('offer'), 'host', 'idle', FRAME_SID, 1), false);
+  assert.equal(shouldHandleAutoFrame(frame('answer'), 'guest', 'idle', FRAME_SID, 1), false);
 });
 
 console.log(`\nROOM: ${pass} passed`);

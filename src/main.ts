@@ -53,7 +53,7 @@ import { AmbienceSystem } from './audio/ambience.ts';
 import * as recipes from './audio/recipes.ts';
 // T-002：P2P 纯逻辑层（不 import Three.js；WebRTC 只做薄适配）
 import {
-  SignalingSession, NetPeer, isSignalText, decodeSignalMessage,
+  SignalingSession, NetPeer, isSignalText, decodeSignalMessage, shouldHandleAutoFrame,
   type Role, type SignalErrorCode
 } from './net/signaling.ts';
 import { netDiag } from './net/diagnostics.ts';
@@ -1619,8 +1619,10 @@ function startSignalTransport(role: RoomLinkRole): void {
       onControl: (kind) => {
         // 客人上线后请求 offer：房主把已生成的 offer 再投一次，
         // 绕开 publishedOfferCode 去重（首次可能在客人订阅前就发过了）。
+        // 🔴 不用 retain：retained 旧帧会在重连/重订阅瞬间回放，把 idle 状态机打崩。
+        // 可靠性由 hello 请求-应答保证（客人每次订阅都会发 hello）。
         if (kind === SIG_CTRL_HELLO && role === 'host' && net.publishedOfferCode && net.signalTransport) {
-          net.signalTransport.publish(net.publishedOfferCode, true);
+          net.signalTransport.publish(net.publishedOfferCode);
         }
       },
       onStatus: (status) => {
@@ -1629,7 +1631,7 @@ function startSignalTransport(role: RoomLinkRole): void {
           // 不依赖 broker retained（实测公共 EMQX 的 QoS0 retained 不回放给晚订阅者）。
           if (role === 'guest') net.signalTransport?.publish(SIG_CTRL_HELLO);
           // 房主晚上线（客人可能已先发 hello 但当时无人订阅）：连上即主动重发一次 offer。
-          if (role === 'host' && net.publishedOfferCode) net.signalTransport?.publish(net.publishedOfferCode, true);
+          if (role === 'host' && net.publishedOfferCode) net.signalTransport?.publish(net.publishedOfferCode);
         }
         if (status === 'connected') hud.showToast('公共信令已连接，等待对方加入', 'success', 3);
         else if (status === 'fallback') hud.showToast('主信令不可用，已自动切换备用节点', 'warn', 3.5);
@@ -1655,11 +1657,28 @@ async function onAutoSignal(code: string): Promise<void> {
   const role = net.modeRole;
   try {
     const msg = decodeSignalMessage(code);
+
+    // 🔴 状态门禁 + 会话配对校验：公共 broker 上的残留旧帧、重连残留、重复投递
+    // 会把「过期帧」送进这里。若不看状态就 acceptAnswerCode，状态机在 idle 收到
+    // answer 会抛 IllegalTransitionError（曾导致快速房间建连失败）。
+    // 纯函数集中规则，main 与门禁共用；观战 join/join-answer 链路不走对战门禁。
+    if (msg.kind === 'offer' || msg.kind === 'answer') {
+      const allowed = shouldHandleAutoFrame(
+        msg, role ?? 'guest',
+        net.session?.state ?? 'idle',
+        net.session?.sessionId ?? '',
+        net.matchSession?.gameIndex ?? 1
+      );
+      if (!allowed) return;
+    } else if (msg.sessionId !== net.session?.sessionId || msg.gameIndex !== net.matchSession?.gameIndex) {
+      return; // join / invite 等：会话不符的残留帧同样丢弃
+    }
+
     if (role === 'guest' && msg.kind === 'offer') {
       await net.peer.acceptOfferCode(code);
       const answer = await net.peer.createAnswerCode();
-      // retain：房主若因订阅稍晚错过 answer，重订阅仍拿得到，避免握手卡死。
-      net.signalTransport?.publish(answer, true);  // 自动回执，无需手动贴回
+      // 不用 retain：房主持续订阅，answer 直发即可；retained 旧 answer 会污染后续会话。
+      net.signalTransport?.publish(answer);  // 自动回执，无需手动贴回
       // 信令模式不弹「把这段发给对方」浮层——answer 已自动投递，用户无需操作。
       netRefreshPhase('signal-connecting', '', '');
       hud.showToast('已自动回应房主，正在建立连接…', 'info', 3);
@@ -2403,8 +2422,8 @@ async function netOffer(): Promise<void> {
       // 幂等去重：建局时已发布过同一码（用户再点快速房间 / 并发 netOffer），
       // 重复 publish 会让对方收到两份 offer 触发 ILLEGAL_TRANSITION；同码只投一次。
       if (net.publishedOfferCode !== code) {
-        // retain：房主通常先于客人订阅 topic；不保留则客人点开链接时 offer 已发完，永远收不到。
-        net.signalTransport.publish(code, true);
+        // 不用 retain：客人订阅后会发 hello 触发房主重发 offer，无需 broker 保留旧帧。
+        net.signalTransport.publish(code);
         net.publishedOfferCode = code;
       }
       showQuickRoomPanel('guest', true);

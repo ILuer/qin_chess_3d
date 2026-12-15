@@ -149,4 +149,44 @@ ok('独立解码往返：黑盒矩阵解回原文（多长度/多版本）', () 
   }
 });
 
+/**
+ * 🔴 独立标准来源：ISO/IEC 18004 纠错级别 M 的 RS 块表（v1..v10）。
+ * 从 Python qrcode 库 RS_BLOCK_TABLE 导出并交叉核对，属生产代码之外的独立基准。
+ * 历史事故：生产表 v6~v10 的 ecc 写错（v6=18 应为 16），4×(27+18)=180 > 容量 172，
+ * 码字被矩阵截断 → 手机扫不出；而本门禁的解码器复用了同一张错表，一路绿灯。
+ * 修复后新增本断言：生产表必须与独立标准表逐版本相等，杜绝「判据与被判对象同源」。
+ */
+const STD_ECC_M = [
+  [[1, 16, 10]],
+  [[1, 28, 16]],
+  [[1, 44, 26]],
+  [[2, 32, 18]],
+  [[2, 43, 24]],
+  [[4, 27, 16]],
+  [[4, 31, 18]],
+  [[2, 38, 22], [2, 39, 22]],
+  [[3, 36, 22], [2, 37, 22]],
+  [[4, 43, 26], [1, 44, 26]]
+];
+
+ok('RS 块表与 ISO 标准独立基准逐版本相等（v1..v10）', () => {
+  for (let i = 0; i < STD_ECC_M.length; i++) {
+    assert.deepEqual(__qrTest.eccM[i].groups, STD_ECC_M[i], `v${i + 1} 分组表与标准不符`);
+    // 容量自洽：sum(count×(data+ecc)) 必须等于该版本总码字数
+    const sum = __qrTest.eccM[i].groups.reduce((s, [c, d, e]) => s + c * (d + e), 0);
+    assert.equal(sum, __qrTest.eccM[i].total, `v${i + 1} 码字总数自洽失败：${sum}≠${__qrTest.eccM[i].total}`);
+  }
+});
+
+ok('v6 房间短链（105 字符）可被独立标准表解码回原文', () => {
+  // 这正是扫不出来的那条：v6-M，旧表 ecc=16→错表 18 导致截断。
+  const short = 'https://dev-chess.pages.dev/#qin=Q1AQEjRWeJq83vASNFZ4mrze8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEBAg';
+  assert.equal(short.length, 105);
+  const qr = encodeQr(short);
+  assert.ok(qr);
+  assert.equal((qr.size - 17) / 4, 6, '短链应落 v6');
+  // 上一条门禁已证明生产表 == STD_ECC_M，故此处解码器所用表即标准表
+  assert.equal(decodeText(qr), short, 'v6 短链标准解码失败');
+});
+
 console.log(`\n✓ check-qr 通过：${pass} passed`);

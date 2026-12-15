@@ -9,18 +9,24 @@
  * 仅支持 byte 模式（房间链接为 ASCII base64url + URL，恰好适用），容量足够（v10-M ≈ 213 字节）。
  */
 
-/** 每个版本 (1..10) 在纠错级别 M 下：总码字数、分组 [组数, 每组码字数, 每组纠错码字数] */
+/**
+ * 每个版本 (1..10) 在纠错级别 M 下的 RS 块结构：总码字数、分组 [组数, 每组数据码字, 每组纠错码字]。
+ * 🔴 数值来自 ISO/IEC 18004 标准表（已用 Python qrcode 库 RS_BLOCK_TABLE 交叉核对）。
+ * 历史事故：v6~v10 的 ecc 曾写错（如 v6=18 应为 16），导致 4×(27+18)=180 > 版本容量 172，
+ * 码字被矩阵截断、标准扫码器解不出——而 test 解码器复用本表，同源判据一路绿灯。
+ * 纪律：任何版本改动必须满足 sum(count×(data+ecc)) === total，且独立基准可解码。
+ */
 const ECC_M: Array<{ total: number; groups: Array<[number, number, number]> }> = [
   { total: 26, groups: [[1, 16, 10]] },
   { total: 44, groups: [[1, 28, 16]] },
   { total: 70, groups: [[1, 44, 26]] },
   { total: 100, groups: [[2, 32, 18]] },
   { total: 134, groups: [[2, 43, 24]] },
-  { total: 172, groups: [[4, 27, 18]] },
-  { total: 196, groups: [[4, 31, 22]] },
-  { total: 242, groups: [[4, 38, 22], [2, 39, 23]] },
-  { total: 292, groups: [[3, 36, 22], [2, 37, 24]] },
-  { total: 346, groups: [[4, 43, 24], [1, 44, 25]] }
+  { total: 172, groups: [[4, 27, 16]] },
+  { total: 196, groups: [[4, 31, 18]] },
+  { total: 242, groups: [[2, 38, 22], [2, 39, 22]] },
+  { total: 292, groups: [[3, 36, 22], [2, 37, 22]] },
+  { total: 346, groups: [[4, 43, 26], [1, 44, 26]] }
 ];
 /** 字符计数指示位宽（byte 模式）：版本 1–9 为 8 bit，10–26 为 16 bit。 */
 function charCountBits(version: number): number { return version <= 9 ? 8 : 16; }
