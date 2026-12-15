@@ -1194,6 +1194,17 @@ function netRefreshPhase(phase: NetPhase, code?: string | null, shareCode?: stri
   if (hud) hud.setNetPhase(phase, { code, shareCode, detail: netPhaseDetail() });
 }
 
+/**
+ * 观战握手中间态：这些阶段必须等用户贴码/确认，不能被 net.ready 收敛回 connected。
+ * 房主是在对局「已连接」状态生成邀请码的，若不保护，走子/对端事件触发的
+ * netStatusUpdate 会把贴码框刷没——正是「回执码没地方贴」的第二层根因。
+ * spectator-answer-accepted 不在集合内：回执确认后 ICE 连上应正常进入 connected。
+ */
+const SPECTATOR_HANDSHAKE_PHASES: ReadonlySet<NetPhase> = new Set<NetPhase>([
+  'host-await-join', 'host-join-answer-ready',
+  'spectator-await-invite', 'spectator-join-ready'
+]);
+
 function netStatusUpdate(): void {
   if (!hud) return;
   const role = net.modeRole;
@@ -1206,9 +1217,11 @@ function netStatusUpdate(): void {
     return;
   }
   // 连接性事件优先于显式阶段：net:connected / net:disconnected 一律收敛到 connected/disconnected
+  // 例外：观战握手中间态由 netRefreshPhase 显式驱动，不受 net.ready 覆盖。
   let phase: NetPhase = net.uiPhase;
+  const inSpecHandshake = SPECTATOR_HANDSHAKE_PHASES.has(net.uiPhase);
   if (net.halted || net.disconnected) phase = 'disconnected';
-  else if (net.ready || net.session?.state === 'connected') phase = 'connected';
+  else if (!inSpecHandshake && (net.ready || net.session?.state === 'connected')) phase = 'connected';
   net.uiPhase = phase;
   hud.setNetPhase(phase, { detail: netPhaseDetail() });
 
@@ -1888,6 +1901,10 @@ function onNetWire(text: string): void {
     case 'move': {
       if (wire.gameIndex !== ms.gameIndex) { hud.showToast('收到上一局走法，已忽略', 'warn', 2); return; }
       handleMoveWire(wire.m, wire.h);
+      // 🔴 观战同步根因：客人走棋经房主落地（走的是 onNetWire，不是本地 net:move 事件），
+      // 此前只有房主本地走棋那条事件扇出给观众，客人走棋从未扇出 → 观众从第一步起就漏棋，
+      // 到房主下一手才因棋序错位被判非法、悔棋基准不符而停局。原样扇出，观众走同一状态机。
+      if (!net.halted) netFanoutToSpectators(text);
       return;
     }
     case 'session': {
@@ -1928,6 +1945,9 @@ function onNetWire(text: string): void {
       net.gameRecorded = true;
       hud.syncAll(gs, {});
       onGameOver();
+      // 客人认输经房主落地，同样要扇出给观众；否则观众状态不含认输，
+      // 紧随其后的 score 摘要会比对失败而误判「战绩分叉」停局。
+      if (!net.halted) netFanoutToSpectators(text);
       netExchangeScore();
       return;
     }
@@ -2194,7 +2214,10 @@ async function netAnswer(): Promise<void> {
 async function netConnect(): Promise<void> {
   if (!net.peer || net.halted) return;
   const code = hud.getNetCode().trim();
-  if (!isSignalText(code)) { hud.showToast('请先粘贴对方发来的对局码', 'warn'); return; }
+  if (!isSignalText(code)) {
+    hud.showToast(net.modeRole === 'spectator' ? '请先粘贴房主回复的回执' : '请先粘贴对方发来的对局码', 'warn');
+    return;
+  }
   if (net.modeRole === 'spectator') { await netAcceptJoinAnswer(code); return; }
 
   hud.setNetBusy(true);

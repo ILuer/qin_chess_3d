@@ -147,10 +147,11 @@ const NET_PHASE_TABLE: Record<NetPhase, PhaseBase> = {
     modalVisible: true
   },
   'host-join-answer-ready': {
-    label: '把这段发回该观众', buttonText: '复制回执', buttonAction: 'copy', buttonDisabled: false,
-    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '回执已生成，发回该观众',
+    label: '把下一位观众的加入请求贴到这里', buttonText: '生成下一位回执', buttonAction: 'join', buttonDisabled: false,
+    codeVisible: true, codeEditable: true, placeholder: '把下一位观众的加入请求贴到这里',
+    statusWord: '回执已生成并发回；可继续贴下一位加入请求',
     seatsVisible: false, rolesVisible: false,
-    shareLabel: '把这段发回该观众', shareVisible: true, copyText: '复制回执', copyVisible: false,
+    shareLabel: '把这段回执发回该观众', shareVisible: true, copyText: '复制回执', copyVisible: true,
     modalVisible: true
   },
   'guest-await-input': {
@@ -175,10 +176,11 @@ const NET_PHASE_TABLE: Record<NetPhase, PhaseBase> = {
     modalVisible: true
   },
   'spectator-join-ready': {
-    label: '把这段发回房主', buttonText: '复制加入请求', buttonAction: 'copy', buttonDisabled: false,
-    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '加入请求已生成，发回房主',
+    label: '把房主回复的回执贴到这里', buttonText: '确认回执', buttonAction: 'connect', buttonDisabled: false,
+    codeVisible: true, codeEditable: true, placeholder: '把房主回复的回执贴到这里',
+    statusWord: '加入请求已生成并发回；收到回执后贴回此处即可观战',
     seatsVisible: false, rolesVisible: false,
-    shareLabel: '把这段发回房主', shareVisible: true, copyText: '复制加入请求', copyVisible: false,
+    shareLabel: '把这段加入请求发回房主', shareVisible: true, copyText: '复制加入请求', copyVisible: true,
     modalVisible: true
   },
   'spectator-answer-accepted': {
@@ -1449,7 +1451,10 @@ export class HUD {
       try { localStorage.setItem('qin-danmaku-on', this._imDanmakuOn ? '1' : '0'); } catch (e) { /* 降级 */ }
       this.danmakuToggle.textContent = this._imDanmakuOn ? '弹幕 开' : '弹幕 关';
       this.danmakuToggle.setAttribute('aria-pressed', this._imDanmakuOn ? 'true' : 'false');
-      if (!this._imDanmakuOn && this.danmakuLayer) this.danmakuLayer.textContent = '';
+      if (!this._imDanmakuOn && this.danmakuLayer) {
+        this.danmakuLayer.textContent = '';
+        this.danmakuLayer.classList.remove('is-visible');
+      }
     });
 
     // —— 气泡：联机收起态的唯一唤起入口，可全屏拖拽，位置持久化 ——
@@ -1786,6 +1791,9 @@ export class HUD {
     item.addEventListener('click', () => this.highlightChatRecord(String(m.uidShort), typeof m.seq === 'number' ? m.seq : null));
     item.addEventListener('animationend', () => item.remove());
     this.danmakuLayer.appendChild(item);
+    // 🔴 修复：CSS 中 .danmaku-layer 默认 display:none，必须加 is-visible 才会显示。
+    // 此前只 append 子节点却从未点亮这一层，弹幕代码全写了但永远看不见。
+    this.danmakuLayer.classList.add('is-visible');
   }
 
   /** 终局内嵌聊天条显隐 + 禁用原因可见文字（替代 title，触屏可见）。 */
@@ -1825,7 +1833,10 @@ export class HUD {
   resetChat(): void {
     if (this.imChatList) this.imChatList.textContent = '';
     if (this.imChatSas) this.imChatSas.hidden = true;
-    if (this.danmakuLayer) this.danmakuLayer.textContent = '';
+    if (this.danmakuLayer) {
+      this.danmakuLayer.textContent = '';
+      this.danmakuLayer.classList.remove('is-visible');
+    }
     if (this.gameoverChatLog) this.gameoverChatLog.textContent = '';
     this.showDock(false);
     this._imUnread = 0;

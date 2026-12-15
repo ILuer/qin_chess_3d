@@ -10,6 +10,7 @@ import {
   DEFAULT_ROOM_CAPACITY
 } from '../src/net/room.ts';
 import { SignalingSession, decodeSignalMessage, encodeSignalMessage } from '../src/net/signaling.ts';
+import { computeNetPhaseView } from '../src/ui/hud.ts';
 
 let pass = 0;
 function ok(name, fn) {
@@ -112,6 +113,26 @@ ok('错房间加入请求被拒', () => {
     role: 'host', gameIndex: 1, nickname: '房主', roomId, uid: HOST_UID
   });
   assert.throws(() => host.acceptJoinOffer(join), /房间不匹配/);
+});
+
+ok('UI 闭环：观众拿到回执有贴码框 + connect 按钮，发码区仍可复制加入请求', () => {
+  const v = computeNetPhaseView('spectator-join-ready', { code: '', shareCode: 'JOIN' });
+  assert.equal(v.buttonAction, 'connect', '主按钮必须走 connect 才能触发 netAcceptJoinAnswer');
+  assert.equal(v.codeVisible, true, '贴码框必须可见，否则回执无处可贴');
+  assert.equal(v.codeEditable, true);
+  assert.equal(v.shareVisible, true, '发码区保留加入请求');
+  assert.equal(v.shareCode, 'JOIN');
+  assert.equal(v.copyVisible, true, '发码区复制按钮可见');
+});
+
+ok('UI 闭环：房主回执后可继续贴下一位加入请求（多人观战）', () => {
+  const v = computeNetPhaseView('host-join-answer-ready', { code: '', shareCode: 'ANSWER' });
+  assert.equal(v.buttonAction, 'join', '主按钮必须走 join 才能生成下一位回执');
+  assert.equal(v.codeVisible, true, '贴码框必须可见才能连续接待');
+  assert.equal(v.codeEditable, true);
+  assert.equal(v.shareVisible, true);
+  assert.equal(v.shareCode, 'ANSWER', '回执仍在发码区可复制');
+  assert.equal(v.copyVisible, true);
 });
 
 console.log(`\nROOM: ${pass} passed`);
