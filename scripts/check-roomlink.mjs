@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import {
   ROOM_LINK_VERSION, ROOM_LINK_HASH_KEY, SIGNAL_CODES, ROOM_CODE_PREFIX,
   createRoomSecret, normalizeRoomLink, encodeRoomLink, decodeRoomLink, roomIdFromLink,
-  encodeRoomCode, decodeRoomCode, roomCodeToLink
+  encodeRoomCode, decodeRoomCode, roomCodeToLink, encodeRoomShortLink
 } from '../src/net/roomLink.ts';
 import { encodeQr } from '../src/qr.ts';
 import { base64UrlToBytes } from '../src/net/bin.ts';
@@ -126,6 +126,31 @@ ok('紧凑码负样本：自定义 sig / 坏前缀 / 坏长度 / 篡改 → null
   const code = encodeRoomCode({ v: ROOM_LINK_VERSION, rid, sec, g: 1, role: 'guest' });
   const flipped = ROOM_CODE_PREFIX + (code.slice(2, 3) === 'A' ? 'B' : 'A') + code.slice(3);
   assert.equal(decodeRoomCode(flipped)?.rid === rid, false, '篡改后 rid 不应保持');
+});
+
+ok('扫码短链是真实可点开的 URL，且 #qin=Q1 可被 currentRoomLink 解析', () => {
+  const link = { v: ROOM_LINK_VERSION, rid, sec, g: 1, role: 'guest', sig: SIGNAL_CODES.c };
+  const base = 'https://dev-chess.pages.dev/';
+  const short = encodeRoomShortLink(base, link);
+  assert.ok(short, '短链应生成成功');
+  assert.ok(short.startsWith('https://dev-chess.pages.dev/#qin=Q1'), '必须是站点 URL + #qin=Q1 紧凑码');
+  assert.equal(short.includes('#old'), false);
+  // 模拟 currentRoomLink 的 fragment 兜底解析：取出 qin= 后的值喂 decodeRoomCode
+  const part = short.slice(short.indexOf('#') + 1).split('&').find(p => p.startsWith(ROOM_LINK_HASH_KEY + '='));
+  assert.ok(part, '短链应含 qin= 段');
+  const fragVal = part.slice(ROOM_LINK_HASH_KEY.length + 1);
+  assert.deepEqual(decodeRoomCode(fragVal), link, '短链解析回的 RoomLink 必须全等');
+  // 短链可作为二维码内容（真实扫码路径）
+  const qr = encodeQr(short);
+  assert.ok(qr, '短链必须能被 QR 编码');
+  assert.ok(qr.size <= 45, '短链应落在 v7(size=45) 内，实际 size=' + qr.size);
+});
+
+ok('扫码短链负样本：自定义 sig / 空 base → null', () => {
+  const base = 'https://x/';
+  const customSig = { v: ROOM_LINK_VERSION, rid, sec, g: 1, role: 'guest', sig: 'wss://custom.example/mqtt' };
+  assert.equal(encodeRoomShortLink(base, customSig), null, '自定义信令地址压不成短码，应让调用方降级完整链接');
+  assert.equal(encodeRoomShortLink('', { v: ROOM_LINK_VERSION, rid, sec, g: 1, role: 'guest' }), null);
 });
 
 console.log(`\n✓ check-roomlink 通过：${pass} passed`);

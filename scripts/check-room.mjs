@@ -182,4 +182,12 @@ ok('UI 闭环：房主回执后可继续贴下一位加入请求（多人观战�
   assert.equal(v.copyVisible, true);
 });
 
+ok('UI 闭环：公共信令自动握手阶段不弹贴码框（根治空浮层）', () => {
+  const v = computeNetPhaseView('signal-connecting', { code: '', shareCode: '' });
+  assert.equal(v.codeVisible, false, '信令模式不该有「待输入对局码」空框');
+  assert.equal(v.modalVisible, false, '信令模式不该自动弹出对局码浮层');
+  assert.equal(v.buttonAction, '', '无需用户点按钮');
+  assert.equal(v.status.includes('自动连接'), true, '状态文字应说明正在自动连接');
+});
+
 console.log(`\nROOM: ${pass} passed`);

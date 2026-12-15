@@ -13,7 +13,7 @@ import {
 } from '../src/net/mqtt.ts';
 import {
   DEFAULT_BROKERS, deriveFrameKey, roomTopic, sealFrame, openFrame,
-  clientNonce, encodeEnvelope, decodeEnvelope, MqttSignalTransport
+  clientNonce, encodeEnvelope, decodeEnvelope, MqttSignalTransport, SIG_CTRL_HELLO
 } from '../src/net/signalTransport.ts';
 import { utf8Decode, utf8Encode } from '../src/net/bin.ts';
 
@@ -68,6 +68,16 @@ ok('decodePacket 解析 PUBLISH 往返（topic + payload）', () => {
     assert.equal(utf8Decode(parsed.packet.payload), 'hello');
   }
   assert.equal(parsed.total, pkt.length);
+});
+
+ok('PUBLISH retain 标志位置位（后订阅者拿到房主早发的 offer）', () => {
+  const normal = encodePublish('qin-chess/v1/t', utf8Encode('x'));
+  const retained = encodePublish('qin-chess/v1/t', utf8Encode('x'), true);
+  assert.equal(normal[0], 0x30, '普通 PUBLISH 固定头 0x30');
+  assert.equal(retained[0], 0x31, 'retain PUBLISH 固定头 0x31');
+  // retain 位不影响报文其余部分与解析
+  assert.deepEqual(normal.subarray(1), retained.subarray(1));
+  assert.equal(decodePacket(retained)?.packet.type, 'publish');
 });
 
 ok('decodePacket 处理 CONNACK / SUBACK / PINGRESP', () => {
@@ -196,6 +206,7 @@ function gatedSocket() {
     triggerOpen() { open = true; listeners.open?.forEach(cb => cb()); },
     /** 模拟 broker 回 CONNACK；不调它则客户端停在"已连接但未授权"。 */
     triggerConnack(code = 0) { listeners.message?.forEach(cb => cb(new Uint8Array([0x20, 0x02, 0x00, code]))); },
+    triggerMessage(data) { listeners.message?.forEach(cb => cb(data)); },
     triggerError() { listeners.error?.forEach(cb => cb()); },
     triggerClose() { open = false; listeners.close?.forEach(cb => cb()); }
   };
@@ -307,6 +318,29 @@ ok('首 broker CONNECTING 期间发布的 offer，切备用节点 OPEN 后仍补
   const parsed = decodePacket(sockets[1].sent[2]);
   const env = decodeEnvelope(utf8Decode(parsed.packet.payload));
   assert.equal(openFrame(secret, env.sealed), 'OFFER-CODE-XYZ');
+  t.stop();
+});
+
+ok('控制帧 hello 走 onControl，不混入 onFrame（避免被当非法信令码丢弃）', () => {
+  const sockets = [];
+  const mk = () => { const s = gatedSocket(); sockets.push(s); return s; };
+  const frames = [], controls = [];
+  const t = new MqttSignalTransport(roomId, secret, 'guest',
+    { onFrame: (c) => frames.push(c), onControl: (k) => controls.push(k) }, mk,
+    ['wss://a.example/mqtt']);
+  t.start();
+  sockets[0].triggerOpen(); sockets[0].triggerConnack(0);
+  // 模拟房主发来 hello 控制帧：必须包成 MQTT PUBLISH 报文才能进 onData→onPublish
+  const topic = roomTopic(roomId);
+  const topicForClient = topic; // transport 监听的是 roomTopic(roomId)
+  const env = encodeEnvelope({ from: 'host-client', sealed: sealFrame(secret, SIG_CTRL_HELLO, rnd(9)), ts: Date.now() });
+  sockets[0].triggerMessage(encodePublish(topicForClient, utf8Encode(env)));
+  assert.deepEqual(controls, [SIG_CTRL_HELLO], 'hello 应走 onControl');
+  assert.equal(frames.length, 0, 'hello 不应进 onFrame');
+  // 正常信令码仍走 onFrame
+  const env2 = encodeEnvelope({ from: 'host-client', sealed: sealFrame(secret, 'OFFER-CODE', rnd(10)), ts: Date.now() });
+  sockets[0].triggerMessage(encodePublish(topicForClient, utf8Encode(env2)));
+  assert.deepEqual(frames, ['OFFER-CODE']);
   t.stop();
 });
 

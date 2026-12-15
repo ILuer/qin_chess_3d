@@ -27,6 +27,13 @@ export const DEFAULT_BROKERS = [
   'wss://broker.hivemq.com:8884/mqtt'
 ] as const;
 
+/**
+ * 控制帧：客人订阅 topic 成功后主动发 hello，房主收到后重发 offer。
+ * 不依赖 broker 的 retained（实测公共 EMQX 对 QoS0 retained 不回放给晚订阅者）。
+ * 用特殊前缀与正常信令码区分，不进 SignalingSession 状态机。
+ */
+export const SIG_CTRL_HELLO = '@qin/hello';
+
 const KEK_DOMAIN = 'qin-signal/v1/frame-key';
 const TOPIC_DOMAIN = 'qin-signal/v1/topic';
 const ROLE_SALT = 'qin-signal/v1/client';
@@ -108,6 +115,8 @@ export function wsSocketFactory(url: string): MqttSocket {
 
 export interface TransportEvents {
   onFrame: (plainSignalCode: string) => void;
+  /** 控制帧（如客人请求重发 offer），与信令码分开处理，不进 SignalingSession。 */
+  onControl?: (kind: string) => void;
   onStatus?: (status: 'connecting' | 'connected' | 'fallback' | 'failed') => void;
 }
 
@@ -125,7 +134,7 @@ export class MqttSignalTransport {
    * 首节点 CONNECTING 期间 host 的 offer 已入队，若该节点失败切备用，
    * 缓存在旧 MqttClient 里的帧会随之丢失 —— 队列放在 transport 层才不会丢。
    */
-  private queuedFrames: Array<{ topic: string; payload: Uint8Array }> = [];
+  private queuedFrames: Array<{ topic: string; payload: Uint8Array; retain: boolean }> = [];
 
   constructor(
     private readonly roomId: string,
@@ -175,15 +184,22 @@ export class MqttSignalTransport {
         if (t !== topic) return;
         const env = decodeEnvelope(utf8Decode(payload));
         if (!env || env.from === this.selfId) return; // 忽略自己发的（broker 回环）
-        try { this.events.onFrame(openFrame(this.roomSecret, env.sealed)); }
+        try {
+          const plain = openFrame(this.roomSecret, env.sealed);
+          if (plain === SIG_CTRL_HELLO) this.events.onControl?.(SIG_CTRL_HELLO);
+          else this.events.onFrame(plain);
+        }
         catch (e) { /* 坏帧/错密钥丢弃，绝不把脏 SDP 交给上层 */ }
       }
     });
     this.client.subscribe(topic);
   }
 
-  /** 发布一条信令码（内部密封）；未连接时入队，OPEN 后补发，返回是否接受。 */
-  publish(plainSignalCode: string): boolean {
+  /**
+   * 发布一条信令码（内部密封）；未连接时入队，OPEN 后补发，返回是否接受。
+   * retain=true 让 broker 保留该 topic 最后一条：房主先到、客人后订阅时，客人仍能拿到 offer。
+   */
+  publish(plainSignalCode: string, retain = false): boolean {
     if (this.stopped) return false;
     const env: SignalEnvelope = {
       from: this.selfId,
@@ -194,10 +210,10 @@ export class MqttSignalTransport {
     const payload = utf8Encode(encodeEnvelope(env));
     if (!this.client?.isReady) {
       // CONNECTING / 切换 broker 中：入 transport 层队列，跨节点切换不丢帧。
-      this.queuedFrames.push({ topic, payload });
+      this.queuedFrames.push({ topic, payload, retain });
       return true;
     }
-    return this.client.publish(topic, payload);
+    return this.client.publish(topic, payload, retain);
   }
 
   /** 连接就绪后把排队的帧按序投递。 */
@@ -205,7 +221,7 @@ export class MqttSignalTransport {
     if (!this.client?.isReady || this.queuedFrames.length === 0) return;
     const frames = this.queuedFrames;
     this.queuedFrames = [];
-    for (const f of frames) this.client.publish(f.topic, f.payload);
+    for (const f of frames) this.client.publish(f.topic, f.payload, f.retain);
   }
 
   stop(): void {

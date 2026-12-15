@@ -175,3 +175,18 @@ export function roomCodeToLink(code: string, baseUrl: string): string | null {
   if (!link) return null;
   return encodeRoomLink(baseUrl, link);
 }
+
+/**
+ * 扫码专用短链：把紧凑码直接放进 #qin=，得到一个「可点开即入房」的真实 URL。
+ *
+ * 与 encodeRoomLink（完整 JSON 放 fragment，约 285 字符）的区别：短链约 105 字符，
+ * 能落进 QR v6，且不牺牲可点开性。currentRoomLink() 支持解析 #qin=Q1...（紧凑码兜底分支）。
+ * 自定义 sig 无法压成短码时返回 null，调用方降级用完整链接。
+ */
+export function encodeRoomShortLink(baseUrl: string, link: RoomLink): string | null {
+  const code = encodeRoomCode(link);
+  if (!code) return null;
+  const cleanBase = String(baseUrl || '').split('#')[0];
+  if (!cleanBase) return null;
+  return `${cleanBase}#${ROOM_LINK_HASH_KEY}=${code}`;
+}

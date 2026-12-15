@@ -72,10 +72,13 @@ export function encodeSubscribe(topic: string): Uint8Array {
   return concatBytes(new Uint8Array([0x82]), encodeRemainingLength(variable.length), variable);
 }
 
-/** PUBLISH QoS0：topic + payload。 */
-export function encodePublish(topic: string, payload: Uint8Array): Uint8Array {
+/**
+ * PUBLISH QoS0：topic + payload。retain=1 让 broker 保留该 topic 最后一条，
+ * 后来的订阅者（点链接较慢的客人）订阅时立即收到 —— 解决「offer 早于订阅发出」的竞态。
+ */
+export function encodePublish(topic: string, payload: Uint8Array, retain = false): Uint8Array {
   const variable = concatBytes(encodeString(topic), payload);
-  return concatBytes(new Uint8Array([0x30]), encodeRemainingLength(variable.length), variable);
+  return concatBytes(new Uint8Array([retain ? 0x31 : 0x30]), encodeRemainingLength(variable.length), variable);
 }
 
 /** PINGREQ。 */
@@ -211,9 +214,9 @@ export class MqttClient {
   }
 
   /** 发布：CONNACK 后直发；之前排队等授权后补发；已关闭返回 false。 */
-  publish(topic: string, payload: Uint8Array): boolean {
+  publish(topic: string, payload: Uint8Array, retain = false): boolean {
     if (this.closed) return false;
-    const pkt = encodePublish(topic, payload);
+    const pkt = encodePublish(topic, payload, retain);
     if (!this.authorized || !this.ready) { this.pending.push(pkt); return true; }
     this.opt.socket.send(pkt);
     return true;

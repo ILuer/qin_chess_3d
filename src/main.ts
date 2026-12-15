@@ -64,14 +64,14 @@ import {
 } from './net/room.ts';
 // 房间链接/扫码紧凑码：点开链接自动进入对应角色，二维码供手机互扫
 import {
-  decodeRoomLink, decodeRoomCode, roomIdFromLink, encodeRoomLink, encodeRoomCode,
-  createRoomSecret, SIGNAL_CODES, type RoomLink, type RoomLinkRole
+  decodeRoomLink, decodeRoomCode, encodeRoomLink,
+  encodeRoomShortLink, createRoomSecret, SIGNAL_CODES, type RoomLink, type RoomLinkRole
 } from './net/roomLink.ts';
 // 二维码渲染：紧凑码 → QR 矩阵 → SVG data URL（<img src>，不碰 innerHTML）
 import { encodeQr, qrToSvg } from './qr.ts';
 // 公共信令传输（可选）：房间 topic + 帧加密，把 SDP 码自动送到对端，零第三方运行时依赖
 import {
-  MqttSignalTransport, wsSocketFactory
+  MqttSignalTransport, wsSocketFactory, SIG_CTRL_HELLO
 } from './net/signalTransport.ts';
 // T-IM：P2P 即时通讯（身份根 + E2EE 会话 + 本地存储 + 双通道）
 import {
@@ -1593,7 +1593,13 @@ function enterFromRoomLink(link: RoomLink): void {
   const how = link.sig ? '公共信令房间' : '离线房间';
   hud.showToast(`已按链接进入${role === 'spectator' ? '观战' : '对战'}（${how}）`, 'info', 4);
   // 有信令地址 → 启动公共信令，SDP 码自动送达，无需手动复制。
-  if (net.signalUrl) startSignalTransport(role);
+  if (net.signalUrl) {
+    // 🔴 信令模式全程不弹「待输入对局码」空浮层：握手由帧自动完成。
+    // netBegin 默认落到 guest-await-input/spectator-await-invite，这里立即纠正。
+    netRefreshPhase('signal-connecting', '', '');
+    hud.setQuickRoom({ visible: false });
+    startSignalTransport(role);
+  }
   // 消费 hash，避免刷新后重复自动入房
   try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch (e) { /* 静默 */ }
 }
@@ -1610,10 +1616,31 @@ function startSignalTransport(role: RoomLinkRole): void {
     net.roomId, net.roomSecret, role,
     {
       onFrame: (code) => void onAutoSignal(code),
+      onControl: (kind) => {
+        // 客人上线后请求 offer：房主把已生成的 offer 再投一次，
+        // 绕开 publishedOfferCode 去重（首次可能在客人订阅前就发过了）。
+        if (kind === SIG_CTRL_HELLO && role === 'host' && net.publishedOfferCode && net.signalTransport) {
+          net.signalTransport.publish(net.publishedOfferCode, true);
+        }
+      },
       onStatus: (status) => {
+        if (status === 'connected' || status === 'fallback') {
+          // 🔴 客人订阅成功后主动报到了 broker —— 房主若早发了 offer，收此请求会重发。
+          // 不依赖 broker retained（实测公共 EMQX 的 QoS0 retained 不回放给晚订阅者）。
+          if (role === 'guest') net.signalTransport?.publish(SIG_CTRL_HELLO);
+          // 房主晚上线（客人可能已先发 hello 但当时无人订阅）：连上即主动重发一次 offer。
+          if (role === 'host' && net.publishedOfferCode) net.signalTransport?.publish(net.publishedOfferCode, true);
+        }
         if (status === 'connected') hud.showToast('公共信令已连接，等待对方加入', 'success', 3);
         else if (status === 'fallback') hud.showToast('主信令不可用，已自动切换备用节点', 'warn', 3.5);
-        else if (status === 'failed') hud.showToast('公共信令不可用，请改用浮层内手动换码', 'warn', 5);
+        else if (status === 'failed') {
+          // 全部 broker 失败：退出 signal-connecting（modalVisible=false），
+          // 回退到对应角色的手动贴码阶段，浮层重新可用，不把用户锁死在空等待态。
+          const fallback: NetPhase = role === 'host' ? HOST_AFTER_OFFER_PHASE
+            : role === 'spectator' ? 'spectator-await-invite' : 'guest-await-input';
+          netRefreshPhase(fallback, '', net.publishedOfferCode ?? '');
+          hud.showToast('公共信令不可用，已切换手动换码：在浮层内贴对方的码', 'warn', 5);
+        }
       }
     },
     wsSocketFactory,
@@ -1631,8 +1658,10 @@ async function onAutoSignal(code: string): Promise<void> {
     if (role === 'guest' && msg.kind === 'offer') {
       await net.peer.acceptOfferCode(code);
       const answer = await net.peer.createAnswerCode();
-      net.signalTransport?.publish(answer);       // 自动回执，无需手动贴回
-      netRefreshPhase('guest-code-ready', '', answer);
+      // retain：房主若因订阅稍晚错过 answer，重订阅仍拿得到，避免握手卡死。
+      net.signalTransport?.publish(answer, true);  // 自动回执，无需手动贴回
+      // 信令模式不弹「把这段发给对方」浮层——answer 已自动投递，用户无需操作。
+      netRefreshPhase('signal-connecting', '', '');
       hud.showToast('已自动回应房主，正在建立连接…', 'info', 3);
     } else if (role === 'host' && msg.kind === 'answer') {
       await net.peer.acceptAnswerCode(code);
@@ -2374,11 +2403,12 @@ async function netOffer(): Promise<void> {
       // 幂等去重：建局时已发布过同一码（用户再点快速房间 / 并发 netOffer），
       // 重复 publish 会让对方收到两份 offer 触发 ILLEGAL_TRANSITION；同码只投一次。
       if (net.publishedOfferCode !== code) {
-        net.signalTransport.publish(code);
+        // retain：房主通常先于客人订阅 topic；不保留则客人点开链接时 offer 已发完，永远收不到。
+        net.signalTransport.publish(code, true);
         net.publishedOfferCode = code;
       }
       showQuickRoomPanel('guest', true);
-      netRefreshPhase(HOST_AFTER_OFFER_PHASE, '', ''); // 发码区留空，改由二维码区承载
+      netRefreshPhase('signal-connecting', '', ''); // 信令自动握手，不弹待贴码浮层
       hud.showToast('快速房间已就绪：把房间链接或二维码发给对方，对方点开即自动连接', 'info', 4.5);
     } else {
       // 离线：发码后落到可贴码 + 确认连接阶段。
@@ -2402,8 +2432,12 @@ function buildMyRoomLink(role: RoomLinkRole): string | null {
 }
 
 /**
- * 把房间链接与二维码交给 HUD：优先用紧凑码生成二维码（小、可扫）；
- * 链接用完整版（点开自动入房）。任一失败都降级为纯链接，不阻塞联机。
+ * 把房间链接与二维码交给 HUD。
+ *
+ * 🔴 二维码内容必须是「可直接点开的 URL」，不是裸紧凑码 —— 手机扫到 Q1... 纯文本
+ * 只会当普通文字，不会打开浏览器。短链把紧凑码放进 #qin=，currentRoomLink 可解析，
+ * 扫码即入房；复制的链接用完整版（信息更全，含昵称/自定义信令地址）。
+ * 任一环节失败都降级为纯链接，不阻塞联机。
  */
 function showQuickRoomPanel(role: RoomLinkRole, quick: boolean): void {
   const link = buildMyRoomLink(role);
@@ -2411,13 +2445,13 @@ function showQuickRoomPanel(role: RoomLinkRole, quick: boolean): void {
   if (link) {
     const linkObj: RoomLink | null = decodeRoomLink(link);
     if (linkObj) {
-      const code = encodeRoomCode(linkObj);
-      if (code) {
-        const qr = encodeQr(code);
-        if (qr) {
-          const svg = qrToSvg(qr);
-          qrDataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
-        }
+      const base = location.origin + location.pathname;
+      // 首选短链（可点开、约 105 字符、v6 内）；自定义 sig 压不成短码时降级完整链接。
+      const scanTarget = encodeRoomShortLink(base, linkObj) ?? link;
+      const qr = encodeQr(scanTarget);
+      if (qr) {
+        const svg = qrToSvg(qr);
+        qrDataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
       }
     }
   }
