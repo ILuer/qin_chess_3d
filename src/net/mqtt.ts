@@ -48,14 +48,20 @@ function encodeString(s: string): Uint8Array {
 
 // —— 报文构造（纯函数）——
 
-/** CONNECT：clientId + keepalive；无用户名密码（匿名公共 broker）。 */
+/**
+ * CONNECT：clientId + keepalive；无用户名密码（匿名公共 broker）。
+ *
+ * MQTT 3.1.1 §3.1：Payload 必须含 Client Identifier。曾因 `client` 只计算未拼接，
+ * 公共 broker 收到缺 payload 的 CONNECT 直接断链——表现为所有节点都"不可用"。
+ */
 export function encodeConnect(clientId: string, keepaliveSec = 30): Uint8Array {
-  const protocol = encodeString('MQTT');
-  const client = encodeString(clientId.slice(0, 100) || 'qin');
+  const protocol = encodeString('MQTT'); // 可变头：协议名
+  const client = encodeString(clientId.slice(0, 100) || 'qin'); // payload：客户端标识（必填）
   const variable = concatBytes(
     protocol,
-    new Uint8Array([MQTT_VERSION, 0x02, 0x00]), // clean session
-    new Uint8Array([(keepaliveSec >>> 8) & 0xff, keepaliveSec & 0xff])
+    new Uint8Array([MQTT_VERSION, 0x02]), // 协议级别 4 + clean session 标志
+    new Uint8Array([(keepaliveSec >>> 8) & 0xff, keepaliveSec & 0xff]), // keepalive 2 字节
+    client // ← 必须拼入 payload，否则 broker 拒绝连接
   );
   return concatBytes(new Uint8Array([0x10]), encodeRemainingLength(variable.length), variable);
 }
@@ -130,11 +136,20 @@ export interface MqttClientOptions {
   socket: MqttSocket;
   clientId: string;
   keepaliveSec?: number;
+  /** socket CONNECTING 超时（ms），超时视为该 broker 失败以触发切换。 */
+  connectTimeoutMs?: number;
+  /** 发出 CONNECT 后等待 CONNACK 超时（ms）。 */
+  connackTimeoutMs?: number;
   onPublish?: (topic: string, payload: Uint8Array) => void;
   onStatus?: (status: 'open' | 'closed' | 'error') => void;
 }
 
-/** 极简 MQTT 客户端：连接后自动 SUBSCRIBE 指定 topic，收 PUBLISH 回调。 */
+/**
+ * 极简 MQTT 客户端：连接后自动 SUBSCRIBE 指定 topic，收 PUBLISH 回调。
+ *
+ * 连接建立以 CONNACK(returnCode=0) 为准，不是 socket open —— MQTT 3.1.1 要求
+ * SUBSCRIBE/PUBLISH 必须等 CONNACK 之后，提前发会被公共 broker 直接断链。
+ */
 export class MqttClient {
   private buf: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
   private subscribed = false;
@@ -142,68 +157,102 @@ export class MqttClient {
   private closed = false;
   /** WebSocket 只在 OPEN 后才能 send；CONNECTING 期间任何 send 都会抛 InvalidStateError。 */
   private ready = false;
-  /** CONNECTING 期间上层发出的 PUBLISH 先排队，OPEN 后按序补发（否则 host 的 offer 会丢）。 */
+  /** CONNACK 已确认（returnCode=0）；只有此时才可订阅/发布。 */
+  private authorized = false;
+  /** CONNECTING 期间上层发出的 PUBLISH 先排队，CONNACK 后按序补发（否则 host 的 offer 会丢）。 */
   private pending: Uint8Array[] = [];
   /** 真实 WebSocket 失败会先 error 后 close；只上报一次，避免上层切两次 broker。 */
   private statusReported = false;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
+  private connackTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly opt: MqttClientOptions) {
+    // socket 卡在 CONNECTING（防火墙静默丢包）时 error/close 都不会来 —— 必须有超时兜底，
+    // 否则上层永远停在第一个 broker，表现为"一直连不上、不切备用"。
+    this.connectTimer = setTimeout(() => {
+      this.connectTimer = null;
+      if (!this.ready && !this.closed) this.fail('error');
+    }, opt.connectTimeoutMs ?? 10000);
     opt.socket.onOpen(() => {
+      if (this.connectTimer != null) { clearTimeout(this.connectTimer); this.connectTimer = null; }
       this.ready = true;
-      // 先发握手报文，再上报 open：上层 onStatus('open') 会补发排队的信令帧，
-      // 若顺序颠倒，PUBLISH 会跑到 CONNECT/SUBSCRIBE 之前，broker 会丢弃。
       this.opt.socket.send(encodeConnect(opt.clientId, opt.keepaliveSec ?? 30));
-      if (this.topic) this.opt.socket.send(encodeSubscribe(this.topic));
-      for (const pkt of this.pending) this.opt.socket.send(pkt);
-      this.pending.length = 0;
-      this.opt.onStatus?.('open');
-      const ka = (opt.keepaliveSec ?? 30) * 1000;
-      this.pingTimer = setInterval(() => {
-        if (!this.closed && this.ready) this.opt.socket.send(encodePingReq());
-      }, Math.max(5000, ka * 0.7));
+      // 等 CONNACK 才订阅/补发；connackTimer 防止 broker 收到非法 CONNECT 后静默不回。
+      this.connackTimer = setTimeout(() => {
+        this.connackTimer = null;
+        if (!this.authorized && !this.closed) this.fail('error');
+      }, opt.connackTimeoutMs ?? 8000);
     });
     opt.socket.onMessage((data) => this.onData(data));
     opt.socket.onClose(() => {
       this.ready = false;
+      this.authorized = false;
       this.closed = true;
-      this.stopPing();
+      this.stopTimers();
       if (!this.statusReported) { this.statusReported = true; this.opt.onStatus?.('closed'); }
     });
-    opt.socket.onError(() => {
-      if (!this.statusReported) { this.statusReported = true; this.opt.onStatus?.('error'); }
-    });
+    opt.socket.onError(() => this.fail('error'));
   }
 
-  /** 设置订阅 topic：OPEN 后立刻发 SUBSCRIBE；CONNECTING 时只记录，由 onOpen 补发。 */
+  private fail(status: 'error'): void {
+    if (this.statusReported) return;
+    this.statusReported = true;
+    this.closed = true;
+    this.stopTimers();
+    this.opt.onStatus?.(status);
+  }
+
+  /** 设置订阅 topic：CONNACK 后立刻发 SUBSCRIBE；之前只记录，由授权回调补发。 */
   subscribe(topic: string): void {
     this.topic = topic;
-    if (!this.closed && this.ready) this.opt.socket.send(encodeSubscribe(topic));
     this.subscribed = true;
+    if (!this.closed && this.authorized && this.ready) this.opt.socket.send(encodeSubscribe(topic));
   }
 
-  /** 发布：OPEN 后直发；CONNECTING 时排队等 onOpen 补发；已关闭返回 false。 */
+  /** 发布：CONNACK 后直发；之前排队等授权后补发；已关闭返回 false。 */
   publish(topic: string, payload: Uint8Array): boolean {
     if (this.closed) return false;
     const pkt = encodePublish(topic, payload);
-    if (!this.ready) { this.pending.push(pkt); return true; }
+    if (!this.authorized || !this.ready) { this.pending.push(pkt); return true; }
     this.opt.socket.send(pkt);
     return true;
   }
 
   get isSubscribed(): boolean { return this.subscribed; }
-  /** socket 已 OPEN 且未关闭；上层据此决定是否能真正投递帧（跨 broker 切换需要）。 */
-  get isReady(): boolean { return this.ready && !this.closed; }
+  /** 已完成 MQTT 握手且未被关闭；上层据此决定是否真正投递帧。 */
+  get isReady(): boolean { return this.authorized && this.ready && !this.closed; }
 
   close(): void {
     this.closed = true;
-    this.stopPing();
+    this.stopTimers();
     try { this.opt.socket.send(encodeDisconnect()); } catch (e) { /* 静默 */ }
     this.opt.socket.close();
   }
 
+  private stopTimers(): void {
+    this.stopPing();
+    if (this.connectTimer != null) { clearTimeout(this.connectTimer); this.connectTimer = null; }
+    if (this.connackTimer != null) { clearTimeout(this.connackTimer); this.connackTimer = null; }
+  }
+
   private stopPing(): void {
     if (this.pingTimer != null) { clearInterval(this.pingTimer); this.pingTimer = null; }
+  }
+
+  /** CONNACK 确认：先发 SUBSCRIBE、再补发队列，最后上报 open（顺序颠倒 broker 会丢帧）。 */
+  private onConnack(returnCode: number): void {
+    if (this.connackTimer != null) { clearTimeout(this.connackTimer); this.connackTimer = null; }
+    if (returnCode !== 0) { this.fail('error'); return; } // 非 0 = broker 拒绝（bad clientId/acl 等）
+    this.authorized = true;
+    if (this.topic) this.opt.socket.send(encodeSubscribe(this.topic));
+    for (const pkt of this.pending) this.opt.socket.send(pkt);
+    this.pending.length = 0;
+    this.opt.onStatus?.('open');
+    const ka = (this.opt.keepaliveSec ?? 30) * 1000;
+    this.pingTimer = setInterval(() => {
+      if (!this.closed && this.ready) this.opt.socket.send(encodePingReq());
+    }, Math.max(5000, ka * 0.7));
   }
 
   private onData(data: Uint8Array): void {
@@ -212,8 +261,9 @@ export class MqttClient {
     while ((parsed = decodePacket(this.buf))) {
       this.buf = this.buf.subarray(parsed.total);
       const p = parsed.packet;
-      if (p.type === 'publish') this.opt.onPublish?.(p.topic, p.payload);
-      // CONNACK / SUBACK / PINGRESP 无需上层处理（错误码仅记录，连接建立以 socket open 为准）
+      if (p.type === 'connack') this.onConnack(p.returnCode);
+      else if (p.type === 'publish') this.opt.onPublish?.(p.topic, p.payload);
+      // SUBACK / PINGRESP 无需上层处理。
     }
   }
 }

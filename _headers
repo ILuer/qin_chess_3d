@@ -2,16 +2,20 @@
 # 语法：路径匹配行顶格，头部行缩进两空格
 # 参考：https://developers.cloudflare.com/pages/configuration/headers/
 
-# 最小可行 CSP（Task #7 安全基线）：无外部源，全部 'self'。
+# 最小可行 CSP（Task #7 安全基线）：默认 'self'，仅按需放行公共信令 broker。
 # - script-src 需 'unsafe-inline'：importmap 与首屏兜底样式为 inline；
 # - worker-src 需 blob:：AI module worker（dist/worker.js，ESM worker）；
 # - img-src 需 data: blob:：CanvasTexture / 程序化贴图（data: 与 blob: 纹理）。
+# - connect-src 放行 DEFAULT_BROKERS 三个公共 MQTT over WSS 节点（可选快速房间）。
+#   ⚠ 不变量：src/net/signalTransport.ts 的 DEFAULT_BROKERS 增删节点时，必须同步改这里，
+#   否则浏览器会在 CSP 层直接拦截 WebSocket，表现为「所有 broker 都不可用」（已踩坑）。
+#   默认离线手动换码不发起任何外部连接，宪法 C4 不受影响。
 # 后续若迁移掉 inline script（引入 nonce/hash），可收紧 script-src 移除 'unsafe-inline'。
 /*
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   X-Frame-Options: SAMEORIGIN
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self'
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self' wss://broker-cn.emqx.io:8084 wss://broker.emqx.io:8084 wss://broker.hivemq.com:8884
 
 # 入口 HTML 不缓存，保证部署后立即生效
 /index.html
@@ -77,6 +81,6 @@
 # 说明：本项目已启用最小可行 CSP（见文件顶部 /* 块）。
 # importmap 与首屏兜底样式均为 inline，静态托管无法下发 nonce，
 # 故 script-src / style-src 放开 'unsafe-inline'；worker-src 放开 blob:（AI module worker）；
-# img-src 放开 data: blob:（CanvasTexture）。无外部源，全部 'self'。
+# img-src 放开 data: blob:（CanvasTexture）；connect-src 额外放行三个公共信令 broker。
 # 已启用值：
-#   Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self'
+#   Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self' wss://broker-cn.emqx.io:8084 wss://broker.emqx.io:8084 wss://broker.hivemq.com:8884

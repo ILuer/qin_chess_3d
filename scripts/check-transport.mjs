@@ -6,6 +6,7 @@
  * 不触网（注入假 socket），node 可直接断言。
  */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   encodeRemainingLength, decodeRemainingLength, encodeConnect, encodeSubscribe,
   encodePublish, encodePingReq, decodePacket, MqttClient
@@ -41,8 +42,20 @@ ok('CONNECT / SUBSCRIBE / PUBLISH / PING 报文类型正确', () => {
   assert.equal(encodeSubscribe('t')[0], 0x82);
   assert.equal(encodePublish('t', utf8Encode('hi'))[0], 0x30);
   assert.deepEqual(Array.from(encodePingReq()), [0xc0, 0x00]);
-  // CONNECT 里含 "MQTT"
   assert.equal(utf8Decode(encodeConnect('cid')).includes('MQTT'), true);
+});
+
+ok('CONNECT 报文必须含 clientId payload（缺失会被公共 broker 直接断链）', () => {
+  const cid = 'qin-signal-client-42';
+  const pkt = encodeConnect(cid, 30);
+  // MQTT 3.1.1：variable header 之后必须跟 Client Identifier payload
+  const tail = pkt.subarray(pkt.length - utf8Encode(cid).length);
+  assert.equal(utf8Decode(tail), cid, 'clientId 必须拼在 CONNECT 末尾');
+  const rl = decodeRemainingLength(pkt, 1);
+  assert.ok(rl, '剩余长度可解析');
+  assert.equal(1 + rl[1] + rl[0], pkt.length, '剩余长度必须覆盖整个 payload');
+  // 用 decodePacket 反向确认 clientId 被纳入长度而非漏拼
+  assert.equal(utf8Decode(encodeConnect('LEAKED-CID')).includes('LEAKED-CID'), true);
 });
 
 ok('decodePacket 解析 PUBLISH 往返（topic + payload）', () => {
@@ -98,11 +111,29 @@ ok('默认 broker 列表含 cn 优先且均为 wss', () => {
   assert.ok(DEFAULT_BROKERS.every(u => u.startsWith('wss://')));
 });
 
+ok('CSP connect-src 白名单覆盖全部 DEFAULT_BROKERS（否则线上全被拦截）', () => {
+  // 读根目录 _headers（CF Pages 原生集成部署时读取此文件）。
+  // 经 run-esbuild 打包后 import.meta.url 指向临时目录，故用 cwd（runner 从仓库根启动）。
+  const headers = readFileSync(process.cwd() + '/_headers', 'utf8');
+  const cspLine = headers.split('\n').find(l => l.trim().startsWith('Content-Security-Policy:'));
+  assert.ok(cspLine, '_headers 必须包含 Content-Security-Policy');
+  for (const url of DEFAULT_BROKERS) {
+    const origin = url.replace(/\/mqtt\/?$/, '');
+    assert.ok(cspLine.includes(origin), `CSP connect-src 缺少 ${origin} —— 浏览器会直接拦截 WebSocket`);
+  }
+});
+
 /** 假 socket：成对连接，A 发 → B 收。 */
 function pairSockets() {
   const aListeners = {}, bListeners = {};
   const mk = (self, other) => ({
-    send(data) { setTimeout(() => other.listeners.message?.forEach(cb => cb(data)), 0); },
+    send(data) {
+      setTimeout(() => {
+        // 模拟 broker：收到 CONNECT 后回 CONNACK(0)，否则客户端会一直等授权。
+        if (data[0] === 0x10) self.listeners.message?.forEach(cb => cb(new Uint8Array([0x20, 0x02, 0x00, 0x00])));
+        else other.listeners.message?.forEach(cb => cb(data));
+      }, 0);
+    },
     close() { self.listeners.close?.forEach(cb => cb()); },
     onOpen(cb) { (self.listeners.open ||= []).push(cb); },
     onMessage(cb) { (self.listeners.message ||= []).push(cb); },
@@ -163,26 +194,59 @@ function gatedSocket() {
     onClose(cb) { (listeners.close ||= []).push(cb); },
     onError(cb) { (listeners.error ||= []).push(cb); },
     triggerOpen() { open = true; listeners.open?.forEach(cb => cb()); },
+    /** 模拟 broker 回 CONNACK；不调它则客户端停在"已连接但未授权"。 */
+    triggerConnack(code = 0) { listeners.message?.forEach(cb => cb(new Uint8Array([0x20, 0x02, 0x00, code]))); },
     triggerError() { listeners.error?.forEach(cb => cb()); },
     triggerClose() { open = false; listeners.close?.forEach(cb => cb()); }
   };
 }
 
-ok('CONNECTING 期间 subscribe/publish 不 send；OPEN 后补发 CONNECT→SUBSCRIBE→PUBLISH', () => {
+ok('CONNECTING 期间不发包；OPEN 只发 CONNECT，CONNACK 后才 SUBSCRIBE→PUBLISH', () => {
   const s = gatedSocket();
   const statuses = [];
   const c = new MqttClient({ socket: s, clientId: 'qin-test', onStatus: (x) => statuses.push(x) });
-  // 连接前就订阅和发布 —— 旧实现会在这里抛 InvalidStateError
   c.subscribe('qin-chess/v1/test');
   assert.equal(c.publish('qin-chess/v1/test', utf8Encode('hello')), true, 'CONNECTING 期间发布应排队而非失败');
   assert.equal(s.sent.length, 0, 'OPEN 前不得 send 任何字节');
   s.triggerOpen();
+  assert.deepEqual(s.sent.map(p => p[0]), [0x10], 'OPEN 后只能先发 CONNECT，等 CONNACK');
+  assert.equal(c.isReady, false, 'CONNACK 前 isReady 必须为 false');
+  assert.equal(statuses.length, 0, 'CONNACK 前不应上报 open');
+  s.triggerConnack(0);
   assert.equal(statuses[0], 'open');
+  assert.equal(c.isReady, true);
   const types = s.sent.map(p => p[0]);
-  assert.deepEqual(types, [0x10, 0x82, 0x30], '顺序必须是 CONNECT→SUBSCRIBE→PUBLISH');
+  assert.deepEqual(types, [0x10, 0x82, 0x30], 'CONNACK 后顺序必须是 SUBSCRIBE→PUBLISH');
   assert.equal(decodePacket(s.sent[2])?.packet.type, 'publish');
   assert.equal(utf8Decode(decodePacket(s.sent[2]).packet.payload), 'hello');
   c.close();
+});
+
+ok('CONNACK 非 0（broker 拒绝）立即上报失败，不订阅不发布', () => {
+  const s = gatedSocket();
+  const statuses = [];
+  const c = new MqttClient({ socket: s, clientId: 'bad-id', onStatus: (x) => statuses.push(x) });
+  c.subscribe('qin-chess/v1/test');
+  s.triggerOpen();
+  s.triggerConnack(5); // 5 = Not authorized
+  assert.deepEqual(statuses, ['error'], '拒绝连接应上报 error，触发上层切 broker');
+  assert.deepEqual(s.sent.map(p => p[0]), [0x10], '被拒后不得发 SUBSCRIBE/PUBLISH');
+  assert.equal(c.isReady, false);
+  c.close();
+});
+
+ok('CONNECTING / CONNACK 超时兜底：socket 静默不回时也会切 broker', async () => {
+  for (const [optKey, open] of [['connectTimeoutMs', false], ['connackTimeoutMs', true]]) {
+    const s = gatedSocket();
+    const statuses = [];
+    const c = new MqttClient({
+      socket: s, clientId: 'timeout-test', onStatus: (x) => statuses.push(x), [optKey]: 15
+    });
+    if (open) { c.subscribe('qin-chess/v1/test'); s.triggerOpen(); }
+    await new Promise(r => setTimeout(r, 45));
+    assert.deepEqual(statuses, ['error'], optKey + ' 超时应上报 error');
+    c.close();
+  }
 });
 
 ok('MQTT 失败连接 error+close 只上报一次（真实 WebSocket 会连发两个事件）', () => {
@@ -235,8 +299,9 @@ ok('首 broker CONNECTING 期间发布的 offer，切备用节点 OPEN 后仍补
   sockets[0].triggerError();
   sockets[0].triggerClose();
   assert.equal(sockets.length, 2, '应只创建一个备用 socket');
-  // 备用节点 OPEN：CONNECT → SUBSCRIBE → 补发的 PUBLISH
+  // 备用节点 OPEN → CONNACK：CONNECT → SUBSCRIBE → 补发的 PUBLISH
   sockets[1].triggerOpen();
+  sockets[1].triggerConnack(0);
   const types = sockets[1].sent.map(p => p[0]);
   assert.deepEqual(types, [0x10, 0x82, 0x30], '备用节点应补发 offer');
   const parsed = decodePacket(sockets[1].sent[2]);
