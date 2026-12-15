@@ -1638,7 +1638,18 @@ function startSignalTransport(role: RoomLinkRole): void {
         if (status === 'connected' || status === 'fallback') {
           // 🔴 实测真源：把真正连上的 broker 回写菜单，覆盖「快检未响应」预估，
           // 让下拉显示与下面的「已连接」toast 以同一事实说话，杜绝相悖提示。
-          net.signalLiveBroker = net.signalTransport?.activeBroker ?? net.signalUrl;
+          const live = net.signalTransport?.activeBroker ?? net.signalUrl;
+          net.signalLiveBroker = live;
+          // 🔴 根治「选 A 连 B」：房主把实测连上的节点写回 signalUrl，并重生成二维码/链接。
+          // 二维码在建房瞬间就可能已按手选/探测节点生成；一旦 transport 回退到别的节点，
+          // 旧链接 sig 指向房主并不在的节点，客人连过去必然错配、永远收不到帧。
+          // 实测连上后统一真源：链接 sig == 房主实际所在 broker，再发出的码一定可用。
+          if (role === 'host' && live && live !== net.signalUrl) {
+            net.signalUrl = live;
+            console.info(`[NET:signal] 实测节点与选定节点不同，链接 sig 更新为：${live}`);
+            if (net.roomId && net.roomSecret) showQuickRoomPanel('guest', true); // 按实测节点重出二维码/链接
+          }
+          console.info(`[NET:signal] 实测连接节点：${live}${status === 'fallback' ? '（自动切换备用节点）' : ''}`);
           paintBrokerMenu();
           // 🔴 客人订阅成功后主动报到了 broker —— 房主若早发了 offer，收此请求会重发。
           // 不依赖 broker retained（实测公共 EMQX 的 QoS0 retained 不回放给晚订阅者）。
@@ -1647,7 +1658,7 @@ function startSignalTransport(role: RoomLinkRole): void {
           if (role === 'host' && net.publishedOfferCode) net.signalTransport?.publish(net.publishedOfferCode);
         }
         if (status === 'connected') hud.showToast('公共信令已连接，等待对方加入', 'success', 3);
-        else if (status === 'fallback') hud.showToast('主信令未响应，已自动切换备用节点并连接', 'warn', 3.5);
+        else if (status === 'fallback') hud.showToast('首选信令未响应，已自动切换备用节点；房间链接已同步更新', 'warn', 4);
         else if (status === 'failed') {
           net.signalLiveBroker = null;   // 实测失败：清掉在线标记
           paintBrokerMenu();
