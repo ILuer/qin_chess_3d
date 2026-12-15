@@ -115,15 +115,7 @@ export function createBoard(): any {
   sideMesh.castShadow = false;
   group.add(sideMesh);
 
-  /* ---- 2. 河界暗色嵌板（微浮雕） ---- */
-  const riverGeo = new THREE.BoxGeometry(HALF_W * 2 + 0.02, 0.010, RIVER_Z * 2 - 0.03);
-  riverGeo.translate(0, 0.003, 0);
-  const river = new THREE.Mesh(riverGeo, B.edge);
-  river.name = 'river';
-  river.receiveShadow = true;
-  group.add(river);
-
-  /* ---- 3. 棋盘线（全部合并为 1 个 Mesh） ---- */
+  /* ---- 2. 棋盘线（全部合并为 1 个 Mesh） ---- */
   const bin = new Bin();
 
   // 横线 10 条（rank 0..9）
@@ -173,9 +165,9 @@ export function createBoard(): any {
   lines.castShadow = false;
   group.add(lines);
 
-  /* ---- 4. 河界文字：秦扫 / 六合 ---- */
+  /* ---- 3. 河界文字：秦扫 / 六合 ---- */
   const mkText = (mat: any, x: number) => {
-    const g = new THREE.PlaneGeometry(1.72, 0.86);
+    const g = new THREE.PlaneGeometry(1.45, 0.72);
     g.rotateX(-Math.PI / 2);
     const m = new THREE.Mesh(g, mat);
     m.position.set(x, 0.013, 0);
@@ -184,13 +176,16 @@ export function createBoard(): any {
     m.castShadow = false;
     return m;
   };
-  const t1 = mkText(B.riverText, -1.95);   // 秦扫（红方视角左）
-  const t2 = mkText(B.riverText2, 1.95);   // 六合（红方视角右）
+  const t1 = mkText(B.riverText, -1.55);   // 秦扫（红方视角左）
+  const t2 = mkText(B.riverText2, 1.55);   // 六合（红方视角右）
   t1.name = 'riverTextQin';
   t2.name = 'riverTextLiuhe';
-  group.add(t1, t2);
+  const riverTextGroup = new THREE.Group();
+  riverTextGroup.name = 'riverTextGroup';
+  riverTextGroup.add(t1, t2);
+  group.add(riverTextGroup);
 
-  /* ---- 5. 朱漆外框 + 鎏金角 ---- */
+  /* ---- 4. 朱漆外框 + 鎏金角 ---- */
   const fw = 0.35, fh = 0.055;
   const innerX = HALF_W + 0.50;   // 4.50
   const innerZ = HALF_D + 0.50;   // 5.00
@@ -218,6 +213,34 @@ export function createBoard(): any {
   corners.receiveShadow = true;
   corners.castShadow = false;
   group.add(corners);
+
+  // 文字平躺在棋盘上：从 −Z 视角看会镜像。翻转必须跟随「相机实际所处的一侧」，
+  // 而不是 viewSide —— viewSide 在 tween 第 0 帧就变，相机却要 0.75s 才绕到对面，
+  // 提前翻转会让中途侧视时秦扫/六合沿视线排成一列而重叠。
+  let riverTextSide: string | null = null;
+  const riverTextMats = [B.riverText, B.riverText2];
+  group.userData.updateRiverText = function (camera: any, target: any): void {
+    const dx = camera.position.x - target.x;
+    const dz = camera.position.z - target.z;
+    const horiz = Math.hypot(dx, dz);
+    if (horiz < 0.3) return;                 // 近正俯视：水平方位无意义，保留上次状态
+    const c = dz / horiz;                     // = cos(theta)：>0 红方侧(+Z)，<0 黑方侧(−Z)
+    // 滞回带防在侧面附近来回抖动
+    let side = riverTextSide;
+    if (c > 0.06) side = 'r';
+    else if (c < -0.06) side = 'b';
+    if (side !== riverTextSide) {
+      riverTextSide = side;
+      // 跨过侧面时文字恰好 edge-on（几乎不可见），此刻翻 π 看不见，且左右顺序对两侧都正确
+      riverTextGroup.rotation.y = side === 'b' ? Math.PI : 0;
+    }
+    // 接近正侧面时两块平面沿视线重叠 —— 短暂淡出把这段窗口一并消掉
+    const t = Math.abs(c);
+    let alpha = 1;
+    if (t < 0.10) alpha = 0;
+    else if (t < 0.30) { const u = (t - 0.10) / 0.20; alpha = u * u * (3 - 2 * u); }
+    for (const m of riverTextMats) m.opacity = alpha;
+  };
 
   /* ---- dispose ---- */
   group.userData.dispose = function (): void {

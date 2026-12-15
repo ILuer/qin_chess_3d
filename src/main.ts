@@ -104,6 +104,7 @@ import { trackEvent, trackError, flush as flushTelemetry, tickFps, elapsedMs, te
 // ---------------------------------------------------------------------------
 
 let sceneSys: any = null;      // SceneSystem
+let boardGroup: any = null;    // 棋盘组（含河界文字 updateRiverText，供主循环按相机侧同步）
 let effects: any = null;       // Effects
 let input: any = null;         // InputSystem
 let hud: any = null;           // HUD
@@ -2963,7 +2964,8 @@ async function boot(): Promise<void> {
 
     // 2) 棋盘 + 环境（美术模块）
     getMaterials();                 // 预热材质，供棋子 / 棋盘复用
-    sceneSys.boardGroup.add(createBoard());
+    boardGroup = createBoard();
+    sceneSys.boardGroup.add(boardGroup);
     sceneSys.envGroup.add(createEnvironment());
     hud.setLoadingProgress(0.44, '摆放三十二枚棋子…');
     await raf();
@@ -3549,6 +3551,11 @@ function startLoop(): void {
       // L4a/L4b：busy/selected/复盘期间冻结距离评估与 LOD 切换（防动画中抖动）
       sceneSys.setInteractionBusy(!!selMesh || animator.isBusy || reviewActive);
       sceneSys.update(worldDt, dt);    // 第2参 rawDt：屏震/FPS 走墙钟
+    }
+    // 河界文字跟随相机实际所在侧翻转（不是 viewSide：它在相机 tween 第 0 帧就变）。
+    // 放在 sceneSys.update 之后，用本帧 controls.update 后的真实相机位。
+    if (boardGroup && sceneSys && sceneSys.camera && sceneSys.controls) {
+      boardGroup.userData.updateRiverText?.(sceneSys.camera, sceneSys.controls.target);
     }
     // L4b：按节流后的远景状态切换棋子几何档位（内部再查 busy/selected）
     applyLodByDistance();

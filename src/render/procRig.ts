@@ -319,11 +319,12 @@ interface Palette {
 /**
  * 阵营色表（`docs/fight/69-...md §9`）。**全部为 sRGB**，由 `push()` 统一转 linear。
  *
- * 🔴 K 不入阵营（`60 §2.7`）：K 本体固定 袀玄 `#2B1E26` + 纁 `#C07040` + 错金 `#C9A34A`，
- *    两方共用；阵营只由帅旗 + 底座环纹样承载 ⇒ `side` 对 K 不生效（表格里 'k' 单列一套）。
- * 🔴 黑方禁红（`60` N 行 / A 行）：黑方不得出现朱红，副色用冷银 `#9aa3ae` / 暗铜 `#6e5a3a`。
+ * K 现按阵营拆分（用户新决定，覆盖旧「K 不入阵营」方案）：旧方案让两方共用一套皇家色，
+ * 只靠帅旗/底座区分，结果帅与将本体看起来一模一样；用户要求阵营色彻底分明，
+ * 故帅取赤金、将取玄银，'k' 仅留作共用底本参照，实际取色走 'kr'/'kb'。
+ * 黑方禁红（`60` N 行 / A 行）：黑方不得出现朱红，副色一律冷银/暗铜。
  */
-const PALETTES: Record<'r' | 'b' | 'k', Palette> = {
+const PALETTES: Record<'r' | 'b' | 'k' | 'kr' | 'kb', Palette> = {
   // —— 红方 ——
   r: {
     bronze: hexToRgb('#8d7440'),      // 甲片主
@@ -347,14 +348,14 @@ const PALETTES: Record<'r' | 'b' | 'k', Palette> = {
     clothDeep: hexToRgb('#101014'),
     clothLight: hexToRgb('#9aa3ae'),  // 🔴 缨饰改冷银（原本会是朱红 = 阵营泄漏）
     leather: hexToRgb('#3b3129'),
-    wood: hexToRgb('#4a3d38'),
+    wood: hexToRgb('#5c636d'),
     steel: hexToRgb('#b9b3a0'),
     skin: hexToRgb('#b39572'),
     dark: hexToRgb('#0c0c0f'),
     robe: hexToRgb('#c8cdd4'),      // B 黑方浅灰（冷调，禁红）
     robeDeep: hexToRgb('#9aa3ae'),
   },
-  // —— K 将/帅（不入阵营，两方共用）——
+  // —— K 将/帅：共用皇家底本（袀玄 + 纁 + 错金），仅作参照，不再直接取用 ——
   k: {
     bronze: hexToRgb('#C9A34A'),      // 错金
     bronzeDark: hexToRgb('#9a7a30'),
@@ -368,6 +369,36 @@ const PALETTES: Record<'r' | 'b' | 'k', Palette> = {
     dark: hexToRgb('#120c10'),
     robe: hexToRgb('#ded0b4'),
     robeDeep: hexToRgb('#b8a888'),
+  },
+  // —— K 帅（红方）：皇家底本 + 赤金/纁暖调，保持 L3 皇家身份 ——
+  kr: {
+    bronze: hexToRgb('#C9A34A'),      // 错金
+    bronzeDark: hexToRgb('#9a7a30'),
+    cloth: hexToRgb('#2B1E26'),       // 袀玄
+    clothDeep: hexToRgb('#1a1218'),
+    clothLight: hexToRgb('#C07040'),  // 纁
+    leather: hexToRgb('#5a3f2a'),
+    wood: hexToRgb('#7a4a28'),
+    steel: hexToRgb('#b9b3a0'),
+    skin: hexToRgb('#c6a481'),
+    dark: hexToRgb('#120c10'),
+    robe: hexToRgb('#ded0b4'),
+    robeDeep: hexToRgb('#b8a888'),
+  },
+  // —— K 将（黑方）：同皇家底本，金属/木/袍改冷银，禁红 ——
+  kb: {
+    bronze: hexToRgb('#9aa3ae'),      // 冷银替代错金
+    bronzeDark: hexToRgb('#6b7280'),
+    cloth: hexToRgb('#2B1E26'),       // 袀玄（保留皇家身份）
+    clothDeep: hexToRgb('#1a1218'),
+    clothLight: hexToRgb('#9aa3ae'),
+    leather: hexToRgb('#3b3129'),
+    wood: hexToRgb('#5c636d'),
+    steel: hexToRgb('#b9b3a0'),
+    skin: hexToRgb('#b39572'),
+    dark: hexToRgb('#0c0c0f'),
+    robe: hexToRgb('#c8cdd4'),
+    robeDeep: hexToRgb('#9aa3ae'),
   },
 };
 
@@ -640,9 +671,9 @@ const SPECS: Record<string, ProcSpec> = {
        figureScale: K_FIGURE_SCALE, supportY: 0.125 },
 };
 
-/** 取色表：K（type==='K'）忽略 side，恒用统一色。 */
+/** 取色表：K 按 side 分帅（赤金）/将（玄银），其余型按阵营取色。 */
 function paletteFor(side: string, type: string): Palette {
-  if (type === 'K') return PALETTES.k;
+  if (type === 'K') return side === 'b' ? PALETTES.kb : PALETTES.kr;
   return side === 'b' ? PALETTES.b : PALETTES.r;
 }
 

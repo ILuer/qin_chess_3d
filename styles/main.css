@@ -31,7 +31,7 @@
  * 0. 设计令牌（Design Tokens）—— 与 PALETTE.CSS 完全一致
  * ------------------------------------------------------------------------- */
 :root {
-  --bg:            #0a0b0e;
+  --bg:            #1a1f2a;
   --xuan-hei:      #14161a;
   --xuan-hei-light:#272b33;
   --chi-hong:      #b0281f;
@@ -47,15 +47,15 @@
   --check:         #ff2b1d;
   --ok:            #6fd6a8;
 
-  --panel-bg:      rgba(16, 17, 21, 0.86);
-  --panel-bg-solid:#101115;
+  --panel-bg:      rgba(38, 44, 56, 0.90);
+  --panel-bg-solid:#262c38;
   --panel-border:  rgba(201, 162, 39, 0.42);
   --panel-border-soft: rgba(201, 162, 39, 0.18);
   --hairline:      rgba(201, 162, 39, 0.14);
 
   --text:          #e8e3d6;
-  --text-dim:      #9a958a;
-  --text-faint:    #6b6760;
+  --text-dim:      #b0aa9c;
+  --text-faint:    #8a8578;
 
   --shadow-1: 0 2px 8px rgba(0,0,0,0.45);
   --shadow-2: 0 8px 28px rgba(0,0,0,0.55);
@@ -104,7 +104,7 @@ kbd {
 #canvas-container {
   position: fixed; inset: 0; z-index: 1;
   background:
-    radial-gradient(120% 90% at 50% 18%, #15171d 0%, #0a0b0e 60%, #050608 100%);
+    radial-gradient(120% 90% at 50% 18%, #2b3140 0%, #1a1f2a 60%, #10141c 100%);
 }
 canvas.game-canvas {
   display: block;
@@ -367,7 +367,7 @@ canvas.game-canvas {
 .is-on {
   border-color: var(--qing-tong);
   color: var(--liu-jin-light);
-  background: linear-gradient(180deg, #20271e, #161b14);
+  background: linear-gradient(180deg, #333d2e, #232a1f);
 }
 .is-busy { position: relative; overflow: hidden; }
 .is-busy::after {
@@ -384,7 +384,7 @@ canvas.game-canvas {
   height: 34px; padding: 0 8px;
   border-radius: var(--r-sm);
   border: 1px solid rgba(201,162,39,0.45);
-  background: #181a1f; color: var(--text);
+  background: #262c38; color: var(--text);
   font-size: 13px;
 }
 #select-difficulty:focus-visible { outline: 2px solid var(--liu-jin); }
@@ -407,7 +407,7 @@ canvas.game-canvas {
 .help-panel {
   position: fixed; top: 0; right: 0; bottom: 0; z-index: 70;
   width: min(360px, 90vw);
-  background: rgba(16,17,21,0.97);
+  background: rgba(38,44,56,0.97);
   border-left: 1px solid var(--panel-border);
   box-shadow: -10px 0 40px rgba(0,0,0,0.5);
   padding: 46px 20px 22px;
@@ -451,7 +451,7 @@ canvas.game-canvas {
   border-radius: 999px;
   font-size: 13px; font-weight: 600;
   color: var(--text);
-  background: rgba(16,17,21,0.94);
+  background: rgba(38,44,56,0.94);
   border: 1px solid var(--panel-border);
   box-shadow: var(--shadow-2);
   opacity: 0; transform: translateY(10px) scale(.96);
@@ -484,7 +484,7 @@ canvas.game-canvas {
   width: min(440px, 88vw);
   padding: 26px 28px;
   border-radius: var(--r-lg);
-  background: rgba(16,17,21,0.96);
+  background: rgba(38,44,56,0.96);
   border: 1px solid var(--panel-border);
   box-shadow: var(--shadow-2);
   text-align: center;
@@ -529,7 +529,7 @@ canvas.game-canvas {
   display: flex; flex-direction: column;
   align-items: center; justify-content: center; gap: 18px;
   background:
-    radial-gradient(120% 100% at 50% 40%, #15171d 0%, #0a0b0e 65%, #050608 100%);
+    radial-gradient(120% 100% at 50% 40%, #2b3140 0%, #1a1f2a 65%, #10141c 100%);
   transition: opacity .7s var(--ease);
 }
 #loading-screen.is-hidden { opacity: 0; pointer-events: none; }
@@ -592,7 +592,7 @@ canvas.game-canvas {
   z-index: 95;
   padding: 8px 14px;
   border-radius: 999px;
-  background: rgba(16,17,21,0.92);
+  background: rgba(38,44,56,0.92);
   border: 1px solid var(--panel-border-soft);
   color: var(--liu-jin-light);
   font-size: 12px;
@@ -702,7 +702,7 @@ canvas.game-canvas {
 }
 .btn-mini:hover:not(:disabled) { border-color: var(--liu-jin); background: rgba(201,162,39,0.26); }
 .btn-mini:disabled { opacity: .42; cursor: not-allowed; }
-.btn-mini.is-on { border-color: var(--qing-tong); color: var(--liu-jin-light); background: linear-gradient(180deg, #20271e, #161b14); }
+.btn-mini.is-on { border-color: var(--qing-tong); color: var(--liu-jin-light); background: linear-gradient(180deg, #333d2e, #232a1f); }
 
 /* —— 导出面板 —— */
 .export-panel {
@@ -711,7 +711,7 @@ canvas.game-canvas {
   width: min(520px, 92vw);
   max-height: 78vh;
   display: flex; flex-direction: column;
-  background: rgba(16,17,21,0.97);
+  background: rgba(38,44,56,0.97);
   border: 1px solid var(--panel-border);
   border-radius: var(--r-lg);
   box-shadow: var(--shadow-2);
@@ -766,7 +766,7 @@ canvas.game-canvas {
   z-index: 55;
   display: flex; align-items: center; gap: 6px;
   padding: 8px 12px;
-  background: rgba(16,17,21,0.94);
+  background: rgba(38,44,56,0.94);
   border: 1px solid var(--panel-border);
   border-radius: 999px;
   box-shadow: var(--shadow-2);
@@ -783,7 +783,7 @@ canvas.game-canvas {
 .review-interval {
   height: 26px; padding: 0 4px;
   border-radius: 6px; border: 1px solid rgba(201,162,39,0.35);
-  background: #181a1f; color: var(--text-dim); font-size: 11px;
+  background: #262c38; color: var(--text-dim); font-size: 11px;
 }
 
 /* 结束面板动作行 */
@@ -796,7 +796,7 @@ canvas.game-canvas {
   width: min(560px, 92vw);
   max-height: 82vh;
   display: flex; flex-direction: column;
-  background: rgba(16,17,21,0.97);
+  background: rgba(38,44,56,0.97);
   border: 1px solid var(--hairline); border-radius: var(--r-md);
   box-shadow: 0 18px 60px rgba(0,0,0,0.65);
   opacity: 0; pointer-events: none;
@@ -837,7 +837,7 @@ canvas.game-canvas {
   position: fixed; left: 14px; bottom: 14px; z-index: 34;
   width: 300px; max-width: 92vw; max-height: 62vh;
   display: none; flex-direction: column;
-  background: rgba(16,17,21,.94); border: 1px solid var(--hairline);
+  background: rgba(38,44,56,.94); border: 1px solid var(--hairline);
   border-radius: var(--r-md); box-shadow: 0 12px 36px rgba(0,0,0,.5);
   overflow: hidden;
   /* 位置由 JS 瞬时锚定到气泡旁，不做 left/top 过渡（否则会从旧位置横向飞入）。
@@ -970,7 +970,7 @@ canvas.game-canvas {
   width: min(520px, 92vw);
   max-height: 82vh;
   display: flex; flex-direction: column;
-  background: rgba(16, 17, 21, .98);
+  background: rgba(38, 44, 56, .98);
   border: 1px solid var(--panel-border); border-radius: var(--r-md);
   box-shadow: 0 18px 60px rgba(0, 0, 0, .7);
   opacity: 0; pointer-events: none;
@@ -1012,7 +1012,7 @@ canvas.game-canvas {
   transform: translate(-50%, -46%) scale(.96);
   width: min(420px, 90vw);
   padding: 20px 22px 18px;
-  background: rgba(16, 17, 21, .98);
+  background: rgba(38, 44, 56, .98);
   border: 1px solid var(--panel-border); border-radius: var(--r-md);
   box-shadow: 0 18px 60px rgba(0, 0, 0, .7);
   opacity: 0; pointer-events: none;
