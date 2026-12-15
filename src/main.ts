@@ -65,14 +65,19 @@ import {
 // 房间链接/扫码紧凑码：点开链接自动进入对应角色，二维码供手机互扫
 import {
   decodeRoomLink, decodeRoomCode, encodeRoomLink,
-  encodeRoomShortLink, createRoomSecret, SIGNAL_CODES, type RoomLink, type RoomLinkRole
+  encodeRoomShortLink, createRoomSecret, type RoomLink, type RoomLinkRole
 } from './net/roomLink.ts';
 // 二维码渲染：紧凑码 → QR 矩阵 → SVG data URL（<img src>，不碰 innerHTML）
 import { encodeQr, qrToSvg } from './qr.ts';
 // 公共信令传输（可选）：房间 topic + 帧加密，把 SDP 码自动送到对端，零第三方运行时依赖
 import {
-  MqttSignalTransport, wsSocketFactory, SIG_CTRL_HELLO
+  MqttSignalTransport, wsSocketFactory, SIG_CTRL_HELLO, DEFAULT_BROKERS
 } from './net/signalTransport.ts';
+// 公共信令网络质量择优：建房时并行 CONNECT→CONNACK 测速，最快节点写进房间链接
+import {
+  probeAll, rankBrokers, pickBestBroker, isCacheFresh,
+  encodeProbeCache, decodeProbeCache, PROBE_CACHE_KEY, PROBE_CACHE_TTL_MS
+} from './net/serviceProbe.ts';
 // T-IM：P2P 即时通讯（身份根 + E2EE 会话 + 本地存储 + 双通道）
 import {
   generateMnemonic, isValidMnemonic, deriveIdentity, type IdentityKeys
@@ -1611,7 +1616,8 @@ function enterFromRoomLink(link: RoomLink): void {
 function startSignalTransport(role: RoomLinkRole): void {
   if (!net.roomId || !net.roomSecret || !net.signalUrl || net.signalTransport) return;
   const preferred = net.signalUrl;
-  const brokers = [preferred, ...Object.values(SIGNAL_CODES).filter(u => u !== preferred)];
+  // 回退列表用完整候选目录（含无短码节点）；preferred 打头，探测择优结果已写入 signalUrl。
+  const brokers = [preferred, ...DEFAULT_BROKERS.filter(u => u !== preferred)];
   net.signalTransport = new MqttSignalTransport(
     net.roomId, net.roomSecret, role,
     {
@@ -2487,14 +2493,48 @@ function showQuickRoomPanel(role: RoomLinkRole, quick: boolean): void {
   });
 }
 
-/** 房主开启「快速房间」：生成会话密钥 + 启用公共信令 + 重建 offer 发布。 */
+/**
+ * 选择最快的公共信令节点。
+ * 缓存新鲜（30 分钟内）直接复用上次测速结果，零等待；否则并行探测全部候选的
+ * CONNECT→CONNACK 往返，最快者胜出并写缓存；全部失败回退国内主节点。
+ *
+ * ⚠ 只有房主建房时调用：选出的节点写进房间链接 sig，客人沿用同一节点
+ * （双方必须连同一个 broker 才能收到对方的密封帧），客人不二次探测。
+ */
+async function selectBestSignalBroker(): Promise<string> {
+  const store = imStorage();
+  const now = Date.now();
+  let ranked: string[] = [];
+  if (store) {
+    try {
+      const cache = decodeProbeCache(store.getItem(PROBE_CACHE_KEY));
+      if (isCacheFresh(cache, now)) ranked = rankBrokers(cache!.probes);
+    } catch (e) { /* 缓存损坏则重新测速 */ }
+  }
+  if (ranked.length === 0) {
+    hud.showToast('正在检测最快的信令节点…', 'info', 2);
+    const probes = await probeAll(DEFAULT_BROKERS, wsSocketFactory);
+    ranked = rankBrokers(probes);
+    if (store) {
+      try { store.setItem(PROBE_CACHE_KEY, encodeProbeCache({ at: Date.now(), probes })); }
+      catch (e) { /* 隐私模式写盘失败：本次仍用测速结果，只是不缓存 */ }
+    }
+    const measured = probes.filter(p => p.rttMs !== null).length;
+    if (measured === 0) hud.showToast('信令节点测速均超时，已用国内节点重试', 'warn', 3);
+  }
+  const best = ranked[0] ?? DEFAULT_BROKERS[0];
+  console.info(`[NET:signal] 信令节点择优：${best}${ranked.length > 1 ? ` · 回退序 ${ranked.slice(1).join(' → ')}` : ''}（缓存${PROBE_CACHE_TTL_MS / 60000}min）`);
+  return best;
+}
+
+/** 房主开启「快速房间」：测速择优 → 生成会话密钥 → 启用公共信令 → 重建 offer 发布。 */
 async function netQuickRoom(): Promise<void> {
   if (net.modeRole !== 'host' || !net.peer) {
     hud.showToast('请先创建对局再开启快速房间', 'warn'); return;
   }
   if (net.signalTransport) { hud.showToast('快速房间已开启', 'info'); return; }
   net.roomSecret = net.roomSecret || createRoomSecret();
-  net.signalUrl = SIGNAL_CODES.c ?? null; // 默认国内节点，失败自动回退其它
+  net.signalUrl = await selectBestSignalBroker();
   startSignalTransport('host');
   showQuickRoomPanel('guest', true);      // 立即出二维码/链接，对方可先扫码订阅
   void netOffer();                        // offer 码生成后经信令自动发布

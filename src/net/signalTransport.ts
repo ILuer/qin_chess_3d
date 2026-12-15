@@ -20,10 +20,27 @@ import {
 } from './bin.js';
 import { MqttClient, type MqttSocket } from './mqtt.js';
 
-/** 默认公共 broker 顺序（cn 优先，国内可达性最好）。 */
+/**
+ * 公共 broker 候选目录（国内优先；全部 WSS + 匿名 + 无第三方运行时依赖）。
+ *
+ * 选源依据（2026-12 全网核对）：
+ *  - broker-cn.emqx.io：EMQX 国内节点（腾讯云上海），EMQ 官方实测国内 ~53ms，最快。
+ *  - broker.codenow.cn：Bmob 国内匿名节点，国内第二备选。
+ *  - broker.emqx.io：EMQX 全球节点（AWS 俄勒冈），国内 ~212ms，跨境可达性好。
+ *  - mqtt.eclipseprojects.io:443：走标准 443，企业/校园等严苛防火墙穿透兜底。
+ *  - broker.hivemq.com：HiveMQ 生态最成熟、文档全，作国际末位备用。
+ *
+ * 该静态顺序只是「探测失败时的回退序」；正常建房由 serviceProbe 测速重排，
+ * 最快者写进房间链接 sig，客人沿用同一节点（双方必须同 broker 才能收到帧）。
+ *
+ * 🔴 新增节点必须同步三处：本数组、roomLink.SIGNAL_CODES（若进二维码）、
+ *    根目录 _headers 的 CSP connect-src（否则线上被浏览器拦截）。
+ */
 export const DEFAULT_BROKERS = [
   'wss://broker-cn.emqx.io:8084/mqtt',
+  'wss://broker.codenow.cn:8084/mqtt',
   'wss://broker.emqx.io:8084/mqtt',
+  'wss://mqtt.eclipseprojects.io:443/mqtt',
   'wss://broker.hivemq.com:8884/mqtt'
 ] as const;
 

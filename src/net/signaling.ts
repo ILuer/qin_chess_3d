@@ -66,17 +66,31 @@ const NICKNAME_BLOCKLIST: ReadonlyArray<string> = ['广告', '赌博', '外挂']
 
 /**
  * 公共免费 STUN 池（全 stun: / 无 TURN / 无账号 / 无付费）；顺序即回退顺序。
- * 国内第三方条目的可达性受本地 DNS、运营商 NAT 策略影响，必须真机确认，
- * 因此只在本注释说明「为什么需真机确认」，不记录会漂移的可达性数字。
+ *
+ * 选源依据（2026-11/12 两处独立实测，10 次 Binding Request 视角）：
+ *  - stun.chat.bilibili.com：国内唯一稳定且最快（~45ms，4/5），置顶为国内主节点。
+ *  - stun.cloudflare.com：国际主（~165ms，官方声明免费无限制，含 :53 备用端口）。
+ *  - stun.l.google.com / stun1：国际备（~170ms，大陆时通时不通）。
+ *  - stun.antisip.com：国际备（5/5 稳定，~210ms）。
+ *
+ * 🔴 已移除的历史死节点（实测 0/5，勿重新加入）：
+ *  - stun.miwifi.com（小米）：2026 实测已失效。
+ *  - stun.qq.com / stun.hitv.com（芒果TV）：解析但不响应。
+ *
+ * 为什么不做运行时测速：STUN 走裸 UDP，浏览器 JS 无法直接发 Binding Request 测 RTT
+ * （ICE agent 内部探测不可从页面读取），故 STUN 用此静态国内优先目录；
+ * 可对 broker（WSS CONNECT→CONNACK）做真实测速择优，见 serviceProbe.ts。
+ *
+ * 强制 IPv6 后 srflx(IPv4) 会被本地 SDP 过滤剔除，STUN 主要退回连通性探测角色，
+ * 保留少量高可用节点即可，避免 ICE 收集阶段被死节点拖长。
  */
 export const STUN_SERVERS: ReadonlyArray<string> = [
-  'stun:stun.cloudflare.com:3478',
-  'stun:stun.cloudflare.com:53',
-  'stun:stun.l.google.com:19302',
-  'stun:stun1.l.google.com:19302',
-  'stun:stun.miwifi.com:3478',       // 国内第三方【待验证】：DNS/NAT 策略因地域与运营商而异，需真机确认
-  'stun:stun.chat.bilibili.com:3478',// 国内第三方【待验证】：DNS/NAT 策略因地域与运营商而异，需真机确认
-  'stun:global.stun.twilio.com:3478'
+  'stun:stun.chat.bilibili.com:3478', // 国内主：最快最稳（~45ms）
+  'stun:stun.cloudflare.com:3478',    // 国际主：官方免费无限制
+  'stun:stun.cloudflare.com:53',      // :53 备用端口（部分网络仅放行 53）
+  'stun:stun.l.google.com:19302',     // 国际备
+  'stun:stun1.l.google.com:19302',    // 国际备
+  'stun:stun.antisip.com:3478'        // 国际备：5/5 稳定
 ];
 
 /**

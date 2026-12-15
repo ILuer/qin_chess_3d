@@ -19,11 +19,20 @@ export const ROOM_LINK_VERSION = 1;
 /** fragment 参数名，避免与其它 hash 路由冲突。 */
 export const ROOM_LINK_HASH_KEY = 'qin';
 
-/** 公共信令地址短码：二维码用单字节代替长 wss URL（v5 容量内）。 */
+/**
+ * 公共信令地址短码：二维码用单字节代替长 wss URL（v5 容量内）。
+ *
+ * 🔴 顺序即紧凑码索引（sigCode = idx+1）：新节点只能【追加到末尾】，
+ * 保证旧房间码的 e/c/h（1/2/3）映射不变，历史二维码仍可解析。
+ * 候选清单见 signalTransport.DEFAULT_BROKERS（国内节点优先）；此处仅收录
+ * 有稳定短码的节点，房主建房时由 serviceProbe 测速选出最快者写入 sig。
+ */
 export const SIGNAL_CODES: Record<string, string> = {
   e: 'wss://broker.emqx.io:8084/mqtt',
   c: 'wss://broker-cn.emqx.io:8084/mqtt',
-  h: 'wss://broker.hivemq.com:8884/mqtt'
+  h: 'wss://broker.hivemq.com:8884/mqtt',
+  b: 'wss://broker.codenow.cn:8084/mqtt',       // 国内匿名节点（Bmob）
+  w: 'wss://mqtt.eclipseprojects.io:443/mqtt'   // 443 端口：严格防火墙网络穿透兜底
 };
 /** 紧凑码前缀（扫码用，避与完整链接混淆）。 */
 export const ROOM_CODE_PREFIX = 'Q1';
