@@ -54,7 +54,7 @@ import * as recipes from './audio/recipes.ts';
 // T-002：P2P 纯逻辑层（不 import Three.js；WebRTC 只做薄适配）
 import {
   SignalingSession, NetPeer, isSignalText, decodeSignalMessage, shouldHandleAutoFrame,
-  type Role, type SignalErrorCode
+  STUN_SERVERS, type Role, type SignalErrorCode
 } from './net/signaling.ts';
 import { netDiag } from './net/diagnostics.ts';
 // T-IM/room：房间邀请码（可群发）+ 观众加入请求/房主回执（一对一）
@@ -77,6 +77,8 @@ import {
 import {
   probeAll, rankBrokers, brokerMenuItems, brokerLabel, type BrokerProbe
 } from './net/serviceProbe.ts';
+// 联机前置网络检测：后台隐性检测网络/STUN/信令，浮层展示进度与简洁结论
+import { runPreflight, analyzeIceCandidates, type IceObservation } from './net/preflight.ts';
 // T-IM：P2P 即时通讯（身份根 + E2EE 会话 + 本地存储 + 双通道）
 import {
   generateMnemonic, isValidMnemonic, deriveIdentity, type IdentityKeys
@@ -2420,10 +2422,13 @@ function netBegin(role: Role): void {
   refreshChatGate();
   netRefreshPhase(role === 'host' ? 'host-input' : role === 'spectator' ? 'spectator-await-invite' : 'guest-await-input', '');
   // 房主在浮层里可选「快速房间（一键连接）」或「离线房间链接」，降低换码操作复杂度。
+  // 🔴 进入联机态即启动隐性前置检测：浮层逐项显示网络/STUN/信令进度与结论，全程不阻塞。
+  //    host 含信令快检（顺带填下拉，效果同原 refreshBrokerMenu）；客人沿用房间 sig，不二次探测。
   if (role === 'host') {
     hud.setQuickRoom({ visible: true, quickEnabled: true });
-    // UX：进入建房态即后台探测填菜单，用户看到下拉时数据已就位，点建房不再等待。
-    void refreshBrokerMenu(false);
+    startPreflight(true);
+  } else {
+    startPreflight(false);
   }
   // 🔴 T-006 Bug1：进入联机立刻复位到标准初始局面（第 1 局红先），两台机器 startFen 一致。
   // controller 上面用旧 gs 创建，resetBoardForMatch 内 replaceGame 指向新 gs，杜绝两个棋盘。
@@ -2523,6 +2528,74 @@ function showQuickRoomPanel(role: RoomLinkRole, quick: boolean): void {
 
 /** 当前探测轮次：递增用于丢弃过期回调（进入建房态的后台探测与点建房的重测可能重叠）。 */
 let probeRound = 0;
+
+/** ICE 收集硬超时：预检是隐性的，超时即结束，绝不让浮层久悬「检测中」。 */
+const PREFLIGHT_ICE_TIMEOUT_MS = 2600;
+
+/**
+ * 浏览器侧 ICE 探测：临时 RTCPeerConnection（带 STUN 池）收集候选，统计候选分布。
+ * 只建临时 PC 探测，不碰真实对局 peer；收集完成或超时即关闭，无残留。
+ * 结果交给纯逻辑 analyzeIceCandidates 分类，判定「有无原生 IPv6 host 候选」。
+ */
+function probeIceForPreflight(): Promise<IceObservation> {
+  return new Promise((resolve) => {
+    const started = performance.now();
+    const lines: string[] = [];
+    let settled = false;
+    let pc: RTCPeerConnection | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (timedOut: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (timer != null) clearTimeout(timer);
+      try { pc?.close(); } catch (e) { /* 关闭失败无妨 */ }
+      resolve(analyzeIceCandidates(lines, Math.round(performance.now() - started), timedOut));
+    };
+    try {
+      pc = new RTCPeerConnection({ iceServers: STUN_SERVERS.map(url => ({ urls: url })) });
+      pc.onicecandidate = (ev) => {
+        const text = ev.candidate?.candidate;
+        if (text) lines.push(text);
+      };
+      pc.onicegatheringstatechange = () => {
+        if (pc?.iceGatheringState === 'complete') finish(false);
+      };
+      pc.createDataChannel('qin-preflight');   // 触发 m=application 候选收集
+      void pc.createOffer()
+        .then(offer => pc!.setLocalDescription(offer))
+        .catch(() => finish(false));
+    } catch (e) {
+      finish(false);
+      return;
+    }
+    timer = setTimeout(() => finish(true), PREFLIGHT_ICE_TIMEOUT_MS);
+  });
+}
+
+/** 联机前置检测轮次：只让最新一轮刷新浮层，避免建房重测与入房检测交错。 */
+let preflightRound = 0;
+
+/**
+ * 启动隐性前置检测：网络状态 + STUN 可达性 + 信令质量，逐项回填浮层，结论简洁自动淡出。
+ * 全程不阻塞建房/入房——调用方 void 之即可，检测失败也从不当作联机失败。
+ */
+function startPreflight(includeSignal: boolean): void {
+  const round = ++preflightRound;
+  const report = runPreflight({
+    isOnline: () => navigator.onLine,
+    probeIce: probeIceForPreflight,
+    probeSignal: includeSignal ? () => loadProbeResults() : undefined,
+    onProgress: (checks) => {
+      if (round !== preflightRound) return;
+      hud.setPreflight(checks, null);   // 逐项进度
+    }
+  });
+  void report.then((r) => {
+    if (round !== preflightRound) return;
+    hud.setPreflight(r.checks, { verdict: r.verdict, headline: r.headline, advice: r.advice });
+    console.info(`[NET:preflight] ${r.verdict}：${r.headline}｜${r.checks.map(c => `${c.label}=${c.state}(${c.detail})`).join(' ')}`);
+  });
+}
 
 /**
  * 一轮全新探测（无缓存）：先把全部候选以「检测中…」罗列到菜单，再逐节点回填实时质量，
@@ -2908,6 +2981,8 @@ async function netAcceptJoin(): Promise<void> {
 
 function netLeave(): void {
   netClearUndoPending();
+  preflightRound++;  // 作废在途预检回调，避免离场后浮层又冒出来
+  hud.hidePreflight();
   if (net.peer) net.peer.close();
   for (const sp of net.spectators) sp.peer.close();
   net.spectators.length = 0;

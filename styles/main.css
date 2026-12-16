@@ -469,6 +469,42 @@ canvas.game-canvas {
   box-shadow: 0 0 22px rgba(255,43,29,0.5); }
 
 /* ===========================================================================
+ * 8b. 联机前置网络检测浮层（#net-preflight，隐性后台检测，不挡点击）
+ * =========================================================================== */
+.net-preflight {
+  position: fixed; top: 18px; left: 50%; transform: translateX(-50%) translateY(-8px);
+  z-index: 88; width: min(320px, 88vw); pointer-events: none;
+  padding: 10px 14px; border-radius: 12px;
+  background: rgba(38,44,56,0.96); border: 1px solid var(--panel-border);
+  box-shadow: var(--shadow-2); opacity: 0;
+  transition: opacity .26s var(--ease), transform .26s var(--ease);
+}
+.net-preflight.is-open { opacity: 1; transform: translateX(-50%) translateY(0); }
+.pf-head { font-size: 12px; font-weight: 600; letter-spacing: .08em;
+  color: var(--qin-gold); margin-bottom: 7px; }
+.pf-items { display: flex; flex-direction: column; gap: 4px; }
+.pf-item { display: flex; align-items: baseline; gap: 8px; font-size: 12px;
+  line-height: 1.5; color: var(--text-dim); }
+.pf-dot { flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--text-dim); align-self: center; }
+.pf-label { flex: 0 0 34px; color: var(--text); }
+.pf-detail { flex: 1 1 auto; }
+.pf-item[data-state="ok"]   .pf-dot { background: var(--ok); }
+.pf-item[data-state="ok"]   .pf-detail { color: var(--ok); }
+.pf-item[data-state="warn"] .pf-dot { background: #e8cf72; }
+.pf-item[data-state="warn"] .pf-detail { color: var(--liu-jin-light); }
+.pf-item[data-state="fail"] .pf-dot { background: var(--check); }
+.pf-item[data-state="fail"] .pf-detail { color: #ff9a8f; }
+.pf-item[data-state="checking"] .pf-dot { animation: pf-pulse 1s ease-in-out infinite; }
+@keyframes pf-pulse { 0%,100% { opacity: .35; } 50% { opacity: 1; } }
+.pf-summary { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--hairline);
+  font-size: 12px; line-height: 1.5; color: var(--text); }
+.pf-summary[data-verdict="ready"]   { color: var(--ok); }
+.pf-summary[data-verdict="caution"] { color: var(--liu-jin-light); }
+.pf-summary[data-verdict="blocked"] { color: #ff9a8f; }
+.pf-advice { display: block; color: var(--text-dim); font-size: 11px; margin-top: 2px; }
+
+/* ===========================================================================
  * 9. 结算浮层（#game-over，z=80，模态）
  * ========================================================================= */
 #game-over {

@@ -275,6 +275,10 @@ export class HUD {
   capturedRed: any;
   capturedBlack: any;
   toastContainer: any;
+  netPreflight: any;    // 联机前置网络检测浮层（隐性，不挡点击）
+  pfItems: any;
+  pfSummary: any;
+  _pfTimer: ReturnType<typeof setTimeout> | null;
   gameOver: any;
   gameOverTitle: any;
   gameOverDetail: any;
@@ -434,6 +438,11 @@ export class HUD {
     // —— toast ——
     this.toastContainer = $('#toast-container');
 
+    // —— 联机前置网络检测浮层 ——
+    this.netPreflight = $('#net-preflight');
+    this.pfItems = $('#pf-items');
+    this.pfSummary = $('#pf-summary');
+
     // —— 结束面板 ——
     this.gameOver = $('#game-over');
     this.gameOverTitle = $('.game-over-title');
@@ -553,6 +562,7 @@ export class HUD {
 
     this._netPrimaryDisabledByPhase = false;
     this._toasts = [];
+    this._pfTimer = null;
     this._timerStart = 0;
     this._timerRunning = false;
     this._lastTurnSide = null;
@@ -980,6 +990,70 @@ export class HUD {
       if (t.el.parentNode) t.el.parentNode.removeChild(t.el);
     }
     this._toasts.length = 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // 联机前置网络检测浮层（隐性后台检测：不遮挡、不拦截点击，结束自动淡出）
+  // -------------------------------------------------------------------------
+
+  /**
+   * 更新预检浮层。逐项状态用 createElement + textContent 写入，禁 innerHTML（XSS 纪律）。
+   * @param {Array<{key:string,label:string,state:string,detail:string}>} checks
+   * @param {{verdict:string,headline:string,advice:string}|null} conclusion 结束时传入，逐项进度传 null
+   */
+  setPreflight(checks: Array<{ key: string, label: string, state: string, detail: string }>,
+    conclusion: { verdict: string, headline: string, advice: string } | null = null): void {
+    if (!this.netPreflight || !this.pfItems || !this.pfSummary) return;
+    if (this._pfTimer != null) { clearTimeout(this._pfTimer); this._pfTimer = null; }
+
+    // 清空旧条目（DOM API）
+    while (this.pfItems.firstChild) this.pfItems.removeChild(this.pfItems.firstChild);
+    for (const c of checks) {
+      const row = document.createElement('div');
+      row.className = 'pf-item';
+      row.setAttribute('data-state', c.state);
+      const dot = document.createElement('span');
+      dot.className = 'pf-dot';
+      const label = document.createElement('span');
+      label.className = 'pf-label';
+      label.textContent = `${c.label}：`;
+      const detail = document.createElement('span');
+      detail.className = 'pf-detail';
+      detail.textContent = c.detail;
+      row.appendChild(dot); row.appendChild(label); row.appendChild(detail);
+      this.pfItems.appendChild(row);
+    }
+
+    const summary = this.pfSummary as HTMLElement;
+    while (summary.firstChild) summary.removeChild(summary.firstChild);
+    if (conclusion) {
+      summary.hidden = false;
+      summary.setAttribute('data-verdict', conclusion.verdict);
+      const head = document.createElement('span');
+      head.textContent = conclusion.headline;
+      summary.appendChild(head);
+      if (conclusion.advice) {
+        const advice = document.createElement('span');
+        advice.className = 'pf-advice';
+        advice.textContent = conclusion.advice;
+        summary.appendChild(advice);
+      }
+      // 结论展示数秒后自动淡出，不常驻占屏
+      this._pfTimer = setTimeout(() => this.hidePreflight(), 5200);
+    } else {
+      summary.hidden = true;
+    }
+
+    const el = this.netPreflight as HTMLElement;
+    el.classList.add('is-open');
+    el.setAttribute('aria-hidden', 'false');
+  }
+
+  hidePreflight(): void {
+    if (this._pfTimer != null) { clearTimeout(this._pfTimer); this._pfTimer = null; }
+    if (!this.netPreflight) return;
+    (this.netPreflight as HTMLElement).classList.remove('is-open');
+    this.netPreflight.setAttribute('aria-hidden', 'true');
   }
 
   // -------------------------------------------------------------------------

@@ -514,6 +514,13 @@
   <!-- toast 容器 -->
   <div id="toast-container"></div>
 
+  <!-- 联机前置网络检测浮层：隐性后台检测，不遮挡、不拦截点击；逐项显示进度，结束给简洁结论后自动淡出。 -->
+  <div id="net-preflight" class="net-preflight" aria-hidden="true" role="status">
+    <div class="pf-head">联机网络检测</div>
+    <div id="pf-items" class="pf-items"></div>
+    <div id="pf-summary" class="pf-summary" hidden></div>
+  </div>
+
   <noscript>
     <div class="noscript-warn">本游戏需要启用 JavaScript，并使用支持 WebGL 的现代浏览器（Chrome / Edge / Firefox / Safari）才能运行。</div>
   </noscript>
