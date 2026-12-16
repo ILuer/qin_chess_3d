@@ -6,8 +6,17 @@
  *
  * 🔴 判定核心来自 WARP 实测教训：全局 IPv6「前缀合规」不等于「可直连」。
  *    真正的直连条件是本地存在全局 IPv6 *host* 候选；只有 srflx（经 STUN 反射，
- *    可能是 WARP 隧道出口 2a09:bac5::/32）时，跨设备直连大概率失败。
- *    故 classifyNetwork 以 hostV6 为首要判据，tunnelV6 单独标记以便给出准确建议。
+ *    可能是隧道出口）时，跨设备直连大概率失败。故 classifyNetwork 以 hostV6 为
+ *    首要判据，这是结构性判据，完全不依赖任何「写死」的地址池。
+ *
+ * WARP 识别分三层，可靠性由高到低：
+ *  1) 官方运行时信号：同源 /cdn-cgi/trace 的 warp=on（项目部署在 Cloudflare Pages 上，
+ *     天然可用）。Cloudflare 不发布 WARP egress 清单，这是唯一精确判定，且不受出口轮换影响。
+ *  2) 本地前缀表：仅用于给文案「点名 WARP」，不参与可用/不可用判定。官方明确不发布
+ *     出口清单，此表来自本机实测，可能过期，故即使漏命中也只会退化成通用提示。
+ *  3) 结构性兜底：hostV6=0 且 srflxV6>0 一律 warn，无论是否识别到隧道。
+ * 不拉取外部 CSV：违反离线优先/零第三方依赖，且 local-ip-ranges.csv 是 Cloudflare
+ * 全量地址（含 CDN/Workers），并非纯 WARP 出口列表，按它匹配会大量误杀。
  *
  * 纪律：纯函数 + 注入；不 import three / DOM / RTCPeerConnection；浏览器侧探测由
  *      main 注入 probeIce / probeSignal，本模块只做归并、分级、文案。
@@ -25,6 +34,8 @@ export interface PreflightCheck {
   label: string;
   state: CheckState;
   detail: string;
+  /** 是否疑似 WARP/隧道，由官方 trace 或前缀命中得出，结论层据此命名，不解析文案 */
+  warpLikely?: boolean;
 }
 
 export interface PreflightReport {
@@ -48,6 +59,8 @@ export interface IceObservation {
   gatherMs: number;
   /** 是否因超时提前结束（候选可能不全） */
   timedOut: boolean;
+  /** Cloudflare /cdn-cgi/trace 的 warp 标记：true=on，false=off，null/缺省=未检测 */
+  warpTrace?: boolean | null;
 }
 
 export const CHECK_LABELS: Readonly<Record<CheckKey, string>> = {
@@ -55,19 +68,50 @@ export const CHECK_LABELS: Readonly<Record<CheckKey, string>> = {
 };
 
 /**
- * 已知隧道/覆盖网络 IPv6 前缀。命中即视为「非真实直连地址」。
- * 🔴 2a09:bac5::/32 是 Cloudflare WARP 客户端地址段（本机实测出口），
- *    它落在 2000::/3 内会被 isGlobalIpv6 误判为可用全局地址，必须单独拦截。
+ * 已知隧道/覆盖网络 IPv6 前缀（hextet 级匹配，规避前导零差异：0cf1 === cf1）。
+ * 🔴 官方明确不发布 WARP egress 清单（Cloudflare Egress policies 原文），
+ *    这两段来自本机实测：2a09:bac5::/32 是 srflx 出口，2606:4700:cf1::/64 是设备虚接口。
+ *    它们只用于「点名 WARP」的文案，不参与可用判定——可用性始终看 hostV6（见文件头）。
  */
-const TUNNEL_V6_PREFIXES: readonly string[] = [
-  '2a09:bac5',  // Cloudflare WARP
-  '2606:4700:cf1' // WARP 隧道接口（部分版本）
+export interface TunnelPrefix {
+  name: string;
+  hextets: readonly number[];
+}
+
+export const TUNNEL_V6_PREFIXES: readonly TunnelPrefix[] = [
+  { name: 'Cloudflare WARP 出口', hextets: [0x2a09, 0xbac5] },
+  { name: 'Cloudflare WARP 设备', hextets: [0x2606, 0x4700, 0x0cf1] }
 ];
 
 export function isTunnelV6(address: string): boolean {
   if (!isGlobalIpv6(address)) return false;
-  const a = address.trim().toLowerCase();
-  return TUNNEL_V6_PREFIXES.some(p => a.startsWith(p));
+  const parts = address.trim().toLowerCase().split(':');
+  return TUNNEL_V6_PREFIXES.some(p =>
+    p.hextets.every((h, i) => {
+      const seg = parts[i];
+      return typeof seg === 'string' && /^[0-9a-f]{1,4}$/.test(seg) && parseInt(seg, 16) === h;
+    })
+  );
+}
+
+/**
+ * 解析 Cloudflare /cdn-cgi/trace 文本中的 warp 标记。
+ * true=warp=on（流量经 WARP），false=warp=off，null=字段缺失或无法判定。
+ * 这是官方运行时信号，比任何 IP 段都精确，且不受出口 IP 轮换影响。
+ */
+export function parseCloudflareTrace(text: string): boolean | null {
+  if (typeof text !== 'string') return null;
+  const m = text.match(/(?:^|\r?\n)warp=(on|off)\b/i);
+  if (!m || !m[1]) return null;
+  return m[1].toLowerCase() === 'on';
+}
+
+/**
+ * 是否疑似隧道：官方 trace 优先，前缀命中兜底。
+ * 注意这只是「文案命名」信号；可用性判定始终看 hostV6/srflxV6 结构。
+ */
+export function warpSuspected(obs: IceObservation, traceWarp?: boolean | null): boolean {
+  return (traceWarp ?? obs.warpTrace) === true || obs.tunnelV6 > 0;
 }
 
 /**
@@ -89,7 +133,7 @@ export function analyzeIceCandidates(
   gatherMs: number,
   timedOut: boolean
 ): IceObservation {
-  const out: IceObservation = { hostV6: 0, srflxV6: 0, tunnelV6: 0, srflxV4: 0, gatherMs, timedOut };
+  const out: IceObservation = { hostV6: 0, srflxV6: 0, tunnelV6: 0, srflxV4: 0, gatherMs, timedOut, warpTrace: null };
   for (const line of lines) {
     const c = parseCandidate(line);
     if (!c) continue;
@@ -107,15 +151,22 @@ export function analyzeIceCandidates(
   return out;
 }
 
-/** 网络项判定：以「原生 IPv6 host 候选」为直连能力真源。 */
-export function classifyNetwork(online: boolean, obs: IceObservation): { state: CheckState; detail: string } {
+/**
+ * 网络项判定：以「原生 IPv6 host 候选」为直连能力真源，与是否识别 WARP 无关。
+ * traceWarp 只影响文案是否点名 WARP，不影响 ok/warn/fail 分级。
+ */
+export function classifyNetwork(
+  online: boolean,
+  obs: IceObservation,
+  traceWarp?: boolean | null
+): { state: CheckState; detail: string } {
+  const warp = warpSuspected(obs, traceWarp);
   if (!online) return { state: 'fail', detail: '离线' };
   if (obs.hostV6 > 0) {
-    const extra = obs.tunnelV6 > 0 ? '，另有隧道地址' : '';
-    return { state: 'ok', detail: `原生 IPv6 就绪${extra}` };
+    return { state: 'ok', detail: warp ? '原生 IPv6 就绪，另有隧道地址' : '原生 IPv6 就绪' };
   }
   if (obs.srflxV6 > 0) {
-    return obs.tunnelV6 > 0
+    return warp
       ? { state: 'warn', detail: '疑似 WARP/隧道，仅反射地址' }
       : { state: 'warn', detail: '仅反射地址，直连可能失败' };
   }
@@ -151,7 +202,8 @@ export function summarizePreflight(checks: readonly PreflightCheck[]): {
     return { verdict: 'blocked', headline: '当前网络无法直连', advice: '请换用有原生 IPv6 的网络，或关闭 WARP 后重试' };
   }
   if (network?.state === 'warn') {
-    const warp = (network.detail || '').includes('WARP');
+    // 🔴 读结构化信号，不再从 detail 文案里猜「WARP」字样——文案改动不应改变结论。
+    const warp = network.warpLikely === true;
     return {
       verdict: 'caution',
       headline: warp ? '检测到 WARP/隧道，直连可能失败' : '未拿到原生 IPv6，直连可能失败',
@@ -187,9 +239,9 @@ const initialChecks = (): PreflightCheck[] => ([
 export async function runPreflight(opt: PreflightOptions = {}): Promise<PreflightReport> {
   const checks = initialChecks();
   const emit = () => { try { opt.onProgress?.(checks.map(c => ({ ...c }))); } catch (e) { /* UI 回调异常不阻断 */ } };
-  const set = (key: CheckKey, state: CheckState, detail: string) => {
+  const set = (key: CheckKey, state: CheckState, detail: string, extra?: Partial<PreflightCheck>) => {
     const c = checks.find(x => x.key === key);
-    if (c) { c.state = state; c.detail = detail; }
+    if (c) { c.state = state; c.detail = detail; if (extra) Object.assign(c, extra); }
     emit();
   };
   emit();
@@ -207,7 +259,7 @@ export async function runPreflight(opt: PreflightOptions = {}): Promise<Prefligh
       const obs = await opt.probeIce();
       const n = classifyNetwork(online, obs);
       const s = classifyStun(obs);
-      set('network', n.state, n.detail);
+      set('network', n.state, n.detail, { warpLikely: warpSuspected(obs) });
       set('stun', s.state, s.detail);
     } catch (e) {
       set('network', 'warn', '检测异常');

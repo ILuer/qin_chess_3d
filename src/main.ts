@@ -78,7 +78,9 @@ import {
   probeAll, rankBrokers, brokerMenuItems, brokerLabel, type BrokerProbe
 } from './net/serviceProbe.ts';
 // 联机前置网络检测：后台隐性检测网络/STUN/信令，浮层展示进度与简洁结论
-import { runPreflight, analyzeIceCandidates, type IceObservation } from './net/preflight.ts';
+import {
+  runPreflight, analyzeIceCandidates, parseCloudflareTrace, type IceObservation
+} from './net/preflight.ts';
 // T-IM：P2P 即时通讯（身份根 + E2EE 会话 + 本地存储 + 双通道）
 import {
   generateMnemonic, isValidMnemonic, deriveIdentity, type IdentityKeys
@@ -2533,12 +2535,36 @@ let probeRound = 0;
 const PREFLIGHT_ICE_TIMEOUT_MS = 2600;
 
 /**
+ * Cloudflare 官方运行时信号：同源 /cdn-cgi/trace 的 warp=on。
+ * 项目部署在 Pages（Cloudflare 边缘），该信号比任何 IP 段都精确，且不受出口 IP 轮换影响。
+ * 非 Cloudflare 环境 / 离线 / 超时一律返回 null，静默降级，不阻塞联机（离线优先）。
+ */
+async function probeCloudflareWarp(): Promise<boolean | null> {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 1800);
+    try {
+      // 时间戳绕过 SW / HTTP 缓存，确保拿到本次请求的真实 warp 标记
+      const res = await fetch(`/cdn-cgi/trace?_=${Date.now()}`, {
+        signal: ctrl.signal, cache: 'no-store', credentials: 'omit'
+      });
+      if (!res.ok) return null;
+      return parseCloudflareTrace(await res.text());
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 浏览器侧 ICE 探测：临时 RTCPeerConnection（带 STUN 池）收集候选，统计候选分布。
  * 只建临时 PC 探测，不碰真实对局 peer；收集完成或超时即关闭，无残留。
- * 结果交给纯逻辑 analyzeIceCandidates 分类，判定「有无原生 IPv6 host 候选」。
+ * 并行取一次官方 warp 信号：判定仍只看候选结构，信号仅用于准确点名隧道。
  */
 function probeIceForPreflight(): Promise<IceObservation> {
-  return new Promise((resolve) => {
+  const ice = new Promise<IceObservation>((resolve) => {
     const started = performance.now();
     const lines: string[] = [];
     let settled = false;
@@ -2570,6 +2596,8 @@ function probeIceForPreflight(): Promise<IceObservation> {
     }
     timer = setTimeout(() => finish(true), PREFLIGHT_ICE_TIMEOUT_MS);
   });
+  return Promise.all([ice, probeCloudflareWarp()])
+    .then(([obs, warpTrace]) => ({ ...obs, warpTrace }));
 }
 
 /** 联机前置检测轮次：只让最新一轮刷新浮层，避免建房重测与入房检测交错。 */
