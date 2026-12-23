@@ -751,11 +751,19 @@ function toggleSound(): void {
 
 /** 环境音（战场氛围）独立开关 —— A+B+C 改造：与棋子音效解耦，不绑快捷键 */
 function toggleAmbient(): void {
+  // 首次手势前也可能点设置（或程序化触发）：惰性初始化音频，不因 ambience 未创建而静默无效。
+  if (!ambience) {
+    SFX.init();
+    ambience = new AmbienceSystem();
+    if (!ambience._active) ambience.start();
+  }
   const on = !ambience.isEnabled();
   // 注意：不要在此预调 ambience.start()。setEnabled(true) 内部已对「未激活」分支
   // 惰性 start()（ambience.ts:157），若此处先 start() 再 setEnabled 会触发 _startTimers
   // 二次排程（banner/drum 定时器重复）。交给 setEnabled 统一拉起即可。
   ambience.setEnabled(on);
+  // 持久化真源在 SFX 的 audio 设置（qin-chess-audio.ambient）；旧实现只改内存态，刷新后开关丢失。
+  SFX.setAmbient(on);
   syncControls();
   hud.showToast(on ? '环境音效已开启' : '环境音效已静音', 'info', 1.6);
 }
@@ -1411,6 +1419,7 @@ function driveChatHandshake(): void {
  */
 function fanoutChatToSpectators(m: import('./net/chat.ts').ChatMessage): void {
   if (net.modeRole !== 'host') return;
+  if (m.voiceMs) return;   // 语音消息暂不向观战席中转（仅 host↔guest）
   for (const sp of net.spectators) {
     if (!sp.ready || !sp.chatSession?.isReady) continue;
     const wire = sp.chatSession.relayChat({
@@ -1451,16 +1460,22 @@ function handleChatEvents(out: ChatSessionOut): void {
   }
 }
 
+/** 聊天/语音统一的历史行文案（终局内嵌聊天用）。 */
+function chatLineFor(m: import('./net/chat.ts').ChatMessage): string {
+  if (m.voiceMs) return `${m.nick}${m.mine ? '（我）' : ''}：[语音 ${(m.voiceMs / 1000).toFixed(1)} 秒]`;
+  return `${m.nick}${m.mine ? '（我）' : ''}：${m.text}`;
+}
+
 /** 收到 qin-chat 文本：只进聊天状态机，绝不进 MatchController。 */
 function onChatWire(text: string): void {
   if (!net.chatSession) return;
   const out = net.chatSession.onWire(text);
   handleChatEvents(out);
   for (const m of out.messages) {
-    hud.appendChatMessage(m);
-    hud.pushDanmaku(m);                 // 同一消息流 → 弹幕轨道
-    if (gameOver) hud.appendGameoverChatLine(`${m.nick}：${m.text}`);
-    if (net.modeRole === 'host') fanoutChatToSpectators(m); // host 中转给观众
+    hud.appendChatMessage(m);        // 语音消息在此自动播放（非自己发的）
+    hud.pushDanmaku(m);              // 文字弹幕「昵称：内容」/ 语音弹幕「昵称：喇叭（播放时动态）」
+    if (gameOver) hud.appendGameoverChatLine(chatLineFor(m));
+    if (net.modeRole === 'host') fanoutChatToSpectators(m); // host 中转给观众（语音在内部跳过）
   }
   // 被动方握手会产生回 hello / kem，原路发回（不扇出：观众各自握手）。
   flushChatWires(out);
@@ -1475,8 +1490,25 @@ function netSendChat(raw: string): void {
   for (const m of out.messages) {
     hud.appendChatMessage(m);
     hud.pushDanmaku(m);
-    if (gameOver) hud.appendGameoverChatLine(`${m.nick}：${m.text}`);
+    if (gameOver) hud.appendGameoverChatLine(chatLineFor(m));
     if (net.modeRole === 'host') fanoutChatToSpectators(m);
+  }
+  flushChatWires(out);
+}
+
+/** 本地发送语音消息（HUD 按住说话录音 → μ-law 8kHz → ChatSession 加密上线）。 */
+function netSendVoice(pcm: Uint8Array, durMs: number): void {
+  if (!net.chatSession) { hud.showToast('请先进入联机对局', 'warn'); return; }
+  const out = net.chatSession.sendVoice(pcm, durMs, chatGateCtx());
+  if (out.wires.length === 0) {
+    const notice = out.events.find(e => e.kind === 'notice');
+    if (notice) hud.showToast(notice.text, 'warn', 2.6);
+  }
+  handleChatEvents(out);
+  for (const m of out.messages) {
+    hud.appendChatMessage(m);
+    hud.pushDanmaku(m);
+    if (gameOver) hud.appendGameoverChatLine(chatLineFor(m));
   }
   flushChatWires(out);
 }
@@ -1794,6 +1826,8 @@ function refreshChatGate(): void {
   if (enabled && net.chatSession && !net.chatSession.isReady) {
     enabled = false; reason = '加密会话建立中…';
   }
+  // 语音按钮按角色开关：观战席仅支持文字；其余与发言门禁同源。
+  hud.setVoiceAllowed(role !== 'spectator');
   hud.setChatEnabled(enabled, reason);
   // 屏上快捷发言条：仅在「联机且当前可发言」时出现（极简：禁用态不挂一条灰条占屏）。
   hud.setQuickSayVisible(netMode() && enabled, enabled, reason);
@@ -2432,6 +2466,7 @@ function netBegin(role: Role): void {
   hud.setNetBusy(false);
   hud.openNetPanel();
   hud.resetChat();                  // T-IM：新对局重置聊天视图（记录本身保留），并隐藏停靠面板
+  if (!net.identity) hud.setImTab('id');   // 未设身份：进入联机直达「身份」页（一屏只露"创建我的身份"）
   hud.setQuickRoom({ visible: false }); // 新对局：旧房间二维码/链接失效
   hud.showDock(true);               // L1：仅联机态挂载停靠面板；单机态 DOM 不可见
   syncChatSeats();
@@ -2507,6 +2542,24 @@ function buildMyRoomLink(role: RoomLinkRole): string | null {
       ...(net.signalUrl ? { sig: net.signalUrl } : {})
     });
   } catch (e) { return null; }
+}
+
+/**
+ * 一键分享房间：移动端走系统分享面板（微信/QQ/短信/隔空投送等）；
+ * 浏览器不支持或分享失败（非用户取消）时回退复制链接，保证永远有可用结果。
+ */
+async function shareRoomLink(link: string): Promise<void> {
+  if (!link) { hud?.showToast('请先开启快速房间生成房间链接', 'warn'); return; }
+  const nav = navigator as Navigator & { share?: (data: { title?: string; text?: string; url?: string }) => Promise<void> };
+  if (typeof nav.share === 'function') {
+    try {
+      await nav.share({ title: '秦棋 · 3D 中国象棋', text: '点开链接直接加入我的对局：', url: link });
+      return;
+    } catch (e) {
+      if ((e as { name?: string })?.name === 'AbortError') return;   // 用户主动取消，不兜底
+    }
+  }
+  await hud.copyText(link);
 }
 
 /**
@@ -3227,8 +3280,10 @@ async function boot(): Promise<void> {
       hud.showToast('离线手动模式已生成：对方扫码/点链接后按浮层互贴对局码', 'info', 4);
     },
     onNetLinkCopy: (link: string) => { void hud.copyText(link); },
+    onNetShare: (link: string) => { void shareRoomLink(link); },
     // T-IM：即时通讯语义回调（UI 只派发，逻辑在 main/net 层）
     onChatSend: (text: string) => netSendChat(text),
+    onVoiceSend: (bytes: Uint8Array, ms: number) => netSendVoice(bytes, ms),
     onChatConfirmTrust: () => netConfirmChatTrust(),
     onIdentityGenerate: () => identityGenerateMnemonic(),
     onIdentityRestore: (m: string) => identityRestore(m),
@@ -3255,6 +3310,8 @@ async function boot(): Promise<void> {
     // 若 SFX 底层尚未 ready（AudioContext 恢复竞态），主循环每帧会重试 start()。
     if (!ambience) ambience = new AmbienceSystem();
     if (!ambience._active) ambience.start();
+    // 环境音开关真源来自持久化设置：初始化后立刻把按钮状态同步为实际值（旧实现按钮停在默认「环境 开」）。
+    syncControls();
   };
   window.addEventListener('pointerdown', audioInit, { once: true });
   window.addEventListener('keydown', audioInit, { once: true });

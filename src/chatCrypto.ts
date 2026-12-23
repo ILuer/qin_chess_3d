@@ -84,3 +84,17 @@ export function openChat(sessionKey: Uint8Array, payloadB64: string): string {
   const pt = gcm(sessionKey, nonce).decrypt(ct);
   return new TextDecoder().decode(pt);
 }
+
+/** 二进制载荷加密（语音消息）：返回 base64url(nonce||ciphertext)，避免 JSON 字符串二次膨胀。 */
+export function sealBytes(key: Uint8Array, data: Uint8Array, rnd: RandomSource = defaultRandom): string {
+  const nonce = rnd(12);
+  const ct = gcm(key, nonce).encrypt(data);
+  return bytesToBase64Url(concatBytes(nonce, ct));
+}
+
+/** 二进制载荷解密；篡改/nonce 缺失/坏 key 一律抛错。 */
+export function openBytes(key: Uint8Array, payloadB64: string): Uint8Array {
+  const raw = base64UrlToBytes(payloadB64);
+  if (raw.length < 12 + 16) throw new Error('语音密文过短');
+  return gcm(key, raw.subarray(0, 12)).decrypt(raw.subarray(12));
+}

@@ -435,6 +435,48 @@ canvas.game-canvas {
 .help-key-row { display: flex; gap: 10px; align-items: center; padding: 4px 0; font-size: 13px; color: var(--text-dim); }
 .help-key-row kbd { flex: 0 0 auto; }
 
+/* —— 设置抽屉（对局 / 声音 / 视角 分组；替代把 9 个按钮+2 滑块全堆在底栏） —— */
+.settings-backdrop {
+  position: fixed; inset: 0; z-index: 83;
+  background: rgba(0, 0, 0, .5);
+  opacity: 0; pointer-events: none;
+  transition: opacity .18s var(--ease);
+}
+.settings-backdrop.is-visible { opacity: 1; pointer-events: auto; }
+.settings-panel {
+  position: fixed; top: 50%; left: 50%; transform: translate(-50%, -46%) scale(.97);
+  z-index: 84; width: min(420px, 92vw); max-height: 82vh;
+  display: flex; flex-direction: column;
+  background: rgba(38, 44, 56, .97);
+  border: 1px solid var(--hairline); border-radius: var(--r-md);
+  box-shadow: 0 18px 60px rgba(0, 0, 0, .65);
+  opacity: 0; pointer-events: none;
+  transition: opacity .18s var(--ease), transform .18s var(--ease);
+}
+.settings-panel.is-visible { opacity: 1; pointer-events: auto; transform: translate(-50%, -50%) scale(1); }
+.settings-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 14px; border-bottom: 1px solid var(--hairline);
+}
+.settings-body { padding: 8px 14px 14px; overflow: auto; }
+.settings-section { padding: 10px 0; border-bottom: 1px solid var(--hairline); }
+.settings-section:last-child { border-bottom: 0; padding-bottom: 2px; }
+.settings-section-title {
+  margin: 0 0 8px; font-size: 11px; font-weight: 600;
+  letter-spacing: 1.5px; color: var(--text-dim);
+}
+.settings-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
+.settings-row .btn { height: 30px; padding: 0 10px; font-size: 12px; }
+.settings-row .control-field { display: inline-flex; align-items: center; gap: 6px; }
+.settings-slider label { flex: 0 0 64px; font-size: 12px; color: var(--text-dim); }
+.settings-slider .vol-slider { flex: 1 1 auto; width: auto; min-width: 80px; }
+.settings-val {
+  flex: 0 0 32px; text-align: right;
+  font-family: var(--font-num); font-size: 11.5px; color: var(--text-dim);
+}
+.settings-hint { margin: 8px 0 0; font-size: 11px; line-height: 1.6; color: var(--text-dim); }
+#btn-settings[aria-expanded="true"] { border-color: var(--accent, #c8a35a); color: var(--liu-jin-light); }
+
 /* ===========================================================================
  * 8. Toast 浮层（#toast-container，z=90，不挡点击）
  * ========================================================================= */
@@ -682,12 +724,10 @@ canvas.game-canvas {
   #controls {
     left: 8px; right: 8px; bottom: 8px;
     transform: none; max-width: none;
-    flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden;
-    align-items: center; justify-content: flex-start;
+    flex-wrap: nowrap; overflow: visible;
+    align-items: center; justify-content: center; gap: 6px;
     padding: 5px 6px;
-    -webkit-overflow-scrolling: touch; scrollbar-width: none;
   }
-  #controls::-webkit-scrollbar { display: none; }
   .control-group {
     flex: 0 0 auto;
     display: flex; flex-wrap: nowrap; align-items: center;
@@ -896,12 +936,46 @@ canvas.game-canvas {
 }
 .im-dock-head .fn-icon { color: var(--accent, #c8a35a); }
 .im-dock-title { font-size: 12px; font-weight: 600; letter-spacing: .06em; }
-.im-identity-badge { margin-left: auto; font-size: 10.5px; color: var(--accent, #c8a35a); font-family: ui-monospace, Menlo, Consolas, monospace; }
+.im-identity-badge {
+  margin-left: auto; padding: 2px 7px; border-radius: 999px;
+  border: 1px solid var(--hairline); background: transparent;
+  font-size: 10.5px; color: var(--accent, #c8a35a); cursor: pointer;
+  font-family: ui-monospace, Menlo, Consolas, monospace; white-space: nowrap;
+}
+.im-identity-badge:hover { border-color: var(--panel-border); }
 .im-dock-toggle {
   width: 22px; height: 22px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
   background: none; border: 1px solid var(--hairline); border-radius: 5px; color: var(--text-dim); cursor: pointer;
 }
 .im-dock-body { padding: 8px 10px 10px; overflow-y: auto; }
+/* 组件样式（display:flex/inline-flex）会盖过 UA [hidden]，统一兜底，否则隐藏按钮仍显示 */
+.im-dock [hidden] { display: none !important; }
+/* —— 聊天 / 身份 分区 Tab —— */
+.im-dock-tabs { display: flex; gap: 4px; padding: 6px 10px 0; border-bottom: 1px solid var(--hairline); }
+.im-tab {
+  flex: 1 1 0; height: 28px; border: 0; border-bottom: 2px solid transparent;
+  background: transparent; color: var(--text-dim); font-size: 12px; font-weight: 600;
+  cursor: pointer; border-radius: 6px 6px 0 0;
+}
+.im-tab:hover { color: var(--text); }
+.im-tab.is-active { color: var(--liu-jin-light); border-bottom-color: var(--accent, #c8a35a); background: rgba(201,162,39,.08); }
+.im-pane { display: block; }
+.im-pane[hidden] { display: none !important; }
+/* —— 身份页：一句状态 + 一个主动作 —— */
+.im-id-hero { margin-bottom: 10px; }
+.im-id-title { font-size: 13px; font-weight: 700; color: var(--liu-jin-light); letter-spacing: .04em; margin-bottom: 3px; }
+.im-id-desc { margin: 0; font-size: 11px; line-height: 1.55; color: var(--text-dim); }
+.im-id-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 10px; }
+.im-id-actions .btn { flex: 1 1 auto; font-size: 12px; height: 32px; }
+.im-id-help { margin-top: 8px; font-size: 10.5px; color: var(--text-dim); }
+.im-id-help summary { cursor: pointer; color: var(--text-dim); }
+.im-id-help p { margin: 6px 0 0; line-height: 1.6; }
+.im-mnemonic-title { font-size: 12px; font-weight: 600; color: var(--text); margin-bottom: 4px; }
+.im-mnemonic-warn { margin: 0 0 6px; font-size: 10.5px; line-height: 1.5; color: var(--status-warning, #e0a83a); }
+.im-mnemonic-actions { display: flex; gap: 8px; margin-top: 8px; }
+.im-mnemonic-actions .btn { flex: 1 1 auto; font-size: 11.5px; }
+.im-mnemonic .net-input { margin-top: 8px; width: 100%; box-sizing: border-box; }
+.im-mnemonic .im-inline-check { margin-top: 8px; }
 .im-identity { margin: 0 0 8px; border-bottom: 1px solid var(--hairline); padding-bottom: 6px; }
 .im-identity summary { font-size: 11.5px; color: var(--text-dim); cursor: pointer; list-style: none; display: flex; align-items: center; gap: 6px; }
 .im-identity summary::-webkit-details-marker { display: none; }
@@ -913,6 +987,9 @@ canvas.game-canvas {
 .im-identity-actions .btn { font-size: 11.5px; }
 .im-mnemonic { margin-top: 8px; padding: 8px; border: 1px dashed var(--hairline); border-radius: 6px; }
 .im-mnemonic-text { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.7; word-break: break-word; color: var(--text); user-select: all; }
+.im-mnemonic-text.is-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 8px; font-size: 12px; line-height: 1.5; user-select: text; }
+.im-word { display: flex; align-items: baseline; gap: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.im-word i { font-style: normal; color: var(--text-dim); font-size: 9.5px; min-width: 12px; text-align: right; }
 .im-field-label { display: block; margin: 8px 0 4px; font-size: 10.5px; color: var(--text-dim); }
 .im-inline-check { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 10.5px; color: var(--text-dim); cursor: pointer; }
 .im-inline-check input { accent-color: var(--accent, #c8a35a); }
@@ -937,6 +1014,15 @@ canvas.game-canvas {
 .im-chat-row { margin-bottom: 8px; cursor: pointer; }
 .im-chat-head { font-size: 10px; color: var(--text-dim); margin-bottom: 1px; }
 .im-chat-text { font-size: 12px; line-height: 1.5; color: var(--text); word-break: break-word; }
+.im-chat-text.is-voice { display: flex; align-items: center; gap: 8px; }
+.im-voice-label { color: var(--text); }
+.voice-play-btn {
+  height: 22px; padding: 0 9px; border-radius: 999px;
+  border: 1px solid var(--panel-border); background: rgba(201,162,39,.14);
+  color: var(--text); font-size: 11px; cursor: pointer;
+}
+.voice-play-btn:disabled { opacity: .4; cursor: not-allowed; }
+.im-chat-compose #im-chat-mic { flex: 0 0 auto; font-size: 11px; padding: 0 8px; touch-action: none; user-select: none; -webkit-user-select: none; }
 .im-chat-row.is-mine .im-chat-head { color: #e8cf72; }
 /* 三色语义：红方暖色 / 黑方冷色 / 观战灰；自己额外加边框 + 我 */
 .im-chat-row.seat-red .im-chat-head { color: #e8a24a; }
@@ -970,6 +1056,7 @@ canvas.game-canvas {
   display: inline-flex; align-items: center; gap: 4px;
 }
 .dm-nick { max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
+.dm-text { overflow: hidden; text-overflow: ellipsis; }
 .dm-horn { width: 14px; height: 14px; flex: 0 0 14px; color: currentColor; }
 .danmaku-item.is-speaking .dm-horn { animation: dm-horn-pulse .7s ease-in-out infinite; }
 @keyframes dm-horn-pulse {
@@ -990,9 +1077,25 @@ canvas.game-canvas {
 .quick-say {
   position: fixed; left: 50%; bottom: 74px; transform: translateX(-50%);
   z-index: 36; max-width: 94vw;
+  display: flex; align-items: center; gap: 6px;
+}
+.quick-say-mic {
+  flex: 0 0 auto; height: 36px; padding: 0 11px;
+  border-radius: 999px; border: 1px solid var(--panel-border);
+  background: rgba(201,162,39,0.18); color: var(--text);
+  font-size: 12px; font-weight: 600; white-space: nowrap;
+  box-shadow: var(--shadow-2); cursor: pointer;
+  touch-action: none; user-select: none; -webkit-user-select: none;
+}
+.quick-say-mic:disabled { opacity: .45; cursor: not-allowed; }
+.quick-say-mic.is-recording,
+#im-chat-mic.is-recording {
+  background: #d8483a; color: #fff; border-color: #ff9a8f;
+  box-shadow: 0 0 0 3px rgba(216,72,58,.28);
 }
 .quick-say[hidden] { display: none !important; }
 .quick-say-chips {
+  flex: 1 1 auto; min-width: 0;
   display: flex; flex-wrap: nowrap; gap: 6px; overflow-x: auto;
   padding: 5px 8px; border-radius: 999px;
   background: var(--panel-bg); border: 1px solid var(--panel-border-soft);
@@ -1069,6 +1172,8 @@ canvas.game-canvas {
 }
 .net-modal-body .net-code { width: 100%; box-sizing: border-box; }
 .net-copy-btn { display: block; margin-top: 8px; }
+.net-link-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.net-link-actions .net-copy-btn { flex: 1 1 auto; margin-top: 0; }
 /* 快速房间：公共信令一键连接 / 离线二维码 */
 .net-quick { margin: 10px 0 14px; padding: 10px; border: 1px solid var(--hairline); border-radius: 8px; }
 .net-quick-row { display: flex; gap: 8px; flex-wrap: wrap; }
@@ -1133,9 +1238,10 @@ canvas.game-canvas {
   .btn-mini { padding: 0 7px; font-size: 11px; height: 24px; }
   /* 手机端：联机会话收成底部抽屉（占据控制栏上方，不再压在控制栏/面板上）；默认收起由气泡唤起 */
   .im-dock {
-    left: 8px !important; right: 8px; top: auto !important; bottom: 58px !important;
-    width: auto; max-width: none; max-height: 46vh; z-index: 45;
+    left: 8px !important; right: 8px !important; top: auto !important; bottom: 58px !important;
+    width: auto !important; max-width: none; max-height: 52vh; z-index: 45;
   }
+  .im-mnemonic-text.is-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   /* 联机面板打开时让位（z 76 盖住它只会造成叠层噪声） */
   #net-panel.is-visible ~ #im-dock { display: none !important; }
   /* 弹幕：2 轨并下移到 HUD 下方，旧版 30px 层高把第 2–4 轨裁掉 */
@@ -1143,8 +1249,9 @@ canvas.game-canvas {
   .danmaku-item { font-size: 11.5px; padding: 1px 6px; }
   /* 气泡默认位置抬高到快捷发言条之上 */
   .im-bubble { bottom: 104px; }
-  /* 快捷发言条：贴控制栏上方通栏 */
+  /* 快捷发言条：贴控制栏上方通栏（语音键 + 短语芯片） */
   .quick-say { left: 8px; right: 8px; bottom: 58px; transform: none; max-width: none; }
+  .quick-say-mic { height: 38px; padding: 0 10px; }
   .quick-say-chips { max-width: 100%; }
   /* 预检浮层移动端降噪：只留标题+结论，不占屏、不压 HUD */
   .net-preflight {
@@ -1156,4 +1263,15 @@ canvas.game-canvas {
   .net-preflight .pf-items { display: none; }
   .net-preflight .pf-head { margin-bottom: 0; font-size: 11px; }
   .net-preflight .pf-summary { margin-top: 4px; padding-top: 4px; font-size: 11px; }
+  /* 设置抽屉：移动端底部面板（不遮挡顶部棋盘） */
+  .settings-panel {
+    top: auto; left: 8px; right: 8px; bottom: 58px;
+    width: auto; max-height: 68vh;
+    transform: translateY(10px);
+    border-radius: 14px;
+  }
+  .settings-panel.is-visible { transform: translateY(0); }
+  /* 底部抽屉打开时收起预检浮层，避免盖住身份页主按钮（预检结论仍会进联机面板提示） */
+  #im-dock.is-visible:not(.is-collapsed) ~ #net-preflight,
+  #settings-panel.is-visible ~ #net-preflight { display: none !important; }
 }

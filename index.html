@@ -232,45 +232,66 @@
     <div class="move-log-empty">尚无着法</div>
   </section>
 
-  <!-- 底部控制栏（UI-FIX-123：按 视图 / 对局 / 辅助 分组） -->
-  <nav id="controls">
-    <div class="control-group" data-group="view">
-      <span class="control-group-label">视图</span>
-      <button id="btn-follow-cam" class="btn" type="button" aria-pressed="true">棋子居中</button>
-      <button id="btn-flip" class="btn" type="button">翻转视角</button>
-      <button id="btn-top" class="btn" type="button">俯视视角</button>
-    </div>
-    <div class="control-group" data-group="game">
-      <span class="control-group-label">对局</span>
-      <button id="btn-undo" class="btn" type="button">悔棋</button>
-      <button id="btn-restart" class="btn btn-primary" type="button">重新开局</button>
-      <button id="btn-resign" class="btn btn-danger" type="button">认输</button>
-      <button id="btn-net" class="btn" type="button" aria-pressed="false">联机对战</button>
-    </div>
-    <div class="control-group" data-group="assist">
-      <span class="control-group-label">辅助</span>
-      <div class="control-field">
-        <label for="select-difficulty">难度</label>
-        <select id="select-difficulty">
-          <option value="1">入门</option>
-          <option value="2" selected>进阶</option>
-          <option value="3">高手</option>
-          <option value="4">大师</option>
-        </select>
-      </div>
-      <button id="btn-ai" class="btn" type="button">人机 开</button>
-      <button id="btn-sound" class="btn" type="button" aria-pressed="true">音效 开</button>
-      <button id="btn-ambient" class="btn" type="button" aria-pressed="true">环境 开</button>
-      <div class="control-field">
-        <label for="range-ambient">背景</label>
-        <input id="range-ambient" class="vol-slider" type="range" min="0" max="100" step="1" value="34" />
-      </div>
-      <div class="control-field">
-        <label for="range-sfx">棋子</label>
-        <input id="range-sfx" class="vol-slider" type="range" min="0" max="100" step="1" value="100" />
-      </div>
-    </div>
+  <!-- 底部主操作栏（极简：只留核心对局操作 + 设置入口；视图/辅助全部收进设置抽屉） -->
+  <nav id="controls" aria-label="主操作">
+    <button id="btn-undo" class="btn" type="button">悔棋</button>
+    <button id="btn-restart" class="btn btn-primary" type="button">重新开局</button>
+    <button id="btn-resign" class="btn btn-danger" type="button">认输</button>
+    <button id="btn-net" class="btn" type="button" aria-pressed="false">联机对战</button>
+    <button id="btn-settings" class="btn btn-settings" type="button" aria-expanded="false" aria-controls="settings-panel">设置</button>
   </nav>
+
+  <!-- 设置抽屉（移动端底部面板 / 桌面右侧抽屉）：分组收纳视图与辅助，保留原控件 id -->
+  <div id="settings-backdrop" class="settings-backdrop" aria-hidden="true"></div>
+  <aside id="settings-panel" class="settings-panel" role="dialog" aria-modal="true" aria-labelledby="settings-title" aria-hidden="true">
+    <header class="settings-head">
+      <span id="settings-title" class="export-title">设置</span>
+      <button id="btn-settings-close" class="panel-close" type="button" aria-label="关闭设置">×</button>
+    </header>
+    <div class="settings-body">
+      <section class="settings-section">
+        <h3 class="settings-section-title">对局</h3>
+        <div class="settings-row">
+          <button id="btn-ai" class="btn" type="button">人机 开</button>
+          <div class="control-field">
+            <label for="select-difficulty">难度</label>
+            <select id="select-difficulty">
+              <option value="1">入门</option>
+              <option value="2" selected>进阶</option>
+              <option value="3">高手</option>
+              <option value="4">大师</option>
+            </select>
+          </div>
+        </div>
+      </section>
+      <section class="settings-section">
+        <h3 class="settings-section-title">声音</h3>
+        <div class="settings-row">
+          <button id="btn-sound" class="btn" type="button" aria-pressed="true">音效 开</button>
+          <button id="btn-ambient" class="btn" type="button" aria-pressed="true">环境 开</button>
+        </div>
+        <div class="settings-row settings-slider">
+          <label for="range-sfx">棋子音量</label>
+          <input id="range-sfx" class="vol-slider" type="range" min="0" max="100" step="1" value="100" />
+          <span id="val-sfx" class="settings-val">100</span>
+        </div>
+        <div class="settings-row settings-slider">
+          <label for="range-ambient">背景音量</label>
+          <input id="range-ambient" class="vol-slider" type="range" min="0" max="100" step="1" value="34" />
+          <span id="val-ambient" class="settings-val">34</span>
+        </div>
+      </section>
+      <section class="settings-section">
+        <h3 class="settings-section-title">视角</h3>
+        <div class="settings-row">
+          <button id="btn-follow-cam" class="btn" type="button" aria-pressed="true">棋子居中</button>
+          <button id="btn-flip" class="btn" type="button">翻转视角</button>
+          <button id="btn-top" class="btn" type="button">俯视视角</button>
+        </div>
+        <p class="settings-hint">设置会自动保存在本机：人机 / 难度 / 音效 / 环境音 / 两路音量 / 视角 / 昵称 / 复盘间隔。</p>
+      </section>
+    </div>
+  </aside>
 
   <!-- 结束面板 -->
   <div id="game-over" aria-hidden="true">
@@ -356,79 +377,94 @@
         <div id="net-link-field" class="net-field" hidden>
           <label for="net-link">房间链接</label>
           <textarea id="net-link" class="net-code" rows="2" readonly spellcheck="false"></textarea>
-          <button id="btn-net-link-copy" class="btn net-copy-btn" type="button">复制房间链接</button>
+          <div class="net-link-actions">
+            <button id="btn-net-share" class="btn btn-primary net-copy-btn" type="button">一键分享房间</button>
+            <button id="btn-net-link-copy" class="btn net-copy-btn" type="button">复制房间链接</button>
+          </div>
         </div>
       </div>
       <p class="net-hint">房间二维码与链接可随时分享；只有连不上时才需要用「离线手动模式」互贴对局码。</p>
     </div>
   </div>
 
-  <!-- 联机会话面板：仅联机态显示，左下角停靠；身份/连接/SAS/聊天在此，四角固定 UI 不受影响。 -->
+  <!-- 联机会话面板：仅联机态显示。顶部分「聊天 / 身份」两个 Tab，各管一件事，避免把身份/保险箱/安全码/聊天全堆一列。 -->
   <section id="im-dock" class="im-dock" aria-hidden="true">
     <header class="im-dock-head">
       <svg class="fn-icon" aria-hidden="true"><use href="#ic-chat"/></svg>
       <span class="im-dock-title">联机会话</span>
-      <span id="im-identity-badge" class="im-identity-badge">未设置</span>
+      <button id="im-identity-badge" class="im-identity-badge" type="button" title="查看身份设置">未设身份</button>
       <button id="im-dock-toggle" class="im-dock-toggle" type="button" aria-expanded="true" aria-label="收起联机会话">
         <svg class="state-caret" data-icon-open="#ic-chevron-down" data-icon-closed="#ic-chevron-right" aria-hidden="true"><use href="#ic-chevron-down"/></svg>
       </button>
     </header>
+    <div class="im-dock-tabs" role="tablist" aria-label="联机会话分区">
+      <button id="im-tab-chat" class="im-tab is-active" type="button" role="tab" aria-selected="true" aria-controls="im-pane-chat">聊天</button>
+      <button id="im-tab-id" class="im-tab" type="button" role="tab" aria-selected="false" aria-controls="im-pane-id">身份</button>
+    </div>
     <div class="im-dock-body">
-      <details class="im-identity">
-        <summary>
-          <svg class="fn-icon" aria-hidden="true"><use href="#ic-shield"/></svg>
-          <span>身份</span>
-          <svg class="state-caret" data-icon-open="#ic-chevron-down" data-icon-closed="#ic-chevron-right" aria-hidden="true"><use href="#ic-chevron-right"/></svg>
-        </summary>
-        <div class="im-identity-body">
-          <p class="im-hint">私钥由你自持：恢复码仅在本机内存派生身份，项目不上传、不保存。丢失恢复码即失去身份，请离线抄写保管。</p>
-          <!-- 本机快速解锁：生物识别轻触 / PIN；记住后刷新免输恢复码。凭据随设备，换设备请用恢复码。 -->
-          <div id="im-vault-box" class="im-vault" hidden>
-            <div id="im-vault-status" class="im-vault-status"></div>
-            <div class="im-vault-row">
-              <input id="im-vault-pin" class="net-input" type="password" inputmode="numeric" autocomplete="off" maxlength="32" placeholder="本机 PIN（6 位以上）" />
-              <button id="im-vault-unlock" class="btn" type="button">快速解锁</button>
-            </div>
-            <div class="im-vault-row im-vault-secondary">
-              <button id="im-vault-remember" class="btn" type="button">记住本机</button>
-              <button id="im-vault-forget" class="btn" type="button">忘记本机</button>
-            </div>
-          </div>
-          <div class="im-identity-actions">
-            <button id="im-id-generate" class="btn" type="button">生成恢复码</button>
-            <button id="im-id-restore" class="btn" type="button">用恢复码恢复</button>
-          </div>
-          <div id="im-mnemonic-box" class="im-mnemonic" hidden>
-            <div id="im-mnemonic-text" class="im-mnemonic-text"></div>
-            <label for="im-mnemonic-input" class="im-field-label">请逐词抄写后，重新输入以确认</label>
-            <input id="im-mnemonic-input" class="net-input" type="text" autocomplete="off" placeholder="输入 12 个英文词，空格分隔" />
-            <button id="im-mnemonic-confirm" class="btn" type="button">确认设置身份</button>
-            <label class="im-inline-check"><input id="im-mnemonic-remember" type="checkbox" /> 记住本机（下次免输恢复码）</label>
-          </div>
-        </div>
-      </details>
-      <div id="im-sas" class="im-sas" hidden>
-        <div class="im-sas-label">可选核验 · 与对方核对安全码</div>
-        <div id="im-sas-code" class="im-sas-code"></div>
-        <div class="im-sas-note"></div>
-        <button id="im-sas-confirm" class="btn" type="button">已核对，标记为已核验</button>
-      </div>
-      <div class="im-chat">
+      <!-- ① 聊天 -->
+      <div id="im-pane-chat" class="im-pane is-active" role="tabpanel" aria-labelledby="im-tab-chat">
         <div class="im-chat-headbar">
-          <svg class="fn-icon" aria-hidden="true"><use href="#ic-chat"/></svg>
-          <span>聊天</span>
           <span id="im-chat-count" class="im-chat-count">(0)</span>
           <button id="im-danmaku-toggle" class="im-danmaku-toggle btn btn-mini" type="button" aria-pressed="true">弹幕 开</button>
         </div>
         <div id="im-chat-log" class="im-chat-log" aria-live="polite"></div>
-        <div class="im-chat-quick" id="im-chat-quick"></div>
         <div class="im-chat-compose">
-          <input id="im-chat-input" class="net-input" type="text" maxlength="280" autocomplete="off" placeholder="输入消息…" />
+          <input id="im-chat-input" class="net-input" type="text" maxlength="280" autocomplete="off" placeholder="输入消息…（长按右侧「语音」可发语音）" />
+          <button id="im-chat-mic" class="btn" type="button" aria-label="按住说话" title="按住说话">语音</button>
           <button id="im-chat-send" class="btn" type="button" aria-label="发送">
             <svg class="fn-icon" aria-hidden="true"><use href="#ic-send"/></svg>
           </button>
         </div>
         <p id="im-chat-reason" class="im-chat-reason"></p>
+        <div class="im-chat-quick" id="im-chat-quick"></div>
+      </div>
+
+      <!-- ② 身份：一屏只回答三个问题（现在是什么状态 / 下一步点什么 / 恢复码是什么） -->
+      <div id="im-pane-id" class="im-pane" role="tabpanel" aria-labelledby="im-tab-id" hidden>
+        <div class="im-id-hero">
+          <div id="im-id-title" class="im-id-title">设置棋友身份</div>
+          <p id="im-id-desc" class="im-id-desc">用于联机聊天与弹幕的身份标识。无需注册、不上传服务器。</p>
+        </div>
+        <div id="im-id-primary-row" class="im-id-actions">
+          <button id="im-id-generate" class="btn btn-primary" type="button">创建我的身份</button>
+          <button id="im-id-restore" class="btn" type="button">已有恢复码</button>
+        </div>
+        <div id="im-vault-box" class="im-vault" hidden>
+          <div id="im-vault-status" class="im-vault-status"></div>
+          <div id="im-vault-pin-row" class="im-vault-row">
+            <input id="im-vault-pin" class="net-input" type="password" inputmode="numeric" autocomplete="off" maxlength="32" placeholder="输入本机 PIN（6 位以上）" />
+            <button id="im-vault-unlock" class="btn" type="button">解锁</button>
+          </div>
+          <div class="im-vault-row im-vault-secondary">
+            <button id="im-vault-remember" class="btn" type="button">记住本机（下次免输）</button>
+            <button id="im-vault-forget" class="btn" type="button">忘记本机</button>
+          </div>
+        </div>
+        <div id="im-mnemonic-box" class="im-mnemonic" hidden>
+          <div id="im-mnemonic-title" class="im-mnemonic-title">你的 12 词恢复码</div>
+          <p id="im-mnemonic-warn" class="im-mnemonic-warn"></p>
+          <div id="im-mnemonic-text" class="im-mnemonic-text"></div>
+          <div id="im-mnemonic-copy-row" class="im-mnemonic-actions">
+            <button id="im-mnemonic-copy" class="btn btn-mini" type="button">复制恢复码</button>
+          </div>
+          <input id="im-mnemonic-input" class="net-input" type="text" autocomplete="off" placeholder="粘贴 12 个英文词，空格分隔" hidden />
+          <label id="im-mnemonic-ack-row" class="im-inline-check" hidden><input id="im-mnemonic-ack" type="checkbox" /> 我已抄写并妥善保存恢复码</label>
+          <div class="im-mnemonic-actions">
+            <button id="im-mnemonic-confirm" class="btn btn-primary" type="button">确认</button>
+            <button id="im-mnemonic-cancel" class="btn" type="button">取消</button>
+          </div>
+        </div>
+        <div id="im-sas" class="im-sas" hidden>
+          <div class="im-sas-label">可选核验 · 与对方核对安全码</div>
+          <div id="im-sas-code" class="im-sas-code"></div>
+          <div class="im-sas-note"></div>
+          <button id="im-sas-confirm" class="btn" type="button">已核对，标记为已核验</button>
+        </div>
+        <details class="im-id-help">
+          <summary>恢复码是什么？为什么要保存？</summary>
+          <p>身份由本机根据 12 词恢复码计算，不上传服务器、无需注册。任何人拿到恢复码都能以你的身份发言，请离线抄写；换设备或清除浏览器数据后也靠它恢复。记住本机后可用生物识别或 PIN 免输恢复码。</p>
+        </details>
       </div>
     </div>
   </section>
@@ -466,6 +502,7 @@
 
   <!-- 不打开聊天框的快捷发言条（联机且可发言时显示，一键直发；由 HUD 渲染芯片） -->
   <div id="quick-say" class="quick-say" hidden role="group" aria-label="快捷发言">
+    <button id="quick-say-mic" class="quick-say-mic" type="button" aria-label="按住说话">按住说话</button>
     <div id="quick-say-chips" class="quick-say-chips"></div>
   </div>
 

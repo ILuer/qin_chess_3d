@@ -9,6 +9,11 @@
 import {
   RED, BLACK, SIDE_NAMES, PIECE_NAMES, PALETTE, TIMING, PT
 } from '../core/constants.ts';
+import { base64UrlToBytes } from '../net/bin.ts';
+import {
+  downmixResampleToInt16, encodeMuLawPcm, muLawToFloat32,
+  VOICE_SAMPLE_RATE, VOICE_MAX_MS
+} from '../voiceClip.ts';
 
 const $ = (sel: string, root: Document = document): any => root.querySelector(sel);
 const $$ = (sel: string, root: Document = document): any[] => Array.from(root.querySelectorAll(sel));
@@ -327,6 +332,25 @@ export class HUD {
   gameOverNext: any;        // T-003：「下一局由 X 执红先走」
   // —— T-IM：身份 + 聊天抽屉 ——
   imIdentityBadge: any;
+  imTabChat: any;
+  imTabId: any;
+  imPaneChat: any;
+  imPaneId: any;
+  imIdTitle: any;
+  imIdDesc: any;
+  imIdPrimaryRow: any;
+  imMnemonicTitle: any;
+  imMnemonicWarn: any;
+  imMnemonicCopyRow: any;
+  imMnemonicCopy: any;
+  imMnemonicAckRow: any;
+  imMnemonicAck: any;
+  imMnemonicCancel: any;
+  imVaultPinRow: any;
+  _identityShort: string | null = null;
+  _vaultState: { has: boolean; kdf: 'prf' | 'pin' | null; unlocked: boolean; uidShort: string | null } | null = null;
+  _mnemonicMode: 'create' | 'restore' | null = null;
+  _pendingMnemonic = '';
   imIdGenerate: any;
   imIdRestore: any;
   imMnemonicBox: any;
@@ -356,7 +380,23 @@ export class HUD {
   imBubbleCount: any;
   quickSay: any;
   quickSayChips: any;
+  quickSayMic: any;
+  imChatMic: any;
   _chatPhrases: ReadonlyArray<string> = [];
+  // —— 语音消息（按住说话 / 接收自动播放 / 弹幕喇叭状态）——
+  _voiceAllowed = true;
+  _voiceRecorder: any = null;
+  _voiceStream: any = null;
+  _voiceChunks: Blob[] = [];
+  _voiceStartAt = 0;
+  _voiceRecording = false;
+  _voiceTimer: ReturnType<typeof setTimeout> | null = null;
+  _voiceCtx: AudioContext | null = null;
+  _voiceSource: AudioBufferSourceNode | null = null;
+  _voicePlayingKey: string | null = null;
+  _voiceMsgs: Map<string, any> = new Map();
+  _chatEnabled = false;
+  _chatReason = '';
   danmakuToggle: any;
   imChatReason: any;
   gameoverChat: any;
@@ -393,6 +433,7 @@ export class HUD {
   netLinkField: any;
   netLink: any;
   btnNetLinkCopy: any;
+  btnNetShare: any;
   _netModalPhase: NetPhase | null;  // 阶段切换时重置「已关闭」，同一阶段内尊重用户关闭
   _netModalDismissed: boolean;
   /** T-008 悔棋确认浮层：只做语义回调，昵称等信息一律 textContent 写入。 */
@@ -501,6 +542,21 @@ export class HUD {
 
     // —— T-IM：身份 + 聊天抽屉 ——
     this.imIdentityBadge = $('#im-identity-badge');
+    this.imTabChat = $('#im-tab-chat');
+    this.imTabId = $('#im-tab-id');
+    this.imPaneChat = $('#im-pane-chat');
+    this.imPaneId = $('#im-pane-id');
+    this.imIdTitle = $('#im-id-title');
+    this.imIdDesc = $('#im-id-desc');
+    this.imIdPrimaryRow = $('#im-id-primary-row');
+    this.imMnemonicTitle = $('#im-mnemonic-title');
+    this.imMnemonicWarn = $('#im-mnemonic-warn');
+    this.imMnemonicCopyRow = $('#im-mnemonic-copy-row');
+    this.imMnemonicCopy = $('#im-mnemonic-copy');
+    this.imMnemonicAckRow = $('#im-mnemonic-ack-row');
+    this.imMnemonicAck = $('#im-mnemonic-ack');
+    this.imMnemonicCancel = $('#im-mnemonic-cancel');
+    this.imVaultPinRow = $('#im-vault-pin-row');
     this.imIdGenerate = $('#im-id-generate');
     this.imIdRestore = $('#im-id-restore');
     this.imMnemonicBox = $('#im-mnemonic-box');
@@ -531,6 +587,8 @@ export class HUD {
     this.imBubbleCount = $('#im-bubble-count');
     this.quickSay = $('#quick-say');
     this.quickSayChips = $('#quick-say-chips');
+    this.quickSayMic = $('#quick-say-mic');
+    this.imChatMic = $('#im-chat-mic');
     this.danmakuToggle = $('#im-danmaku-toggle');
     this.imChatReason = $('#im-chat-reason');
     this.gameoverChat = $('#gameover-chat');
@@ -575,6 +633,7 @@ export class HUD {
     this.netLinkField = $('#net-link-field');
     this.netLink = $('#net-link');
     this.btnNetLinkCopy = $('#btn-net-link-copy');
+    this.btnNetShare = $('#btn-net-share');
     this._netModalPhase = null;
     this._netModalDismissed = false;
 
@@ -737,6 +796,7 @@ export class HUD {
       });
     }
     if (this.btnNetLinkCopy) this.btnNetLinkCopy.addEventListener('click', () => this.copyRoomLink());
+    if (this.btnNetShare) this.btnNetShare.addEventListener('click', () => this.shareRoomLink());
 
     // —— T-005：码浮层（表现层只管开关/焦点，业务动作仍派发语义回调） ——
     if (this.btnNetCopy) {
@@ -1596,6 +1656,13 @@ export class HUD {
     this.opts.onNetLinkCopy?.(link);
   }
 
+  /** 一键分享房间：优先系统分享面板（onNetShare 内调用 navigator.share），不支持时由 main 回退复制。 */
+  private shareRoomLink(): void {
+    const link = this.netLink ? String((this.netLink as HTMLTextAreaElement).value || '') : '';
+    if (!link) { this.showToast('请先生成房间链接', 'warn'); return; }
+    this.opts.onNetShare?.(link);
+  }
+
   /** 座位列表：只写 textContent，昵称允许重名，靠座位标记 + 胜场区分。 */
   setNetSeats(entries: Array<{ name: string, seat: string, wins?: number }>): void {
     if (!this.netSeats) return;
@@ -1647,73 +1714,104 @@ export class HUD {
 
   /** 绑定身份入口 + 聊天输入/快捷短语/SAS 确认；只派发语义回调，逻辑在 main。 */
   private wireIMEvents(): void {
+    // —— 分区 Tab：聊天 / 身份（点顶部徽标也直达身份）——
+    if (this.imTabChat) this.imTabChat.addEventListener('click', () => this.setImTab('chat'));
+    if (this.imTabId) this.imTabId.addEventListener('click', () => this.setImTab('id'));
+    if (this.imIdentityBadge) this.imIdentityBadge.addEventListener('click', (ev: Event) => {
+      ev.stopPropagation();
+      if (this.imDock?.classList.contains('is-collapsed')) this.expandDock();
+      this.setImTab('id');
+    });
+
+    const closeMnemonic = (): void => {
+      this._mnemonicMode = null; this._pendingMnemonic = '';
+      if (this.imMnemonicBox) (this.imMnemonicBox as HTMLElement).hidden = true;
+      if (this.imMnemonicInput) (this.imMnemonicInput as HTMLInputElement).value = '';
+      if (this.imMnemonicAck) (this.imMnemonicAck as HTMLInputElement).checked = false;
+      if (this.imMnemonicConfirm) (this.imMnemonicConfirm as HTMLButtonElement).disabled = false;
+      this.renderIdentityPanel();
+      this.repositionDock();
+    };
+
+    // 创建身份：生成 12 词 → 展示并抄写/复制 → 勾选「已保存」→ 完成（不再要求逐词重敲确认）
     if (this.imIdGenerate) this.imIdGenerate.addEventListener('click', () => {
       const m = this.opts.onIdentityGenerate?.();
-      if (m && this.imMnemonicText) {
-        this.imMnemonicText.textContent = String(m);
-        if (this.imMnemonicBox) this.imMnemonicBox.hidden = false;
+      if (!m) { this.showToast('身份生成失败，请重试', 'error'); return; }
+      this._mnemonicMode = 'create';
+      this._pendingMnemonic = String(m);
+      if (this.imMnemonicTitle) this.imMnemonicTitle.textContent = '你的 12 词恢复码';
+      if (this.imMnemonicWarn) this.imMnemonicWarn.textContent = '请抄写或复制保存。丢失恢复码将无法找回身份，也不要发给别人。';
+      if (this.imMnemonicText) { this.renderMnemonicWords(String(m)); (this.imMnemonicText as HTMLElement).hidden = false; }
+      if (this.imMnemonicCopyRow) (this.imMnemonicCopyRow as HTMLElement).hidden = false;
+      if (this.imMnemonicInput) (this.imMnemonicInput as HTMLElement).hidden = true;
+      if (this.imMnemonicAckRow) (this.imMnemonicAckRow as HTMLElement).hidden = false;
+      if (this.imMnemonicAck) (this.imMnemonicAck as HTMLInputElement).checked = false;
+      if (this.imMnemonicConfirm) { this.imMnemonicConfirm.textContent = '完成，开始使用'; (this.imMnemonicConfirm as HTMLButtonElement).disabled = true; }
+      if (this.imIdPrimaryRow) (this.imIdPrimaryRow as HTMLElement).hidden = true;  // 展示恢复码期间收起入口按钮，聚焦一件事
+      if (this.imMnemonicBox) (this.imMnemonicBox as HTMLElement).hidden = false;
+      this.repositionDock();
+    });
+    if (this.imMnemonicAck) this.imMnemonicAck.addEventListener('change', () => {
+      if (this.imMnemonicConfirm && this._mnemonicMode === 'create') {
+        (this.imMnemonicConfirm as HTMLButtonElement).disabled = !(this.imMnemonicAck as HTMLInputElement).checked;
       }
     });
-    if (this.imIdRestore) this.imIdRestore.addEventListener('click', () => {
-      if (this.imMnemonicBox) this.imMnemonicBox.hidden = false;
-      if (this.imMnemonicText) this.imMnemonicText.textContent = '（在下方输入框粘贴恢复码后点「确认恢复」）';
+    if (this.imMnemonicCopy) this.imMnemonicCopy.addEventListener('click', () => {
+      const m = this._mnemonicMode === 'create' ? this._pendingMnemonic : String(this.imMnemonicInput?.value || '');
+      if (m) void this.copyText(m);
     });
-    if (this.imMnemonicConfirm) this.imMnemonicConfirm.addEventListener('click', async () => {
-      const raw = String(this.imMnemonicInput?.value || '').trim();
-      if (!raw) { this.showToast('请先输入 12 词恢复码', 'warn'); return; }
+    if (this.imIdRestore) this.imIdRestore.addEventListener('click', () => {
+      this._mnemonicMode = 'restore';
+      this._pendingMnemonic = '';
+      if (this.imMnemonicTitle) this.imMnemonicTitle.textContent = '输入恢复码';
+      if (this.imMnemonicWarn) this.imMnemonicWarn.textContent = '粘贴你之前保存的 12 个英文词（空格分隔）。';
+      if (this.imMnemonicText) (this.imMnemonicText as HTMLElement).hidden = true;
+      if (this.imMnemonicCopyRow) (this.imMnemonicCopyRow as HTMLElement).hidden = true;
+      if (this.imMnemonicInput) { (this.imMnemonicInput as HTMLElement).hidden = false; (this.imMnemonicInput as HTMLInputElement).value = ''; }
+      if (this.imMnemonicAckRow) (this.imMnemonicAckRow as HTMLElement).hidden = true;
+      if (this.imMnemonicConfirm) { this.imMnemonicConfirm.textContent = '恢复身份'; (this.imMnemonicConfirm as HTMLButtonElement).disabled = false; }
+      if (this.imIdPrimaryRow) (this.imIdPrimaryRow as HTMLElement).hidden = true;
+      if (this.imMnemonicBox) (this.imMnemonicBox as HTMLElement).hidden = false;
+      this.repositionDock();
+    });
+    if (this.imMnemonicCancel) this.imMnemonicCancel.addEventListener('click', closeMnemonic);
+    if (this.imMnemonicConfirm) this.imMnemonicConfirm.addEventListener('click', () => {
+      const raw = this._mnemonicMode === 'create' ? this._pendingMnemonic : String(this.imMnemonicInput?.value || '').trim();
+      if (!raw) { this.showToast('请先粘贴或输入 12 词恢复码', 'warn'); return; }
+      if (this._mnemonicMode === 'create' && !this.imMnemonicAck?.checked) {
+        this.showToast('请先勾选「我已抄写并妥善保存恢复码」', 'warn'); return;
+      }
       try {
         const short = this.opts.onIdentityRestore?.(raw);
         if (short) {
           this.setIdentityBadge(short);
-          if (this.imMnemonicBox) this.imMnemonicBox.hidden = true;
-          if (this.imMnemonicInput) this.imMnemonicInput.value = '';
-          // 勾选「记住本机」：优先生物识别，失败降级 PIN；要求先填 PIN 以防生物识别不可用。
-          if (this.imMnemonicRemember?.checked) {
-            const pin = String(this.imVaultPin?.value || '');
-            try {
-              const res = await this.opts.onIdentityRemember?.(pin, true);
-              if (res?.kdf === 'prf') this.showToast('身份已恢复并绑定到本机生物识别', 'success');
-              else if (res?.kdf === 'pin') this.showToast('生物识别不可用，已用 PIN 记住本机', 'success');
-            } catch (e) {
-              this.showToast(`身份已恢复，但记住本机失败：${(e as Error)?.message || ''}`, 'warn', 5);
-            }
-            if (this.imMnemonicRemember) this.imMnemonicRemember.checked = false;
-          } else {
-            this.showToast('身份已恢复（仅本机内存）', 'success');
-          }
+          closeMnemonic();
+          this.showToast('身份已就绪，可以开始聊天了', 'success', 2.2);
         }
       } catch (e) {
-        this.showToast((e as Error)?.message || '恢复码无效', 'error');
+        this.showToast((e as Error)?.message || '恢复码无效', 'error', 4);
       }
     });
-    // —— 本机保险箱：快速解锁 / 记住 / 忘记 ——
+    // —— 本机保险箱：按当前状态只露一个主操作（解锁 / 记住本机 / 忘记本机） ——
     if (this.imVaultUnlock) this.imVaultUnlock.addEventListener('click', async () => {
       const pin = String(this.imVaultPin?.value || '');
       try {
         const short = await this.opts.onVaultUnlock?.(pin);
-        if (short) {
-          this.setIdentityBadge(short);
-          if (this.imVaultPin) this.imVaultPin.value = '';
-          this.showToast('已快速解锁本机身份', 'success');
-        }
-      } catch (e) {
-        this.showToast((e as Error)?.message || '解锁失败', 'error', 5);
-      }
+        if (short) { this.setIdentityBadge(short); if (this.imVaultPin) this.imVaultPin.value = ''; this.showToast('身份已解锁', 'success', 2); }
+      } catch (e) { this.showToast((e as Error)?.message || '解锁失败', 'error', 4); }
     });
     if (this.imVaultRemember) this.imVaultRemember.addEventListener('click', async () => {
       const pin = String(this.imVaultPin?.value || '');
       try {
         const res = await this.opts.onIdentityRemember?.(pin, true);
-        if (res?.kdf === 'prf') this.showToast('已绑定到本机生物识别', 'success');
-        else if (res?.kdf === 'pin') this.showToast('已用 PIN 记住本机', 'success');
+        if (res?.kdf === 'prf') this.showToast('已绑定生物识别，下次刷新免输恢复码', 'success');
+        else if (res?.kdf === 'pin') this.showToast('已用 PIN 记住本机，下次刷新免输恢复码', 'success');
         if (this.imVaultPin) this.imVaultPin.value = '';
-      } catch (e) {
-        this.showToast((e as Error)?.message || '记住本机失败', 'error', 5);
-      }
+      } catch (e) { this.showToast((e as Error)?.message || '记住本机失败', 'error', 4); }
     });
     if (this.imVaultForget) this.imVaultForget.addEventListener('click', () => {
       this.opts.onVaultForget?.();
-      this.showToast('已忘记本机身份（恢复码仍可重新设置）', 'info', 4);
+      this.showToast('已忘记本机身份（可用恢复码重新设置）', 'info', 3.5);
     });
     if (this.imChatSend) this.imChatSend.addEventListener('click', () => this.submitChat());
     if (this.imChatInput) this.imChatInput.addEventListener('keydown', (ev: KeyboardEvent) => {
@@ -1739,6 +1837,17 @@ export class HUD {
       const phrase = String((chip as HTMLElement).dataset.phrase || '');
       if (phrase) this.opts.onChatSend?.(phrase);
     });
+    // 语音：按住说话（快捷发言条 + 聊天输入区各一个按钮，语义一致）。
+    const bindMic = (btn: any): void => {
+      if (!btn) return;
+      btn.addEventListener('pointerdown', (ev: Event) => { ev.preventDefault(); void this.startVoiceRecord(); });
+      btn.addEventListener('pointerup', (ev: Event) => { ev.preventDefault(); this.stopVoiceRecord(); });
+      btn.addEventListener('pointercancel', (ev: Event) => { ev.preventDefault(); this.stopVoiceRecord(); });
+      btn.addEventListener('pointerleave', (ev: PointerEvent) => { if (ev.pointerType === 'mouse' && this._voiceRecording) this.stopVoiceRecord(); });
+      btn.addEventListener('contextmenu', (ev: Event) => ev.preventDefault());
+    };
+    bindMic(this.quickSayMic);
+    bindMic(this.imChatMic);
 
     // —— 停靠面板折叠 / 状态箭头同步 ——
     if (this.imDockToggle) this.imDockToggle.addEventListener('click', () => this.toggleDock());
@@ -1807,41 +1916,112 @@ export class HUD {
     input.value = '';
   }
 
-  /** 身份徽标：一行「短码」，克制表达。 */
+  /** 联机会话分区切换：聊天 / 身份。 */
+  setImTab(name: 'chat' | 'id'): void {
+    const isId = name === 'id';
+    if (this.imTabChat) { this.imTabChat.classList.toggle('is-active', !isId); this.imTabChat.setAttribute('aria-selected', String(!isId)); }
+    if (this.imTabId) { this.imTabId.classList.toggle('is-active', isId); this.imTabId.setAttribute('aria-selected', String(isId)); }
+    if (this.imPaneChat) { this.imPaneChat.classList.toggle('is-active', !isId); (this.imPaneChat as HTMLElement).hidden = isId; }
+    if (this.imPaneId) { this.imPaneId.classList.toggle('is-active', isId); (this.imPaneId as HTMLElement).hidden = !isId; }
+    if (isId) this.renderIdentityPanel();
+    this.repositionDock();
+  }
+
+  /** 恢复码按 1–12 编号网格渲染（textContent，方便对照抄写）。 */
+  private renderMnemonicWords(m: string): void {
+    const box = this.imMnemonicText;
+    if (!box) return;
+    box.textContent = '';
+    box.classList.add('is-grid');
+    const words = String(m).trim().split(/\s+/).filter(Boolean);
+    words.forEach((w, i) => {
+      const span = document.createElement('span');
+      span.className = 'im-word';
+      const no = document.createElement('i');
+      no.textContent = String(i + 1);
+      span.appendChild(no);
+      span.appendChild(document.createTextNode(w));
+      box.appendChild(span);
+    });
+  }
+
+  /** 内容高度变化后重新贴靠气泡：桌面端防止展开后底部超出视口（移动端固定为底部抽屉，不锚定）。 */
+  private repositionDock(): void {
+    if (!this.imDock || this.isMobileLayout()) return;
+    if (!this.imDock.classList.contains('is-visible') || this.imDock.classList.contains('is-collapsed')) return;
+    requestAnimationFrame(() => { try { this.anchorDockToBubble(); } catch (e) { /* 忽略 */ } });
+  }
+
+  /** 身份徽标：一行「短码 / 未设身份」，点击可直达身份页。 */
   setIdentityBadge(short: string | null): void {
-    if (!this.imIdentityBadge) return;
-    this.imIdentityBadge.textContent = short ? `#${short}` : '未设置';
+    this._identityShort = short || null;
+    this.renderIdentityPanel();
   }
 
-  /** 本机保险箱状态：has=已记住；unlocked=当前身份即本机身份。文案一律 textContent。 */
+  /** 本机保险箱状态：has=已记住；unlocked=当前身份即本机身份。只存状态，渲染统一收口。 */
   setVaultState(s: { has: boolean; kdf: 'prf' | 'pin' | null; unlocked: boolean; uidShort: string | null }): void {
-    if (!this.imVaultBox) return;
-    this.imVaultBox.hidden = false; // 联机身份区常驻可见，状态文案随 has 变化
-    if (!this.imVaultStatus) return;
-    if (!s.has) {
-      this.imVaultStatus.textContent = '本机未记住身份 · 可用恢复码设置后勾选「记住本机」';
-      if (this.imVaultUnlock) this.imVaultUnlock.hidden = true;
-      if (this.imVaultRemember) this.imVaultRemember.hidden = false;
-      if (this.imVaultForget) this.imVaultForget.hidden = true;
-      return;
-    }
-    const how = s.kdf === 'prf' ? '生物识别' : 'PIN';
-    this.imVaultStatus.textContent = s.unlocked
-      ? `本机已记住（${how}）· #${s.uidShort || ''} · 已解锁`
-      : `本机已记住（${how}）· #${s.uidShort || ''} · 输入 PIN / 轻触生物识别解锁`;
-    if (this.imVaultUnlock) this.imVaultUnlock.hidden = s.unlocked;
-    if (this.imVaultRemember) this.imVaultRemember.hidden = true;
-    if (this.imVaultForget) this.imVaultForget.hidden = false;
+    this._vaultState = s;
+    this.renderIdentityPanel();
   }
 
-  /** 追加一条消息（纯 textContent）；按绝对阵营着色，点击可高亮（配合弹幕回溯）。 */
-  appendChatMessage(m: { from: string; uidShort: string; nick: string; text: string; mine?: boolean; seq?: number }): void {
+  /**
+   * 身份页唯一渲染入口：当前状态一句说清 + 只露一个主动作（创建/解锁/记住/忘记），
+   * 技术说明收进折叠帮助，避免旧版“恢复码/PIN/保险箱/三个按钮同时堆叠”。
+   */
+  private renderIdentityPanel(): void {
+    const short = this._identityShort;
+    const v = this._vaultState;
+    const active = !!short;
+    const hasVault = !!v?.has;
+    const how = v?.kdf === 'prf' ? '生物识别' : 'PIN';
+    if (this.imIdentityBadge) this.imIdentityBadge.textContent = active ? `#${short}` : (hasVault ? '本机已记住' : '未设身份');
+    if (this.imIdTitle) this.imIdTitle.textContent = active ? '身份已就绪' : (hasVault ? '解锁本机身份' : '设置棋友身份');
+    if (this.imIdDesc) {
+      this.imIdDesc.textContent = active
+        ? `当前身份 #${short}，可以正常聊天与发弹幕。`
+        : (hasVault ? `本机已记住身份 #${v?.uidShort || ''}，解锁即可开始聊天。` : '用于联机聊天与弹幕的身份标识。无需注册、不上传服务器。');
+    }
+    if (this.imIdPrimaryRow) (this.imIdPrimaryRow as HTMLElement).hidden = active;
+
+    if (this.imVaultBox) {
+      const showVault = hasVault || active;
+      (this.imVaultBox as HTMLElement).hidden = !showVault;
+      if (showVault) {
+        const needUnlock = hasVault && !active;
+        const canRemember = active && !hasVault;
+        if (this.imVaultStatus) {
+          if (active && hasVault && v?.unlocked) this.imVaultStatus.textContent = `已记住本机（${how}）· #${short} · 已解锁`;
+          else if (active) this.imVaultStatus.textContent = '仅本次有效：刷新后需重新输入恢复码。可记住本机，下次免输。';
+          else this.imVaultStatus.textContent = `本机已记住（${how}）· #${v?.uidShort || ''} · ${v?.kdf === 'prf' ? '轻触下方按钮解锁' : '输入 PIN 解锁'}`;
+        }
+        if (this.imVaultPinRow) (this.imVaultPinRow as HTMLElement).hidden = !(needUnlock || canRemember);
+        if (this.imVaultPin) {
+          (this.imVaultPin as HTMLElement).hidden = !!(needUnlock && v?.kdf === 'prf'); // 生物识别解锁无需 PIN 输入
+          (this.imVaultPin as HTMLInputElement).placeholder = needUnlock ? '输入本机 PIN（6 位以上）' : '设置 PIN（6 位以上，可选）';
+        }
+        if (this.imVaultUnlock) {
+          (this.imVaultUnlock as HTMLElement).hidden = !needUnlock;
+          (this.imVaultUnlock as HTMLButtonElement).textContent = v?.kdf === 'prf' ? '轻触解锁' : '输入 PIN 解锁';
+        }
+        if (this.imVaultRemember) {
+          (this.imVaultRemember as HTMLElement).hidden = !canRemember;
+          (this.imVaultRemember as HTMLButtonElement).textContent = '记住本机（下次免输）';
+        }
+        if (this.imVaultForget) (this.imVaultForget as HTMLElement).hidden = !hasVault;
+      }
+    }
+    this.repositionDock();
+  }
+
+  /** 追加一条消息（纯 textContent）；语音消息渲染为「语音 N 秒 + 播放」并尝试自动播放。 */
+  appendChatMessage(m: { from: string; uidShort: string; nick: string; text: string; mine?: boolean; seq?: number; voiceMs?: number; voiceData?: string }): void {
     if (!this.imChatList) return;
     const empty = this.imChatList.querySelector('.im-chat-empty');
     if (empty) empty.remove();
     const row = document.createElement('div');
     const seat = this._imSeatMap[m.from] || 'spectator';
-    row.className = `im-chat-row seat-${seat}` + (m.mine ? ' is-mine' : '');
+    const isVoice = !!m.voiceMs;
+    row.className = `im-chat-row seat-${seat}` + (m.mine ? ' is-mine' : '') + (isVoice ? ' is-voice' : '');
     if (typeof m.seq === 'number') row.dataset.seq = String(m.seq);
     row.dataset.uid = String(m.uidShort);
     const head = document.createElement('div');
@@ -1849,8 +2029,24 @@ export class HUD {
     const seatTag = seat === 'red' ? '红方' : seat === 'black' ? '黑方' : '观战';
     head.textContent = `${m.nick} · #${m.uidShort} · ${seatTag}${m.mine ? ' · 我' : ''}`;
     const body = document.createElement('div');
-    body.className = 'im-chat-text';
-    body.textContent = m.text; // 纯文本，杜绝 HTML 注入
+    body.className = 'im-chat-text' + (isVoice ? ' is-voice' : '');
+    if (isVoice) {
+      const key = this.voiceKeyOf(m);
+      if (m.voiceData) this._voiceMsgs.set(key, m);
+      const label = document.createElement('span');
+      label.className = 'im-voice-label';
+      label.textContent = `语音 ${(m.voiceMs! / 1000).toFixed(1)}s` + (m.voiceData ? '' : '（仅保留记录）');
+      body.appendChild(label);
+      const play = document.createElement('button');
+      play.type = 'button';
+      play.className = 'voice-play-btn';
+      play.textContent = '播放';
+      play.disabled = !m.voiceData;
+      play.addEventListener('click', (ev) => { ev.stopPropagation(); void this.playVoice(m); });
+      body.appendChild(play);
+    } else {
+      body.textContent = m.text; // 纯文本，杜绝 HTML 注入
+    }
     row.appendChild(head);
     row.appendChild(body);
     // 点击高亮：弹幕回溯时复用同一高亮类。
@@ -1862,6 +2058,8 @@ export class HUD {
     this.imChatList.scrollTop = this.imChatList.scrollHeight;
     this._imUnread++;
     this.refreshChatBadge();
+    // 语音消息：收到对端语音自动播放（用户手势策略拦截时退化为点击播放）。
+    if (isVoice && !m.mine && m.voiceData) void this.playVoice(m);
   }
 
   /** 弹幕回溯：按 uidShort + seq 定位抽屉里的对应记录并高亮、打开联机会话。 */
@@ -1909,6 +2107,8 @@ export class HUD {
 
   /** 禁用态：输入/发送置灰，title 给原因（纯语义，不弹窗）。 */
   setChatEnabled(enabled: boolean, reason: string): void {
+    this._chatEnabled = !!enabled;
+    this._chatReason = reason || '';
     if (this.imChatInput) {
       (this.imChatInput as HTMLInputElement).disabled = !enabled;
       (this.imChatInput as HTMLInputElement).title = reason || '';
@@ -1917,8 +2117,21 @@ export class HUD {
       (this.imChatSend as HTMLButtonElement).disabled = !enabled;
       (this.imChatSend as HTMLButtonElement).title = reason || '';
     }
+    if (this.imChatMic) {
+      const voiceOk = enabled && this._voiceAllowed;
+      (this.imChatMic as HTMLButtonElement).disabled = !voiceOk;
+      (this.imChatMic as HTMLButtonElement).title = voiceOk ? '按住说话' : (reason || '当前不能发言');
+    }
     // 触屏无 hover：禁用原因必须在输入区旁可见（title 不足以传达）。
     if (this.imChatReason) this.imChatReason.textContent = enabled ? '' : (reason || '');
+  }
+
+  /** 语音权限按角色同步：观战席禁用语音按钮（文字仍可用）。 */
+  setVoiceAllowed(allowed: boolean): void {
+    this._voiceAllowed = !!allowed;
+    if (this.quickSayMic && this.quickSayMic.disabled !== undefined && !this._voiceAllowed) {
+      this.quickSayMic.disabled = true;
+    }
   }
 
   /** 注入本局绝对阵营映射（host/guest 谁执红由 gameIndex 派生，观战恒灰）。 */
@@ -2119,40 +2332,65 @@ export class HUD {
   }
 
   /**
-   * 弹幕总线：昵称 + 喇叭图示（新消息发言中脉冲 2.2s 后转静态）+ 三色 + 自己边框；
-   * 移动端只取 2 轨避免被 30px 层高裁掉；reduced-motion/开关关闭时不飞。
-   * 点击回溯：CSS 已放行 item 的 pointer-events，点击可定位聊天记录。
+   * 弹幕总线（两种格式，按消息类型区分）：
+   *  - 文字弹幕：`玩家昵称：弹幕内容`
+   *  - 语音弹幕：`玩家昵称：喇叭图标`（播放中动态脉冲；点击可重播）；同时播放语音（由 appendChatMessage 触发）
+   * 三色 + 自己边框；移动端 2 轨；reduced-motion/开关关闭时不飞。
    */
-  pushDanmaku(m: { from: string; uidShort: string; nick: string; text: string; mine?: boolean; seq?: number }): void {
+  pushDanmaku(m: { from: string; uidShort: string; nick: string; text: string; mine?: boolean; seq?: number; voiceMs?: number; voiceData?: string }): void {
     if (!this._imDanmakuOn || !this.danmakuLayer) return;
     const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (reduced) return;
     const seat = this._imSeatMap[m.from] || 'spectator';
     const full = String(m.text || '');
+    const isVoice = !!m.voiceMs;
+    const key = this.voiceKeyOf(m);
     const item = document.createElement('div');
-    item.className = `danmaku-item seat-${seat} is-speaking` + (m.mine ? ' is-mine' : '');
-    item.title = full;                        // 正文放 title，弹幕本体只展示「昵称 + 喇叭」
+    item.className = `danmaku-item seat-${seat}${m.mine ? ' is-mine' : ''}${isVoice ? ' is-voice' : ''}`;
+    item.title = isVoice ? `语音 ${(m.voiceMs! / 1000).toFixed(1)} 秒（点击播放）` : full;
     const nickEl = document.createElement('span');
     nickEl.className = 'dm-nick';
-    nickEl.textContent = m.nick;
+    // 两种格式统一以「昵称：」开头
+    nickEl.textContent = `${m.nick}：`;
     item.appendChild(nickEl);
-    // 内联 SVG（不用 <use>：符号内部路径无法用 CSS 选中做动态）
-    const NS = 'http://www.w3.org/2000/svg';
-    const horn = document.createElementNS(NS, 'svg');
-    horn.setAttribute('viewBox', '0 0 24 24');
-    horn.setAttribute('class', 'dm-horn');
-    horn.setAttribute('aria-hidden', 'true');
-    const cone = document.createElementNS(NS, 'path');
-    cone.setAttribute('d', 'M4 9v6h4l5 4V5L8 9z');
-    cone.setAttribute('fill', 'currentColor');
-    const waves = document.createElementNS(NS, 'path');
-    waves.setAttribute('d', 'M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12');
-    waves.setAttribute('fill', 'none');
-    waves.setAttribute('stroke', 'currentColor');
-    waves.setAttribute('stroke-width', '2');
-    waves.setAttribute('stroke-linecap', 'round');
-    horn.appendChild(cone); horn.appendChild(waves);
-    item.appendChild(horn);
+    if (isVoice) {
+      if (m.voiceData) this._voiceMsgs.set(key, m);
+      item.dataset.voiceKey = key;
+      // 内联 SVG（不用 <use>：符号内部路径无法用 CSS 选中做动态）
+      const NS = 'http://www.w3.org/2000/svg';
+      const horn = document.createElementNS(NS, 'svg');
+      horn.setAttribute('viewBox', '0 0 24 24');
+      horn.setAttribute('class', 'dm-horn');
+      horn.setAttribute('aria-hidden', 'true');
+      const cone = document.createElementNS(NS, 'path');
+      cone.setAttribute('d', 'M4 9v6h4l5 4V5L8 9z');
+      cone.setAttribute('fill', 'currentColor');
+      const waves = document.createElementNS(NS, 'path');
+      waves.setAttribute('d', 'M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12');
+      waves.setAttribute('fill', 'none');
+      waves.setAttribute('stroke', 'currentColor');
+      waves.setAttribute('stroke-width', '2');
+      waves.setAttribute('stroke-linecap', 'round');
+      horn.appendChild(cone); horn.appendChild(waves);
+      item.appendChild(horn);
+      // 语音：喇叭动态由播放状态驱动；自己刚发出发言动画 1.8s 后静止
+      if (this._voicePlayingKey === key) item.classList.add('is-speaking');
+      if (m.mine) {
+        item.classList.add('is-speaking');
+        setTimeout(() => { if (item.isConnected) item.classList.remove('is-speaking'); }, 1800);
+      }
+      item.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (m.voiceData) void this.playVoice(m);
+        else this.highlightChatRecord(String(m.uidShort), typeof m.seq === 'number' ? m.seq : null);
+      });
+    } else {
+      const textEl = document.createElement('span');
+      textEl.className = 'dm-text';
+      textEl.textContent = full.length > 60 ? full.slice(0, 60) + '…' : full;
+      item.appendChild(textEl);
+      item.addEventListener('click', () => this.highlightChatRecord(String(m.uidShort), typeof m.seq === 'number' ? m.seq : null));
+    }
     // 轨道错峰：同屏最多 8 条，超出移除最早一条；移动端 2 轨，桌面 4 轨。
     const lanes = this.danmakuLayer.childElementCount;
     if (lanes >= 8) this.danmakuLayer.firstElementChild?.remove();
@@ -2162,12 +2400,183 @@ export class HUD {
     item.style.animationDuration = `${9 + (lanes % 3)}s`;
     item.dataset.uid = String(m.uidShort);
     if (typeof m.seq === 'number') item.dataset.seq = String(m.seq);
-    item.addEventListener('click', () => this.highlightChatRecord(String(m.uidShort), typeof m.seq === 'number' ? m.seq : null));
     item.addEventListener('animationend', () => item.remove());
     this.danmakuLayer.appendChild(item);
-    // 发言状态脉冲：新消息 2.2s 内喇叭动态，之后保持静态喇叭。
-    setTimeout(() => { if (item.isConnected) item.classList.remove('is-speaking'); }, 2200);
     this.danmakuLayer.classList.add('is-visible');
+  }
+
+  // —— 语音消息：录音 / 编码 / 播放 / 弹幕喇叭状态 ——
+
+  private voiceKeyOf(m: { uidShort?: string; seq?: number }): string {
+    return `${m.uidShort || ''}:${typeof m.seq === 'number' ? m.seq : ''}`;
+  }
+
+  private ensureVoiceCtx(): AudioContext | null {
+    try {
+      if (!this._voiceCtx) {
+        const AC = (window as any).AudioContext || (window as any).webkitAudioContext;
+        if (!AC) return null;
+        this._voiceCtx = new AC() as AudioContext;
+      }
+      return this._voiceCtx;
+    } catch (e) { return null; }
+  }
+
+  private setVoiceDanmakuSpeaking(key: string, on: boolean): void {
+    if (!this.danmakuLayer) return;
+    const items = Array.from(this.danmakuLayer.querySelectorAll('.danmaku-item.is-voice')) as HTMLElement[];
+    for (const el of items) if (el.dataset.voiceKey === key) el.classList.toggle('is-speaking', on);
+  }
+
+  private stopVoicePlayback(updateDanmaku = true): void {
+    const oldKey = this._voicePlayingKey;
+    if (this._voiceSource) {
+      try { this._voiceSource.onended = null; this._voiceSource.stop(); } catch (e) { /* 已停止 */ }
+    }
+    this._voiceSource = null;
+    this._voicePlayingKey = null;
+    if (updateDanmaku && oldKey) this.setVoiceDanmakuSpeaking(oldKey, false);
+  }
+
+  /** 播放一条语音消息（WebAudio 直接按 μ-law 解码样本播放，无需 media-src/CSP 放行）。 */
+  async playVoice(m: { uidShort?: string; seq?: number; voiceData?: string }): Promise<void> {
+    if (!m.voiceData) { this.showToast('该语音已过期（仅保留记录）', 'warn', 2.2); return; }
+    const ctx = this.ensureVoiceCtx();
+    if (!ctx) { this.showToast('当前浏览器不支持语音播放', 'warn', 2.2); return; }
+    const key = this.voiceKeyOf(m);
+    this.stopVoicePlayback(true);
+    try { await ctx.resume(); } catch (e) { /* 被自动播放策略拦截 */ }
+    if (ctx.state !== 'running') {
+      this.setVoiceDanmakuSpeaking(key, false);
+      this.showToast('点击语音消息或弹幕喇叭即可播放', 'info', 2.2);
+      return;
+    }
+    try {
+      const bytes = base64UrlToBytes(m.voiceData);
+      const samples = muLawToFloat32(bytes);
+      const buf = ctx.createBuffer(1, Math.max(1, samples.length), VOICE_SAMPLE_RATE);
+      buf.copyToChannel(samples as unknown as Float32Array<ArrayBuffer>, 0);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      this._voiceSource = src;
+      this._voicePlayingKey = key;
+      src.onended = () => {
+        if (this._voicePlayingKey === key) {
+          this._voiceSource = null;
+          this._voicePlayingKey = null;
+          this.setVoiceDanmakuSpeaking(key, false);
+        }
+      };
+      this.setVoiceDanmakuSpeaking(key, true);
+      src.start();
+    } catch (e) {
+      this._voiceSource = null;
+      this._voicePlayingKey = null;
+      this.setVoiceDanmakuSpeaking(key, false);
+      this.showToast('语音播放失败', 'warn', 2.2);
+    }
+  }
+
+  private setVoiceRecordingUI(on: boolean): void {
+    for (const btn of [this.quickSayMic, this.imChatMic]) {
+      if (!btn) continue;
+      btn.classList.toggle('is-recording', on);
+      if (btn === this.quickSayMic) btn.textContent = on ? '松开发送…' : '按住说话';
+      else btn.textContent = on ? '松开' : '语音';
+    }
+  }
+
+  /** 按住说话：录音 → 8kHz μ-law → onVoiceSend(bytes, durMs)。上限 4s，松手自动停止并发送。 */
+  private async startVoiceRecord(): Promise<void> {
+    if (this._voiceRecording) return;
+    if (!this._chatEnabled || !this._voiceAllowed) {
+      this.showToast(this._chatReason || '当前不能发言', 'warn', 2.2);
+      return;
+    }
+    const md = navigator.mediaDevices as any;
+    if (!md || typeof md.getUserMedia !== 'function' || typeof MediaRecorder === 'undefined') {
+      this.showToast('当前浏览器不支持语音消息（建议用 Chrome/Edge 或手机浏览器）', 'warn', 2.8);
+      return;
+    }
+    let stream: MediaStream;
+    try {
+      stream = await md.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    } catch (e) {
+      this.showToast('无法使用麦克风：请检查浏览器麦克风权限', 'warn', 2.8);
+      return;
+    }
+    // 在用户手势内解锁音频上下文
+    const ctx = this.ensureVoiceCtx();
+    try { await ctx?.resume(); } catch (e) { /* 忽略 */ }
+    const mimes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
+    const mimeType = mimes.find(t => { try { return (MediaRecorder as any).isTypeSupported?.(t); } catch (e) { return false; } }) || '';
+    let rec: MediaRecorder;
+    try {
+      rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    } catch (e) {
+      try { stream.getTracks().forEach(t => t.stop()); } catch (e2) { /* 忽略 */ }
+      this.showToast('无法启动录音', 'warn', 2.2);
+      return;
+    }
+    this._voiceStream = stream;
+    this._voiceRecorder = rec;
+    this._voiceChunks = [];
+    this._voiceStartAt = performance.now();
+    this._voiceRecording = true;
+    rec.ondataavailable = (ev: BlobEvent) => { if (ev.data && ev.data.size > 0) this._voiceChunks.push(ev.data); };
+    rec.onstop = () => { void this.finishVoiceRecord(); };
+    try { rec.start(); } catch (e) {
+      this._voiceRecording = false;
+      try { stream.getTracks().forEach(t => t.stop()); } catch (e2) { /* 忽略 */ }
+      this._voiceRecorder = null; this._voiceStream = null;
+      this.showToast('无法启动录音', 'warn', 2.2);
+      return;
+    }
+    this.setVoiceRecordingUI(true);
+    this._voiceTimer = setTimeout(() => this.stopVoiceRecord(), VOICE_MAX_MS);
+  }
+
+  private stopVoiceRecord(): void {
+    if (this._voiceTimer) { clearTimeout(this._voiceTimer); this._voiceTimer = null; }
+    if (!this._voiceRecording) return;
+    this._voiceRecording = false;
+    this.setVoiceRecordingUI(false);
+    try {
+      if (this._voiceRecorder && this._voiceRecorder.state !== 'inactive') this._voiceRecorder.stop();
+      else void this.finishVoiceRecord();
+    } catch (e) { void this.finishVoiceRecord(); }
+  }
+
+  private async finishVoiceRecord(): Promise<void> {
+    const chunks = this._voiceChunks; this._voiceChunks = [];
+    const stream = this._voiceStream; this._voiceStream = null;
+    const rec = this._voiceRecorder; this._voiceRecorder = null;
+    const elapsed = Math.round(performance.now() - this._voiceStartAt);
+    try { stream?.getTracks?.().forEach((t: MediaStreamTrack) => t.stop()); } catch (e) { /* 忽略 */ }
+    if (chunks.length === 0) return;
+    const blob = new Blob(chunks, { type: rec?.mimeType || 'audio/webm' });
+    if (blob.size < 200 || elapsed < 250) { this.showToast('说话时间太短', 'info', 1.8); return; }
+    try {
+      const ctx = this.ensureVoiceCtx();
+      if (!ctx) { this.showToast('当前环境不支持语音处理', 'warn', 2.2); return; }
+      const ab = await blob.arrayBuffer();
+      const audioBuf = await new Promise<AudioBuffer>((resolve, reject) => {
+        try {
+          const p = ctx.decodeAudioData(ab, resolve, reject);
+          if (p && typeof (p as any).then === 'function') (p as any).then(resolve).catch(reject);
+        } catch (e) { reject(e); }
+      });
+      const ch: Float32Array[] = [];
+      for (let c = 0; c < audioBuf.numberOfChannels; c++) ch.push(audioBuf.getChannelData(c));
+      const pcm = downmixResampleToInt16(ch, audioBuf.sampleRate, VOICE_MAX_MS);
+      if (!pcm.length) { this.showToast('录音为空，请重试', 'warn', 2.0); return; }
+      const mulaw = encodeMuLawPcm(pcm);
+      const durMs = Math.max(1, Math.min(VOICE_MAX_MS, Math.round((pcm.length / VOICE_SAMPLE_RATE) * 1000)));
+      this.opts.onVoiceSend?.(mulaw, durMs);
+    } catch (e) {
+      this.showToast('语音处理失败，请重试', 'warn', 2.4);
+    }
   }
 
   /** 终局内嵌聊天条显隐 + 禁用原因可见文字（替代 title，触屏可见）。 */
@@ -2205,6 +2614,17 @@ export class HUD {
 
   /** 重置聊天区（离开对局时）。 */
   resetChat(): void {
+    this.stopVoicePlayback(true);
+    if (this._voiceTimer) { clearTimeout(this._voiceTimer); this._voiceTimer = null; }
+    if (this._voiceRecording) {
+      this._voiceRecording = false;
+      try { this._voiceRecorder?.stop?.(); } catch (e) { /* 忽略 */ }
+      try { this._voiceStream?.getTracks?.().forEach((t: MediaStreamTrack) => t.stop()); } catch (e) { /* 忽略 */ }
+    }
+    this._voiceRecorder = null; this._voiceStream = null; this._voiceChunks = [];
+    this.setVoiceRecordingUI(false);
+    this._voiceMsgs.clear();
+    this.setImTab('chat');
     if (this.imChatList) this.imChatList.textContent = '';
     if (this.imChatSas) this.imChatSas.hidden = true;
     if (this.danmakuLayer) {
@@ -2250,6 +2670,11 @@ export class HUD {
     for (const el of Array.from(this.quickSayChips?.querySelectorAll('.im-chip') || []) as HTMLButtonElement[]) {
       el.disabled = !enabled;
       el.title = enabled ? '' : (reason || '');
+    }
+    if (this.quickSayMic) {
+      const voiceOk = enabled && this._voiceAllowed;
+      (this.quickSayMic as HTMLButtonElement).disabled = !voiceOk;
+      (this.quickSayMic as HTMLButtonElement).title = voiceOk ? '按住说话' : (reason || '当前不能发言');
     }
   }
 

@@ -11,6 +11,7 @@
 import type { Role } from './signaling.js';
 import { gcm } from '@noble/ciphers/aes.js';
 import { bytesToBase64Url, base64UrlToBytes, concatBytes, equalBytes } from './bin.js';
+import { VOICE_MAX_MS, VOICE_MAX_BYTES } from '../voiceClip.js';
 
 export const CHAT_VERSION = 1;
 export const CHAT_MAX_TEXT = 280;                 // 单条文本上限，防刷屏
@@ -23,7 +24,9 @@ export type ChatWire =
   | { v: number; t: 'hello'; from: Role; uid: string; nick: string; sp: string; kp: string; sig: string }
   | { v: number; t: 'kem'; from: Role; ct: string }
   | { v: number; t: 'relay'; from: Role; ct: string }
-  | { v: number; t: 'chat'; from: Role; uid: string; nick: string; seq: number; gameIndex: number; ts: number; ct: string };
+  | { v: number; t: 'chat'; from: Role; uid: string; nick: string; seq: number; gameIndex: number; ts: number; ct: string }
+  /** 语音消息：ct 是二进制 μ-law 8kHz 字节的 AES-GCM 密文（base64url）；durMs 为时长。 */
+  | { v: number; t: 'voice'; from: Role; uid: string; nick: string; seq: number; gameIndex: number; ts: number; durMs: number; ct: string };
 
 /** 解密后的展示消息（本地视图）。 */
 export interface ChatMessage {
@@ -36,6 +39,10 @@ export interface ChatMessage {
   gameIndex: number;
   ts: number;
   mine: boolean;
+  /** 语音消息时长（ms）；>0 表示这是一条语音弹幕 */
+  voiceMs?: number;
+  /** 语音原始 μ-law 字节的 base64url（仅内存态；落盘时剥离，避免 localStorage 膨胀） */
+  voiceData?: string;
 }
 
 function isRole(v: unknown): v is Role {
@@ -80,6 +87,16 @@ function normalizeChatWire(raw: unknown): ChatWire | null {
       if (!b64ok(o.ct)) return null;
       return { v: CHAT_VERSION, t: 'chat', from: o.from, uid: o.uid, nick: o.nick,
         seq: o.seq as number, gameIndex: o.gameIndex as number, ts: o.ts as number, ct: o.ct };
+    case 'voice':
+      if (!uidOk(o.uid) || typeof o.nick !== 'string' || o.nick.length > 40) return null;
+      if (!Number.isInteger(o.seq) || (o.seq as number) < 0) return null;
+      if (!Number.isInteger(o.gameIndex) || (o.gameIndex as number) < 1) return null;
+      if (!Number.isFinite(o.ts) || (o.ts as number) < 0) return null;
+      if (!Number.isInteger(o.durMs) || (o.durMs as number) < 1 || (o.durMs as number) > VOICE_MAX_MS) return null;
+      if (!b64ok(o.ct) || o.ct.length > Math.ceil((VOICE_MAX_BYTES + 28) * 4 / 3) + 8) return null;
+      return { v: CHAT_VERSION, t: 'voice', from: o.from, uid: o.uid, nick: o.nick,
+        seq: o.seq as number, gameIndex: o.gameIndex as number, ts: o.ts as number,
+        durMs: o.durMs as number, ct: o.ct };
     default: return null;
   }
 }
@@ -230,6 +247,8 @@ export class ChatStore {
         const m = item as Record<string, unknown>;
         if (typeof m.uid !== 'string' || typeof m.text !== 'string' || !isRole(m.from)) continue;
         const before = this.messages.length;
+        const voiceMs = Number.isInteger(m.voiceMs) && (m.voiceMs as number) > 0 && (m.voiceMs as number) <= VOICE_MAX_MS
+          ? m.voiceMs as number : undefined;
         this.add({
           from: m.from,
           uid: m.uid,
@@ -239,7 +258,9 @@ export class ChatStore {
           seq: Number.isInteger(m.seq) ? (m.seq as number) : 0,
           gameIndex: Number.isInteger(m.gameIndex) ? (m.gameIndex as number) : 1,
           ts: Number.isFinite(m.ts) ? (m.ts as number) : 0,
-          mine: !!m.mine
+          mine: !!m.mine,
+          // 音频本体不落盘（见 persist 剥离）：重载后只保留「语音 N 秒」记录，不可重播。
+          ...(voiceMs ? { voiceMs } : {})
         });
         if (this.messages.length > before) loaded++;
       }
@@ -256,7 +277,9 @@ export class ChatStore {
     try {
       const nonce = new Uint8Array(12);
       crypto.getRandomValues(nonce);
-      const pt = new TextEncoder().encode(JSON.stringify(this.messages));
+      // 语音音频仅内存态：落盘前剥离 voiceData（历史只留 voiceMs 记录，避免每次写盘全量加密几十 KB 音频）。
+      const slim = this.messages.map(m => m.voiceData ? { ...m, voiceData: undefined } : m);
+      const pt = new TextEncoder().encode(JSON.stringify(slim));
       const ct = gcm(this.encKey, nonce).encrypt(pt);
       this.storage.setItem(this.storeKey(), bytesToBase64Url(concatBytes(nonce, ct)));
     } catch (e) { /* 隐私模式配额拒绝 → 静默降级，功能降为内存态 */ }

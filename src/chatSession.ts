@@ -19,9 +19,10 @@ import {
   type ChatWire, type ChatGateCtx, type ChatMessage, type ChatStore
 } from './net/chat.js';
 import {
-  establishSession, acceptSession, sealChat, openChat
+  establishSession, acceptSession, sealChat, openChat, sealBytes, openBytes
 } from './chatCrypto.js';
-import { utf8Encode, bytesToBase64Url } from './net/bin.js';
+import { utf8Encode, bytesToBase64Url, base64UrlToBytes } from './net/bin.js';
+import { VOICE_MAX_MS, VOICE_MAX_BYTES } from './voiceClip.js';
 
 export interface ChatSessionOptions {
   role: Role;
@@ -144,8 +145,10 @@ export class ChatSession {
    * 标准 chat 帧，供宿主转发给 guest / 其他观战席。明文不出本模块，只产出密文 wire。
    * 仅 host 侧且会话 ready 时可用；观众UID/昵称由调用方从已验签的源消息透传。
    */
-  relayChat(src: { from: Role; uid: string; nick: string; seq: number; gameIndex: number; ts: number; text: string }): string | null {
+  relayChat(src: { from: Role; uid: string; nick: string; seq: number; gameIndex: number; ts: number; text: string; voiceMs?: number }): string | null {
     if (this.opt.role !== 'host' || !this.isReady || !this.sessionKey) return null;
+    // 语音不向观战席中转（当前语音仅 host↔guest；避免把占位文本「[语音]」当文字广播）
+    if (src.voiceMs) return null;
     const text = sanitizeChat(src.text);
     if (!text) return null;
     const w: ChatWire = {
@@ -164,8 +167,52 @@ export class ChatSession {
       case 'hello': return this.onHello(w, out);
       case 'kem': return this.onKem(w, out);
       case 'chat': return this.onChat(w, out);
+      case 'voice': return this.onVoice(w, out);
       case 'relay': return this.onRelay(w, out);
     }
+  }
+
+  /**
+   * 本地发送一条语音消息（μ-law 8kHz 字节）。门禁/身份/会话就绪判定与文字 send 同源；
+   * 观战席暂不支持语音（不产生 relay 语音帧）。不触网，产出 voice wire 交调用方 sendChat。
+   */
+  sendVoice(mulawBytes: Uint8Array, durMs: number, gate: ChatGateCtx): ChatSessionOut {
+    const out = this.empty();
+    if (this.opt.role === 'spectator') {
+      out.events.push({ kind: 'notice', text: '观战席暂不支持语音消息' });
+      return out;
+    }
+    if (!mulawBytes || mulawBytes.length === 0) {
+      out.events.push({ kind: 'notice', text: '语音内容为空' });
+      return out;
+    }
+    if (mulawBytes.length > VOICE_MAX_BYTES) {
+      out.events.push({ kind: 'notice', text: '语音过长（上限约 4 秒）' });
+      return out;
+    }
+    const reason = chatDisabledReason(this.opt.role, gate);
+    if (reason) { out.events.push({ kind: 'notice', text: `无法发送语音：${reason}` }); return out; }
+    if (!canChat(this.opt.role, gate)) { out.events.push({ kind: 'notice', text: '当前不允许发言' }); return out; }
+    if (!this.isReady || !this.sessionKey) {
+      out.events.push({ kind: 'notice', text: '加密会话尚未建立，请稍候' }); return out;
+    }
+    const dur = Math.max(1, Math.min(VOICE_MAX_MS, Math.round(Number.isFinite(durMs) ? durMs : 0)));
+    const ct = sealBytes(this.sessionKey, mulawBytes);
+    const w: ChatWire = {
+      v: 1, t: 'voice', from: this.opt.role,
+      uid: this.opt.identity!.uid, nick: this.opt.nick,
+      seq: this.seq++, gameIndex: this.opt.gameIndex, ts: Date.now(),
+      durMs: dur, ct
+    };
+    out.wires.push(encodeChatWire(w));
+    const local: ChatMessage = {
+      from: this.opt.role, uid: this.opt.identity!.uid, uidShort: this.opt.identity!.uid.slice(0, 8),
+      nick: this.opt.nick, text: '[语音]', seq: w.seq, gameIndex: w.gameIndex, ts: w.ts, mine: true,
+      voiceMs: dur, voiceData: bytesToBase64Url(mulawBytes)
+    };
+    this.opt.store.add(local);
+    out.messages.push(local);
+    return out;
   }
 
   /**
@@ -360,6 +407,39 @@ export class ChatSession {
    * 的消息交给宿主扇出。观众身份（uid/nick）由观战码带外绑定，不在此帧里伪造。
    * 非 host 收到 relay 一律忽略（观众/客人无中转职责）。
    */
+  /** 收到语音消息：身份绑定/去重与 onChat 同规则；音频仅内存态（store 落盘时剥离）。 */
+  private onVoice(w: Extract<ChatWire, { t: 'voice' }>, out: ChatSessionOut): ChatSessionOut {
+    if (!this.isReady || !this.sessionKey) return out;
+    const peerFrom: Role = this.opt.role === 'host' ? 'guest' : 'host';
+    if (w.from === peerFrom) {
+      if (!this.peer || w.uid !== this.peer.uid) {
+        out.events.push({ kind: 'notice', text: '收到身份与握手不符的语音消息，已忽略' });
+        return out;
+      }
+    } else if (this.opt.role === 'host') {
+      return out;
+    }
+    let raw: Uint8Array;
+    try { raw = openBytes(this.sessionKey, w.ct); }
+    catch (e) { out.events.push({ kind: 'notice', text: '收到无法解密的语音消息，已忽略' }); return out; }
+    if (!raw || raw.length === 0 || raw.length > VOICE_MAX_BYTES) {
+      out.events.push({ kind: 'notice', text: '语音消息长度非法，已忽略' });
+      return out;
+    }
+    const last = this.peerSeq.get(w.uid) ?? -1;
+    if (w.seq <= last) return out;
+    this.peerSeq.set(w.uid, w.seq);
+    const verifiedNick = (this.peer && w.uid === this.peer.uid && this.peer.nick) ? this.peer.nick : w.nick;
+    const msg: ChatMessage = {
+      from: w.from, uid: w.uid, uidShort: w.uid.slice(0, 8), nick: verifiedNick,
+      text: '[语音]', seq: w.seq, gameIndex: w.gameIndex, ts: w.ts,
+      mine: w.uid === this.opt.identity?.uid,
+      voiceMs: w.durMs, voiceData: bytesToBase64Url(raw)
+    };
+    if (this.opt.store.add(msg)) out.messages.push(msg);
+    return out;
+  }
+
   private onRelay(w: Extract<ChatWire, { t: 'relay' }>, out: ChatSessionOut): ChatSessionOut {
     if (this.opt.role !== 'host' || !this.isReady || !this.sessionKey || !this.peer) return out;
     let text: string;
