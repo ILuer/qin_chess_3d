@@ -135,6 +135,19 @@ ok('换身份 setStorageKey：先清空内存历史，绝不串到新身份视�
   assert.equal(store.list()[0].text, '甲的身份消息');
 });
 
+ok('回归：跨会话 seq 复用不撞旧去重键（重载后新会话 seq=0 仍可写入）', () => {
+  const s = new MemStore();
+  const uidA = 'a'.repeat(32);
+  const a = new ChatStore(s, storeKeyA, uidA);
+  const mk = (seq, ts, text) => ({ from: 'guest', uid, uidShort: uid.slice(0, 8), nick, text, seq, gameIndex: 1, ts, mine: false });
+  assert.equal(a.add(mk(0, 1000, '旧会话')), true);
+  assert.equal(a.add(mk(0, 1000, '旧会话')), false, '同帧同 ts 仍去重');
+  const b = new ChatStore(s, storeKeyA, uidA);   // 模拟刷新：同身份重载加密历史（seen 带旧键）
+  assert.equal(b.list().length, 1, '历史已加载');
+  assert.equal(b.add(mk(0, 2000, '新会话')), true, '新会话 seq=0 但 ts 不同 → 不得被旧键误杀');
+  assert.equal(b.list().length, 2);
+});
+
 ok('load() 批量装载只写盘一次（非 O(n²)）', () => {
   const s = new MemStore();
   let writes = 0;

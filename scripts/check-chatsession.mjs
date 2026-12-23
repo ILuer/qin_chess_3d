@@ -7,7 +7,14 @@
 import assert from 'node:assert/strict';
 import { ChatSession } from '../src/chatSession.ts';
 import { deriveIdentity } from '../src/identity.ts';
-import { ChatStore, decodeChatWire } from '../src/net/chat.ts';
+import { ChatStore, decodeChatWire, encodeChatWire } from '../src/net/chat.ts';
+
+class MemStore {
+  constructor() { this.m = new Map(); }
+  getItem(k) { return this.m.has(k) ? this.m.get(k) : null; }
+  setItem(k, v) { this.m.set(k, v); }
+  removeItem(k) { this.m.delete(k); }
+}
 
 let pass = 0;
 function ok(name, fn) {
@@ -225,6 +232,48 @@ ok('观战 relay 中转：观众→host→guest 解密往返、身份保留、�
 
   // 非 host 的 relayChat 一律拒绝（观众无中转职责）。
   assert.equal(spec.relayChat(m), null);
+});
+
+ok('回归：刷新/重连后新会话 seq 从 0 起不被旧历史去重键误杀；自己发的消息也落库', () => {
+  const storage = new MemStore();
+  const gate = { ...gateReady };
+  const mkPair = () => {
+    const storeA = new ChatStore(storage, idHost.storageKey, idHost.uid);
+    const storeB = new ChatStore(storage, idGuest.storageKey, idGuest.uid);
+    const host = make({ role: 'host', identity: idHost, initiator: true, store: storeA });
+    const guest = make({ role: 'guest', identity: idGuest, initiator: false, store: storeB });
+    pump(host, guest);
+    return { host, guest, storeA, storeB };
+  };
+  const p1 = mkPair();
+  const h1 = p1.host.send('hello-1', gate);
+  p1.guest.onWire(h1.wires[0]);
+  assert.equal(p1.storeA.list().length, 1, 'host 自己发的消息也要落库');
+  const g1 = p1.guest.send('reply-1', gate);
+  p1.host.onWire(g1.wires[0]);
+  assert.equal(p1.storeB.list().length, 2, 'guest 既有自己发的也有收到的');
+
+  // 模拟刷新：同一 storage 重新构造 store（seen 带旧键），新 ChatSession seq 从 0 起
+  const p2 = mkPair();
+  assert.equal(p2.storeA.list().length, 2, '刷新后历史可读');
+  const h2 = p2.host.send('hello-2', gate);
+  const recvG = p2.guest.onWire(h2.wires[0]);
+  assert.deepEqual(recvG.messages.map(m => m.text), ['hello-2'], '新会话首条不得被旧键吞掉');
+  const g2 = p2.guest.send('reply-2', gate);
+  const recvH = p2.host.onWire(g2.wires[0]);
+  assert.deepEqual(recvH.messages.map(m => m.text), ['reply-2'], '反向同样不被吞');
+});
+
+ok('回归：帧内 uid/nick 与 hello 验签身份不符 → 拒收并提示', () => {
+  const host = make({ role: 'host', identity: idHost, initiator: true });
+  const guest = make({ role: 'guest', identity: idGuest, initiator: false });
+  pump(host, guest);
+  const sent = guest.send('冒充测试', gateReady);
+  const w = decodeChatWire(sent.wires[0]);
+  const fake = { ...w, uid: idSpec.uid, nick: '假名' };
+  const out = host.onWire(encodeChatWire(fake));
+  assert.equal(out.messages.length, 0, '身份不符必须丢弃');
+  assert.ok(out.events.some(e => e.text.includes('身份')), '给出提示');
 });
 
 console.log(`\nCHATSESSION: ${pass} passed`);

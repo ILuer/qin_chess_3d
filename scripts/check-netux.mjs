@@ -28,7 +28,7 @@ ok('每个阶段都有显式 reopenVisible 布尔值', () => {
     'idle', 'host-input', 'host-code-ready', 'host-await-peer', 'host-await-join',
     'host-join-answer-ready', 'guest-await-input', 'spectator-await-invite',
     'guest-code-ready', 'spectator-join-ready', 'spectator-answer-accepted',
-    'signal-connecting', 'connected', 'disconnected'
+    'signal-connecting', 'connecting', 'connected', 'disconnected', 'failed'
   ];
   for (const p of phases) {
     const v = computeNetPhaseView(p);
@@ -37,7 +37,7 @@ ok('每个阶段都有显式 reopenVisible 布尔值', () => {
 });
 
 ok('浮层无码内容的阶段不得显示「重新打开对局码」', () => {
-  for (const p of ['idle', 'host-input', 'signal-connecting', 'connected', 'disconnected', 'spectator-answer-accepted']) {
+  for (const p of ['idle', 'host-input', 'signal-connecting', 'connecting', 'connected', 'disconnected', 'failed', 'spectator-answer-accepted']) {
     const v = computeNetPhaseView(p);
     assert.equal(v.reopenVisible, false, `${p} 不应显示重开按钮`);
   }

@@ -203,7 +203,10 @@ export class ChatSession {
       seq: this.seq++, gameIndex: this.opt.gameIndex, ts: Date.now(), ct
     };
     out.wires.push(encodeChatWire(w));
-    out.messages.push(this.toMessage(w, text, true));
+    const local = this.toMessage(w, text, true);
+    // 自己发出的消息同样落盘：旧实现只推 out.messages 不写 store，刷新后自己的记录全部消失。
+    this.opt.store.add(local);
+    out.messages.push(local);
     return out;
   }
 
@@ -325,6 +328,17 @@ export class ChatSession {
 
   private onChat(w: Extract<ChatWire, { t: 'chat' }>, out: ChatSessionOut): ChatSessionOut {
     if (!this.isReady || !this.sessionKey) return out;
+    // 身份一致性：直连对端（host↔guest、观众↔host）的消息必须用 hello 验签得到的 uid。
+    // 帧里的 uid/nick 是明文元数据，不校验就等于允许会话内冒充他人身份并被 host 扇出。
+    const peerFrom: Role = this.opt.role === 'host' ? 'guest' : 'host';
+    if (w.from === peerFrom) {
+      if (!this.peer || w.uid !== this.peer.uid) {
+        out.events.push({ kind: 'notice', text: '收到身份与握手不符的聊天消息，已忽略' });
+        return out;
+      }
+    } else if (this.opt.role === 'host') {
+      return out;   // host 主链路只接受 guest 来源；观众消息经各自独立链路 relay 进入
+    }
     let text: string;
     try { text = openChat(this.sessionKey, w.ct); }
     catch (e) { out.events.push({ kind: 'notice', text: '收到无法解密的聊天消息，已忽略' }); return out; }
@@ -334,7 +348,9 @@ export class ChatSession {
     const last = this.peerSeq.get(w.uid) ?? -1;
     if (w.seq <= last) return out;
     this.peerSeq.set(w.uid, w.seq);
-    const msg = this.toMessage(w, text, w.uid === this.opt.identity?.uid);
+    // 直连对端昵称以 hello 验签时记录的名片为准，不用帧内可被篡改的 nick。
+    const verifiedNick = (this.peer && w.uid === this.peer.uid && this.peer.nick) ? this.peer.nick : w.nick;
+    const msg = this.toMessage({ ...w, nick: verifiedNick }, text, w.uid === this.opt.identity?.uid);
     if (this.opt.store.add(msg)) out.messages.push(msg);
     return out;
   }

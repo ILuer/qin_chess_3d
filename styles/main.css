@@ -439,8 +439,9 @@ canvas.game-canvas {
  * 8. Toast 浮层（#toast-container，z=90，不挡点击）
  * ========================================================================= */
 #toast-container {
-  position: fixed; left: 50%; bottom: 25%; transform: translateX(-50%);
-  z-index: 90;
+  /* 顶部居中：旧位置 bottom:25% 正压在房间二维码/链接框上，实测遮挡关键内容 */
+  position: fixed; left: 50%; top: 12px; transform: translateX(-50%);
+  z-index: 120;
   display: flex; flex-direction: column; align-items: center; gap: 8px;
   pointer-events: none;
 }
@@ -472,7 +473,7 @@ canvas.game-canvas {
  * 8b. 联机前置网络检测浮层（#net-preflight，隐性后台检测，不挡点击）
  * =========================================================================== */
 .net-preflight {
-  position: fixed; top: 18px; left: 50%; transform: translateX(-50%) translateY(-8px);
+  position: fixed; top: 64px; left: 50%; transform: translateX(-50%) translateY(-8px);
   z-index: 88; width: min(320px, 88vw); pointer-events: none;
   padding: 10px 14px; border-radius: 12px;
   background: rgba(38,44,56,0.96); border: 1px solid var(--panel-border);
@@ -487,7 +488,7 @@ canvas.game-canvas {
   line-height: 1.5; color: var(--text-dim); }
 .pf-dot { flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%;
   background: var(--text-dim); align-self: center; }
-.pf-label { flex: 0 0 34px; color: var(--text); }
+.pf-label { flex: 0 0 auto; min-width: 44px; white-space: nowrap; color: var(--text); }
 .pf-detail { flex: 1 1 auto; }
 .pf-item[data-state="ok"]   .pf-dot { background: var(--ok); }
 .pf-item[data-state="ok"]   .pf-detail { color: var(--ok); }
@@ -671,7 +672,7 @@ canvas.game-canvas {
 }
 
 @media (max-width: 768px) {
-  /* 窄屏（手机 / 小平板）：HUD 紧凑、记录面板右上但可折叠、控制栏分组纵向堆叠换行 */
+  /* 窄屏（手机 / 小平板）：HUD 紧凑、记录面板右上可折叠；控制栏改为单行横向滑动（旧版三组换行占 221px≈26% 屏） */
   #hud { top: 8px; left: 8px; width: auto; max-width: 44vw; gap: 6px; }
   #hud .hud-timer { font-size: 11px; }
   #move-log { top: 8px; right: 8px; width: 150px; max-height: 46vh; }
@@ -681,29 +682,36 @@ canvas.game-canvas {
   #controls {
     left: 8px; right: 8px; bottom: 8px;
     transform: none; max-width: none;
-    align-items: stretch; justify-content: flex-start;
-    /* 右下角为规则浮层开关预留空间，避免与其重叠 */
-    padding: 6px 6px 46px;
+    flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden;
+    align-items: center; justify-content: flex-start;
+    padding: 5px 6px;
+    -webkit-overflow-scrolling: touch; scrollbar-width: none;
   }
+  #controls::-webkit-scrollbar { display: none; }
   .control-group {
-    display: flex; flex-wrap: wrap; align-items: center;
-    gap: 6px; padding: 4px 4px;
+    flex: 0 0 auto;
+    display: flex; flex-wrap: nowrap; align-items: center;
+    gap: 5px; padding: 0 6px;
   }
-  .control-group + .control-group { border-left: 0; border-top: 1px solid var(--hairline); }
-  .control-group-label { display: block; width: 100%; font-size: 10px; letter-spacing: 1.5px; }
+  .control-group + .control-group { border-left: 1px solid var(--hairline); border-top: 0; }
+  .control-group-label { display: none; }
+  .control-field { gap: 4px; }
+  .control-field label { font-size: 10px; }
+  .vol-slider { width: 56px; }
   .btn, #btn-restart, #btn-undo, #btn-follow-cam, #btn-flip,
-  #btn-top, #btn-sound, #btn-ai, #btn-resign { height: 30px; padding: 0 8px; font-size: 11px; }
+  #btn-top, #btn-sound, #btn-ai, #btn-resign { height: 28px; padding: 0 7px; font-size: 11px; }
   .help-panel { width: min(320px, 94vw); padding-top: 48px; }
-  .help-toggle { bottom: 8px; right: 8px; }
+  /* 规则按钮上移到控制栏之上，旧位置与单行控制栏重叠 */
+  .help-toggle { bottom: 58px; right: 8px; }
 }
 
 @media (max-width: 639px), (max-height: 479px) {
   /* 不阻断游戏，仅提示；视觉仍可玩 */
   #hud { top: 8px; left: 8px; width: 180px; }
   #move-log { top: 8px; right: 8px; width: 150px; }
-  #controls { bottom: 8px; gap: 0; padding: 5px 6px; }
+  #controls { bottom: 8px; gap: 0; padding: 4px 5px; }
   .btn, #btn-restart, #btn-undo, #btn-follow-cam, #btn-flip,
-  #btn-top, #btn-sound, #btn-ai, #btn-resign { height: 30px; padding: 0 7px; font-size: 11px; }
+  #btn-top, #btn-sound, #btn-ai, #btn-resign { height: 28px; padding: 0 7px; font-size: 11px; }
   .size-warning { display: block; }
 }
 
@@ -957,6 +965,16 @@ canvas.game-canvas {
   font-size: 13px; line-height: 1.6; padding: 2px 8px; border-radius: 999px;
   background: rgba(10,11,14,.55); will-change: transform;
   animation: dm-fly linear forwards;
+  /* 父层不挡点击，但 item 自身放开：弹幕点击回溯需要可点（旧实现父层 none 导致点击永远收不到） */
+  pointer-events: auto; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 4px;
+}
+.dm-nick { max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
+.dm-horn { width: 14px; height: 14px; flex: 0 0 14px; color: currentColor; }
+.danmaku-item.is-speaking .dm-horn { animation: dm-horn-pulse .7s ease-in-out infinite; }
+@keyframes dm-horn-pulse {
+  0%, 100% { transform: scale(.92); opacity: .55; }
+  50% { transform: scale(1.12); opacity: 1; }
 }
 .danmaku-item.seat-red { color: #f0b060; }
 .danmaku-item.seat-black { color: #8fc0f0; }
@@ -965,7 +983,33 @@ canvas.game-canvas {
 @keyframes dm-fly { from { transform: translateX(0); } to { transform: translateX(calc(-100vw - 100%)); } }
 @media (prefers-reduced-motion: reduce) {
   .danmaku-layer { display: none !important; }   /* 无障碍降级：不飞，消息仍在抽屉记录 */
+  .danmaku-item.is-speaking .dm-horn { animation: none; }
 }
+
+/* —— 屏上快捷发言条：不打开聊天框一键直发（昵称+喇叭弹幕同步） —— */
+.quick-say {
+  position: fixed; left: 50%; bottom: 74px; transform: translateX(-50%);
+  z-index: 36; max-width: 94vw;
+}
+.quick-say[hidden] { display: none !important; }
+.quick-say-chips {
+  display: flex; flex-wrap: nowrap; gap: 6px; overflow-x: auto;
+  padding: 5px 8px; border-radius: 999px;
+  background: var(--panel-bg); border: 1px solid var(--panel-border-soft);
+  box-shadow: var(--shadow-2); backdrop-filter: blur(4px);
+  scrollbar-width: none;
+}
+.quick-say-chips::-webkit-scrollbar { display: none; }
+.quick-say .im-chip {
+  flex: 0 0 auto; font-size: 12px; padding: 4px 10px; min-height: 26px;
+  border-color: rgba(201,162,39,0.42); color: var(--text);
+}
+.quick-say .im-chip:hover { border-color: var(--accent, #c8a35a); }
+.quick-say .im-chip:disabled { opacity: .45; cursor: not-allowed; }
+/* 浮层打开时不与主交互抢空间：联机面板 / 对局码浮层 / 展开的聊天 dock 任一可见即收起 */
+#net-panel.is-visible ~ #quick-say,
+#net-code-modal.is-visible ~ #quick-say,
+#im-dock.is-visible:not(.is-collapsed) ~ #quick-say { display: none !important; }
 
 /* —— 气泡按钮：联机收起态唯一入口，全屏可拖拽；PC/移动一致 —— */
 .im-bubble {
@@ -1087,8 +1131,29 @@ canvas.game-canvas {
   #move-log .panel-header { gap: 4px; }
   .move-log-tools { gap: 4px; }
   .btn-mini { padding: 0 7px; font-size: 11px; height: 24px; }
-  /* 手机端：联机会话为浮层（跟随气泡锚定，固定宽度）；收起即整块消失，由气泡唤起 */
-  .im-dock { width: min(340px, 92vw); max-width: 92vw; max-height: 58vh; z-index: 40; }
-  .danmaku-layer { top: 58px; height: 30px; }
+  /* 手机端：联机会话收成底部抽屉（占据控制栏上方，不再压在控制栏/面板上）；默认收起由气泡唤起 */
+  .im-dock {
+    left: 8px !important; right: 8px; top: auto !important; bottom: 58px !important;
+    width: auto; max-width: none; max-height: 46vh; z-index: 45;
+  }
+  /* 联机面板打开时让位（z 76 盖住它只会造成叠层噪声） */
+  #net-panel.is-visible ~ #im-dock { display: none !important; }
+  /* 弹幕：2 轨并下移到 HUD 下方，旧版 30px 层高把第 2–4 轨裁掉 */
+  .danmaku-layer { top: 164px; height: 64px; }
   .danmaku-item { font-size: 11.5px; padding: 1px 6px; }
+  /* 气泡默认位置抬高到快捷发言条之上 */
+  .im-bubble { bottom: 104px; }
+  /* 快捷发言条：贴控制栏上方通栏 */
+  .quick-say { left: 8px; right: 8px; bottom: 58px; transform: none; max-width: none; }
+  .quick-say-chips { max-width: 100%; }
+  /* 预检浮层移动端降噪：只留标题+结论，不占屏、不压 HUD */
+  .net-preflight {
+    left: 8px; right: auto; transform: none;
+    top: auto; bottom: 58px; width: min(272px, calc(100vw - 96px));
+    padding: 6px 10px; border-radius: 10px;
+  }
+  .net-preflight.is-open { transform: none; }
+  .net-preflight .pf-items { display: none; }
+  .net-preflight .pf-head { margin-bottom: 0; font-size: 11px; }
+  .net-preflight .pf-summary { margin-top: 4px; padding-top: 4px; font-size: 11px; }
 }

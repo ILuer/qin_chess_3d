@@ -183,6 +183,7 @@
       <symbol id="ic-chevron-right" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
       <symbol id="ic-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
       <symbol id="ic-send" viewBox="0 0 24 24"><path d="M3 12l18-8-6 18-3-7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
+      <symbol id="ic-horn" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9z" fill="currentColor"/><path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
     </defs>
   </svg>
 
@@ -331,7 +332,7 @@
         <button id="btn-net-modal-reopen" class="btn" type="button" hidden>重新打开对局码</button>
         <button id="btn-net-reconnect" class="btn" type="button" hidden>重连（换一条线路重走握手）</button>
         <button id="btn-net-spectator" class="btn" type="button" hidden>房间邀请码</button>
-        <button id="btn-net-leave" class="btn btn-danger" type="button">离开对局</button>
+        <button id="btn-net-leave" class="btn btn-danger" type="button" hidden>离开对局</button>
       </div>
       <!-- 房间分享区常驻联机面板：生命周期与对局码浮层完全解耦。
            浮层按握手阶段自动开关，二维码/链接必须在整个对局期随时可看可分享，
@@ -339,7 +340,7 @@
       <div id="net-quick" class="net-quick" hidden>
         <div class="net-quick-row">
           <button id="btn-net-quick" class="btn" type="button">开启快速房间（一键连接）</button>
-          <button id="btn-net-offline-code" class="btn" type="button">离线房间链接</button>
+          <button id="btn-net-offline-code" class="btn" type="button">离线手动模式（需互贴码）</button>
         </div>
         <!-- 公共信令服务：按实时网络质量排序，显示简称+延迟；客人沿用房间链接里指定的节点 -->
         <div id="net-signal-field" class="net-field net-signal-field">
@@ -358,7 +359,7 @@
           <button id="btn-net-link-copy" class="btn net-copy-btn" type="button">复制房间链接</button>
         </div>
       </div>
-      <p class="net-hint">联机面板常驻显示房间二维码与链接，可随时扫码邀请对方或观众。手动换码在对局码浮层内完成；身份与聊天在左下角「联机会话」面板。</p>
+      <p class="net-hint">房间二维码与链接可随时分享；只有连不上时才需要用「离线手动模式」互贴对局码。</p>
     </div>
   </div>
 
@@ -461,6 +462,11 @@
     <div class="net-modal-actions">
       <button id="btn-net-primary" class="btn btn-primary net-primary" type="button" hidden>生成对局码</button>
     </div>
+  </div>
+
+  <!-- 不打开聊天框的快捷发言条（联机且可发言时显示，一键直发；由 HUD 渲染芯片） -->
+  <div id="quick-say" class="quick-say" hidden role="group" aria-label="快捷发言">
+    <div id="quick-say-chips" class="quick-say-chips"></div>
   </div>
 
   <!-- T-008：悔棋确认浮层（信息在前，按钮在后；昵称纯文本写入） -->

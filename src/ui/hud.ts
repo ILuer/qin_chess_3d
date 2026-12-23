@@ -65,8 +65,10 @@ export const NET_PHASES = [
   'spectator-answer-accepted',
   'guest-code-ready',
   'signal-connecting',
+  'connecting',
   'connected',
-  'disconnected'
+  'disconnected',
+  'failed'
 ] as const;
 
 export type NetPhase = typeof NET_PHASES[number];
@@ -131,7 +133,8 @@ const NET_PHASE_TABLE: Record<NetPhase, PhaseBase> = {
     codeVisible: false, codeEditable: false, placeholder: '', statusWord: '准备生成对局码',
     seatsVisible: false, rolesVisible: false,
     shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
-    modalVisible: true, reopenVisible: false
+    // host-input 只是「正在出码」过渡态：自动 netOffer 期间不叠开对局码浮层，出码后由 host-await-peer 打开。
+    modalVisible: false, reopenVisible: false
   },
   'host-code-ready': {
     label: '把这段发给对方', buttonText: '复制发给对方', buttonAction: 'copy', buttonDisabled: false,
@@ -201,7 +204,15 @@ const NET_PHASE_TABLE: Record<NetPhase, PhaseBase> = {
   /** 公共信令自动握手中：不需要任何手动贴码，浮层不弹输入码框。 */
   'signal-connecting': {
     label: '正在自动连接', buttonText: '', buttonAction: '', buttonDisabled: true,
-    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '信令已连接，正在自动连接对方（等对方扫码并完成直连握手）…',
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '信令已连接，正在自动连接对方（等待直连握手完成）…',
+    seatsVisible: true, rolesVisible: false,
+    shareLabel: '', shareVisible: false, copyText: '', copyVisible: false,
+    modalVisible: false, reopenVisible: false
+  },
+  /** SDP 已交换、等待 ICE/DataChannel 真正连通：不得提前显示「已连接」。 */
+  connecting: {
+    label: '正在建立直连', buttonText: '', buttonAction: '', buttonDisabled: true,
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '对局码已确认，正在建立直连（等待 P2P 连通）…',
     seatsVisible: true, rolesVisible: false,
     shareLabel: '', shareVisible: false, copyText: '', copyVisible: false,
     modalVisible: false, reopenVisible: false
@@ -215,7 +226,15 @@ const NET_PHASE_TABLE: Record<NetPhase, PhaseBase> = {
   },
   disconnected: {
     label: '对局信息', buttonText: '已断线', buttonAction: '', buttonDisabled: true,
-    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '已断线（可在高级选项重连）',
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '已断线（可点「重连」重走握手）',
+    seatsVisible: true, rolesVisible: false,
+    shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
+    modalVisible: false, reopenVisible: false
+  },
+  /** ICE/握手失败导致停局：明确与「对方离线」区分，保留重连入口。 */
+  failed: {
+    label: '对局信息', buttonText: '已停局', buttonAction: '', buttonDisabled: true,
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '连接失败已停局（可点「重连」重试）',
     seatsVisible: true, rolesVisible: false,
     shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
     modalVisible: false, reopenVisible: false
@@ -335,6 +354,9 @@ export class HUD {
   danmakuLayer: any;
   imBubble: any;
   imBubbleCount: any;
+  quickSay: any;
+  quickSayChips: any;
+  _chatPhrases: ReadonlyArray<string> = [];
   danmakuToggle: any;
   imChatReason: any;
   gameoverChat: any;
@@ -383,6 +405,8 @@ export class HUD {
   _toasts: Array<{ el: HTMLElement, timer: ReturnType<typeof setTimeout> }>;
   _timerStart: number;
   _timerRunning: boolean;
+  _timerEl: HTMLElement | null = null;
+  _timerText: string = '';
   _lastTurnSide: string | null;
 
   constructor(opts: Record<string, any> = {}) {
@@ -505,6 +529,8 @@ export class HUD {
     this.danmakuLayer = $('#danmaku-layer');
     this.imBubble = $('#im-bubble');
     this.imBubbleCount = $('#im-bubble-count');
+    this.quickSay = $('#quick-say');
+    this.quickSayChips = $('#quick-say-chips');
     this.danmakuToggle = $('#im-danmaku-toggle');
     this.imChatReason = $('#im-chat-reason');
     this.gameoverChat = $('#gameover-chat');
@@ -940,12 +966,15 @@ export class HUD {
 
   updateTimer(): void {
     if (!this._timerRunning) return;
-    const el = $('.hud-timer');
+    // 缓存元素与上次文本：旧实现每帧 querySelector + 每帧重写 textContent（布局失效）。
+    if (!this._timerEl || !this._timerEl.isConnected) this._timerEl = $('.hud-timer');
+    const el = this._timerEl;
     if (!el) return;
     const s = Math.floor((performance.now() - this._timerStart) / 1000);
-    const mm = String(Math.floor(s / 60)).padStart(2, '0');
-    const ss = String(s % 60).padStart(2, '0');
-    el.textContent = `${mm}:${ss}`;
+    const text = `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+    if (text === this._timerText) return;
+    this._timerText = text;
+    el.textContent = text;
   }
 
   // -------------------------------------------------------------------------
@@ -1429,9 +1458,11 @@ export class HUD {
       const btn = el as HTMLElement;
       btn.classList.toggle('is-active', btn.dataset.role === role);
     }
-    // 观战码只由创建者生成；观众端不出现任何可发起的联机操作
+    // 观战码只由创建者生成；观众端不出现任何可发起的联机操作。
+    // 「离开对局」仅在已选角色后显示（idle 态显示该按钮曾导致点一下提示‘已离开联机对局’）。
     const isHost = role === 'host';
     if (this.btnNetSpectator) this.btnNetSpectator.hidden = !isHost;
+    if (this.btnNetLeave) (this.btnNetLeave as HTMLElement).hidden = !role;
   }
 
   /**
@@ -1692,13 +1723,21 @@ export class HUD {
       this.opts.onChatConfirmTrust?.();
     });
     // im-chat 现为常驻面板（非 details），消息可见即清除未读；由 showDock / 面板点击触发。
-    // 快捷短语 chip：事件委托，textContent 读取，绝不 innerHTML。
+    // 快捷短语 chip：一键直发（机与 dock 内同义），textContent 读取，绝不 innerHTML。
+    // 旧实现只把短语填进输入框并 focus，等于没有快捷发言；没打开发言条时也无从触发。
     if (this.imChatQuick) this.imChatQuick.addEventListener('click', (ev: Event) => {
       const chip = (ev.target as HTMLElement)?.closest('[data-phrase]');
       if (!chip) return;
       const phrase = String((chip as HTMLElement).dataset.phrase || '');
       if (!phrase) return;
-      if (this.imChatInput) { this.imChatInput.value = phrase; this.imChatInput.focus(); }
+      this.opts.onChatSend?.(phrase);
+    });
+    // 快捷发言条（不打开聊天框）：同样一键直发；芯片由 setChatQuickPhrases 渲染。
+    if (this.quickSayChips) this.quickSayChips.addEventListener('click', (ev: Event) => {
+      const chip = (ev.target as HTMLElement)?.closest('[data-phrase]');
+      if (!chip || (chip as HTMLButtonElement).disabled) return;
+      const phrase = String((chip as HTMLElement).dataset.phrase || '');
+      if (phrase) this.opts.onChatSend?.(phrase);
     });
 
     // —— 停靠面板折叠 / 状态箭头同步 ——
@@ -1727,8 +1766,8 @@ export class HUD {
       this.bindBubbleDrag();
       this.imBubble.addEventListener('click', () => {
         if (this._bubbleDragged) { this._bubbleDragged = false; return; } // 拖拽后的 click 不当作切换
-        // 气泡联机态常驻，点击 toggle：收起态→展开，展开态→收起。
-        if (this.imDock?.classList.contains('is-collapsed')) this.showDock(true);
+        // 气泡联机态常驻，点击 toggle：收起态→展开（移动端首次显示是收起的），展开态→收起。
+        if (this.imDock?.classList.contains('is-collapsed')) this.expandDock();
         else this.toggleDock();
       });
     }
@@ -1891,21 +1930,45 @@ export class HUD {
    * 联机会话面板显隐（仅联机态调用）：单机态永远隐藏，杜绝堆叠遮挡。
    * 面板与气泡互斥——联机展开时显示面板、隐藏气泡；收起时整块消失、只留气泡。
    */
+  private isMobileLayout(): boolean {
+    return typeof matchMedia === 'function' && matchMedia('(max-width: 768px)').matches;
+  }
+
   showDock(visible: boolean): void {
     if (!this.imDock) return;
-    // 先移除 is-collapsed 再加 is-visible：CSS 中 .is-collapsed(display:none) 定义在后、同权重胜出，
-    // 顺序反了会让面板此刻仍是 display:none → offsetWidth/Height 为 0，锚定与动画都读到错误尺寸。
-    if (visible) this.imDock.classList.remove('is-collapsed');
-    this.imDock.classList.toggle('is-visible', visible);
-    this.imDock.setAttribute('aria-hidden', visible ? 'false' : 'true');
-    if (visible) {
-      this._imApplyCaret?.(true);
-      this._imUnread = 0;
-      this.refreshChatBadge();
-      // 同步锚定到气泡旁：气泡常驻可见、rect 有效，无需 rAF 等待，也就不存在"先出现在默认位再跳过去"。
+    if (!visible) {
+      this.imDock.classList.remove('is-visible');
+      this.imDock.setAttribute('aria-hidden', 'true');
+      this.syncDockAffordance();
+      return;
+    }
+    // 移动端默认收起为气泡（避免 340px 浮层盖住棋盘/控制栏/联机面板）；桌面保持展开。
+    const collapse = this.isMobileLayout();
+    this.imDock.classList.toggle('is-collapsed', collapse);
+    this.imDock.classList.add('is-visible');
+    this.imDock.setAttribute('aria-hidden', collapse ? 'true' : 'false');
+    this._imApplyCaret?.(!collapse);
+    this._imUnread = 0;
+    this.refreshChatBadge();
+    if (!collapse) {
+      // 同步锚定到气泡旁：气泡常驻可见、rect 有效，无需 rAF 等待。
       this.anchorDockToBubble();
       this.playDockOpenAnim();
     }
+    this.syncDockAffordance();
+  }
+
+  /** 气泡点击展开（移动端默认收起态的唯一展开入口；必须清掉 is-collapsed）。 */
+  private expandDock(): void {
+    if (!this.imDock) return;
+    this.imDock.classList.add('is-visible');
+    this.imDock.classList.remove('is-collapsed');
+    this.imDock.setAttribute('aria-hidden', 'false');
+    this._imApplyCaret?.(true);
+    this._imUnread = 0;
+    this.refreshChatBadge();
+    this.anchorDockToBubble();
+    this.playDockOpenAnim();
     this.syncDockAffordance();
   }
 
@@ -1913,6 +1976,7 @@ export class HUD {
   private toggleDock(): void {
     if (!this.imDock) return;
     const collapsed = this.imDock.classList.toggle('is-collapsed');
+    this.imDock.setAttribute('aria-hidden', collapsed ? 'true' : 'false');
     this._imApplyCaret?.(!collapsed);
     this.syncDockAffordance();
   }
@@ -2054,21 +2118,46 @@ export class HUD {
     );
   }
 
-  /** 弹幕总线：三色 + 自己边框 + 60 字截断 + 点击回溯；reduced-motion/开关关闭时不飞。 */
+  /**
+   * 弹幕总线：昵称 + 喇叭图示（新消息发言中脉冲 2.2s 后转静态）+ 三色 + 自己边框；
+   * 移动端只取 2 轨避免被 30px 层高裁掉；reduced-motion/开关关闭时不飞。
+   * 点击回溯：CSS 已放行 item 的 pointer-events，点击可定位聊天记录。
+   */
   pushDanmaku(m: { from: string; uidShort: string; nick: string; text: string; mine?: boolean; seq?: number }): void {
     if (!this._imDanmakuOn || !this.danmakuLayer) return;
     const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (reduced) return;
     const seat = this._imSeatMap[m.from] || 'spectator';
     const full = String(m.text || '');
-    const text = full.length > 60 ? full.slice(0, 60) + '…' : full;
     const item = document.createElement('div');
-    item.className = `danmaku-item seat-${seat}` + (m.mine ? ' is-mine' : '');
-    item.textContent = `${m.nick}：${text}${m.mine ? '（我）' : ''}`;
-    // 轨道错峰：同屏最多 8 条，超出移除最早一条。
+    item.className = `danmaku-item seat-${seat} is-speaking` + (m.mine ? ' is-mine' : '');
+    item.title = full;                        // 正文放 title，弹幕本体只展示「昵称 + 喇叭」
+    const nickEl = document.createElement('span');
+    nickEl.className = 'dm-nick';
+    nickEl.textContent = m.nick;
+    item.appendChild(nickEl);
+    // 内联 SVG（不用 <use>：符号内部路径无法用 CSS 选中做动态）
+    const NS = 'http://www.w3.org/2000/svg';
+    const horn = document.createElementNS(NS, 'svg');
+    horn.setAttribute('viewBox', '0 0 24 24');
+    horn.setAttribute('class', 'dm-horn');
+    horn.setAttribute('aria-hidden', 'true');
+    const cone = document.createElementNS(NS, 'path');
+    cone.setAttribute('d', 'M4 9v6h4l5 4V5L8 9z');
+    cone.setAttribute('fill', 'currentColor');
+    const waves = document.createElementNS(NS, 'path');
+    waves.setAttribute('d', 'M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12');
+    waves.setAttribute('fill', 'none');
+    waves.setAttribute('stroke', 'currentColor');
+    waves.setAttribute('stroke-width', '2');
+    waves.setAttribute('stroke-linecap', 'round');
+    horn.appendChild(cone); horn.appendChild(waves);
+    item.appendChild(horn);
+    // 轨道错峰：同屏最多 8 条，超出移除最早一条；移动端 2 轨，桌面 4 轨。
     const lanes = this.danmakuLayer.childElementCount;
     if (lanes >= 8) this.danmakuLayer.firstElementChild?.remove();
-    const top = (lanes % 4) * 30 + 4;
+    const laneMod = this.isMobileLayout() ? 2 : 4;
+    const top = (lanes % laneMod) * 30 + 4;
     item.style.top = `${top}px`;
     item.style.animationDuration = `${9 + (lanes % 3)}s`;
     item.dataset.uid = String(m.uidShort);
@@ -2076,8 +2165,8 @@ export class HUD {
     item.addEventListener('click', () => this.highlightChatRecord(String(m.uidShort), typeof m.seq === 'number' ? m.seq : null));
     item.addEventListener('animationend', () => item.remove());
     this.danmakuLayer.appendChild(item);
-    // 🔴 修复：CSS 中 .danmaku-layer 默认 display:none，必须加 is-visible 才会显示。
-    // 此前只 append 子节点却从未点亮这一层，弹幕代码全写了但永远看不见。
+    // 发言状态脉冲：新消息 2.2s 内喇叭动态，之后保持静态喇叭。
+    setTimeout(() => { if (item.isConnected) item.classList.remove('is-speaking'); }, 2200);
     this.danmakuLayer.classList.add('is-visible');
   }
 
@@ -2128,17 +2217,39 @@ export class HUD {
     this.refreshChatBadge();
   }
 
-  /** 渲染快捷短语 chip（textContent）。 */
+  /** 渲染快捷短语 chip（textContent）：聊天抽屉与屏上快捷发言条共用同一份短语表。 */
   setChatQuickPhrases(phrases: ReadonlyArray<string>): void {
-    if (!this.imChatQuick) return;
-    this.imChatQuick.textContent = '';
+    this._chatPhrases = phrases.slice();
+    this.renderQuickChips(this.imChatQuick, phrases);
+    this.renderQuickChips(this.quickSayChips, phrases.slice(0, 4));
+  }
+
+  private renderQuickChips(container: any, phrases: ReadonlyArray<string>): void {
+    if (!container) return;
+    container.textContent = '';
     for (const p of phrases) {
       const chip = document.createElement('button');
       chip.type = 'button';
       chip.className = 'im-chip';
       chip.dataset.phrase = p;
       chip.textContent = p;
-      this.imChatQuick.appendChild(chip);
+      container.appendChild(chip);
+    }
+  }
+
+  /**
+   * 屏上快捷发言条显隐/可用态（不打开聊天框即可一键发言）。
+   * visible＝处于联机态；enabled/reason 与聊天门禁同源，禁用原因写进 title 与 aria-disabled。
+   */
+  setQuickSayVisible(visible: boolean, enabled: boolean, reason: string): void {
+    if (!this.quickSay) return;
+    (this.quickSay as HTMLElement).hidden = !visible;
+    if (!visible) return;
+    this.quickSay.classList.toggle('is-disabled', !enabled);
+    this.quickSay.title = enabled ? '' : (reason || '');
+    for (const el of Array.from(this.quickSayChips?.querySelectorAll('.im-chip') || []) as HTMLButtonElement[]) {
+      el.disabled = !enabled;
+      el.title = enabled ? '' : (reason || '');
     }
   }
 

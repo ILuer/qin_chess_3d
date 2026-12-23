@@ -299,6 +299,11 @@ function rebuildPieces() {
     mesh.userData.__homeY = 0;
     mesh.userData.idlePhase = ((f * 137 + r * 53) % 1000) / 1000 * Math.PI * 2;
     mesh.userData._busy = false;
+    // 热路径缓存：主循环每帧都要 orient / idleGroup，旧实现每帧每枚棋子两次
+    // getObjectByName（递归遍历子树，32 枚 × 2 × 60fps）。建棋子时解析一次即可。
+    const _orient = (typeof mesh.getObjectByName === 'function' ? mesh.getObjectByName('orient') : null) || mesh;
+    mesh.userData._orientRef = _orient;
+    mesh.userData._idleGroupRef = (typeof _orient.getObjectByName === 'function' ? _orient.getObjectByName('idleGroup') : null) || _orient;
     if (sceneSys) sceneSys.piecesGroup.add(mesh);
     pieceMeshes[f]![r] = mesh;
   });
@@ -1250,12 +1255,14 @@ function netStatusUpdate(): void {
     if (controls) controls.setNetState(false);
     return;
   }
-  // 连接性事件优先于显式阶段：net:connected / net:disconnected 一律收敛到 connected/disconnected
-  // 例外：观战握手中间态由 netRefreshPhase 显式驱动，不受 net.ready 覆盖。
+  // 连接性事件优先于显式阶段：net:connected / net:disconnected 一律收敛到 connected/disconnected。
+  // 🔴 只有 net.ready（ICE 连通 + 主通道 open）才算 connected；session.state==='connected'
+  //    在 acceptAnswer 时就已置位（SDP 交换完成 ≠ 直连成功），旧判据会提前显示「已连接」。
   let phase: NetPhase = net.uiPhase;
   const inSpecHandshake = SPECTATOR_HANDSHAKE_PHASES.has(net.uiPhase);
-  if (net.halted || net.disconnected) phase = 'disconnected';
-  else if (!inSpecHandshake && (net.ready || net.session?.state === 'connected')) phase = 'connected';
+  if (net.halted) phase = 'failed';
+  else if (net.disconnected) phase = 'disconnected';
+  else if (!inSpecHandshake && net.ready) phase = 'connected';
   net.uiPhase = phase;
   hud.setNetPhase(phase, { detail: netPhaseDetail() });
 
@@ -1717,9 +1724,10 @@ async function onAutoSignal(code: string): Promise<void> {
       hud.showToast('已自动回应房主，正在建立连接…', 'info', 3);
     } else if (role === 'host' && msg.kind === 'answer') {
       await net.peer.acceptAnswerCode(code);
-      netRefreshPhase('connected');
+      // SDP 已确认 ≠ 直连成功：保持「正在建立直连」，由 onNetIce('connected') 收敛为 connected。
+      netRefreshPhase('connecting');
       netStatusUpdate();
-      hud.showToast('对方已加入，正在建立连接…', 'info', 3);
+      hud.showToast('对方已加入，正在建立直连…', 'info', 3);
     } else if (role === 'spectator' && msg.kind === 'join-answer') {
       await netAcceptJoinAnswer(code);
     } else if (role === 'host' && msg.kind === 'join') {
@@ -1787,6 +1795,8 @@ function refreshChatGate(): void {
     enabled = false; reason = '加密会话建立中…';
   }
   hud.setChatEnabled(enabled, reason);
+  // 屏上快捷发言条：仅在「联机且当前可发言」时出现（极简：禁用态不挂一条灰条占屏）。
+  hud.setQuickSayVisible(netMode() && enabled, enabled, reason);
   // 观战席的局间发言窗口落在终局面板里：面板打开且可发言时显示内嵌聊天条。
   const gameOverVisible = !!(hud.gameOver && hud.gameOver.classList.contains('is-visible'));
   hud.showGameoverChat(gameOverVisible && role === 'spectator', reason || (enabled ? '可发言' : ''));
@@ -2287,10 +2297,14 @@ function onNetIce(kind: 'connected' | 'failed', detail: string): void {
     refreshChatGate();
     if (!wasReady) hud.showToast('联机已连接，可以开始走子', 'success', 3);
   } else {
-    // 通道关闭 = 可重连断线态；ICE/STUN 全失败 = 停局 + 明确错误态
+    // 只有「真正连通之后又断开」（wasReady=true）才进入可重连的断线态；
+    // 从未连通就失败（握手期 ICE 失败 / 数据通道一直没开）走统一停局，给明确失败原因。
+    // 旧实现用 detail 字符串分流，把「从未连通的 connectionState=failed」误报成「对方已离线」，
+    // 且 host/guest 两条失败路径结论不同。
+    const wasReady = net.ready;
     net.ready = false;
     netUndoAbortOnDisconnect();
-    if (detail.includes('数据通道已关闭') || detail.includes('已断开')) {
+    if (wasReady) {
       net.disconnected = true;
       if (net.session && net.session.state === 'connected') net.session.drop();
       hud.showToast('对方已离线，可点「重连」重走握手', 'warn', 4);
@@ -2523,7 +2537,7 @@ function showQuickRoomPanel(role: RoomLinkRole, quick: boolean): void {
     visible: true,
     qrDataUrl,
     link,
-    status: quick ? '公共信令已开启：对方扫码/点链接即自动连接' : '离线房间：对方扫码/点链接后按浮层换码',
+    status: quick ? '公共信令已开启：对方扫码/点链接即自动连接' : '离线手动模式：对方扫码/点链接后仍需在浮层互贴对局码',
     quickEnabled: !net.signalTransport
   });
 }
@@ -2819,7 +2833,7 @@ async function netConnect(): Promise<void> {
   try {
     await net.peer.acceptAnswerCode(code);
     // SDP 交换成功 ≠ ICE 打通：这里只报"码已确认/正在连接"，真实连通由 onNetIce('connected') 报成功。
-    netRefreshPhase('connected');
+    netRefreshPhase('connecting');
     netStatusUpdate();
     hud.showToast('对局码已确认，正在建立连接…', 'info', 3);
   } catch (e) { onNetError(e, '对方发来的码无效或建连失败'); }
@@ -3029,6 +3043,7 @@ function netLeave(): void {
   net.chatSession = null;           // T-IM：会话密钥仅内存，离开即弃
   hud.resetChat();
   hud.setChatEnabled(false, '请先进入联机对局并设置身份');
+  hud.setQuickSayVisible(false, false, '');
   net.modeRole = null;
   net.session = null;
   net.peer = null;
@@ -3209,7 +3224,7 @@ async function boot(): Promise<void> {
       if (!link) { hud.showToast('请先创建对局再生成房间链接', 'warn'); return; }
       hud.openNetPanel();
       showQuickRoomPanel('guest', false);
-      hud.showToast('离线房间链接已生成：对方扫码/点链接后按浮层换码', 'info', 4);
+      hud.showToast('离线手动模式已生成：对方扫码/点链接后按浮层互贴对局码', 'info', 4);
     },
     onNetLinkCopy: (link: string) => { void hud.copyText(link); },
     // T-IM：即时通讯语义回调（UI 只派发，逻辑在 main/net 层）
@@ -3225,6 +3240,7 @@ async function boot(): Promise<void> {
   hud.setNetNickname(getSettings().nickname);
   // T-IM：快捷短语 chip + 初始门禁禁用态
   hud.setChatQuickPhrases(CHAT_QUICK_PHRASES);
+  hud.setQuickSayVisible(false, false, '');
   hud.setIdentityBadge(null);
   hud.setVaultState(vaultStateSnapshot()); // 保险箱状态：提示本机是否有可快速解锁的身份
   hud.setChatEnabled(false, '请先进入联机对局并设置身份');
@@ -3641,8 +3657,8 @@ function startLoop(): void {
         // 🔴 阶段 A（#90）L2.5：updateTweens 已在 tickIdle 之前写入 idleGroup.rotation.x（隐式层），
         //   先保存其意图值；tickIdle 的 L0 会显式清零；随后在 L2.5 槽显式重写（N 恒 0）。
         const pLean = pm ? (() => {
-          const orient = pm.getObjectByName('orient') || pm;
-          const ig = pm.userData._idleGroup || orient.getObjectByName('idleGroup') || orient;
+          const orient = pm.userData._orientRef || pm;
+          const ig = pm.userData._idleGroup || pm.userData._idleGroupRef || orient;
           return pm.userData.pieceType === 'N' ? 0 : (ig.rotation.x || 0);
         })() : 0;
         // A5：传 sceneSys.farView（>12 单位远景）——tickIdle 远景关 L1/L2 早退（ADR-3）
@@ -3652,8 +3668,8 @@ function startLoop(): void {
         if (pm) markOrder('tickIdle', f * RANKS + r);
         // L2.5 显式写回（N 恒 0）；非 N 保持现有 lean 行为不回归（按型接地钳制留待阶段 B/C 接 blend）
         if (pm) {
-          const orient = pm.getObjectByName('orient') || pm;
-          const ig = pm.userData._idleGroup || orient.getObjectByName('idleGroup') || orient;
+          const orient = pm.userData._orientRef || pm;
+          const ig = pm.userData._idleGroup || pm.userData._idleGroupRef || orient;
           ig.rotation.x = pLean;
           markOrder('l25Write', f * RANKS + r);
         }

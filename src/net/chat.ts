@@ -181,7 +181,13 @@ export class ChatStore {
     this.load();
   }
 
-  private key(m: ChatMessage): string { return `${m.uid}:${m.from}:${m.seq}`; }
+  /**
+   * 去重键必须带 ts：seq 是「单会话内递增」，重连/刷新后新会话 seq 从 0 重来，
+   * 若只按 uid:from:seq 去重，新会话来消息会撞上历史记录里的旧键被静默丢弃
+   * （旧实现实测：刷新后收到 hello-2/reply-2 均为空）。
+   * 同一条帧重投时 uid/from/seq/ts 四项全同，仍能正常去重。
+   */
+  private key(m: ChatMessage): string { return `${m.uid}:${m.from}:${m.seq}:${m.ts}`; }
 
   add(m: ChatMessage): boolean {
     const k = this.key(m);

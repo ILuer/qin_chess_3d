@@ -798,6 +798,15 @@ export class NetPeer {
   private stopWatch: (() => void) | null = null;
   private hooks: NetPeerHooks;
   private closing = false;
+  /**
+   * offer/answer 生成去重：ICE 收集（含 8s 超时）很贵，而 SignalingSession.createOffer
+   * 的幂等判断发生在 SDP 收集之后。旧实现下 netBegin 自动出码 + 点「快速房间」再出码会
+   * 跑两轮完整 gather（实测 8.2s + 8.9s）。缓存在 NetPeer 层，命中直接返回同一码。
+   */
+  private offerCode: string | null = null;
+  private offerInFlight: Promise<string> | null = null;
+  private answerCode: string | null = null;
+  private answerInFlight: Promise<string> | null = null;
 
   constructor(session: SignalingSession, hooks: NetPeerHooks, channelLabel = 'qin-move', enableChat = false) {
     this.session = session;
@@ -918,22 +927,39 @@ export class NetPeer {
     catch (e) { /* 解码失败由调用方处理，这里只不影响诊断 */ }
   }
 
-  /** host：建数据通道（含独立 qin-chat，若启用）+ 生成 offer 连接码。 */
+  /** host：建数据通道（含独立 qin-chat，若启用）+ 生成 offer 连接码（同码/在途去重）。 */
   async createOfferCode(): Promise<string> {
-    return this.session.createOffer(await this.localOfferSdp());
+    if (this.offerCode) return this.offerCode;
+    if (this.offerInFlight) return this.offerInFlight;
+    this.offerInFlight = (async () => {
+      const code = this.session.createOffer(await this.localOfferSdp());
+      this.offerCode = code;
+      return code;
+    })().finally(() => { this.offerInFlight = null; });
+    return this.offerInFlight;
   }
 
   /** guest / spectator：粘贴 offer 码 → 设置远端描述。 */
   async acceptOfferCode(code: string): Promise<void> {
     const msg = decodeSignalMessage(code);
     this.session.acceptOffer(code);
+    // 新 offer = 新握手：旧 answer 缓存/在途必须作废，否则重连会复用上一轮的 answer。
+    this.answerCode = null;
+    this.answerInFlight = null;
     this.noteRemoteSdp(code);
     await this.ensurePc().setRemoteDescription({ type: 'offer', sdp: msg.sdp });
   }
 
-  /** guest / spectator：生成 answer 连接码（含已收集完 ICE 的 SDP）。 */
+  /** guest / spectator：生成 answer 连接码（含已收集完 ICE 的 SDP；在途/同码去重）。 */
   async createAnswerCode(): Promise<string> {
-    return this.session.createAnswer(await this.localAnswerSdp());
+    if (this.answerCode) return this.answerCode;
+    if (this.answerInFlight) return this.answerInFlight;
+    this.answerInFlight = (async () => {
+      const code = this.session.createAnswer(await this.localAnswerSdp());
+      this.answerCode = code;
+      return code;
+    })().finally(() => { this.answerInFlight = null; });
+    return this.answerInFlight;
   }
 
   /** host：粘贴 answer 码 → 设置远端描述。 */
@@ -1001,6 +1027,10 @@ export class NetPeer {
     this.channel = null;
     this.chatChannel = null;
     this.pc = null;
+    this.offerCode = null;
+    this.offerInFlight = null;
+    this.answerCode = null;
+    this.answerInFlight = null;
   }
 }
 

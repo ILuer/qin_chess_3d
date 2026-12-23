@@ -26,10 +26,10 @@ export interface BrokerProbe {
   rttMs: number | null | undefined;
 }
 
-/** 单节点探测超时。取 1200ms：公共 broker 建连通常 <1s，超时节点不宜久等。 */
-export const PROBE_CONNECT_TIMEOUT_MS = 1200;
+/** 单节点探测超时。实测高延迟网络 WS 握手+CONNACK 可达 3s 以上，在门禁上限内放宽到 1800ms。 */
+export const PROBE_CONNECT_TIMEOUT_MS = 1800;
 /** 整体硬超时：无论单节点 socket 是否挂起，到点强制结束，杜绝 UI 永久停在「检测中」。 */
-export const PROBE_OVERALL_TIMEOUT_MS = 3500;
+export const PROBE_OVERALL_TIMEOUT_MS = 4800;
 
 export interface ProbeOptions {
   nowMs?: () => number;
