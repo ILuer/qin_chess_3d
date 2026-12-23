@@ -332,6 +332,7 @@ canvas.game-canvas {
   background: rgba(201,162,39,0.14);
   color: var(--text);
   font-size: 13px; font-weight: 600; white-space: nowrap;
+  touch-action: manipulation; /* 触屏：去掉 300ms 双击缩放判定延迟，按钮点按即时响应 */
   transition: background .18s var(--ease), border-color .18s var(--ease),
               transform .12s var(--ease), box-shadow .18s var(--ease), color .18s var(--ease);
 }
