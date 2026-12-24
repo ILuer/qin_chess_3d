@@ -186,10 +186,12 @@ ok('超时常量：单节点快检短、整体兜底更短于用户可感等待'
 
 ok('候选目录：国内节点优先、全部 WSS、含 443 穿透节点', () => {
   assert.ok(DEFAULT_BROKERS[0].includes('broker-cn'), '国内节点必须排第一作为回退基线');
-  assert.ok(DEFAULT_BROKERS.length >= 5, '候选不少于 5 个');
+  assert.ok(DEFAULT_BROKERS.length >= 4, '候选不少于 4 个');
   assert.ok(DEFAULT_BROKERS.every(u => u.startsWith('wss://')), '全部 WSS');
   assert.ok(DEFAULT_BROKERS.some(u => u.includes(':443/')), '含 443 端口穿透节点');
-  assert.ok(DEFAULT_BROKERS.some(u => u.includes('codenow.cn')), '含国内 Bmob 节点');
+  assert.ok(DEFAULT_BROKERS.every(u => !u.includes('codenow.cn')),
+    '不得包含证书过期的 Bmob 节点（CERT_HAS_EXPIRED 致 WSS 失败）');
+  assert.ok(SIGNAL_CODES.b.includes('broker-cn.emqx.io'), '旧短码 b 必须重定向到可用国内节点');
 });
 
 ok('SIGNAL_CODES 追加不破坏旧短码索引（e/c/h = 1/2/3）', () => {
