@@ -3861,6 +3861,11 @@ async function boot(): Promise<void> {
       },
       abortRout: () => {
         if (routSequence && routSequence.active) routSequence.abort();
+      },
+      isXiangqiInitial: () => {
+        let n = 0;
+        for (let f = 0; f < FILES; f++) for (let r = 0; r < RANKS; r++) if (pieceMeshes[f]?.[r]) n++;
+        return gs.history.length === 0 && n === FILES * RANKS;
       }
     });
 

@@ -50,6 +50,8 @@ export interface FlipRuntimeHooks {
   fanoutSpectators(text: string): void;
   /** 传入缓存的象棋棋子网格时复挂，不重建（消除切回卡顿）；缺省首次构建 */
   resetXiangqiBoard(cachedPieceNodes?: any[]): void;
+  /** 象棋是否处于初始 32 子（否则首次缓存前需归位，避免缓存到残局） */
+  isXiangqiInitial(): boolean;
   syncControls(): void;
   onGameOver(info: any): void;
   onGameReset(): void;
@@ -259,7 +261,8 @@ export class FlipRuntime {
         // 过 90° 边缘瞬间替换棋盘尺寸与设计：离开的玩法节点摘下缓存，不销毁
         const pg = sceneSys.piecesGroup;
         if (wantFlip && !this.xiangqiCache) {
-          // 首次离开象棋：缓存 9×10 棋盘 + 32 枚初始棋子（高模，重建最贵）
+          // 首次离开象棋：先归位到初始 32 子再缓存（避免缓存到残局导致切回缺子）
+          if (!this.hooks.isXiangqiInitial()) this.hooks.resetXiangqiBoard();
           this.xiangqiCache = { boards: holder.children.slice(), pieces: pg.children.slice() };
         } else if (!wantFlip) {
           this.flipBoardCache = holder.children.find((c: any) => c.name !== 'flip-silos') || null;

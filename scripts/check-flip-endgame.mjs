@@ -223,6 +223,9 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
   // 切回象棋复挂缓存棋子，避免 rebuildPieces 全量重建卡顿
   check(rt.includes('xiangqiCache') && rt.includes('this.hooks.resetXiangqiBoard(this.xiangqiCache?.pieces)'),
     '切回象棋必须复挂缓存棋子，禁止全量重建');
+  check(rt.includes('if (!this.hooks.isXiangqiInitial()) this.hooks.resetXiangqiBoard();')
+    && MAIN.includes('isXiangqiInitial: () =>'),
+    '首次离开残局象棋必须先归位初始 32 子再缓存，防切回缺子');
   const resetHook = main.slice(main.indexOf('resetXiangqiBoard: ('), main.indexOf('syncControls: () => syncControls()'));
   check(resetHook.includes('if (cachedPieceNodes && cachedPieceNodes.length)'),
     'resetXiangqiBoard 必须支持缓存复挂分支');
