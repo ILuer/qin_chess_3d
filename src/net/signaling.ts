@@ -23,6 +23,9 @@ export type SigState =
   | 'offerReady'
   | 'offerReceived'
   | 'answerReady'
+  | 'joinOfferReady'      // 观众：已生成加入请求（SDP offer）
+  | 'joinAnswerReady'     // 房主：已生成给该观众的回执（SDP answer）
+  | 'joinAnswerReceived'  // 观众：已收到房主回执，等 ICE
   | 'connected'
   | 'disconnected'
   | 'failed';
@@ -32,11 +35,16 @@ export type SigAction =
   | 'acceptOffer'
   | 'createAnswer'
   | 'acceptAnswer'
+  | 'createJoinOffer'
+  | 'acceptJoinOffer'
+  | 'createJoinAnswer'
+  | 'acceptJoinAnswer'
   | 'markConnected'
   | 'drop';
 
 export type SignalErrorCode =
   | 'NO_WEBRTC'
+  | 'NO_IPV6'
   | 'ICE_FAILED'
   | 'SDP_FAILED'
   | 'PEER_CLOSED'
@@ -44,7 +52,9 @@ export type SignalErrorCode =
   | 'ILLEGAL_TRANSITION'
   | 'DIVERGENCE';
 
-export const SIG_VERSION = 1;
+/** v1=legacy offer/answer；v2=房间邀请码/加入请求/回执（兼容读 v1）。 */
+export const SIG_VERSION = 2;
+export const SIG_LEGACY_VERSION = 1;
 /** 连接码文本前缀：让 UI 能可靠辨认"这是一段 Qin 信令码"，也防误贴普通文本。 */
 export const CODE_PREFIX = 'QINSIG1.';
 /** 会话级起始值；执红轮换的真源在 match.ts 的 MatchSession，这里只是连接码默认镜像。 */
@@ -56,17 +66,31 @@ const NICKNAME_BLOCKLIST: ReadonlyArray<string> = ['广告', '赌博', '外挂']
 
 /**
  * 公共免费 STUN 池（全 stun: / 无 TURN / 无账号 / 无付费）；顺序即回退顺序。
- * 国内第三方条目的可达性受本地 DNS、运营商 NAT 策略影响，必须真机确认，
- * 因此只在本注释说明「为什么需真机确认」，不记录会漂移的可达性数字。
+ *
+ * 选源依据（2026-11/12 两处独立实测，10 次 Binding Request 视角）：
+ *  - stun.chat.bilibili.com：国内唯一稳定且最快（~45ms，4/5），置顶为国内主节点。
+ *  - stun.cloudflare.com：国际主（~165ms，官方声明免费无限制，含 :53 备用端口）。
+ *  - stun.l.google.com / stun1：国际备（~170ms，大陆时通时不通）。
+ *  - stun.antisip.com：国际备（5/5 稳定，~210ms）。
+ *
+ * 🔴 已移除的历史死节点（实测 0/5，勿重新加入）：
+ *  - stun.miwifi.com（小米）：2026 实测已失效。
+ *  - stun.qq.com / stun.hitv.com（芒果TV）：解析但不响应。
+ *
+ * 为什么不做运行时测速：STUN 走裸 UDP，浏览器 JS 无法直接发 Binding Request 测 RTT
+ * （ICE agent 内部探测不可从页面读取），故 STUN 用此静态国内优先目录；
+ * 可对 broker（WSS CONNECT→CONNACK）做真实测速择优，见 serviceProbe.ts。
+ *
+ * 强制 IPv6 后 srflx(IPv4) 会被本地 SDP 过滤剔除，STUN 主要退回连通性探测角色，
+ * 保留少量高可用节点即可，避免 ICE 收集阶段被死节点拖长。
  */
 export const STUN_SERVERS: ReadonlyArray<string> = [
-  'stun:stun.cloudflare.com:3478',
-  'stun:stun.cloudflare.com:53',
-  'stun:stun.l.google.com:19302',
-  'stun:stun1.l.google.com:19302',
-  'stun:stun.miwifi.com:3478',       // 国内第三方【待验证】：DNS/NAT 策略因地域与运营商而异，需真机确认
-  'stun:stun.chat.bilibili.com:3478',// 国内第三方【待验证】：DNS/NAT 策略因地域与运营商而异，需真机确认
-  'stun:global.stun.twilio.com:3478'
+  'stun:stun.chat.bilibili.com:3478', // 国内主：最快最稳（~45ms）
+  'stun:stun.cloudflare.com:3478',    // 国际主：官方免费无限制
+  'stun:stun.cloudflare.com:53',      // :53 备用端口（部分网络仅放行 53）
+  'stun:stun.l.google.com:19302',     // 国际备
+  'stun:stun1.l.google.com:19302',    // 国际备
+  'stun:stun.antisip.com:3478'        // 国际备：5/5 稳定
 ];
 
 /**
@@ -103,15 +127,88 @@ export class StunPool {
   }
 }
 
-/** SDP 连接码的结构化消息：role / gameIndex / 昵称 均为冻结字段。 */
+/**
+ * 连接码的结构化消息。v1 只有 offer/answer；v2 增加房间邀请码链路。
+ * roomId / uid / ext 为未来好友、群关系预留：只存引用与作用域，不存隐私材料。
+ */
 export interface SignalMessage {
   v: number;
-  kind: 'offer' | 'answer';
+  kind: 'offer' | 'answer' | 'invite' | 'join' | 'join-answer';
   role: Role;
   gameIndex: number;
   nickname: string;
   sessionId: string;
   sdp: string;
+  /** invite/join/join-answer 的房间标识；invite 时与 sessionId 同值。 */
+  roomId?: string;
+  /** 建议席位数（默认 10，非硬上限）。 */
+  capacity?: number;
+  /** 稳定身份引用：完整 uid + 显示短码；未来好友/群关系以 uid 为唯一键。 */
+  uid?: string;
+  uidShort?: string;
+  /** 预留给 v2.x 签名邀请码：base64url(ML-DSA pk/sig)，当前不验签。 */
+  signPk?: string;
+  sig?: string;
+  /** 预留扩展位：ext.graph.scope = open|friends|group；解析时只做 JSON 白名单化。 */
+  ext?: Record<string, unknown>;
+}
+
+/**
+ * 公共信令自动帧的状态门禁（纯函数，main.ts 与门禁共用）。
+ *
+ * 🔴 为什么需要：公共 broker 上的 retained 旧帧、重连残留、重复投递会把「过期帧」
+ * 送进自动握手。若不看状态就 acceptAnswerCode，状态机在 idle 收到 answer 会抛
+ * IllegalTransitionError（曾导致快速房间建连失败）。本函数把「帧是否应被当前
+ * 会话处理」收敛成一条可独立断言的规则——正常握手帧绝不会落在这些组合上。
+ *
+ * @param msg 解码后的信令帧
+ * @param role 本端角色
+ * @param state 本端 SignalingSession.state
+ * @param sessionId 本端会话 id（仅用于校验 host 收到的 answer）
+ * @param gameIndex 本端局号（仅用于校验 host 收到的 answer）
+ * @param roomId 当前房间号（room-kind 帧按房间作用域校验）
+ * @returns true=可交给状态机；false=旧帧/重复帧/异会话，静默丢弃
+ *
+ * 🔴 配对语义不能一刀切：guest/spectator 在 idle 时还没有对端会话，
+ * acceptOffer/acceptJoinOffer 会把帧里的 sid/g 继承为本端会话真源。
+ * 若此时先拿本地随机 sid 去比对 offer，正常首帧会被误判「过期」丢弃
+ * （实测客人已连上 broker、收到 offer，却永远停在 signal-connecting）。
+ * 只有已建立会话的 host 收到 answer 时才做 sid/g 严格配对。
+ */
+export function shouldHandleAutoFrame(
+  msg: SignalMessage,
+  role: Role,
+  state: SigState,
+  sessionId: string,
+  gameIndex: number,
+  roomId?: string | null
+): boolean {
+  if (role === 'host') {
+    // 房主只接受 answer，且必须处于已发 offer 的状态；idle 收到的一定是旧帧。
+    if (msg.kind === 'answer') {
+      if (msg.sessionId !== sessionId || msg.gameIndex !== gameIndex) return false;
+      return state === 'offerReady' || state === 'connected';
+    }
+    // 观众加入请求是房间作用域帧：sid 是观众的，不能拿 host 的 sid 比。
+    if (msg.kind === 'join') return !!roomId && msg.roomId === roomId;
+    return false;
+  }
+  /** 断线/失败后重走握手：与 ANSWERER_STATES 的 acceptOffer 合法态保持一致。 */
+  const canReacceptOffer = state === 'idle' || state === 'disconnected' || state === 'failed';
+  if (role === 'guest') {
+    return msg.kind === 'offer' && canReacceptOffer;
+  }
+  if (role === 'spectator') {
+    if (msg.kind === 'offer') return canReacceptOffer;
+    // 观战回执必须一对一绑定：同房间 + 同会话（本观众的 sessionId）+ 已发出加入请求。
+    // 多观众经公共信令同时加入时，各观众都会收到全部 join-answer 帧；不校验 sid 会让
+    // B 误收 A 的回执（setRemoteDescription 用错 answer → 观战永久连不上）。
+    if (msg.kind === 'join-answer') {
+      return !!roomId && msg.roomId === roomId && msg.sessionId === sessionId && state === 'joinOfferReady';
+    }
+    return false;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -148,14 +245,34 @@ export function sanitizeNickname(raw: unknown): string {
   return s.slice(0, NICKNAME_MAX_LEN);
 }
 
+const MESSAGE_KINDS: ReadonlyArray<string> = ['offer', 'answer', 'invite', 'join', 'join-answer'];
+const ROOM_KINDS: ReadonlyArray<string> = ['invite', 'join', 'join-answer'];
+
+/** ext 只过 JSON 一层，防原型污染/函数注入；未来关系域字段在此保持可演进。 */
+function normalizeExt(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  try { return JSON.parse(JSON.stringify(raw)) as Record<string, unknown>; }
+  catch (e) { return undefined; }
+}
+
 /** 校验并重建消息（固定字段顺序，保证 文本→消息 往返字段全等）。 */
 function normalizeMessage(raw: unknown): SignalMessage {
   if (!raw || typeof raw !== 'object') {
     throw new SignalError('INVALID_MESSAGE', '信令消息不是对象');
   }
   const r = raw as Record<string, unknown>;
-  if (Number(r.v) !== SIG_VERSION) throw new SignalError('INVALID_MESSAGE', '信令版本不匹配');
-  if (r.kind !== 'offer' && r.kind !== 'answer') throw new SignalError('INVALID_MESSAGE', 'kind 非法');
+  const v = Number(r.v);
+  if (v !== SIG_VERSION && v !== SIG_LEGACY_VERSION) {
+    throw new SignalError('INVALID_MESSAGE', '信令版本不匹配');
+  }
+  const kind = r.kind;
+  if (typeof kind !== 'string' || !MESSAGE_KINDS.includes(kind)) {
+    throw new SignalError('INVALID_MESSAGE', 'kind 非法');
+  }
+  // v1 永远只表示老 offer/answer；房间链路必须 v2，避免老端误读。
+  if (v === SIG_LEGACY_VERSION && ROOM_KINDS.includes(kind)) {
+    throw new SignalError('INVALID_MESSAGE', '房间码需要 v2');
+  }
   if (r.role !== 'host' && r.role !== 'guest' && r.role !== 'spectator') {
     throw new SignalError('INVALID_MESSAGE', 'role 非法');
   }
@@ -165,17 +282,38 @@ function normalizeMessage(raw: unknown): SignalMessage {
   if (typeof r.sessionId !== 'string' || !r.sessionId.trim()) {
     throw new SignalError('INVALID_MESSAGE', 'sessionId 非法');
   }
-  if (typeof r.sdp !== 'string' || !r.sdp.trim()) {
-    throw new SignalError('INVALID_MESSAGE', 'sdp 非法');
+  const sdp = typeof r.sdp === 'string' ? r.sdp : '';
+  // invite 只是房间描述，不携带 SDP；其余三类必须有 SDP。
+  if (!ROOM_KINDS.includes(kind) || kind !== 'invite') {
+    if (!sdp.trim()) throw new SignalError('INVALID_MESSAGE', 'sdp 非法');
   }
+  const roomId = typeof r.roomId === 'string' && r.roomId.trim() ? r.roomId : undefined;
+  if (ROOM_KINDS.includes(kind) && !roomId) {
+    throw new SignalError('INVALID_MESSAGE', 'roomId 非法');
+  }
+  const capacity = Number.isInteger(r.capacity) && (r.capacity as number) > 0
+    ? r.capacity as number : undefined;
+  const uid = typeof r.uid === 'string' && /^[0-9a-f]{32}$/.test(r.uid) ? r.uid : undefined;
+  const uidShort = typeof r.uidShort === 'string' && r.uidShort.length <= 8 ? r.uidShort : undefined;
+  const signPk = typeof r.signPk === 'string' && r.signPk ? r.signPk : undefined;
+  const sig = typeof r.sig === 'string' && r.sig ? r.sig : undefined;
+  const ext = normalizeExt(r.ext);
+
   return {
-    v: SIG_VERSION,
-    kind: r.kind,
+    v,
+    kind: kind as SignalMessage['kind'],
     role: r.role,
     gameIndex: r.gameIndex as number,
     nickname: sanitizeNickname(r.nickname),
     sessionId: r.sessionId,
-    sdp: r.sdp
+    sdp,
+    ...(roomId ? { roomId } : {}),
+    ...(capacity ? { capacity } : {}),
+    ...(uid ? { uid } : {}),
+    ...(uidShort ? { uidShort } : {}),
+    ...(signPk ? { signPk } : {}),
+    ...(sig ? { sig } : {}),
+    ...(ext ? { ext } : {})
   };
 }
 
@@ -242,7 +380,7 @@ function newSessionId(): string {
 
 type TransitionTable = Record<Role, Partial<Record<SigState, Partial<Record<SigAction, SigState>>>>>;
 
-/** 只需收 answer 的一方（guest / spectator）走同一条 offer→answer 握手。 */
+/** 只需收 answer 的一方（guest / 老 spectator）走同一条 offer→answer 握手。 */
 const ANSWERER_STATES: Partial<Record<SigState, Partial<Record<SigAction, SigState>>>> = {
   idle: { acceptOffer: 'offerReceived' },
   offerReceived: { createAnswer: 'answerReady' },
@@ -254,16 +392,27 @@ const ANSWERER_STATES: Partial<Record<SigState, Partial<Record<SigAction, SigSta
   failed: { acceptOffer: 'offerReceived' }
 };
 
+/** 观众改走「邀请码 → 加入请求 → 房主回执」；老 offer→answer 仍保留兼容。 */
+const SPECTATOR_STATES: Partial<Record<SigState, Partial<Record<SigAction, SigState>>>> = {
+  ...ANSWERER_STATES,
+  idle: { ...ANSWERER_STATES.idle, createJoinOffer: 'joinOfferReady' },
+  joinOfferReady: { acceptJoinAnswer: 'joinAnswerReceived' },
+  joinAnswerReceived: { markConnected: 'connected' }
+};
+
 const TRANSITIONS: TransitionTable = {
   host: {
-    idle: { createOffer: 'offerReady' },
+    idle: { createOffer: 'offerReady', acceptJoinOffer: 'offerReceived' },
     offerReady: { acceptAnswer: 'connected' },
+    // 房间链路：收观众加入请求 → 出回执 → ICE 连通
+    offerReceived: { createJoinAnswer: 'joinAnswerReady' },
+    joinAnswerReady: { markConnected: 'connected' },
     connected: { drop: 'disconnected' },
     disconnected: { createOffer: 'offerReady' },
     failed: { createOffer: 'offerReady' }
   },
   guest: ANSWERER_STATES,
-  spectator: ANSWERER_STATES
+  spectator: SPECTATOR_STATES
 };
 
 export type SignalEvent =
@@ -280,6 +429,8 @@ export interface SessionStateView {
   gameIndex: number;
   nickname: string;
   sessionId: string;
+  roomId: string | null;
+  uid: string | null;
   localCode: string | null;
 }
 
@@ -291,13 +442,22 @@ export class SignalingSession {
   gameIndex: number;
   nickname: string;
   sessionId: string;
+  roomId: string | null;
+  uid: string | null;
   localCode: string | null = null;
   remoteMessage: SignalMessage | null = null;
 
   private localMessage: SignalMessage | null = null;
   private listeners = new Map<SignalEvent, Set<(payload: unknown) => void>>();
 
-  constructor(opts: { role: Role; gameIndex?: number; nickname?: string; sessionId?: string }) {
+  constructor(opts: {
+    role: Role;
+    gameIndex?: number;
+    nickname?: string;
+    sessionId?: string;
+    roomId?: string;
+    uid?: string;
+  }) {
     if (opts.role !== 'host' && opts.role !== 'guest' && opts.role !== 'spectator') {
       throw new SignalError('INVALID_MESSAGE', '未知角色');
     }
@@ -307,6 +467,8 @@ export class SignalingSession {
     this.nickname = sanitizeNickname(opts.nickname ?? '玩家');
     this.sessionId = typeof opts.sessionId === 'string' && opts.sessionId.trim()
       ? opts.sessionId : newSessionId();
+    this.roomId = typeof opts.roomId === 'string' && opts.roomId.trim() ? opts.roomId : null;
+    this.uid = typeof opts.uid === 'string' && /^[0-9a-f]{32}$/.test(opts.uid) ? opts.uid : null;
   }
 
   // —— 语义事件（对外唯一出口） ——
@@ -335,6 +497,8 @@ export class SignalingSession {
       gameIndex: this.gameIndex,
       nickname: this.nickname,
       sessionId: this.sessionId,
+      roomId: this.roomId,
+      uid: this.uid,
       localCode: this.localCode
     };
   }
@@ -352,8 +516,16 @@ export class SignalingSession {
 
   // —— 握手动作 ——
 
-  /** host：生成 offer 码（sdp 由薄适配层传入；纯逻辑测试可传桩串）。 */
+  /**
+   * host：生成 offer 码（sdp 由薄适配层传入；纯逻辑测试可传桩串）。
+   *
+   * 幂等：建局时 netBegin 已生成一次 offer（idle→offerReady），用户随后点
+   * 「开启快速房间」会再次触发 netOffer；若重复 transition，offerReady 只接受
+   * acceptAnswer，会抛 ILLEGAL_TRANSITION 并停局。同一会话重复求同一份码，
+   * 直接返回已缓存的 localCode —— 并发两次 netOffer 也安全。
+   */
   createOffer(sdp = ''): string {
+    if (this.state === 'offerReady' && this.localCode) return this.localCode;
     this.transition('createOffer', 'offerReady');
     const msg: SignalMessage = {
       v: SIG_VERSION,
@@ -414,6 +586,82 @@ export class SignalingSession {
     this.remoteMessage = msg;
   }
 
+  // —— 房间邀请码链路（v2）：邀请码 → 加入请求 → 房主回执 ——
+
+  /** spectator：以已接收的房间邀请码为根，生成自己的加入请求（含 SDP offer）。 */
+  createJoinOffer(sdp = ''): string {
+    if (this.role !== 'spectator' || !this.roomId) {
+      throw new SignalError('INVALID_MESSAGE', '观众尚未取得房间邀请码');
+    }
+    this.transition('createJoinOffer', 'joinOfferReady');
+    const msg: SignalMessage = {
+      v: SIG_VERSION,
+      kind: 'join',
+      role: 'spectator',
+      gameIndex: this.gameIndex,
+      nickname: this.nickname,
+      sessionId: this.sessionId,
+      sdp,
+      roomId: this.roomId,
+      ...(this.uid ? { uid: this.uid, uidShort: this.uid.slice(0, 8) } : {})
+    };
+    this.localMessage = msg;
+    this.localCode = encodeSignalMessage(msg);
+    return this.localCode;
+  }
+
+  /** host：粘贴观众加入请求；校验 roomId 后把会话真源切到该观众。 */
+  acceptJoinOffer(code: string): void {
+    const msg = decodeSignalMessage(code);
+    if (this.role !== 'host' || msg.kind !== 'join' || msg.role !== 'spectator') {
+      throw new SignalError('INVALID_MESSAGE', '这不是观众的加入请求');
+    }
+    if (!msg.roomId || msg.roomId !== this.roomId) {
+      throw new SignalError('INVALID_MESSAGE', '加入请求与房间不匹配');
+    }
+    this.transition('acceptJoinOffer', 'offerReceived');
+    this.remoteMessage = msg;
+    this.gameIndex = msg.gameIndex;
+    this.sessionId = msg.sessionId;
+    this.uid = msg.uid ?? null;
+  }
+
+  /** host：为已接收的加入请求生成回执（含 SDP answer）。 */
+  createJoinAnswer(sdp = ''): string {
+    const remote = this.remoteMessage;
+    if (this.role !== 'host' || !remote || remote.kind !== 'join') {
+      throw new IllegalTransitionError(this.role, this.state, 'createJoinAnswer');
+    }
+    this.transition('createJoinAnswer', 'joinAnswerReady');
+    const msg: SignalMessage = {
+      v: SIG_VERSION,
+      kind: 'join-answer',
+      role: 'host',
+      gameIndex: this.gameIndex,
+      nickname: this.nickname,
+      sessionId: this.sessionId,       // 观众 sessionId：一对一回执
+      sdp,
+      roomId: remote.roomId!,
+      ...(this.uid ? { uid: this.uid, uidShort: this.uid.slice(0, 8) } : {})
+    };
+    this.localMessage = msg;
+    this.localCode = encodeSignalMessage(msg);
+    return this.localCode;
+  }
+
+  /** spectator：粘贴房主回执；房间/会话/局号三项全匹配才推进。 */
+  acceptJoinAnswer(code: string): void {
+    const msg = decodeSignalMessage(code);
+    if (this.role !== 'spectator' || msg.kind !== 'join-answer' || msg.role !== 'host') {
+      throw new SignalError('INVALID_MESSAGE', '这不是房主发来的观战回执');
+    }
+    if (msg.roomId !== this.roomId || msg.sessionId !== this.sessionId || msg.gameIndex !== this.gameIndex) {
+      throw new SignalError('INVALID_MESSAGE', '观战回执与本地会话不匹配');
+    }
+    this.transition('acceptJoinAnswer', 'joinAnswerReceived');
+    this.remoteMessage = msg;
+  }
+
   /** guest/spectator：薄适配层收到 ICE connected 后调用，进入 connected。 */
   markConnected(): void { this.transition('markConnected', 'connected'); }
 
@@ -437,6 +685,9 @@ export class SignalingSession {
 // WebRTC 薄适配（浏览器侧由 T-002 调用；node 侧只 import 不执行）
 // ---------------------------------------------------------------------------
 
+import { netDiag } from './diagnostics.ts';
+import { filterSdpToGlobalIpv6 } from './ipv6.ts';
+
 /** 惰性构造原生 RTCPeerConnection；无 WebRTC 时抛 NO_WEBRTC，绝不用 TURN 兜底。 */
 export function createPeerConnection(stunUrls: ReadonlyArray<string> = STUN_SERVERS): RTCPeerConnection {
   if (typeof RTCPeerConnection === 'undefined') {
@@ -445,48 +696,93 @@ export function createPeerConnection(stunUrls: ReadonlyArray<string> = STUN_SERV
   return new RTCPeerConnection({ iceServers: stunUrls.map(url => ({ urls: url })) });
 }
 
+/** disconnected 宽限窗口：多数短暂抖动会自行恢复；超时未恢复才升级为失败。 */
+export const ICE_DISCONNECT_GRACE_MS = 5000;
+
 /**
  * 监听 ICE 连通性，把结果回调给状态机。
  * T-002 接线约定：kind==='connected' → session.markConnected()；否则 → session.fail('ICE_FAILED', detail)。
+ * 关键：disconnected 是暂时态，给 5s 宽限（期间恢复则取消），避免「假成功→秒报错」；
+ * failed/closed 是确定失败，立即上报。
  */
 export function watchIce(
   pc: RTCPeerConnection,
   onOutcome: (kind: 'connected' | 'failed', detail: string) => void
 ): () => void {
+  let graceTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearGrace = () => { if (graceTimer !== null) { clearTimeout(graceTimer); graceTimer = null; } };
   const handler = () => {
     const s = pc.iceConnectionState;
-    if (s === 'connected' || s === 'completed') onOutcome('connected', '');
-    else if (s === 'failed' || s === 'disconnected' || s === 'closed') {
+    if (s === 'connected' || s === 'completed') {
+      clearGrace();
+      onOutcome('connected', '');
+    } else if (s === 'failed' || s === 'closed') {
+      clearGrace();
       onOutcome('failed', 'ICE 连接失败，请检查网络或换一个网络再试');
+    } else if (s === 'disconnected') {
+      clearGrace();
+      graceTimer = setTimeout(() => {
+        graceTimer = null;
+        if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
+          onOutcome('failed', 'ICE 连接中断且未能自动恢复，请检查网络或换一个网络再试');
+        }
+      }, ICE_DISCONNECT_GRACE_MS);
     }
   };
   pc.addEventListener('iceconnectionstatechange', handler);
-  return () => pc.removeEventListener('iceconnectionstatechange', handler);
+  return () => {
+    clearGrace();
+    pc.removeEventListener('iceconnectionstatechange', handler);
+  };
 }
 
 /** ICE 收集超时上限（毫秒）；超时仍允许建连尝试，由 ICE 状态兜底报错。 */
-const ICE_GATHER_TIMEOUT_MS = 8000;
+export const ICE_GATHER_TIMEOUT_MS = 8000;
 
-function waitIceGathering(pc: RTCPeerConnection): Promise<void> {
+function waitIceGathering(pc: RTCPeerConnection, onDone?: (elapsedMs: number, timedOut: boolean) => void): Promise<void> {
   return new Promise<void>((resolve) => {
-    if (pc.iceGatheringState === 'complete') { resolve(); return; }
+    if (pc.iceGatheringState === 'complete') { onDone?.(0, false); resolve(); return; }
+    const started = Date.now();
     let settled = false;
-    const finish = () => {
+    let handle: ReturnType<typeof setTimeout> | null = null;
+    const finish = (timedOut: boolean) => {
       if (settled) return;
       settled = true;
       pc.removeEventListener('icegatheringstatechange', onChange);
-      clearTimeout(timer);
+      if (handle !== null) clearTimeout(handle);
+      onDone?.(Date.now() - started, timedOut);
       resolve();
     };
-    const onChange = () => { if (pc.iceGatheringState === 'complete') finish(); };
-    const timer = setTimeout(finish, ICE_GATHER_TIMEOUT_MS);
+    const onChange = () => { if (pc.iceGatheringState === 'complete') finish(false); };
+    handle = setTimeout(() => finish(true), ICE_GATHER_TIMEOUT_MS);
     pc.addEventListener('icegatheringstatechange', onChange);
   });
 }
 
+/**
+ * 强制 IPv6：ICE 收集完成后过滤本地 SDP，只保留全局单播 IPv6 候选。
+ * 无全局 IPv6 候选 → 抛 NO_IPV6，绝不退回 IPv4 / TURN。
+ * 远端 SDP 不过滤（不能替对端决定地址族）；对端 IPv4-only 时其候选在 ICE 层自然失败。
+ */
+function enforceIpv6LocalSdp(sdp: string): string {
+  const r = filterSdpToGlobalIpv6(sdp);
+  netDiag.setIpv6Filter(r.stats);
+  if (r.stats.globalV6 === 0) {
+    throw new SignalError('NO_IPV6', '当前网络没有可用的全局 IPv6 地址，无法建立纯 P2P 直连（本版本强制 IPv6）');
+  }
+  return r.sdp;
+}
+
+/** 独立 IM 通道标签：与主通道 qin-move 共用同一 PC / 同一次 SDP 握手 / 同一份连接码。 */
+export const CHAT_CHANNEL_LABEL = 'qin-chat';
+
 export interface NetPeerHooks {
   /** 数据通道收到纯文本（走法信封） */
   onMessage: (text: string) => void;
+  /** T-IM：qin-chat 通道收到纯文本（聊天信封）。未启用双通道时不会触发。 */
+  onChatMessage?: (text: string) => void;
+  /** T-IM：qin-chat 通道打开（可开始发握手帧）。 */
+  onChatOpen?: () => void;
   /** ICE / 数据通道连通性结论，交给状态机与 UI */
   onIce: (kind: 'connected' | 'failed', detail: string) => void;
 }
@@ -503,14 +799,27 @@ export class NetPeer {
   private stunUrls: ReadonlyArray<string> = STUN_SERVERS;
   private pc: RTCPeerConnection | null = null;
   private channel: RTCDataChannel | null = null;
+  /** T-IM：同一 PC 上的第二条 DataChannel（qin-chat），默认不创建（零回归）。 */
+  private chatChannel: RTCDataChannel | null = null;
+  private readonly enableChat: boolean;
   private stopWatch: (() => void) | null = null;
   private hooks: NetPeerHooks;
   private closing = false;
+  /**
+   * offer/answer 生成去重：ICE 收集（含 8s 超时）很贵，而 SignalingSession.createOffer
+   * 的幂等判断发生在 SDP 收集之后。旧实现下 netBegin 自动出码 + 点「快速房间」再出码会
+   * 跑两轮完整 gather（实测 8.2s + 8.9s）。缓存在 NetPeer 层，命中直接返回同一码。
+   */
+  private offerCode: string | null = null;
+  private offerInFlight: Promise<string> | null = null;
+  private answerCode: string | null = null;
+  private answerInFlight: Promise<string> | null = null;
 
-  constructor(session: SignalingSession, hooks: NetPeerHooks, channelLabel = 'qin-move') {
+  constructor(session: SignalingSession, hooks: NetPeerHooks, channelLabel = 'qin-move', enableChat = false) {
     this.session = session;
     this.hooks = hooks;
     this.channelLabel = channelLabel;
+    this.enableChat = enableChat;
   }
 
   private ensurePc(): RTCPeerConnection {
@@ -518,14 +827,19 @@ export class NetPeer {
     this.closing = false;
     const pc = createPeerConnection(this.stunUrls);
     this.pc = pc;
+    netDiag.setStunTried(this.stun.attempted || 1);
     this.stopWatch = watchIce(pc, (kind, detail) => {
       const tried = this.stun.attempted || 1;
+      if (kind === 'failed') netDiag.fail(detail);
       this.hooks.onIce(kind, kind === 'failed' ? `${detail}（已尝试 ${tried} 个免费 STUN）` : detail);
     });
+    pc.addEventListener('iceconnectionstatechange', () => netDiag.iceState(pc.iceConnectionState));
     pc.addEventListener('datachannel', (ev: any) => this.attachChannel(ev.channel));
     pc.addEventListener('connectionstatechange', () => {
+      netDiag.connState(pc.connectionState);
       if (this.closing) return;
       if (pc.connectionState === 'failed') {
+        netDiag.fail('connectionState=failed');
         this.hooks.onIce('failed', 'P2P 连接已断开，请检查网络或换一个网络再试');
       }
     });
@@ -544,68 +858,186 @@ export class NetPeer {
     return url;
   }
 
+  /**
+   * 按 label 把一条 DataChannel 挂到正确槽位（T-IM 双通道）。
+   * - 主通道（qin-move / qin-spectator）：驱动 ICE 状态 + onMessage。
+   * - qin-chat（仅 enableChat 时接受）：onChatMessage；不重复上报 ICE。
+   * 未知 label / 未启用 chat 的通道一律忽略，杜绝串帧。
+   */
   private attachChannel(ch: RTCDataChannel): void {
-    if (this.channel && this.channel !== ch) return;
-    this.channel = ch;
-    ch.addEventListener('open', () => this.hooks.onIce('connected', ''));
+    const isChat = ch.label === CHAT_CHANNEL_LABEL;
+    if (isChat) {
+      if (!this.enableChat || this.chatChannel) return;
+      this.chatChannel = ch;
+    } else {
+      if (ch.label !== this.channelLabel || this.channel) return;
+      this.channel = ch;
+    }
+    const textOf = (ev: any): string => typeof ev.data === 'string' ? ev.data : String(ev.data ?? '');
+    ch.addEventListener('open', () => {
+      if (isChat) this.hooks.onChatOpen?.();
+      else {
+        // 只有主通道驱动连通性结论，避免第二条通道重复触发 connected/failed。
+        netDiag.markConnected();
+        this.hooks.onIce('connected', '');
+      }
+    });
     ch.addEventListener('message', (ev: any) => {
-      this.hooks.onMessage(typeof ev.data === 'string' ? ev.data : String(ev.data ?? ''));
+      if (isChat) this.hooks.onChatMessage?.(textOf(ev));
+      else this.hooks.onMessage(textOf(ev));
     });
     ch.addEventListener('close', () => {
-      if (!this.closing) this.hooks.onIce('failed', '数据通道已关闭');
+      if (!isChat && !this.closing) this.hooks.onIce('failed', '数据通道已关闭');
     });
   }
 
-  /** host：建数据通道 + 生成 offer 连接码。 */
-  async createOfferCode(): Promise<string> {
-    const pc = this.ensurePc();
+  /** 主通道 + 可选 qin-chat 只建一次，三条握手链路共用。 */
+  private ensureChannels(pc: RTCPeerConnection): void {
     if (!this.channel) this.attachChannel(pc.createDataChannel(this.channelLabel));
+    if (this.enableChat && !this.chatChannel) this.attachChannel(pc.createDataChannel(CHAT_CHANNEL_LABEL));
+  }
+
+  /** 本地 offer SDP：收集完 ICE 才交给状态机编码。 */
+  private async localOfferSdp(): Promise<string> {
+    const pc = this.ensurePc();
+    this.ensureChannels(pc);
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    await waitIceGathering(pc);
-    return this.session.createOffer(pc.localDescription?.sdp || offer.sdp || '');
+    const sdp = pc.localDescription?.sdp || offer.sdp || '';
+    let gatherMs = 0, gatherTimedOut = false;
+    await waitIceGathering(pc, (ms, timedOut) => { gatherMs = ms; gatherTimedOut = timedOut; });
+    const gathered = pc.localDescription?.sdp || sdp;
+    const filtered = enforceIpv6LocalSdp(gathered);
+    netDiag.setLocalSdp(filtered);   // 诊断展示实际发出的 SDP（已强制 IPv6）
+    netDiag.gatheringDone(gatherMs, gatherTimedOut);
+    return filtered;
+  }
+
+  /** 本地 answer SDP：收集完 ICE 才交给状态机编码。 */
+  private async localAnswerSdp(): Promise<string> {
+    const pc = this.ensurePc();
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    const sdp = pc.localDescription?.sdp || answer.sdp || '';
+    let gatherMs = 0, gatherTimedOut = false;
+    await waitIceGathering(pc, (ms, timedOut) => { gatherMs = ms; gatherTimedOut = timedOut; });
+    const gathered = pc.localDescription?.sdp || sdp;
+    const filtered = enforceIpv6LocalSdp(gathered);
+    netDiag.setLocalSdp(filtered);
+    netDiag.gatheringDone(gatherMs, gatherTimedOut);
+    return filtered;
+  }
+
+  /** 记录远端 SDP 候选，供诊断对比两端是否都拿到反射地址。 */
+  private noteRemoteSdp(code: string): void {
+    try { netDiag.setRemoteSdp(decodeSignalMessage(code).sdp); }
+    catch (e) { /* 解码失败由调用方处理，这里只不影响诊断 */ }
+  }
+
+  /** host：建数据通道（含独立 qin-chat，若启用）+ 生成 offer 连接码（同码/在途去重）。 */
+  async createOfferCode(): Promise<string> {
+    if (this.offerCode) return this.offerCode;
+    if (this.offerInFlight) return this.offerInFlight;
+    this.offerInFlight = (async () => {
+      const code = this.session.createOffer(await this.localOfferSdp());
+      this.offerCode = code;
+      return code;
+    })().finally(() => { this.offerInFlight = null; });
+    return this.offerInFlight;
   }
 
   /** guest / spectator：粘贴 offer 码 → 设置远端描述。 */
   async acceptOfferCode(code: string): Promise<void> {
     const msg = decodeSignalMessage(code);
     this.session.acceptOffer(code);
+    // 新 offer = 新握手：旧 answer 缓存/在途必须作废，否则重连会复用上一轮的 answer。
+    this.answerCode = null;
+    this.answerInFlight = null;
+    this.noteRemoteSdp(code);
     await this.ensurePc().setRemoteDescription({ type: 'offer', sdp: msg.sdp });
   }
 
-  /** guest / spectator：生成 answer 连接码（含已收集完 ICE 的 SDP）。 */
+  /** guest / spectator：生成 answer 连接码（含已收集完 ICE 的 SDP；在途/同码去重）。 */
   async createAnswerCode(): Promise<string> {
-    const pc = this.ensurePc();
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-    await waitIceGathering(pc);
-    return this.session.createAnswer(pc.localDescription?.sdp || answer.sdp || '');
+    if (this.answerCode) return this.answerCode;
+    if (this.answerInFlight) return this.answerInFlight;
+    this.answerInFlight = (async () => {
+      const code = this.session.createAnswer(await this.localAnswerSdp());
+      this.answerCode = code;
+      return code;
+    })().finally(() => { this.answerInFlight = null; });
+    return this.answerInFlight;
   }
 
   /** host：粘贴 answer 码 → 设置远端描述。 */
   async acceptAnswerCode(code: string): Promise<void> {
     const msg = decodeSignalMessage(code);
     this.session.acceptAnswer(code);
+    this.noteRemoteSdp(code);
     await this.ensurePc().setRemoteDescription({ type: 'answer', sdp: msg.sdp });
   }
 
-  /** 发一条纯文本；通道未开返回 false（调用方 toast，不静默丢步）。 */
+  // —— v2 房间邀请码链路 ——
+
+  /** spectator：生成加入请求码（自己的 SDP offer，绑定房间邀请码）。 */
+  async createJoinOfferCode(): Promise<string> {
+    return this.session.createJoinOffer(await this.localOfferSdp());
+  }
+
+  /** host：粘贴观众的加入请求 → 设置远端描述。 */
+  async acceptJoinOfferCode(code: string): Promise<void> {
+    const msg = decodeSignalMessage(code);
+    this.session.acceptJoinOffer(code);
+    this.noteRemoteSdp(code);
+    await this.ensurePc().setRemoteDescription({ type: 'offer', sdp: msg.sdp });
+  }
+
+  /** host：生成该观众的回执码（SDP answer）。 */
+  async createJoinAnswerCode(): Promise<string> {
+    return this.session.createJoinAnswer(await this.localAnswerSdp());
+  }
+
+  /** spectator：粘贴房主回执 → 设置远端描述。 */
+  async acceptJoinAnswerCode(code: string): Promise<void> {
+    const msg = decodeSignalMessage(code);
+    this.session.acceptJoinAnswer(code);
+    this.noteRemoteSdp(code);
+    await this.ensurePc().setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+  }
+
+  /** 发一条纯文本（主通道）；通道未开返回 false（调用方 toast，不静默丢步）。 */
   send(text: string): boolean {
-    const ch = this.channel;
+    return this.sendOn(this.channel, text);
+  }
+
+  /** T-IM：在独立 qin-chat 通道发一条纯文本；未开返回 false。 */
+  sendChat(text: string): boolean {
+    return this.sendOn(this.chatChannel, text);
+  }
+
+  private sendOn(ch: RTCDataChannel | null, text: string): boolean {
     if (!ch || ch.readyState !== 'open') return false;
     ch.send(text);
     return true;
   }
 
   get isOpen(): boolean { return !!this.channel && this.channel.readyState === 'open'; }
+  /** T-IM：chat 通道是否就绪（与棋局通道独立判定）。 */
+  get isChatOpen(): boolean { return !!this.chatChannel && this.chatChannel.readyState === 'open'; }
 
   close(): void {
     this.closing = true;
     try { if (this.channel) this.channel.close(); } catch (e) { /* 忽略 */ }
+    try { if (this.chatChannel) this.chatChannel.close(); } catch (e) { /* 忽略 */ }
     try { if (this.pc) this.pc.close(); } catch (e) { /* 忽略 */ }
     if (this.stopWatch) { this.stopWatch(); this.stopWatch = null; }
     this.channel = null;
+    this.chatChannel = null;
     this.pc = null;
+    this.offerCode = null;
+    this.offerInFlight = null;
+    this.answerCode = null;
+    this.answerInFlight = null;
   }
 }
 

@@ -240,8 +240,8 @@ export const PALETTE = {
   blackAccent: 0x6f7d63,
 
   // —— 环境 ——
-  bg: 0x0a0b0e,
-  fog: 0x0a0b0e,
+  bg: 0x1a1f2a,
+  fog: 0x1a1f2a,
   ground: 0x15161a,
   bannerRed: 0x8e1f18,
   bannerBlack: 0x16181d,

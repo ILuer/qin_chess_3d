@@ -9,6 +9,11 @@
 import {
   RED, BLACK, SIDE_NAMES, PIECE_NAMES, PALETTE, TIMING, PT
 } from '../core/constants.ts';
+import { base64UrlToBytes } from '../net/bin.ts';
+import {
+  downmixResampleToInt16, encodeMuLawPcm, muLawToFloat32,
+  VOICE_SAMPLE_RATE, VOICE_MAX_MS
+} from '../voiceClip.ts';
 
 const $ = (sel: string, root: Document = document): any => root.querySelector(sel);
 const $$ = (sel: string, root: Document = document): any[] => Array.from(root.querySelectorAll(sel));
@@ -57,10 +62,18 @@ export const NET_PHASES = [
   'host-input',
   'host-code-ready',
   'host-await-peer',
+  'host-await-join',
+  'host-join-answer-ready',
   'guest-await-input',
+  'spectator-await-invite',
+  'spectator-join-ready',
+  'spectator-answer-accepted',
   'guest-code-ready',
+  'signal-connecting',
+  'connecting',
   'connected',
-  'disconnected'
+  'disconnected',
+  'failed'
 ] as const;
 
 export type NetPhase = typeof NET_PHASES[number];
@@ -101,6 +114,13 @@ export interface NetPhaseView {
   copyVisible: boolean;
   /** 码浮层在本阶段是否自动弹出 */
   modalVisible: boolean;
+  /**
+   * 「重新打开对局码」按钮是否可见（独立真源，与 modalVisible 解耦）。
+   * 语义：本阶段浮层内承载了用户可能想再看一次的「对局码/发码内容」才显示。
+   * 🔴 二维码在常驻联机面板，不属于浮层内容，因此不进这个判断——
+   *   绝不能让「关浮层」把二维码或它的重开入口一起带走（历史 UX 事故根因）。
+   */
+  reopenVisible: boolean;
 }
 
 type PhaseBase = Omit<NetPhaseView, 'code' | 'shareCode' | 'status'> & { statusWord: string };
@@ -111,56 +131,118 @@ const NET_PHASE_TABLE: Record<NetPhase, PhaseBase> = {
     codeVisible: false, codeEditable: false, placeholder: '', statusWord: '未选择角色',
     seatsVisible: false, rolesVisible: true,
     shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
-    modalVisible: false
+    modalVisible: false, reopenVisible: false
   },
   'host-input': {
     label: '对局码', buttonText: '生成对局码', buttonAction: 'offer', buttonDisabled: false,
     codeVisible: false, codeEditable: false, placeholder: '', statusWord: '准备生成对局码',
     seatsVisible: false, rolesVisible: false,
     shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
-    modalVisible: true
+    // host-input 只是「正在出码」过渡态：自动 netOffer 期间不叠开对局码浮层，出码后由 host-await-peer 打开。
+    modalVisible: false, reopenVisible: false
   },
   'host-code-ready': {
     label: '把这段发给对方', buttonText: '复制发给对方', buttonAction: 'copy', buttonDisabled: false,
     codeVisible: false, codeEditable: false, placeholder: '', statusWord: '对局码已生成，发给对方',
     seatsVisible: false, rolesVisible: false,
     shareLabel: '把这段发给对方', shareVisible: true, copyText: '复制发给对方', copyVisible: false,
-    modalVisible: true
+    modalVisible: true, reopenVisible: true
   },
   'host-await-peer': {
     label: '把对方发来的贴到这里', buttonText: '确认连接', buttonAction: 'connect', buttonDisabled: false,
     codeVisible: true, codeEditable: true, placeholder: '把对方发来的贴到这里', statusWord: '已发出确认，等待连接',
     seatsVisible: false, rolesVisible: false,
     shareLabel: '把这段发给对方', shareVisible: true, copyText: '复制发给对方', copyVisible: true,
-    modalVisible: true
+    modalVisible: true, reopenVisible: true
+  },
+  'host-await-join': {
+    label: '把观众发来的加入请求贴到这里', buttonText: '生成回执', buttonAction: 'join', buttonDisabled: false,
+    codeVisible: true, codeEditable: true, placeholder: '把观众发来的加入请求贴到这里', statusWord: '等待观众加入请求',
+    seatsVisible: false, rolesVisible: false,
+    shareLabel: '房间邀请码（可群发）', shareVisible: true, copyText: '复制邀请码', copyVisible: true,
+    modalVisible: true, reopenVisible: true
+  },
+  'host-join-answer-ready': {
+    label: '把下一位观众的加入请求贴到这里', buttonText: '生成下一位回执', buttonAction: 'join', buttonDisabled: false,
+    codeVisible: true, codeEditable: true, placeholder: '把下一位观众的加入请求贴到这里',
+    statusWord: '回执已生成并发回；可继续贴下一位加入请求',
+    seatsVisible: false, rolesVisible: false,
+    shareLabel: '把这段回执发回该观众', shareVisible: true, copyText: '复制回执', copyVisible: true,
+    modalVisible: true, reopenVisible: true
   },
   'guest-await-input': {
     label: '把对方发来的贴到这里', buttonText: '加入对局', buttonAction: 'answer', buttonDisabled: false,
     codeVisible: true, codeEditable: true, placeholder: '把对方发来的贴到这里', statusWord: '等待粘贴对局码',
     seatsVisible: false, rolesVisible: false,
     shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
-    modalVisible: true
+    modalVisible: true, reopenVisible: true
+  },
+  'spectator-await-invite': {
+    label: '把房主发来的房间邀请码贴到这里', buttonText: '生成加入请求', buttonAction: 'answer', buttonDisabled: false,
+    codeVisible: true, codeEditable: true, placeholder: '把房主发来的房间邀请码贴到这里', statusWord: '等待粘贴房间邀请码',
+    seatsVisible: false, rolesVisible: false,
+    shareLabel: '把这段发回房主', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
+    modalVisible: true, reopenVisible: true
   },
   'guest-code-ready': {
     label: '把这段发给对方', buttonText: '复制发给对方', buttonAction: 'copy', buttonDisabled: false,
     codeVisible: false, codeEditable: false, placeholder: '', statusWord: '对局码已生成，发给对方',
     seatsVisible: false, rolesVisible: false,
     shareLabel: '把这段发给对方', shareVisible: true, copyText: '复制发给对方', copyVisible: false,
-    modalVisible: true
+    modalVisible: true, reopenVisible: true
+  },
+  'spectator-join-ready': {
+    label: '把房主回复的回执贴到这里', buttonText: '确认回执', buttonAction: 'connect', buttonDisabled: false,
+    codeVisible: true, codeEditable: true, placeholder: '把房主回复的回执贴到这里',
+    statusWord: '加入请求已生成并发回；收到回执后贴回此处即可观战',
+    seatsVisible: false, rolesVisible: false,
+    shareLabel: '把这段加入请求发回房主', shareVisible: true, copyText: '复制加入请求', copyVisible: true,
+    modalVisible: true, reopenVisible: true
+  },
+  'spectator-answer-accepted': {
+    label: '房主回执已确认', buttonText: '', buttonAction: '', buttonDisabled: true,
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '已确认回执，等待连接',
+    seatsVisible: false, rolesVisible: false,
+    shareLabel: '把这段发回房主', shareVisible: false, copyText: '复制加入请求', copyVisible: false,
+    modalVisible: false, reopenVisible: false
+  },
+  /** 公共信令自动握手中：不需要任何手动贴码，浮层不弹输入码框。 */
+  'signal-connecting': {
+    label: '正在自动连接', buttonText: '', buttonAction: '', buttonDisabled: true,
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '信令已连接，正在自动连接对方（等待直连握手完成）…',
+    seatsVisible: true, rolesVisible: false,
+    shareLabel: '', shareVisible: false, copyText: '', copyVisible: false,
+    modalVisible: false, reopenVisible: false
+  },
+  /** SDP 已交换、等待 ICE/DataChannel 真正连通：不得提前显示「已连接」。 */
+  connecting: {
+    label: '正在建立直连', buttonText: '', buttonAction: '', buttonDisabled: true,
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '对局码已确认，正在建立直连（等待 P2P 连通）…',
+    seatsVisible: true, rolesVisible: false,
+    shareLabel: '', shareVisible: false, copyText: '', copyVisible: false,
+    modalVisible: false, reopenVisible: false
   },
   connected: {
     label: '对局信息', buttonText: '已连接', buttonAction: '', buttonDisabled: true,
     codeVisible: false, codeEditable: false, placeholder: '', statusWord: '已连接',
     seatsVisible: true, rolesVisible: false,
     shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
-    modalVisible: false
+    modalVisible: false, reopenVisible: false
   },
   disconnected: {
     label: '对局信息', buttonText: '已断线', buttonAction: '', buttonDisabled: true,
-    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '已断线（可在高级选项重连）',
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '已断线（可点「重连」重走握手）',
     seatsVisible: true, rolesVisible: false,
     shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
-    modalVisible: false
+    modalVisible: false, reopenVisible: false
+  },
+  /** ICE/握手失败导致停局：明确与「对方离线」区分，保留重连入口。 */
+  failed: {
+    label: '对局信息', buttonText: '已停局', buttonAction: '', buttonDisabled: true,
+    codeVisible: false, codeEditable: false, placeholder: '', statusWord: '连接失败已停局（可点「重连」重试）',
+    seatsVisible: true, rolesVisible: false,
+    shareLabel: '把这段发给对方', shareVisible: false, copyText: '复制发给对方', copyVisible: false,
+    modalVisible: false, reopenVisible: false
   }
 };
 
@@ -217,6 +299,10 @@ export class HUD {
   capturedRed: any;
   capturedBlack: any;
   toastContainer: any;
+  netPreflight: any;    // 联机前置网络检测浮层（隐性，不挡点击）
+  pfItems: any;
+  pfSummary: any;
+  _pfTimer: ReturnType<typeof setTimeout> | null;
   gameOver: any;
   gameOverTitle: any;
   gameOverDetail: any;
@@ -231,6 +317,15 @@ export class HUD {
   netPanel: any;
   netRoles: any;        // 三个 .net-role 角色按钮
   netRolesBox: any;     // 角色选择容器（仅 idle 显示）
+  btnNetScan: any;      // 「加入对局」右侧的扫码按钮
+  qrScanModal: any;     // 扫码加入浮层
+  qrScanBackdrop: any;
+  qrScanVideo: any;
+  qrScanHint: any;
+  btnQrScanClose: any;
+  btnQrScanSwitch: any;
+  btnQrScanManual: any;
+  _qrScanCtl: { stop: () => void; switchCamera: () => void } | null = null;
   netNickname: any;
   netCodeField: any;    // code 输入框那一 .net-field 容器（含 label）
   netCodeLabel: any;    // ① label 文案
@@ -244,6 +339,86 @@ export class HUD {
   btnNetSpectator: any;     // T-003：host 生成观战码
   btnNetNext: any;          // T-003：终局面板「开下一局」（仅 host 可见）
   gameOverNext: any;        // T-003：「下一局由 X 执红先走」
+  // —— T-IM：身份 + 聊天抽屉 ——
+  imIdentityBadge: any;
+  imTabChat: any;
+  imTabId: any;
+  imPaneChat: any;
+  imPaneId: any;
+  imIdTitle: any;
+  imIdDesc: any;
+  imIdPrimaryRow: any;
+  imMnemonicTitle: any;
+  imMnemonicWarn: any;
+  imMnemonicCopyRow: any;
+  imMnemonicCopy: any;
+  imMnemonicAckRow: any;
+  imMnemonicAck: any;
+  imMnemonicCancel: any;
+  imVaultPinRow: any;
+  _identityShort: string | null = null;
+  _vaultState: { has: boolean; kdf: 'prf' | 'pin' | null; unlocked: boolean; uidShort: string | null } | null = null;
+  _mnemonicMode: 'create' | 'restore' | null = null;
+  _pendingMnemonic = '';
+  imIdGenerate: any;
+  imIdRestore: any;
+  imMnemonicBox: any;
+  imMnemonicText: any;
+  imMnemonicInput: any;
+  imMnemonicConfirm: any;
+  imMnemonicRemember: any;
+  imVaultBox: any;
+  imVaultStatus: any;
+  imVaultPin: any;
+  imVaultUnlock: any;
+  imVaultRemember: any;
+  imVaultForget: any;
+  imChatToggle: any;
+  imChatList: any;
+  imChatInput: any;
+  imChatSend: any;
+  imChatQuick: any;
+  imChatSas: any;
+  imChatSasConfirm: any;
+  imChatCount: any;
+  imDock: any;
+  imDockToggle: any;
+  imDockHead: any;
+  danmakuLayer: any;
+  imBubble: any;
+  imBubbleCount: any;
+  quickSay: any;
+  quickSayChips: any;
+  quickSayMic: any;
+  imChatMic: any;
+  _chatPhrases: ReadonlyArray<string> = [];
+  // —— 语音消息（按住说话 / 接收自动播放 / 弹幕喇叭状态）——
+  _voiceAllowed = true;
+  _voiceRecorder: any = null;
+  _voiceStream: any = null;
+  _voiceChunks: Blob[] = [];
+  _voiceStartAt = 0;
+  _voiceRecording = false;
+  _voiceDiscard = false;    // pointercancel 取消本次录音：不发送
+  _voiceTimer: ReturnType<typeof setTimeout> | null = null;
+  _voiceCtx: AudioContext | null = null;
+  _voiceSource: AudioBufferSourceNode | null = null;
+  _voicePlayingKey: string | null = null;
+  _voiceMsgs: Map<string, any> = new Map();
+  _chatEnabled = false;
+  _chatReason = '';
+  danmakuToggle: any;
+  imChatReason: any;
+  gameoverChat: any;
+  gameoverChatLog: any;
+  gameoverChatInput: any;
+  gameoverChatSend: any;
+  gameoverChatReason: any;
+  _imUnread: number;
+  _bubbleDragged: boolean;                      // 气泡刚被拖拽：抑制随后的 click 误展开
+  _bubbleAnchor: { x: number; y: number } | null; // 气泡逻辑左上角坐标；脱离 display 状态，供面板锚定
+  _imSeatMap: Record<string, 'red' | 'black' | 'spectator'>;  // from(role) → 绝对阵营
+  _imDanmakuOn: boolean;
   _netPrimaryDisabledByPhase: boolean; // setNetBusy(false) 时据此恢复，不覆盖阶段禁用态
   /** T-005：码交互浮层（发码/贴码/复制全在此闭环，主面板只留昵称与交互入口） */
   netModal: any;
@@ -255,8 +430,26 @@ export class HUD {
   btnNetCopy: any;
   btnNetModalClose: any;
   btnNetModalReopen: any;
+  // 快速房间（公共信令 / 离线二维码）
+  netQuick: any;
+  btnNetQuick: any;
+  btnNetOfflineCode: any;
+  netSignalSelect: any;      // 信令服务下拉（简称+实时质量，按质量排序）
+  btnNetSignalProbe: any;    // 重新测速
+  netSignalHint: any;        // 测速时间 / 降级提示
+  netQrBox: any;
+  netQrImg: any;
+  netQrHint: any;
+  netLinkField: any;
+  netLink: any;
+  btnNetLinkCopy: any;
+  btnNetShare: any;
+  netRoomRole: any;          // 邀请类型切换条（对战 / 观战）
+  btnNetRoomGuest: any;
+  btnNetRoomSpectator: any;
   _netModalPhase: NetPhase | null;  // 阶段切换时重置「已关闭」，同一阶段内尊重用户关闭
   _netModalDismissed: boolean;
+  _roomRole: 'guest' | 'spectator' = 'guest';  // 当前分享的邀请类型（与 main.showQuickRoomPanel 同步）
   /** T-008 悔棋确认浮层：只做语义回调，昵称等信息一律 textContent 写入。 */
   undoRequest: any;
   undoRequestBackdrop: any;
@@ -267,6 +460,8 @@ export class HUD {
   _toasts: Array<{ el: HTMLElement, timer: ReturnType<typeof setTimeout> }>;
   _timerStart: number;
   _timerRunning: boolean;
+  _timerEl: HTMLElement | null = null;
+  _timerText: string = '';
   _lastTurnSide: string | null;
 
   constructor(opts: Record<string, any> = {}) {
@@ -322,6 +517,11 @@ export class HUD {
     // —— toast ——
     this.toastContainer = $('#toast-container');
 
+    // —— 联机前置网络检测浮层 ——
+    this.netPreflight = $('#net-preflight');
+    this.pfItems = $('#pf-items');
+    this.pfSummary = $('#pf-summary');
+
     // —— 结束面板 ——
     this.gameOver = $('#game-over');
     this.gameOverTitle = $('.game-over-title');
@@ -340,6 +540,14 @@ export class HUD {
     this.netPanel = $('#net-panel');
     this.netRoles = Array.from(document.querySelectorAll('.net-role'));
     this.netRolesBox = $('#net-roles');
+    this.btnNetScan = $('#btn-net-scan');
+    this.qrScanModal = $('#qr-scan-modal');
+    this.qrScanBackdrop = $('#qr-scan-backdrop');
+    this.qrScanVideo = $('#qr-scan-video');
+    this.qrScanHint = $('#qr-scan-hint');
+    this.btnQrScanClose = $('#btn-qr-scan-close');
+    this.btnQrScanSwitch = $('#btn-qr-scan-switch');
+    this.btnQrScanManual = $('#btn-qr-scan-manual');
     this.netNickname = $('#net-nickname');
     this.netCodeField = $('#net-code-field');
     this.netCodeLabel = $('#net-code-label');
@@ -354,6 +562,77 @@ export class HUD {
     this.btnNetNext = $('#btn-net-next');
     this.gameOverNext = $('.game-over-next');
 
+    // —— T-IM：身份 + 聊天抽屉 ——
+    this.imIdentityBadge = $('#im-identity-badge');
+    this.imTabChat = $('#im-tab-chat');
+    this.imTabId = $('#im-tab-id');
+    this.imPaneChat = $('#im-pane-chat');
+    this.imPaneId = $('#im-pane-id');
+    this.imIdTitle = $('#im-id-title');
+    this.imIdDesc = $('#im-id-desc');
+    this.imIdPrimaryRow = $('#im-id-primary-row');
+    this.imMnemonicTitle = $('#im-mnemonic-title');
+    this.imMnemonicWarn = $('#im-mnemonic-warn');
+    this.imMnemonicCopyRow = $('#im-mnemonic-copy-row');
+    this.imMnemonicCopy = $('#im-mnemonic-copy');
+    this.imMnemonicAckRow = $('#im-mnemonic-ack-row');
+    this.imMnemonicAck = $('#im-mnemonic-ack');
+    this.imMnemonicCancel = $('#im-mnemonic-cancel');
+    this.imVaultPinRow = $('#im-vault-pin-row');
+    this.imIdGenerate = $('#im-id-generate');
+    this.imIdRestore = $('#im-id-restore');
+    this.imMnemonicBox = $('#im-mnemonic-box');
+    this.imMnemonicText = $('#im-mnemonic-text');
+    this.imMnemonicInput = $('#im-mnemonic-input');
+    this.imMnemonicConfirm = $('#im-mnemonic-confirm');
+    this.imMnemonicRemember = $('#im-mnemonic-remember');
+    this.imVaultBox = $('#im-vault-box');
+    this.imVaultStatus = $('#im-vault-status');
+    this.imVaultPin = $('#im-vault-pin');
+    this.imVaultUnlock = $('#im-vault-unlock');
+    this.imVaultRemember = $('#im-vault-remember');
+    this.imVaultForget = $('#im-vault-forget');
+    this.imChatToggle = document.querySelector('.im-chat');
+    this.imChatList = $('#im-chat-log');
+    this.imChatQuick = $('#im-chat-quick');
+    this.imChatInput = $('#im-chat-input');
+    this.imChatSend = $('#im-chat-send');
+    this.imChatSas = $('#im-sas');
+    this.imChatSasConfirm = $('#im-sas-confirm');
+    this.imChatCount = $('#im-chat-count');
+    // —— 停靠面板 / 弹幕 / 手机气泡 / 终局内嵌聊天 ——
+    this.imDock = $('#im-dock');
+    this.imDockHead = $('.im-dock-head');
+    this.imDockToggle = $('#im-dock-toggle');
+    this.danmakuLayer = $('#danmaku-layer');
+    this.imBubble = $('#im-bubble');
+    this.imBubbleCount = $('#im-bubble-count');
+    this.quickSay = $('#quick-say');
+    this.quickSayChips = $('#quick-say-chips');
+    this.quickSayMic = $('#quick-say-mic');
+    this.imChatMic = $('#im-chat-mic');
+    this.danmakuToggle = $('#im-danmaku-toggle');
+    this.imChatReason = $('#im-chat-reason');
+    this.gameoverChat = $('#gameover-chat');
+    this.gameoverChatLog = $('#gameover-chat-log');
+    this.gameoverChatInput = $('#gameover-chat-input');
+    this.gameoverChatSend = $('#gameover-chat-send');
+    this.gameoverChatReason = $('#gameover-chat-reason');
+    this._imUnread = 0;
+    this._bubbleDragged = false;
+    this._bubbleAnchor = null;
+    this._imSeatMap = { host: 'red', guest: 'black', spectator: 'spectator' };
+    // reduced-motion 时强制关弹幕，尊重系统无障碍设置。
+    const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    let saved: string | null = null;
+    try { saved = typeof localStorage !== 'undefined' ? localStorage.getItem('qin-danmaku-on') : null; } catch (e) { /* 隐私模式降级 */ }
+    this._imDanmakuOn = reduced ? false : saved !== '0';
+    if (this.danmakuToggle) {
+      this.danmakuToggle.textContent = this._imDanmakuOn ? '弹幕 开' : '弹幕 关';
+      this.danmakuToggle.setAttribute('aria-pressed', this._imDanmakuOn ? 'true' : 'false');
+    }
+    this.wireIMEvents();
+
     // —— T-005：码交互浮层 ——
     this.netModal = $('#net-code-modal');
     this.netModalBackdrop = $('#net-code-modal-backdrop');
@@ -364,6 +643,22 @@ export class HUD {
     this.btnNetCopy = $('#btn-net-copy');
     this.btnNetModalClose = $('#btn-net-modal-close');
     this.btnNetModalReopen = $('#btn-net-modal-reopen');
+    this.netQuick = $('#net-quick');
+    this.btnNetQuick = $('#btn-net-quick');
+    this.btnNetOfflineCode = $('#btn-net-offline-code');
+    this.netSignalSelect = $('#net-signal-select');
+    this.btnNetSignalProbe = $('#btn-net-signal-probe');
+    this.netSignalHint = $('#net-signal-hint');
+    this.netQrBox = $('#net-qr-box');
+    this.netQrImg = $('#net-qr-img');
+    this.netQrHint = $('#net-qr-hint');
+    this.netLinkField = $('#net-link-field');
+    this.netLink = $('#net-link');
+    this.btnNetLinkCopy = $('#btn-net-link-copy');
+    this.btnNetShare = $('#btn-net-share');
+    this.netRoomRole = $('#net-room-role');
+    this.btnNetRoomGuest = $('#btn-net-room-guest');
+    this.btnNetRoomSpectator = $('#btn-net-room-spectator');
     this._netModalPhase = null;
     this._netModalDismissed = false;
 
@@ -377,6 +672,7 @@ export class HUD {
 
     this._netPrimaryDisabledByPhase = false;
     this._toasts = [];
+    this._pfTimer = null;
     this._timerStart = 0;
     this._timerRunning = false;
     this._lastTurnSide = null;
@@ -493,6 +789,15 @@ export class HUD {
         if (this.opts.onNetRole) this.opts.onNetRole(String((btn as HTMLElement).dataset.role || ''));
       });
     }
+    // 扫码加入（「加入对局」右侧按钮）：懒加载摄像头/解码模块 → 识别文本交 main 解析入房。
+    if (this.btnNetScan) this.btnNetScan.addEventListener('click', () => { void this.openQrScan(); });
+    if (this.btnQrScanClose) this.btnQrScanClose.addEventListener('click', () => this.closeQrScan());
+    if (this.qrScanBackdrop) this.qrScanBackdrop.addEventListener('click', () => this.closeQrScan());
+    if (this.btnQrScanSwitch) this.btnQrScanSwitch.addEventListener('click', () => { this._qrScanCtl?.switchCamera?.(); });
+    if (this.btnQrScanManual) this.btnQrScanManual.addEventListener('click', () => {
+      this.closeQrScan();
+      this.opts.onQrScanManualFallback?.();
+    });
     const netBind = (el: any, action: string) => {
       if (!el) return;
       el.addEventListener('click', () => { if (this.opts[action]) this.opts[action](); });
@@ -502,7 +807,7 @@ export class HUD {
       this.btnNetPrimary.addEventListener('click', () => {
         const actionMap: Record<string, string> = {
           offer: 'onNetOffer', answer: 'onNetAnswer',
-          connect: 'onNetConnect', copy: 'onNetCopy'
+          connect: 'onNetConnect', copy: 'onNetCopy', join: 'onNetJoin'
         };
         const action = String((this.btnNetPrimary as HTMLElement).dataset.netAction || '');
         const cb = actionMap[action];
@@ -514,6 +819,27 @@ export class HUD {
     netBind(this.btnNetReconnect, 'onNetReconnect');
     netBind(this.btnNetSpectator, 'onNetSpectator');
     netBind(this.btnNetNext, 'onNetNextGame');
+    // 快速房间 / 离线链接 / 二维码
+    netBind(this.btnNetQuick, 'onNetQuickRoom');
+    netBind(this.btnNetOfflineCode, 'onNetOfflineCode');
+    netBind(this.btnNetSignalProbe, 'onNetSignalProbe');
+    if (this.netSignalSelect) {
+      this.netSignalSelect.addEventListener('change', () => {
+        const url = String((this.netSignalSelect as HTMLSelectElement).value || '');
+        if (url && this.opts.onNetBrokerSelect) this.opts.onNetBrokerSelect(url);
+      });
+    }
+    if (this.btnNetLinkCopy) this.btnNetLinkCopy.addEventListener('click', () => this.copyRoomLink());
+    if (this.btnNetShare) this.btnNetShare.addEventListener('click', () => this.shareRoomLink());
+    // 邀请类型切换：对战 / 观战（共用同一房间与信令节点，仅换 role 与二维码/链接）
+    if (this.netRoomRole) this.netRoomRole.addEventListener('click', (ev: Event) => {
+      const btn = (ev.target as HTMLElement)?.closest('[data-room-role]') as HTMLElement | null;
+      if (!btn) return;
+      const role = String(btn.dataset.roomRole || '');
+      if (role !== 'guest' && role !== 'spectator') return;
+      if (role === this._roomRole) return;
+      this.opts.onNetRoomRole?.(role);
+    });
 
     // —— T-005：码浮层（表现层只管开关/焦点，业务动作仍派发语义回调） ——
     if (this.btnNetCopy) {
@@ -743,12 +1069,15 @@ export class HUD {
 
   updateTimer(): void {
     if (!this._timerRunning) return;
-    const el = $('.hud-timer');
+    // 缓存元素与上次文本：旧实现每帧 querySelector + 每帧重写 textContent（布局失效）。
+    if (!this._timerEl || !this._timerEl.isConnected) this._timerEl = $('.hud-timer');
+    const el = this._timerEl;
     if (!el) return;
     const s = Math.floor((performance.now() - this._timerStart) / 1000);
-    const mm = String(Math.floor(s / 60)).padStart(2, '0');
-    const ss = String(s % 60).padStart(2, '0');
-    el.textContent = `${mm}:${ss}`;
+    const text = `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+    if (text === this._timerText) return;
+    this._timerText = text;
+    el.textContent = text;
   }
 
   // -------------------------------------------------------------------------
@@ -793,6 +1122,70 @@ export class HUD {
       if (t.el.parentNode) t.el.parentNode.removeChild(t.el);
     }
     this._toasts.length = 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // 联机前置网络检测浮层（隐性后台检测：不遮挡、不拦截点击，结束自动淡出）
+  // -------------------------------------------------------------------------
+
+  /**
+   * 更新预检浮层。逐项状态用 createElement + textContent 写入，禁 innerHTML（XSS 纪律）。
+   * @param {Array<{key:string,label:string,state:string,detail:string}>} checks
+   * @param {{verdict:string,headline:string,advice:string}|null} conclusion 结束时传入，逐项进度传 null
+   */
+  setPreflight(checks: Array<{ key: string, label: string, state: string, detail: string }>,
+    conclusion: { verdict: string, headline: string, advice: string } | null = null): void {
+    if (!this.netPreflight || !this.pfItems || !this.pfSummary) return;
+    if (this._pfTimer != null) { clearTimeout(this._pfTimer); this._pfTimer = null; }
+
+    // 清空旧条目（DOM API）
+    while (this.pfItems.firstChild) this.pfItems.removeChild(this.pfItems.firstChild);
+    for (const c of checks) {
+      const row = document.createElement('div');
+      row.className = 'pf-item';
+      row.setAttribute('data-state', c.state);
+      const dot = document.createElement('span');
+      dot.className = 'pf-dot';
+      const label = document.createElement('span');
+      label.className = 'pf-label';
+      label.textContent = `${c.label}：`;
+      const detail = document.createElement('span');
+      detail.className = 'pf-detail';
+      detail.textContent = c.detail;
+      row.appendChild(dot); row.appendChild(label); row.appendChild(detail);
+      this.pfItems.appendChild(row);
+    }
+
+    const summary = this.pfSummary as HTMLElement;
+    while (summary.firstChild) summary.removeChild(summary.firstChild);
+    if (conclusion) {
+      summary.hidden = false;
+      summary.setAttribute('data-verdict', conclusion.verdict);
+      const head = document.createElement('span');
+      head.textContent = conclusion.headline;
+      summary.appendChild(head);
+      if (conclusion.advice) {
+        const advice = document.createElement('span');
+        advice.className = 'pf-advice';
+        advice.textContent = conclusion.advice;
+        summary.appendChild(advice);
+      }
+      // 结论展示数秒后自动淡出，不常驻占屏
+      this._pfTimer = setTimeout(() => this.hidePreflight(), 5200);
+    } else {
+      summary.hidden = true;
+    }
+
+    const el = this.netPreflight as HTMLElement;
+    el.classList.add('is-open');
+    el.setAttribute('aria-hidden', 'false');
+  }
+
+  hidePreflight(): void {
+    if (this._pfTimer != null) { clearTimeout(this._pfTimer); this._pfTimer = null; }
+    if (!this.netPreflight) return;
+    (this.netPreflight as HTMLElement).classList.remove('is-open');
+    this.netPreflight.setAttribute('aria-hidden', 'true');
   }
 
   // -------------------------------------------------------------------------
@@ -1093,6 +1486,14 @@ export class HUD {
 
   closeNetPanel(): void {
     if (!this.netPanel) return;
+    // 🔴 aria-hidden 前必须把焦点移出面板：否则焦点元素（如 btn-net-leave）
+    // 藏在 aria-hidden 子树里，Chrome 报 "Blocked aria-hidden ... retained focus"，
+    // 且辅助技术用户会失去焦点锚点。与 closeNetCodeModal 同一处理。
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (active && this.netPanel.contains && this.netPanel.contains(active as Node)
+        && typeof (active as HTMLElement).blur === 'function') {
+      (active as HTMLElement).blur();
+    }
     this.netPanel.classList.remove('is-visible');
     this.netPanel.setAttribute('aria-hidden', 'true');
   }
@@ -1160,9 +1561,11 @@ export class HUD {
       const btn = el as HTMLElement;
       btn.classList.toggle('is-active', btn.dataset.role === role);
     }
-    // 观战码只由创建者生成；观众端不出现任何可发起的联机操作
+    // 观战码只由创建者生成；观众端不出现任何可发起的联机操作。
+    // 「离开对局」仅在已选角色后显示（idle 态显示该按钮曾导致点一下提示‘已离开联机对局’）。
     const isHost = role === 'host';
     if (this.btnNetSpectator) this.btnNetSpectator.hidden = !isHost;
+    if (this.btnNetLeave) (this.btnNetLeave as HTMLElement).hidden = !role;
   }
 
   /**
@@ -1209,7 +1612,10 @@ export class HUD {
       btn.textContent = view.copyText;
       btn.hidden = !view.copyVisible;
     }
-    if (this.btnNetModalReopen) (this.btnNetModalReopen as HTMLElement).hidden = !view.modalVisible;
+    // 🔴 重开入口按「浮层是否有可重看的码内容」显示，不跟 modalVisible 绑定。
+    // 信令/连接态 modalVisible=false 只表示不自动弹浮层，不代表用户失去了分享二维码的入口
+    // ——二维码现在常驻联机面板，与浮层生命周期彻底解耦。
+    if (this.btnNetModalReopen) (this.btnNetModalReopen as HTMLElement).hidden = !view.reopenVisible;
     // ⑥ 浮层按阶段弹出：换阶段清除「用户已关闭」；同阶段的重复刷新尊重用户选择。
     if (phase !== this._netModalPhase) {
       this._netModalPhase = phase;
@@ -1220,6 +1626,150 @@ export class HUD {
     } else {
       this.closeNetCodeModal();
     }
+  }
+
+  /**
+   * 快速房间区：显隐 + 二维码（img src=data URL，绝不 innerHTML）+ 房间链接（textContent/value）。
+   * qrDataUrl 为 null 时表示紧凑码过长降级为纯链接。
+   */
+  setQuickRoom(s: { visible: boolean; qrDataUrl?: string | null; link?: string | null; status?: string; quickEnabled?: boolean; role?: 'guest' | 'spectator' }): void {
+    if (!this.netQuick) return;
+    (this.netQuick as HTMLElement).hidden = !s.visible;
+    if (!s.visible) return;
+    if (s.role === 'guest' || s.role === 'spectator') this._roomRole = s.role;
+    // 邀请类型切换条：有可分享链接时显示（对战/观战同房同密钥）
+    const hasShare = !!s.link || !!s.qrDataUrl;
+    if (this.netRoomRole) (this.netRoomRole as HTMLElement).hidden = !hasShare;
+    for (const [btn, role] of [[this.btnNetRoomGuest, 'guest'], [this.btnNetRoomSpectator, 'spectator']] as Array<[any, string]>) {
+      if (!btn) continue;
+      const on = this._roomRole === role;
+      btn.classList.toggle('is-active', on);
+      btn.setAttribute('aria-selected', on ? 'true' : 'false');
+    }
+    if (this.netQrBox) {
+      const showQr = !!s.qrDataUrl;
+      (this.netQrBox as HTMLElement).hidden = !showQr;
+      if (showQr && this.netQrImg) (this.netQrImg as HTMLImageElement).src = s.qrDataUrl!;
+      if (this.netQrHint) this.netQrHint.textContent = showQr
+        ? (s.status || '手机扫码或复制链接发给对方')
+        : '二维码不可用，请直接复制下方房间链接';
+    }
+    if (this.netLinkField) {
+      const showLink = !!s.link;
+      (this.netLinkField as HTMLElement).hidden = !showLink;
+      if (showLink && this.netLink) (this.netLink as HTMLTextAreaElement).value = s.link!;
+    }
+    if (this.btnNetQuick) {
+      const btn = this.btnNetQuick as HTMLButtonElement;
+      // 🔴 房间已开启时按钮仍可点：语义从「开启」转为「重新显示二维码」。
+      // 禁用它曾导致二维码一旦被收起，用户点按钮毫无反应（UX 死胡同）。
+      // 点击走 netQuickRoom 幂等分支，重绘二维码并展开面板，始终给得出反馈。
+      btn.disabled = false;
+      btn.textContent = s.quickEnabled === false ? '重新显示房间二维码' : '开启快速房间（一键连接）';
+    }
+  }
+
+  /**
+   * 信令服务下拉：按实时网络质量排序，每项「简称 · 延迟 质量」。
+   * 🔴 用 createElement + textContent 填选项，绝不 innerHTML（XSS 纪律，与二维码/img 一致）。
+   * locked=true 时禁用选择与测速——建房后节点已写进房间链接，改选会造成「选 A 连 B」的不一致。
+   */
+  setBrokerMenu(items: Array<{ url: string, label: string }>, selectedUrl: string | null, opts: {
+    locked?: boolean; hint?: string; probing?: boolean
+  } = {}): void {
+    if (!this.netSignalSelect) return;
+    const sel = this.netSignalSelect as HTMLSelectElement;
+    // 清空旧选项（DOM API）
+    while (sel.firstChild) sel.removeChild(sel.firstChild);
+    if (!items.length) {
+      const o = document.createElement('option');
+      o.value = ''; o.textContent = '暂无可用节点';
+      sel.appendChild(o);
+    } else {
+      for (const it of items) {
+        const o = document.createElement('option');
+        o.value = it.url;
+        o.textContent = it.label;
+        if (it.url === selectedUrl) o.selected = true;
+        sel.appendChild(o);
+      }
+      if (selectedUrl && sel.value !== selectedUrl) sel.selectedIndex = 0;
+    }
+    sel.disabled = !!opts.locked;
+    if (this.btnNetSignalProbe) {
+      (this.btnNetSignalProbe as HTMLButtonElement).disabled = !!opts.locked || !!opts.probing;
+      (this.btnNetSignalProbe as HTMLButtonElement).textContent = opts.probing ? '测速中…' : '重新测速';
+    }
+    if (this.netSignalHint) (this.netSignalHint as HTMLElement).textContent = opts.hint || '';
+  }
+
+  private copyRoomLink(): void {
+    const link = this.netLink ? String((this.netLink as HTMLTextAreaElement).value || '') : '';
+    if (!link) { this.showToast('请先生成房间链接', 'warn'); return; }
+    this.opts.onNetLinkCopy?.(link);
+  }
+
+  // —— 扫码加入（摄像头） ——
+
+  private setQrScanHint(text: string, isError = false): void {
+    if (!this.qrScanHint) return;
+    this.qrScanHint.textContent = text;
+    this.qrScanHint.classList.toggle('is-error', !!isError);
+  }
+
+  /**
+   * 打开扫码浮层：动态 import('../qrScan.ts') —— 含 jsQR 的懒加载 chunk 只有点扫码才下载
+   * （单机/普通联机用户零下载，首屏体积不变）。关闭时立即停摄像头并释放轨道。
+   */
+  async openQrScan(): Promise<void> {
+    if (!this.qrScanModal || this.qrScanModal.classList.contains('is-visible')) return;
+    this.qrScanModal.classList.add('is-visible');
+    this.qrScanModal.setAttribute('aria-hidden', 'false');
+    if (this.qrScanBackdrop) {
+      this.qrScanBackdrop.classList.add('is-visible');
+      this.qrScanBackdrop.setAttribute('aria-hidden', 'false');
+    }
+    this.setQrScanHint('正在启动摄像头…');
+    try {
+      const mod = await import('../qrScan.ts');
+      if (!this.qrScanModal.classList.contains('is-visible')) return;  // 加载期间已被关闭
+      this._qrScanCtl?.stop?.();
+      this._qrScanCtl = mod.startQrScanner({
+        video: this.qrScanVideo as HTMLVideoElement,
+        onDetect: (text: string) => {
+          this.closeQrScan();
+          this.opts.onNetScanText?.(text);
+        },
+        onError: (msg: string) => {
+          if (!this.qrScanModal.classList.contains('is-visible')) return;
+          this.setQrScanHint(msg, true);
+        }
+      });
+      this.setQrScanHint('对准房主分享的房间二维码，识别后自动进入');
+    } catch (e) {
+      this.setQrScanHint('扫码模块加载失败，请检查网络后重试，或改用手动加入', true);
+    }
+  }
+
+  /** 关闭扫码浮层并释放摄像头（仅可见时操作，可安全重复调用）。 */
+  closeQrScan(): void {
+    try { this._qrScanCtl?.stop?.(); } catch (e) { /* 忽略 */ }
+    this._qrScanCtl = null;
+    if (this.qrScanModal) {
+      this.qrScanModal.classList.remove('is-visible');
+      this.qrScanModal.setAttribute('aria-hidden', 'true');
+    }
+    if (this.qrScanBackdrop) {
+      this.qrScanBackdrop.classList.remove('is-visible');
+      this.qrScanBackdrop.setAttribute('aria-hidden', 'true');
+    }
+  }
+
+  /** 一键分享房间：优先系统分享面板（onNetShare 内调用 navigator.share），不支持时由 main 回退复制。 */
+  private shareRoomLink(): void {
+    const link = this.netLink ? String((this.netLink as HTMLTextAreaElement).value || '') : '';
+    if (!link) { this.showToast('请先生成房间链接', 'warn'); return; }
+    this.opts.onNetShare?.(link);
   }
 
   /** 座位列表：只写 textContent，昵称允许重名，靠座位标记 + 胜场区分。 */
@@ -1267,6 +1817,1032 @@ export class HUD {
     this.setCheck(checked && !gs.isGameOver(), gs.sideToMove);
     this.renderMoveLog(gs.getMoveLog(), extra.activeIndex != null ? extra.activeIndex : gs.history.length - 1);
     this.renderCaptured(gs.captured);
+  }
+
+  // —— T-IM：即时通讯 UI（纯 textContent，禁 innerHTML）——
+
+  /** 绑定身份入口 + 聊天输入/快捷短语/SAS 确认；只派发语义回调，逻辑在 main。 */
+  private wireIMEvents(): void {
+    // —— 分区 Tab：聊天 / 身份（点顶部徽标也直达身份）——
+    if (this.imTabChat) this.imTabChat.addEventListener('click', () => this.setImTab('chat'));
+    if (this.imTabId) this.imTabId.addEventListener('click', () => this.setImTab('id'));
+    if (this.imIdentityBadge) this.imIdentityBadge.addEventListener('click', (ev: Event) => {
+      ev.stopPropagation();
+      if (this.imDock?.classList.contains('is-collapsed')) this.expandDock();
+      this.setImTab('id');
+    });
+
+    const closeMnemonic = (): void => {
+      this._mnemonicMode = null; this._pendingMnemonic = '';
+      if (this.imMnemonicBox) (this.imMnemonicBox as HTMLElement).hidden = true;
+      if (this.imMnemonicInput) (this.imMnemonicInput as HTMLInputElement).value = '';
+      if (this.imMnemonicAck) (this.imMnemonicAck as HTMLInputElement).checked = false;
+      if (this.imMnemonicConfirm) (this.imMnemonicConfirm as HTMLButtonElement).disabled = false;
+      this.renderIdentityPanel();
+      this.repositionDock();
+    };
+
+    // 创建身份：生成 12 词 → 展示并抄写/复制 → 勾选「已保存」→ 完成（不再要求逐词重敲确认）
+    if (this.imIdGenerate) this.imIdGenerate.addEventListener('click', () => {
+      const m = this.opts.onIdentityGenerate?.();
+      if (!m) { this.showToast('身份生成失败，请重试', 'error'); return; }
+      this._mnemonicMode = 'create';
+      this._pendingMnemonic = String(m);
+      if (this.imMnemonicTitle) this.imMnemonicTitle.textContent = '你的 12 词恢复码';
+      if (this.imMnemonicWarn) this.imMnemonicWarn.textContent = '请抄写或复制保存。丢失恢复码将无法找回身份，也不要发给别人。';
+      if (this.imMnemonicText) { this.renderMnemonicWords(String(m)); (this.imMnemonicText as HTMLElement).hidden = false; }
+      if (this.imMnemonicCopyRow) (this.imMnemonicCopyRow as HTMLElement).hidden = false;
+      if (this.imMnemonicInput) (this.imMnemonicInput as HTMLElement).hidden = true;
+      if (this.imMnemonicAckRow) (this.imMnemonicAckRow as HTMLElement).hidden = false;
+      if (this.imMnemonicAck) (this.imMnemonicAck as HTMLInputElement).checked = false;
+      if (this.imMnemonicConfirm) { this.imMnemonicConfirm.textContent = '完成，开始使用'; (this.imMnemonicConfirm as HTMLButtonElement).disabled = true; }
+      if (this.imIdPrimaryRow) (this.imIdPrimaryRow as HTMLElement).hidden = true;  // 展示恢复码期间收起入口按钮，聚焦一件事
+      if (this.imMnemonicBox) (this.imMnemonicBox as HTMLElement).hidden = false;
+      this.repositionDock();
+    });
+    if (this.imMnemonicAck) this.imMnemonicAck.addEventListener('change', () => {
+      if (this.imMnemonicConfirm && this._mnemonicMode === 'create') {
+        (this.imMnemonicConfirm as HTMLButtonElement).disabled = !(this.imMnemonicAck as HTMLInputElement).checked;
+      }
+    });
+    if (this.imMnemonicCopy) this.imMnemonicCopy.addEventListener('click', () => {
+      const m = this._mnemonicMode === 'create' ? this._pendingMnemonic : String(this.imMnemonicInput?.value || '');
+      if (m) void this.copyText(m);
+    });
+    if (this.imIdRestore) this.imIdRestore.addEventListener('click', () => {
+      this._mnemonicMode = 'restore';
+      this._pendingMnemonic = '';
+      if (this.imMnemonicTitle) this.imMnemonicTitle.textContent = '输入恢复码';
+      if (this.imMnemonicWarn) this.imMnemonicWarn.textContent = '粘贴你之前保存的 12 个英文词（空格分隔）。';
+      if (this.imMnemonicText) (this.imMnemonicText as HTMLElement).hidden = true;
+      if (this.imMnemonicCopyRow) (this.imMnemonicCopyRow as HTMLElement).hidden = true;
+      if (this.imMnemonicInput) { (this.imMnemonicInput as HTMLElement).hidden = false; (this.imMnemonicInput as HTMLInputElement).value = ''; }
+      if (this.imMnemonicAckRow) (this.imMnemonicAckRow as HTMLElement).hidden = true;
+      if (this.imMnemonicConfirm) { this.imMnemonicConfirm.textContent = '恢复身份'; (this.imMnemonicConfirm as HTMLButtonElement).disabled = false; }
+      if (this.imIdPrimaryRow) (this.imIdPrimaryRow as HTMLElement).hidden = true;
+      if (this.imMnemonicBox) (this.imMnemonicBox as HTMLElement).hidden = false;
+      this.repositionDock();
+    });
+    if (this.imMnemonicCancel) this.imMnemonicCancel.addEventListener('click', closeMnemonic);
+    if (this.imMnemonicConfirm) this.imMnemonicConfirm.addEventListener('click', () => {
+      const raw = this._mnemonicMode === 'create' ? this._pendingMnemonic : String(this.imMnemonicInput?.value || '').trim();
+      if (!raw) { this.showToast('请先粘贴或输入 12 词恢复码', 'warn'); return; }
+      if (this._mnemonicMode === 'create' && !this.imMnemonicAck?.checked) {
+        this.showToast('请先勾选「我已抄写并妥善保存恢复码」', 'warn'); return;
+      }
+      try {
+        const short = this.opts.onIdentityRestore?.(raw);
+        if (short) {
+          this.setIdentityBadge(short);
+          closeMnemonic();
+          this.showToast('身份已就绪，可以开始聊天了', 'success', 2.2);
+        }
+      } catch (e) {
+        this.showToast((e as Error)?.message || '恢复码无效', 'error', 4);
+      }
+    });
+    // —— 本机保险箱：按当前状态只露一个主操作（解锁 / 记住本机 / 忘记本机） ——
+    if (this.imVaultUnlock) this.imVaultUnlock.addEventListener('click', async () => {
+      const pin = String(this.imVaultPin?.value || '');
+      try {
+        const short = await this.opts.onVaultUnlock?.(pin);
+        if (short) { this.setIdentityBadge(short); if (this.imVaultPin) this.imVaultPin.value = ''; this.showToast('身份已解锁', 'success', 2); }
+      } catch (e) { this.showToast((e as Error)?.message || '解锁失败', 'error', 4); }
+    });
+    if (this.imVaultRemember) this.imVaultRemember.addEventListener('click', async () => {
+      const pin = String(this.imVaultPin?.value || '');
+      try {
+        const res = await this.opts.onIdentityRemember?.(pin, true);
+        if (res?.kdf === 'prf') this.showToast('已绑定生物识别，下次刷新免输恢复码', 'success');
+        else if (res?.kdf === 'pin') this.showToast('已用 PIN 记住本机，下次刷新免输恢复码', 'success');
+        if (this.imVaultPin) this.imVaultPin.value = '';
+      } catch (e) { this.showToast((e as Error)?.message || '记住本机失败', 'error', 4); }
+    });
+    if (this.imVaultForget) this.imVaultForget.addEventListener('click', () => {
+      this.opts.onVaultForget?.();
+      this.showToast('已忘记本机身份（可用恢复码重新设置）', 'info', 3.5);
+    });
+    if (this.imChatSend) this.imChatSend.addEventListener('click', () => this.submitChat());
+    if (this.imChatInput) this.imChatInput.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); this.submitChat(); }
+    });
+    if (this.imChatSasConfirm) this.imChatSasConfirm.addEventListener('click', () => {
+      this.opts.onChatConfirmTrust?.();
+    });
+    // im-chat 现为常驻面板（非 details），消息可见即清除未读；由 showDock / 面板点击触发。
+    // 快捷短语 chip：一键直发（机与 dock 内同义），textContent 读取，绝不 innerHTML。
+    // 旧实现只把短语填进输入框并 focus，等于没有快捷发言；没打开发言条时也无从触发。
+    if (this.imChatQuick) this.imChatQuick.addEventListener('click', (ev: Event) => {
+      const chip = (ev.target as HTMLElement)?.closest('[data-phrase]');
+      if (!chip) return;
+      const phrase = String((chip as HTMLElement).dataset.phrase || '');
+      if (!phrase) return;
+      this.opts.onChatSend?.(phrase);
+    });
+    // 快捷发言条（不打开聊天框）：同样一键直发；芯片由 setChatQuickPhrases 渲染。
+    if (this.quickSayChips) this.quickSayChips.addEventListener('click', (ev: Event) => {
+      const chip = (ev.target as HTMLElement)?.closest('[data-phrase]');
+      if (!chip || (chip as HTMLButtonElement).disabled) return;
+      const phrase = String((chip as HTMLElement).dataset.phrase || '');
+      if (phrase) this.opts.onChatSend?.(phrase);
+    });
+    // 语音：按住说话（快捷发言条 + 聊天输入区各一个按钮，语义一致）。
+    // 触屏要点：pointerdown 立刻 setPointerCapture —— 否则手指滑出按钮再松开时 pointerup
+    // 不落在按钮上，录音会一直录到 4s 上限才自动停止（误发长语音）。pointercancel 视为取消，不发送。
+    const bindMic = (btn: any): void => {
+      if (!btn) return;
+      btn.addEventListener('pointerdown', (ev: PointerEvent) => {
+        ev.preventDefault();
+        try { btn.setPointerCapture?.(ev.pointerId); } catch (e) { /* 老浏览器降级 */ }
+        void this.startVoiceRecord();
+      });
+      btn.addEventListener('pointerup', (ev: Event) => { ev.preventDefault(); this.stopVoiceRecord(); });
+      btn.addEventListener('pointercancel', (ev: Event) => { ev.preventDefault(); this.cancelVoiceRecord(); });
+      btn.addEventListener('pointerleave', (ev: PointerEvent) => { if (ev.pointerType === 'mouse' && this._voiceRecording) this.stopVoiceRecord(); });
+      btn.addEventListener('contextmenu', (ev: Event) => ev.preventDefault());
+    };
+    bindMic(this.quickSayMic);
+    bindMic(this.imChatMic);
+    // 首次任意触摸/按键时解锁 WebAudio：否则接收方没点过语音按钮，自动播放语音时
+    // AudioContext 仍 suspended，会被浏览器自动播放策略静默拦掉。
+    if (typeof window !== 'undefined') {
+      const unlock = (): void => {
+        const c = this.ensureVoiceCtx();
+        if (c && c.state === 'suspended') { try { void c.resume(); } catch (e) { /* 忽略 */ } }
+      };
+      window.addEventListener('pointerdown', unlock, { once: true, passive: true } as AddEventListenerOptions);
+      window.addEventListener('keydown', unlock, { once: true });
+    }
+
+    // —— 停靠面板折叠 / 状态箭头同步 ——
+    if (this.imDockToggle) this.imDockToggle.addEventListener('click', () => this.toggleDock());
+    if (this.imDockHead) this.imDockHead.addEventListener('click', (ev: Event) => {
+      if ((ev.target as HTMLElement).closest('button, input, summary, a')) return;
+      this.toggleDock();
+    });
+    this.bindStateCarets();
+
+    // —— 弹幕开关（持久化，不涉私钥）——
+    if (this.danmakuToggle) this.danmakuToggle.addEventListener('click', () => {
+      this._imDanmakuOn = !this._imDanmakuOn;
+      try { localStorage.setItem('qin-danmaku-on', this._imDanmakuOn ? '1' : '0'); } catch (e) { /* 降级 */ }
+      this.danmakuToggle.textContent = this._imDanmakuOn ? '弹幕 开' : '弹幕 关';
+      this.danmakuToggle.setAttribute('aria-pressed', this._imDanmakuOn ? 'true' : 'false');
+      if (!this._imDanmakuOn && this.danmakuLayer) {
+        this.danmakuLayer.textContent = '';
+        this.danmakuLayer.classList.remove('is-visible');
+      }
+    });
+
+    // —— 气泡：联机收起态的唯一唤起入口，可全屏拖拽，位置持久化 ——
+    if (this.imBubble) {
+      this.restoreBubblePos();
+      this.bindBubbleDrag();
+      this.imBubble.addEventListener('click', () => {
+        if (this._bubbleDragged) { this._bubbleDragged = false; return; } // 拖拽后的 click 不当作切换
+        // 气泡联机态常驻，点击 toggle：收起态→展开（移动端首次显示是收起的），展开态→收起。
+        if (this.imDock?.classList.contains('is-collapsed')) this.expandDock();
+        else this.toggleDock();
+      });
+    }
+
+    // —— 终局内嵌聊天：发送走同一语义回调 ——
+    if (this.gameoverChatSend) this.gameoverChatSend.addEventListener('click', () => this.submitGameoverChat());
+    if (this.gameoverChatInput) this.gameoverChatInput.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); this.submitGameoverChat(); }
+    });
+  }
+
+  /** 状态箭头：<details>/dock 开合时把 <use> 切到对应图标（语义：↓展开 / →收起）。 */
+  private bindStateCarets(): void {
+    const details = $$('.im-identity');
+    for (const d of details) {
+      d.addEventListener('toggle', () => {
+        const caret = d.querySelector(':scope > summary .state-caret use');
+        if (caret) caret.setAttribute('href', d.open ? '#ic-chevron-down' : '#ic-chevron-right');
+      });
+    }
+    const apply = (open: boolean): void => {
+      const use = this.imDockToggle?.querySelector('use');
+      if (use) use.setAttribute('href', open ? '#ic-chevron-down' : '#ic-chevron-right');
+      if (this.imDockToggle) this.imDockToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (this.imBubble) this.imBubble.setAttribute('aria-expanded', open ? 'true' : 'false');
+    };
+    this._imApplyCaret = apply;
+  }
+  private _imApplyCaret: ((open: boolean) => void) | null = null;
+
+  private submitChat(): void {
+    const input = this.imChatInput as HTMLInputElement | null;
+    if (!input) return;
+    const text = input.value;
+    if (!text.trim()) return;
+    this.opts.onChatSend?.(text);
+    input.value = '';
+  }
+
+  /** 联机会话分区切换：聊天 / 身份。 */
+  setImTab(name: 'chat' | 'id'): void {
+    const isId = name === 'id';
+    if (this.imTabChat) { this.imTabChat.classList.toggle('is-active', !isId); this.imTabChat.setAttribute('aria-selected', String(!isId)); }
+    if (this.imTabId) { this.imTabId.classList.toggle('is-active', isId); this.imTabId.setAttribute('aria-selected', String(isId)); }
+    if (this.imPaneChat) { this.imPaneChat.classList.toggle('is-active', !isId); (this.imPaneChat as HTMLElement).hidden = isId; }
+    if (this.imPaneId) { this.imPaneId.classList.toggle('is-active', isId); (this.imPaneId as HTMLElement).hidden = !isId; }
+    if (isId) this.renderIdentityPanel();
+    this.repositionDock();
+  }
+
+  /** 恢复码按 1–12 编号网格渲染（textContent，方便对照抄写）。 */
+  private renderMnemonicWords(m: string): void {
+    const box = this.imMnemonicText;
+    if (!box) return;
+    box.textContent = '';
+    box.classList.add('is-grid');
+    const words = String(m).trim().split(/\s+/).filter(Boolean);
+    words.forEach((w, i) => {
+      const span = document.createElement('span');
+      span.className = 'im-word';
+      const no = document.createElement('i');
+      no.textContent = String(i + 1);
+      span.appendChild(no);
+      span.appendChild(document.createTextNode(w));
+      box.appendChild(span);
+    });
+  }
+
+  /** 内容高度变化后重新贴靠气泡：桌面端防止展开后底部超出视口（移动端固定为底部抽屉，不锚定）。 */
+  private repositionDock(): void {
+    if (!this.imDock || this.isMobileLayout()) return;
+    if (!this.imDock.classList.contains('is-visible') || this.imDock.classList.contains('is-collapsed')) return;
+    requestAnimationFrame(() => { try { this.anchorDockToBubble(); } catch (e) { /* 忽略 */ } });
+  }
+
+  /** 身份徽标：一行「短码 / 未设身份」，点击可直达身份页。 */
+  setIdentityBadge(short: string | null): void {
+    this._identityShort = short || null;
+    this.renderIdentityPanel();
+  }
+
+  /** 本机保险箱状态：has=已记住；unlocked=当前身份即本机身份。只存状态，渲染统一收口。 */
+  setVaultState(s: { has: boolean; kdf: 'prf' | 'pin' | null; unlocked: boolean; uidShort: string | null }): void {
+    this._vaultState = s;
+    this.renderIdentityPanel();
+  }
+
+  /**
+   * 身份页唯一渲染入口：当前状态一句说清 + 只露一个主动作（创建/解锁/记住/忘记），
+   * 技术说明收进折叠帮助，避免旧版“恢复码/PIN/保险箱/三个按钮同时堆叠”。
+   */
+  private renderIdentityPanel(): void {
+    const short = this._identityShort;
+    const v = this._vaultState;
+    const active = !!short;
+    const hasVault = !!v?.has;
+    const how = v?.kdf === 'prf' ? '生物识别' : 'PIN';
+    if (this.imIdentityBadge) this.imIdentityBadge.textContent = active ? `#${short}` : (hasVault ? '本机已记住' : '未设身份');
+    if (this.imIdTitle) this.imIdTitle.textContent = active ? '身份已就绪' : (hasVault ? '解锁本机身份' : '设置棋友身份');
+    if (this.imIdDesc) {
+      this.imIdDesc.textContent = active
+        ? `当前身份 #${short}，可以正常聊天与发弹幕。`
+        : (hasVault ? `本机已记住身份 #${v?.uidShort || ''}，解锁即可开始聊天。` : '用于联机聊天与弹幕的身份标识。无需注册、不上传服务器。');
+    }
+    if (this.imIdPrimaryRow) (this.imIdPrimaryRow as HTMLElement).hidden = active;
+
+    if (this.imVaultBox) {
+      const showVault = hasVault || active;
+      (this.imVaultBox as HTMLElement).hidden = !showVault;
+      if (showVault) {
+        const needUnlock = hasVault && !active;
+        const canRemember = active && !hasVault;
+        if (this.imVaultStatus) {
+          if (active && hasVault && v?.unlocked) this.imVaultStatus.textContent = `已记住本机（${how}）· #${short} · 已解锁`;
+          else if (active) this.imVaultStatus.textContent = '仅本次有效：刷新后需重新输入恢复码。可记住本机，下次免输。';
+          else this.imVaultStatus.textContent = `本机已记住（${how}）· #${v?.uidShort || ''} · ${v?.kdf === 'prf' ? '轻触下方按钮解锁' : '输入 PIN 解锁'}`;
+        }
+        if (this.imVaultPinRow) (this.imVaultPinRow as HTMLElement).hidden = !(needUnlock || canRemember);
+        if (this.imVaultPin) {
+          (this.imVaultPin as HTMLElement).hidden = !!(needUnlock && v?.kdf === 'prf'); // 生物识别解锁无需 PIN 输入
+          (this.imVaultPin as HTMLInputElement).placeholder = needUnlock ? '输入本机 PIN（6 位以上）' : '设置 PIN（6 位以上，可选）';
+        }
+        if (this.imVaultUnlock) {
+          (this.imVaultUnlock as HTMLElement).hidden = !needUnlock;
+          (this.imVaultUnlock as HTMLButtonElement).textContent = v?.kdf === 'prf' ? '轻触解锁' : '输入 PIN 解锁';
+        }
+        if (this.imVaultRemember) {
+          (this.imVaultRemember as HTMLElement).hidden = !canRemember;
+          (this.imVaultRemember as HTMLButtonElement).textContent = '记住本机（下次免输）';
+        }
+        if (this.imVaultForget) (this.imVaultForget as HTMLElement).hidden = !hasVault;
+      }
+    }
+    this.repositionDock();
+  }
+
+  /** 追加一条消息（纯 textContent）；语音消息渲染为「语音 N 秒 + 播放」并尝试自动播放。 */
+  appendChatMessage(m: { from: string; uidShort: string; nick: string; text: string; mine?: boolean; seq?: number; voiceMs?: number; voiceData?: string }): void {
+    if (!this.imChatList) return;
+    const empty = this.imChatList.querySelector('.im-chat-empty');
+    if (empty) empty.remove();
+    const row = document.createElement('div');
+    const seat = this._imSeatMap[m.from] || 'spectator';
+    const isVoice = !!m.voiceMs;
+    row.className = `im-chat-row seat-${seat}` + (m.mine ? ' is-mine' : '') + (isVoice ? ' is-voice' : '');
+    if (typeof m.seq === 'number') row.dataset.seq = String(m.seq);
+    row.dataset.uid = String(m.uidShort);
+    const head = document.createElement('div');
+    head.className = 'im-chat-head';
+    const seatTag = seat === 'red' ? '红方' : seat === 'black' ? '黑方' : '观战';
+    head.textContent = `${m.nick} · #${m.uidShort} · ${seatTag}${m.mine ? ' · 我' : ''}`;
+    const body = document.createElement('div');
+    body.className = 'im-chat-text' + (isVoice ? ' is-voice' : '');
+    if (isVoice) {
+      const key = this.voiceKeyOf(m);
+      if (m.voiceData) this._voiceMsgs.set(key, m);
+      const label = document.createElement('span');
+      label.className = 'im-voice-label';
+      label.textContent = `语音 ${(m.voiceMs! / 1000).toFixed(1)}s` + (m.voiceData ? '' : '（仅保留记录）');
+      body.appendChild(label);
+      const play = document.createElement('button');
+      play.type = 'button';
+      play.className = 'voice-play-btn';
+      play.textContent = '播放';
+      play.disabled = !m.voiceData;
+      play.addEventListener('click', (ev) => { ev.stopPropagation(); void this.playVoice(m); });
+      body.appendChild(play);
+    } else {
+      body.textContent = m.text; // 纯文本，杜绝 HTML 注入
+    }
+    row.appendChild(head);
+    row.appendChild(body);
+    // 点击高亮：弹幕回溯时复用同一高亮类。
+    row.addEventListener('click', () => {
+      for (const r of this.imChatList.querySelectorAll('.im-chat-row.is-highlight')) r.classList.remove('is-highlight');
+      row.classList.add('is-highlight');
+    });
+    this.imChatList.appendChild(row);
+    this.imChatList.scrollTop = this.imChatList.scrollHeight;
+    this._imUnread++;
+    this.refreshChatBadge();
+    // 语音消息：收到对端语音自动播放（用户手势策略拦截时退化为点击播放）。
+    if (isVoice && !m.mine && m.voiceData) void this.playVoice(m);
+  }
+
+  /** 弹幕回溯：按 uidShort + seq 定位抽屉里的对应记录并高亮、打开联机会话。 */
+  private highlightChatRecord(uidShort: string, seq: number | null): void {
+    if (!this.imChatList) return;
+    const rows = Array.from(this.imChatList.querySelectorAll('.im-chat-row')) as HTMLElement[];
+    let target: HTMLElement | null = null;
+    if (seq != null) target = rows.find(r => r.dataset.seq === String(seq) && r.dataset.uid === uidShort) || null;
+    if (!target) target = rows.slice().reverse().find(r => r.dataset.uid === uidShort) || null;
+    for (const r of rows) r.classList.remove('is-highlight');
+    if (target) {
+      target.classList.add('is-highlight');
+      target.scrollIntoView({ block: 'nearest' });
+    }
+    this.showDock(true);
+    this._imUnread = 0;
+    this.refreshChatBadge();
+  }
+
+  /** 追加一条系统提示（SAS / 错误 / 门禁原因）。 */
+  appendChatNotice(text: string): void {
+    if (!this.imChatList) return;
+    const row = document.createElement('div');
+    row.className = 'im-chat-notice';
+    row.textContent = text;
+    this.imChatList.appendChild(row);
+    this.imChatList.scrollTop = this.imChatList.scrollHeight;
+  }
+
+  /** SAS 展示（可选核验）：4×4 等宽分组 + 核验按钮；verified=true 时只显示已核验徽章。 */
+  setChatSas(sas: string, verified: boolean): void {
+    if (!this.imChatSas) return;
+    this.imChatSas.hidden = !sas;
+    const code = this.imChatSas.querySelector('.im-sas-code');
+    const note = this.imChatSas.querySelector('.im-sas-note');
+    const label = this.imChatSas.querySelector('.im-sas-label');
+    const btn = this.imChatSasConfirm;
+    if (code) code.textContent = sas || '';
+    if (label) label.textContent = verified ? '该棋友身份已核验' : '可选核验 · 与对方核对安全码';
+    if (note) note.textContent = verified
+      ? '已核对并通过语音/其他 App 确认，消息始终端到端加密'
+      : '消息已加密、可直接发言；如需确认对方身份，逐字核对后点下方按钮';
+    if (btn) (btn as HTMLElement).hidden = verified;
+  }
+
+  /** 禁用态：输入/发送置灰，title 给原因（纯语义，不弹窗）。 */
+  setChatEnabled(enabled: boolean, reason: string): void {
+    this._chatEnabled = !!enabled;
+    this._chatReason = reason || '';
+    if (this.imChatInput) {
+      (this.imChatInput as HTMLInputElement).disabled = !enabled;
+      (this.imChatInput as HTMLInputElement).title = reason || '';
+    }
+    if (this.imChatSend) {
+      (this.imChatSend as HTMLButtonElement).disabled = !enabled;
+      (this.imChatSend as HTMLButtonElement).title = reason || '';
+    }
+    if (this.imChatMic) {
+      const voiceOk = enabled && this._voiceAllowed;
+      (this.imChatMic as HTMLButtonElement).disabled = !voiceOk;
+      (this.imChatMic as HTMLButtonElement).title = voiceOk ? '按住说话' : (reason || '当前不能发言');
+    }
+    // 触屏无 hover：禁用原因必须在输入区旁可见（title 不足以传达）。
+    if (this.imChatReason) this.imChatReason.textContent = enabled ? '' : (reason || '');
+  }
+
+  /** 语音权限按角色同步：观战席禁用语音按钮（文字仍可用）。 */
+  setVoiceAllowed(allowed: boolean): void {
+    this._voiceAllowed = !!allowed;
+    if (this.quickSayMic && this.quickSayMic.disabled !== undefined && !this._voiceAllowed) {
+      this.quickSayMic.disabled = true;
+    }
+  }
+
+  /** 注入本局绝对阵营映射（host/guest 谁执红由 gameIndex 派生，观战恒灰）。 */
+  setChatSeats(map: { host: 'red' | 'black'; guest: 'red' | 'black' }): void {
+    this._imSeatMap = { host: map.host, guest: map.guest, spectator: 'spectator' };
+  }
+
+  /**
+   * 联机会话面板显隐（仅联机态调用）：单机态永远隐藏，杜绝堆叠遮挡。
+   * 面板与气泡互斥——联机展开时显示面板、隐藏气泡；收起时整块消失、只留气泡。
+   */
+  private isMobileLayout(): boolean {
+    return typeof matchMedia === 'function' && matchMedia('(max-width: 768px)').matches;
+  }
+
+  showDock(visible: boolean): void {
+    if (!this.imDock) return;
+    if (!visible) {
+      this.imDock.classList.remove('is-visible');
+      this.imDock.setAttribute('aria-hidden', 'true');
+      this.syncDockAffordance();
+      return;
+    }
+    // 移动端默认收起为气泡（避免 340px 浮层盖住棋盘/控制栏/联机面板）；桌面保持展开。
+    const collapse = this.isMobileLayout();
+    this.imDock.classList.toggle('is-collapsed', collapse);
+    this.imDock.classList.add('is-visible');
+    this.imDock.setAttribute('aria-hidden', collapse ? 'true' : 'false');
+    this._imApplyCaret?.(!collapse);
+    this._imUnread = 0;
+    this.refreshChatBadge();
+    if (!collapse) {
+      // 同步锚定到气泡旁：气泡常驻可见、rect 有效，无需 rAF 等待。
+      this.anchorDockToBubble();
+      this.playDockOpenAnim();
+    }
+    this.syncDockAffordance();
+  }
+
+  /** 气泡点击展开（移动端默认收起态的唯一展开入口；必须清掉 is-collapsed）。 */
+  private expandDock(): void {
+    if (!this.imDock) return;
+    this.imDock.classList.add('is-visible');
+    this.imDock.classList.remove('is-collapsed');
+    this.imDock.setAttribute('aria-hidden', 'false');
+    this._imApplyCaret?.(true);
+    this._imUnread = 0;
+    this.refreshChatBadge();
+    this.anchorDockToBubble();
+    this.playDockOpenAnim();
+    this.syncDockAffordance();
+  }
+
+  /** 收起面板＝整块消失；气泡接管为唯一入口（带未读角标）。 */
+  private toggleDock(): void {
+    if (!this.imDock) return;
+    const collapsed = this.imDock.classList.toggle('is-collapsed');
+    this.imDock.setAttribute('aria-hidden', collapsed ? 'true' : 'false');
+    this._imApplyCaret?.(!collapsed);
+    this.syncDockAffordance();
+  }
+
+  /** 气泡在联机态常驻（点击可 toggle 面板）：既是收起态的唤起入口，也是展开态的收起入口。 */
+  private syncDockAffordance(): void {
+    const online = !!this.imDock?.classList.contains('is-visible');
+    if (this.imBubble) {
+      this.imBubble.classList.toggle('is-visible', online);
+      // 气泡常驻可见、rect 始终有效：首次显示时补采锚点兜底。
+      if (online && !this._bubbleAnchor) {
+        const r = (this.imBubble as HTMLElement).getBoundingClientRect();
+        if (r.width > 0 || r.height > 0) this._bubbleAnchor = { x: r.left, y: r.top };
+      }
+    }
+    this.refreshBubble();
+  }
+
+  /** 恢复气泡位置（localStorage，不涉私钥；仅 UX 偏好）。 */
+  private restoreBubblePos(): void {
+    if (!this.imBubble) return;
+    let raw: string | null = null;
+    try { raw = typeof localStorage !== 'undefined' ? localStorage.getItem('qin-im-bubble-pos') : null; } catch (e) { /* 隐私模式降级 */ }
+    if (!raw) return;
+    try {
+      const p = JSON.parse(raw) as { x?: number, y?: number };
+      if (typeof p.x === 'number' && typeof p.y === 'number' && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+        this.placeBubble(p.x, p.y);
+      }
+    } catch (e) { /* 坏数据忽略，回默认位置 */ }
+  }
+
+  /** 保存气泡位置。 */
+  private saveBubblePos(): void {
+    if (!this.imBubble) return;
+    const r = this.imBubble.getBoundingClientRect();
+    try { localStorage.setItem('qin-im-bubble-pos', JSON.stringify({ x: Math.round(r.left), y: Math.round(r.top) })); } catch (e) { /* 降级 */ }
+  }
+
+  /** 把气泡放到视口内的指定左上角（clamp 边界）。 */
+  private placeBubble(x: number, y: number): void {
+    if (!this.imBubble) return;
+    const w = this.imBubble.offsetWidth || 46;
+    const h = this.imBubble.offsetHeight || 46;
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    const pad = 6;
+    const cx = Math.max(pad, Math.min(x, Math.max(pad, vw - w - pad)));
+    const cy = Math.max(pad, Math.min(y, Math.max(pad, vh - h - pad)));
+    this.imBubble.style.left = `${cx}px`;
+    this.imBubble.style.top = `${cy}px`;
+    this.imBubble.style.right = 'auto';   // 覆盖 CSS 默认 right/bottom 锚定
+    this.imBubble.style.bottom = 'auto';
+    this._bubbleAnchor = { x: cx, y: cy };
+  }
+
+  /** 气泡全屏拖拽：pointer 事件统一鼠标/触屏；超过阈值才算拖，抬头抬手抑制 click。 */
+  private bindBubbleDrag(): void {
+    const b = this.imBubble as HTMLElement | null;
+    if (!b) return;
+    let dragging = false;
+    let moved = false;
+    let sx = 0, sy = 0;   // 指针按下起点
+    let ox = 0, oy = 0;   // 指针在气泡内的偏移
+    b.addEventListener('pointerdown', (ev: PointerEvent) => {
+      if (ev.button !== 0 && ev.pointerType === 'mouse') return;
+      dragging = true; moved = false;
+      this._bubbleDragged = false; // 新一轮手势：清掉上次的抑制标志
+      sx = ev.clientX; sy = ev.clientY;
+      const r = b.getBoundingClientRect();
+      ox = ev.clientX - r.left; oy = ev.clientY - r.top;
+      b.classList.add('is-dragging');
+      try { b.setPointerCapture(ev.pointerId); } catch (e) { /* 降级 */ }
+      ev.preventDefault();
+    });
+    b.addEventListener('pointermove', (ev: PointerEvent) => {
+      if (!dragging) return;
+      if (!moved && Math.abs(ev.clientX - sx) + Math.abs(ev.clientY - sy) < 4) return; // 阈值：防抖点击
+      moved = true;
+      const x = ev.clientX - ox, y = ev.clientY - oy;
+      this.placeBubble(x, y);
+      // 面板若已展开则实时跟随；收起态仅移动气泡本身
+      if (this.imDock?.classList.contains('is-visible') && !this.imDock.classList.contains('is-collapsed')) this.anchorDockToBubble();
+    });
+    const end = (ev: PointerEvent) => {
+      if (!dragging) return;
+      dragging = false;
+      b.classList.remove('is-dragging');
+      try { b.releasePointerCapture(ev.pointerId); } catch (e) { /* 降级 */ }
+      if (moved) { this._bubbleDragged = true; this.saveBubblePos(); }
+    };
+    b.addEventListener('pointerup', end);
+    b.addEventListener('pointercancel', end);
+  }
+
+  /** 面板锚定到气泡附近：气泡偏下则面板在上，偏上则面板在下；水平居中后 clamp 进视口。
+   *  关键：展开时气泡被 display:none，实时 rect 全 0 会把面板钉到左上角。
+   *  因此只读缓存的逻辑锚点（拖拽/恢复/首次显示时采集），首次则按 CSS 默认右下角推算。 */
+  private anchorDockToBubble(): void {
+    const d = this.imDock as HTMLElement | null;
+    if (!d) return;
+    const vw = window.innerWidth || 0, vh = window.innerHeight || 0;
+    // 气泡联机态常驻可见，实时 rect 有效（旧实现读隐藏气泡的 0 rect 才需缓存兜底）。
+    const b = this.imBubble as HTMLElement | null;
+    const br = b ? b.getBoundingClientRect() : null;
+    const a = br && (br.width > 0 || br.height > 0)
+      ? { x: br.left, y: br.top, w: br.width, h: br.height }
+      : (() => { const p = this._bubbleAnchor ?? { x: Math.max(6, vw - 14 - 46), y: Math.max(6, vh - 60 - 46) }; return { x: p.x, y: p.y, w: 46, h: 46 }; })();
+    const bw = a.w || 46, bh = a.h || 46;
+    const bx = a.x + bw / 2, by = a.y + bh / 2;
+    // 同步定位：showDock 已先切 is-visible（display:flex），offset 尺寸此刻即有效，
+    // 不能再等 rAF——否则动画已在默认左下角开播，之后才瞬移到气泡旁。
+    const dw = d.offsetWidth, dh = d.offsetHeight;
+    const gap = 10, pad = 8;
+    let left = bx - dw / 2;
+    let top = by < vh / 2 ? a.y + bh + gap : a.y - dh - gap; // 气泡偏上→面板在下；偏下→面板在上
+    left = Math.max(pad, Math.min(left, Math.max(pad, vw - dw - pad)));
+    top = Math.max(pad, Math.min(top, Math.max(pad, vh - dh - pad)));
+    d.style.right = 'auto';   // 覆盖移动端 CSS 的 left/right/bottom 通栏锚定
+    d.style.bottom = 'auto';
+    d.style.left = `${Math.round(left)}px`;
+    d.style.top = `${Math.round(top)}px`;
+    // 动画原点设为朝向气泡的那条边：面板在气泡上方→底边(100%)；在下方→顶边(0%)。
+    // 旧实现把这对值写反，导致面板从远离气泡的一侧展开，看起来方向相反。
+    const ox = Math.max(0, Math.min(1, (bx - left) / Math.max(1, dw)));
+    const originY = by < vh / 2 ? '0%' : '100%';
+    d.style.setProperty('--im-origin-x', `${(ox * 100).toFixed(1)}%`);
+    d.style.setProperty('--im-origin-y', originY);
+  }
+
+  /** 面板展开动效：定位完成后触发，从朝向气泡的边 scale+fade 长出，无位置位移。 */
+  private playDockOpenAnim(): void {
+    const d = this.imDock as HTMLElement | null;
+    if (!d || typeof d.animate !== 'function') return;
+    if (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    d.animate(
+      [{ opacity: 0, transform: 'scale(.86)' }, { opacity: 1, transform: 'scale(1)' }],
+      { duration: 170, easing: 'cubic-bezier(.2,.75,.3,1)' }
+    );
+  }
+
+  /**
+   * 弹幕总线（两种格式，按消息类型区分）：
+   *  - 文字弹幕：`玩家昵称：弹幕内容`
+   *  - 语音弹幕：`玩家昵称：喇叭图标`（播放中动态脉冲；点击可重播）；同时播放语音（由 appendChatMessage 触发）
+   * 三色 + 自己边框；移动端 2 轨；reduced-motion/开关关闭时不飞。
+   */
+  pushDanmaku(m: { from: string; uidShort: string; nick: string; text: string; mine?: boolean; seq?: number; voiceMs?: number; voiceData?: string }): void {
+    if (!this._imDanmakuOn || !this.danmakuLayer) return;
+    const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduced) return;
+    const seat = this._imSeatMap[m.from] || 'spectator';
+    const full = String(m.text || '');
+    const isVoice = !!m.voiceMs;
+    const key = this.voiceKeyOf(m);
+    const item = document.createElement('div');
+    item.className = `danmaku-item seat-${seat}${m.mine ? ' is-mine' : ''}${isVoice ? ' is-voice' : ''}`;
+    item.title = isVoice ? `语音 ${(m.voiceMs! / 1000).toFixed(1)} 秒（点击播放）` : full;
+    const nickEl = document.createElement('span');
+    nickEl.className = 'dm-nick';
+    // 两种格式统一以「昵称：」开头
+    nickEl.textContent = `${m.nick}：`;
+    item.appendChild(nickEl);
+    if (isVoice) {
+      if (m.voiceData) this._voiceMsgs.set(key, m);
+      item.dataset.voiceKey = key;
+      // 内联 SVG（不用 <use>：符号内部路径无法用 CSS 选中做动态）
+      const NS = 'http://www.w3.org/2000/svg';
+      const horn = document.createElementNS(NS, 'svg');
+      horn.setAttribute('viewBox', '0 0 24 24');
+      horn.setAttribute('class', 'dm-horn');
+      horn.setAttribute('aria-hidden', 'true');
+      const cone = document.createElementNS(NS, 'path');
+      cone.setAttribute('d', 'M4 9v6h4l5 4V5L8 9z');
+      cone.setAttribute('fill', 'currentColor');
+      const waves = document.createElementNS(NS, 'path');
+      waves.setAttribute('d', 'M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12');
+      waves.setAttribute('fill', 'none');
+      waves.setAttribute('stroke', 'currentColor');
+      waves.setAttribute('stroke-width', '2');
+      waves.setAttribute('stroke-linecap', 'round');
+      horn.appendChild(cone); horn.appendChild(waves);
+      item.appendChild(horn);
+      // 语音：喇叭动态由播放状态驱动；自己刚发出发言动画 1.8s 后静止
+      if (this._voicePlayingKey === key) item.classList.add('is-speaking');
+      if (m.mine) {
+        item.classList.add('is-speaking');
+        setTimeout(() => { if (item.isConnected) item.classList.remove('is-speaking'); }, 1800);
+      }
+      item.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (m.voiceData) void this.playVoice(m);
+        else this.highlightChatRecord(String(m.uidShort), typeof m.seq === 'number' ? m.seq : null);
+      });
+    } else {
+      const textEl = document.createElement('span');
+      textEl.className = 'dm-text';
+      textEl.textContent = full.length > 60 ? full.slice(0, 60) + '…' : full;
+      item.appendChild(textEl);
+      item.addEventListener('click', () => this.highlightChatRecord(String(m.uidShort), typeof m.seq === 'number' ? m.seq : null));
+    }
+    // 轨道错峰：同屏最多 8 条，超出移除最早一条；移动端 2 轨，桌面 4 轨。
+    const lanes = this.danmakuLayer.childElementCount;
+    if (lanes >= 8) this.danmakuLayer.firstElementChild?.remove();
+    const laneMod = this.isMobileLayout() ? 2 : 4;
+    const top = (lanes % laneMod) * 30 + 4;
+    item.style.top = `${top}px`;
+    item.style.animationDuration = `${9 + (lanes % 3)}s`;
+    item.dataset.uid = String(m.uidShort);
+    if (typeof m.seq === 'number') item.dataset.seq = String(m.seq);
+    item.addEventListener('animationend', () => item.remove());
+    this.danmakuLayer.appendChild(item);
+    this.danmakuLayer.classList.add('is-visible');
+  }
+
+  // —— 语音消息：录音 / 编码 / 播放 / 弹幕喇叭状态 ——
+
+  private voiceKeyOf(m: { uidShort?: string; seq?: number }): string {
+    return `${m.uidShort || ''}:${typeof m.seq === 'number' ? m.seq : ''}`;
+  }
+
+  private ensureVoiceCtx(): AudioContext | null {
+    try {
+      if (!this._voiceCtx) {
+        const AC = (window as any).AudioContext || (window as any).webkitAudioContext;
+        if (!AC) return null;
+        this._voiceCtx = new AC() as AudioContext;
+      }
+      return this._voiceCtx;
+    } catch (e) { return null; }
+  }
+
+  private setVoiceDanmakuSpeaking(key: string, on: boolean): void {
+    if (!this.danmakuLayer) return;
+    const items = Array.from(this.danmakuLayer.querySelectorAll('.danmaku-item.is-voice')) as HTMLElement[];
+    for (const el of items) if (el.dataset.voiceKey === key) el.classList.toggle('is-speaking', on);
+  }
+
+  private stopVoicePlayback(updateDanmaku = true): void {
+    const oldKey = this._voicePlayingKey;
+    if (this._voiceSource) {
+      try { this._voiceSource.onended = null; this._voiceSource.stop(); } catch (e) { /* 已停止 */ }
+    }
+    this._voiceSource = null;
+    this._voicePlayingKey = null;
+    if (updateDanmaku && oldKey) this.setVoiceDanmakuSpeaking(oldKey, false);
+  }
+
+  /** 播放一条语音消息（WebAudio 直接按 μ-law 解码样本播放，无需 media-src/CSP 放行）。 */
+  async playVoice(m: { uidShort?: string; seq?: number; voiceData?: string }): Promise<void> {
+    if (!m.voiceData) { this.showToast('该语音已过期（仅保留记录）', 'warn', 2.2); return; }
+    const ctx = this.ensureVoiceCtx();
+    if (!ctx) { this.showToast('当前浏览器不支持语音播放', 'warn', 2.2); return; }
+    const key = this.voiceKeyOf(m);
+    this.stopVoicePlayback(true);
+    try { await ctx.resume(); } catch (e) { /* 被自动播放策略拦截 */ }
+    if (ctx.state !== 'running') {
+      this.setVoiceDanmakuSpeaking(key, false);
+      this.showToast('点击语音消息或弹幕喇叭即可播放', 'info', 2.2);
+      return;
+    }
+    try {
+      const bytes = base64UrlToBytes(m.voiceData);
+      const samples = muLawToFloat32(bytes);
+      const buf = ctx.createBuffer(1, Math.max(1, samples.length), VOICE_SAMPLE_RATE);
+      buf.copyToChannel(samples as unknown as Float32Array<ArrayBuffer>, 0);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      this._voiceSource = src;
+      this._voicePlayingKey = key;
+      src.onended = () => {
+        if (this._voicePlayingKey === key) {
+          this._voiceSource = null;
+          this._voicePlayingKey = null;
+          this.setVoiceDanmakuSpeaking(key, false);
+        }
+      };
+      this.setVoiceDanmakuSpeaking(key, true);
+      src.start();
+    } catch (e) {
+      this._voiceSource = null;
+      this._voicePlayingKey = null;
+      this.setVoiceDanmakuSpeaking(key, false);
+      this.showToast('语音播放失败', 'warn', 2.2);
+    }
+  }
+
+  private setVoiceRecordingUI(on: boolean): void {
+    for (const btn of [this.quickSayMic, this.imChatMic]) {
+      if (!btn) continue;
+      btn.classList.toggle('is-recording', on);
+      if (btn === this.quickSayMic) btn.textContent = on ? '松开发送…' : '按住说话';
+      else btn.textContent = on ? '松开' : '语音';
+    }
+  }
+
+  /** 按住说话：录音 → 8kHz μ-law → onVoiceSend(bytes, durMs)。上限 4s，松手自动停止并发送。 */
+  private async startVoiceRecord(): Promise<void> {
+    if (this._voiceRecording) return;
+    if (!this._chatEnabled || !this._voiceAllowed) {
+      this.showToast(this._chatReason || '当前不能发言', 'warn', 2.2);
+      return;
+    }
+    const md = navigator.mediaDevices as any;
+    if (!md || typeof md.getUserMedia !== 'function' || typeof MediaRecorder === 'undefined') {
+      this.showToast('当前浏览器不支持语音消息（建议用 Chrome/Edge 或手机浏览器）', 'warn', 2.8);
+      return;
+    }
+    let stream: MediaStream;
+    try {
+      stream = await md.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    } catch (e) {
+      const name = String((e as { name?: string })?.name || '');
+      const msg = (name === 'NotAllowedError' || name === 'SecurityError')
+        ? '麦克风权限被拒绝：请在地址栏站点权限里允许麦克风后重试'
+        : (name === 'NotFoundError' || name === 'OverconstrainedError')
+          ? '未检测到可用的麦克风设备'
+          : name === 'NotReadableError'
+            ? '麦克风被其它应用占用，请关闭后重试'
+            : '无法使用麦克风：请检查浏览器麦克风权限';
+      this.showToast(msg, 'warn', 3.2);
+      return;
+    }
+    // 在用户手势内解锁音频上下文
+    const ctx = this.ensureVoiceCtx();
+    try { await ctx?.resume(); } catch (e) { /* 忽略 */ }
+    // 编码协商：桌面 Chrome/Android 多为 webm/opus；iOS Safari 仅 mp4(AAC/Opus)；旧 Firefox 走 ogg。
+    // 逐个 isTypeSupported + 实际构造兜底（探测通过但构造抛错的环境也存在）。
+    const mimes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/ogg;codecs=opus'];
+    let rec: MediaRecorder | null = null;
+    for (const t of mimes) {
+      try {
+        if (typeof (MediaRecorder as any).isTypeSupported === 'function' && !(MediaRecorder as any).isTypeSupported(t)) continue;
+      } catch (e) { /* 无法探测则直接尝试构造 */ }
+      try { rec = new MediaRecorder(stream, { mimeType: t }); break; } catch (e) { rec = null; }
+    }
+    if (!rec) {
+      try { rec = new MediaRecorder(stream); } catch (e) { rec = null; }
+    }
+    if (!rec) {
+      try { stream.getTracks().forEach(t => t.stop()); } catch (e2) { /* 忽略 */ }
+      this.showToast('无法启动录音：当前浏览器不支持可用的录音格式，请改用文字/快捷发言', 'warn', 3.2);
+      return;
+    }
+    this._voiceStream = stream;
+    this._voiceRecorder = rec;
+    this._voiceChunks = [];
+    this._voiceStartAt = performance.now();
+    this._voiceRecording = true;
+    rec.ondataavailable = (ev: BlobEvent) => { if (ev.data && ev.data.size > 0) this._voiceChunks.push(ev.data); };
+    rec.onstop = () => { void this.finishVoiceRecord(); };
+    try { rec.start(); } catch (e) {
+      this._voiceRecording = false;
+      try { stream.getTracks().forEach(t => t.stop()); } catch (e2) { /* 忽略 */ }
+      this._voiceRecorder = null; this._voiceStream = null;
+      this.showToast('无法启动录音', 'warn', 2.2);
+      return;
+    }
+    this.setVoiceRecordingUI(true);
+    this._voiceTimer = setTimeout(() => this.stopVoiceRecord(), VOICE_MAX_MS);
+  }
+
+  private stopVoiceRecord(): void {
+    if (this._voiceTimer) { clearTimeout(this._voiceTimer); this._voiceTimer = null; }
+    if (!this._voiceRecording) return;
+    this._voiceRecording = false;
+    this.setVoiceRecordingUI(false);
+    try {
+      if (this._voiceRecorder && this._voiceRecorder.state !== 'inactive') this._voiceRecorder.stop();
+      else void this.finishVoiceRecord();
+    } catch (e) { void this.finishVoiceRecord(); }
+  }
+
+  private cancelVoiceRecord(): void {
+    if (this._voiceTimer) { clearTimeout(this._voiceTimer); this._voiceTimer = null; }
+    if (!this._voiceRecording) return;
+    this._voiceDiscard = true;
+    this._voiceRecording = false;
+    this.setVoiceRecordingUI(false);
+    try {
+      if (this._voiceRecorder && this._voiceRecorder.state !== 'inactive') this._voiceRecorder.stop();
+      else void this.finishVoiceRecord();
+    } catch (e) { void this.finishVoiceRecord(); }
+  }
+
+  private async finishVoiceRecord(): Promise<void> {
+    const discard = this._voiceDiscard; this._voiceDiscard = false;
+    const chunks = this._voiceChunks; this._voiceChunks = [];
+    const stream = this._voiceStream; this._voiceStream = null;
+    const rec = this._voiceRecorder; this._voiceRecorder = null;
+    const elapsed = Math.round(performance.now() - this._voiceStartAt);
+    try { stream?.getTracks?.().forEach((t: MediaStreamTrack) => t.stop()); } catch (e) { /* 忽略 */ }
+    if (discard) return;                 // 手势被系统取消（来电/切后台）：丢弃，不误发
+    if (chunks.length === 0) return;
+    const blob = new Blob(chunks, { type: rec?.mimeType || 'audio/webm' });
+    if (blob.size < 200 || elapsed < 250) { this.showToast('说话时间太短', 'info', 1.8); return; }
+    try {
+      const ctx = this.ensureVoiceCtx();
+      if (!ctx) { this.showToast('当前环境不支持语音处理', 'warn', 2.2); return; }
+      const ab = await blob.arrayBuffer();
+      let audioBuf: AudioBuffer;
+      try {
+        audioBuf = await new Promise<AudioBuffer>((resolve, reject) => {
+          try {
+            const p = ctx.decodeAudioData(ab, resolve, reject);
+            if (p && typeof (p as any).then === 'function') (p as any).then(resolve).catch(reject);
+          } catch (e) { reject(e); }
+        });
+      } catch (e) {
+        // 常见于 iOS Safari 某些 mp4 录音或浏览器不支持该容器解码：明确告知改用文字
+        this.showToast('当前浏览器无法解码录音格式，请改用文字或快捷发言', 'warn', 3.2);
+        return;
+      }
+      const ch: Float32Array[] = [];
+      for (let c = 0; c < audioBuf.numberOfChannels; c++) ch.push(audioBuf.getChannelData(c));
+      const pcm = downmixResampleToInt16(ch, audioBuf.sampleRate, VOICE_MAX_MS);
+      if (!pcm.length) { this.showToast('录音为空，请重试', 'warn', 2.0); return; }
+      const mulaw = encodeMuLawPcm(pcm);
+      const durMs = Math.max(1, Math.min(VOICE_MAX_MS, Math.round((pcm.length / VOICE_SAMPLE_RATE) * 1000)));
+      this.opts.onVoiceSend?.(mulaw, durMs);
+    } catch (e) {
+      this.showToast('语音处理失败，请重试', 'warn', 2.4);
+    }
+  }
+
+  /** 终局内嵌聊天条显隐 + 禁用原因可见文字（替代 title，触屏可见）。 */
+  showGameoverChat(show: boolean, reason: string): void {
+    if (this.gameoverChat) this.gameoverChat.hidden = !show;
+    if (this.gameoverChatReason) this.gameoverChatReason.textContent = reason || '';
+    if (this.gameoverChatInput) {
+      (this.gameoverChatInput as HTMLInputElement).disabled = !show || !!(reason && !reason.includes('可发言'));
+    }
+    if (this.gameoverChatSend) (this.gameoverChatSend as HTMLButtonElement).disabled = !show;
+  }
+
+  appendGameoverChatLine(text: string): void {
+    if (!this.gameoverChatLog) return;
+    const line = document.createElement('div');
+    line.className = 'im-chat-notice';
+    line.textContent = text;
+    this.gameoverChatLog.appendChild(line);
+    this.gameoverChatLog.scrollTop = this.gameoverChatLog.scrollHeight;
+  }
+
+  private submitGameoverChat(): void {
+    const input = this.gameoverChatInput as HTMLInputElement | null;
+    if (!input || !input.value.trim()) return;
+    this.opts.onChatSend?.(input.value);
+    input.value = '';
+  }
+
+  private refreshBubble(): void {
+    if (!this.imBubbleCount) return;
+    const show = this._imUnread > 0;
+    this.imBubbleCount.hidden = !show;
+    if (show) this.imBubbleCount.textContent = String(this._imUnread);
+  }
+
+  /** 重置聊天区（离开对局时）。 */
+  resetChat(): void {
+    this.stopVoicePlayback(true);
+    if (this._voiceTimer) { clearTimeout(this._voiceTimer); this._voiceTimer = null; }
+    if (this._voiceRecording) {
+      this._voiceRecording = false;
+      try { this._voiceRecorder?.stop?.(); } catch (e) { /* 忽略 */ }
+      try { this._voiceStream?.getTracks?.().forEach((t: MediaStreamTrack) => t.stop()); } catch (e) { /* 忽略 */ }
+    }
+    this._voiceRecorder = null; this._voiceStream = null; this._voiceChunks = []; this._voiceDiscard = false;
+    this.setVoiceRecordingUI(false);
+    this._voiceMsgs.clear();
+    this.setImTab('chat');
+    if (this.imChatList) this.imChatList.textContent = '';
+    if (this.imChatSas) this.imChatSas.hidden = true;
+    if (this.danmakuLayer) {
+      this.danmakuLayer.textContent = '';
+      this.danmakuLayer.classList.remove('is-visible');
+    }
+    if (this.gameoverChatLog) this.gameoverChatLog.textContent = '';
+    this.showDock(false);
+    this._imUnread = 0;
+    this.refreshChatBadge();
+  }
+
+  /** 渲染快捷短语 chip（textContent）：聊天抽屉与屏上快捷发言条共用同一份短语表。 */
+  setChatQuickPhrases(phrases: ReadonlyArray<string>): void {
+    this._chatPhrases = phrases.slice();
+    this.renderQuickChips(this.imChatQuick, phrases);
+    this.renderQuickChips(this.quickSayChips, phrases.slice(0, 4));
+  }
+
+  private renderQuickChips(container: any, phrases: ReadonlyArray<string>): void {
+    if (!container) return;
+    container.textContent = '';
+    for (const p of phrases) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'im-chip';
+      chip.dataset.phrase = p;
+      chip.textContent = p;
+      container.appendChild(chip);
+    }
+  }
+
+  /**
+   * 屏上快捷发言条显隐/可用态（不打开聊天框即可一键发言）。
+   * visible＝处于联机态；enabled/reason 与聊天门禁同源，禁用原因写进 title 与 aria-disabled。
+   */
+  setQuickSayVisible(visible: boolean, enabled: boolean, reason: string): void {
+    if (!this.quickSay) return;
+    (this.quickSay as HTMLElement).hidden = !visible;
+    if (!visible) return;
+    this.quickSay.classList.toggle('is-disabled', !enabled);
+    this.quickSay.title = enabled ? '' : (reason || '');
+    for (const el of Array.from(this.quickSayChips?.querySelectorAll('.im-chip') || []) as HTMLButtonElement[]) {
+      el.disabled = !enabled;
+      el.title = enabled ? '' : (reason || '');
+    }
+    if (this.quickSayMic) {
+      const voiceOk = enabled && this._voiceAllowed;
+      (this.quickSayMic as HTMLButtonElement).disabled = !voiceOk;
+      (this.quickSayMic as HTMLButtonElement).title = voiceOk ? '按住说话' : (reason || '当前不能发言');
+    }
+  }
+
+  private refreshChatBadge(): void {
+    if (this.imChatCount) this.imChatCount.textContent = `(${this._imUnread})`;
+    this.refreshBubble(); // 收起态气泡角标同步，确保唯一入口能提示未读
   }
 }
 

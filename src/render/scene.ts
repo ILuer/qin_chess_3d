@@ -25,12 +25,13 @@ const MIN_POLAR = 0.15;
 const MAX_POLAR = 1.35;
 
 /**
- * 场景底色 / 雾色：均较 PALETTE.bg（0x0a0b0e，近乎纯黑）提亮一档。
- * 纯黑背景下玄黑棋子的轮廓会直接糊进背景，牺牲一点「玄」换取剪影可辨。
+ * 场景底色 / 雾色：PALETTE.bg 已提至 0x1a1f2a，此处再抬一档。
+ * 棋盘已提亮，四周若仍压近黑，整个场景会读成一个黑洞；底色与面板同步抬升，
+ * 才能让棋子和棋盘在背景上保有清晰的剪影，同时不破坏秦风暗金的氛围。
  * 两者取同色系并让雾色略亮于底色，远端才读作空气透视而非一团死黑。
  */
-const BG_COLOR = 0x1a2230;
-const FOG_COLOR = 0x232b38;
+const BG_COLOR = 0x2b3140;
+const FOG_COLOR = 0x353d4e;
 
 /**
  * 战斗灯光脉冲强度上限（方案 B 防御性 clamp，任何路径都无法把灯打到离谱值）。
@@ -239,12 +240,32 @@ export async function probeGraphics(): Promise<{
 }
 
 /**
- * 创建渲染器：WebGPU 可用 → await import('three/webgpu') 用 WebGPURenderer（r185 双后端，
- * 标准材质/阴影/色调映射与本项目使用面完全兼容）；否则 WebGLRenderer（主 bundle 内联）。
- * WebGL 浏览器不下载 webgpu chunk（动态 import 按需加载）。
+ * 首屏流量档位：移动端/触屏/省流默认走 WebGL，避免额外下载 667KB（≈189KB gzip）的
+ * three.webgpu 懒加载 chunk 与初始化开销；桌面端仍 WebGPU 优先。
+ * 可用 ?webgpu=1 / ?webgpu=0 强制覆盖（便于对拍与排查）。
+ */
+function webgpuAllowedByDevice(): boolean {
+  try {
+    const q = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('webgpu') : null;
+    if (q === '1') return true;
+    if (q === '0') return false;
+    const nav = navigator as any;
+    if (nav.connection && nav.connection.saveData) return false;
+    if (typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches) return false;
+    if (typeof window !== 'undefined' && window.innerWidth > 0 && window.innerWidth < 768) return false;
+    return true;
+  } catch (e) { return true; }
+}
+
+/**
+ * 创建渲染器：WebGPU 可用且设备档位允许 → await import('three/webgpu') 用 WebGPURenderer
+ * （r185 双后端，标准材质/阴影/色调映射与本项目使用面完全兼容）；否则 WebGLRenderer（主 bundle 内联）。
+ * WebGL 浏览器不下载 webgpu chunk（动态 import 按需加载）；移动端即使支持 WebGPU 也默认跳过该 chunk。
+ * 例外：设备完全没有 WebGL（极少数仅 WebGPU 环境）时仍放行 WebGPU，避免两端都不可用。
  */
 async function createRenderer(): Promise<{ renderer: any, backend: string }> {
-  if (await webgpuAvailable()) {
+  const allowWebgpu = webgpuAllowedByDevice() || !probeWebGL().any;
+  if (allowWebgpu && await webgpuAvailable()) {
     try {
       const mod = await import('three/webgpu');
       if (mod && mod.WebGPURenderer) {

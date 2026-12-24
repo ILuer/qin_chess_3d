@@ -11,14 +11,20 @@
  *        - dist/assets-manifest.json：由 build.mjs 生成的构建产物清单（chunks 哈希名）
  *          → sw.js 在 install 时读取并预缓存清单内文件（除 three.webgpu-* 懒加载 chunk）。
  *        - 若 assets-manifest.json 缺失（构建未升级），回退只预缓存 CORE，chunk 走运行时缓存。
- *   3) 路由三分（v2 版）：
+ *   3) 路由（v2.1 版）：
  *        - index.html（navigate）         network-first，离线回退缓存
- *        - /dist/main.js、/dist/worker.js  stale-while-revalidate（固定文件名，构建会变内容）
+ *        - /dist/main.js、/dist/worker.js  network-first（固定文件名，构建会变内容）
+ *        - /styles/*                       network-first（无内容哈希，与 HTML 强耦合）
  *        - /dist/chunks/*                  cache-first（哈希名 = 内容寻址，可 immutable）
- *        - /src/*、/styles/*               stale-while-revalidate（调试/冒烟用 src 直跑）
+ *        - /src/*                          stale-while-revalidate（调试/冒烟用 src 直跑）
  *        - /vendor/*、/icons/*             cache-first（与 _headers immutable 纪律一致）
  *        - /manifest.webmanifest           network-first
  *        - 跨域 / 其它                     直通
+ *      ⚠ v2.1 把 main.js / worker.js / styles 从 SWR 改为 network-first：
+ *         HTML 是 network-first，而 JS/CSS 无内容哈希；SWR 会让「新部署后的首次加载」
+ *         拿到「新 HTML + 旧 JS/CSS」——旧 JS 不认识新 HTML 里的按钮（实际踩坑：
+ *         移动端新增的「设置」按钮点击无反应），且旧 CSS 缺新面板样式。故在线一律走网络，
+ *         离线才回退缓存。
  *   4) CACHE_NAME 版本号每次内容变更必须递增；activate 清理旧版本。
  *   5) skipWaiting + clients.claim（SW 首部署红线）。
  *
@@ -39,7 +45,9 @@
 // v2.0.6-20260921：Task M-06 棋子穿模/异常分离「全量残余」修复（K.banner/K.crown/A.arms/C.cart
 //   四关节 pivot 校正 + K 座屏缝焊接 + R.wheelL/R 移出配件白名单回收 8 dc）→ dist/main.js 变更；
 //   除有意修复项外静态外观与 M-05 一致（pivot 修正静默、换装缺省路径不变）。
-const __SHELL_VERSION__ = 'qin-chess-shell-v2.0.6-20260921';
+// v2.1.0-20261224：修复「新 HTML + 旧 JS/CSS」版本错配（新部署后首次加载点了新按钮没反应）：
+//   /dist/main.js、/dist/worker.js、/styles/* 由 SWR 改为 network-first；并递增缓存版本清旧缓存。
+const __SHELL_VERSION__ = 'qin-chess-shell-v2.1.0-20261224';
 const CACHE_NAME = __SHELL_VERSION__;
 
 // 稳定文件名的应用外壳（不含构建哈希 chunk）
@@ -182,9 +190,10 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 4) dist/main.js + dist/worker.js：固定文件名但内容随构建变化 → SWR
+  // 4) dist/main.js + dist/worker.js：固定文件名但内容随构建变化，且与 HTML 强耦合
+  //    → network-first（SWR 会让新部署后的首次加载拿到「新 HTML + 旧 JS」，新按钮点不动）
   if (path.startsWith('/dist/')) {
-    event.respondWith(staleWhileRevalidate(req, RUNTIME_CACHE));
+    event.respondWith(networkFirst(req));
     return;
   }
 
@@ -194,9 +203,13 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 6) src / styles：调试（src 直跑）与样式 → SWR
-  if (path.startsWith('/src/') || path.startsWith('/styles/')) {
+  // 6) src：调试（src 直跑）→ SWR；styles：无内容哈希且与 HTML 强耦合 → network-first
+  if (path.startsWith('/src/')) {
     event.respondWith(staleWhileRevalidate(req, RUNTIME_CACHE));
+    return;
+  }
+  if (path.startsWith('/styles/')) {
+    event.respondWith(networkFirst(req));
     return;
   }
 
@@ -208,15 +221,15 @@ self.addEventListener('fetch', (event) => {
 // ---------------------------------------------------------------------------
 
 async function networkFirst(req) {
+  const cache = await caches.open(RUNTIME_CACHE);
   try {
     const resp = await fetch(req);
-    if (resp && resp.ok) {
-      const cache = await caches.open(RUNTIME_CACHE);
-      cache.put(req, resp.clone());
-    }
+    if (resp && resp.ok) cache.put(req, resp.clone());
     return resp;
   } catch (e) {
-    const cached = await caches.match(req);
+    // 离线回退：先查运行时缓存，再查预缓存（新 SW 安装时已用 cache:'reload' 拉取最新版本，
+    // 且旧版本缓存在 activate 已清理 → 离线读到的是与当前版本一致的一套文件）。
+    const cached = (await cache.match(req)) || (await caches.match(req));
     if (cached) return cached;
     return new Response('offline', { status: 503, statusText: 'offline' });
   }

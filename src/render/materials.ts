@@ -414,8 +414,8 @@ function std(color: any, roughness: number, metalness: number, extra?: Record<st
  */
 function buildLibrary(): any {
   const woodTop = createWoodTexture({
-    w: 1024, h: 1024, base: '#4a3527', dark: '#251a12', light: '#634834',
-    grains: 54, vignette: 0.5, aniso: 4   // M1：木纹台面保留 1024² + 显式 aniso=4
+    w: 1024, h: 1024, base: '#c9ad86', dark: '#9c7d59', light: '#e0c8a6',
+    grains: 54, vignette: 0.22, aniso: 4   // M1：木纹台面保留 1024² + 显式 aniso=4
   });
   const woodEdge = createWoodTexture({
     w: 512, h: 256, base: '#3b2a1e', dark: '#1d140e', light: '#523b2b',
@@ -426,7 +426,7 @@ function buildLibrary(): any {
     grains: 22, vignette: 0.15, repeat: [2, 2]
   });
   const woodPieceDark = createWoodTexture({
-    w: 256, h: 256, base: '#332a26', dark: '#171313', light: '#463a34',
+    w: 256, h: 256, base: '#3a4048', dark: '#1d2229', light: '#4e5661',
     grains: 22, vignette: 0.15, repeat: [2, 2]
   });
 
@@ -511,8 +511,8 @@ function buildLibrary(): any {
     leather:   std('#3b3129', 0.72, 0.05),
     /** 披风专用：双面布料 */
     capeCloth: std('#1e1e26', 0.86, 0.0, { side: THREE.DoubleSide }),
-    wood:      std('#4a3d38', 0.7, 0.05, { map: woodPieceDark }),
-    woodDeep:  std('#2a2320', 0.72, 0.05),
+    wood:      std('#5c636d', 0.7, 0.05, { map: woodPieceDark }),
+    woodDeep:  std('#343b45', 0.72, 0.05),
     jade:      std(PALETTE.jadeCool, 0.25, 0.0),
     skin:      common.skinCool,
     /* 地面接触面（无底座） */
@@ -526,17 +526,15 @@ function buildLibrary(): any {
 
   /* ---- 棋盘 / 环境 ---- */
   const board = {
-    top:      std('#6a5140', 0.66, 0.06, { map: woodTop }),
+    top:      std('#ffffff', 0.66, 0.06, { map: woodTop }),
     edge:     std('#4a3527', 0.72, 0.06, { map: woodEdge }),
     frame:    std(PALETTE.zhu, 0.55, 0.15),
     frameGold:std(PALETTE.gold, 0.32, 0.92),
-    line:     std('#e8dcbc', 0.55, 0.1, {
-      emissive: new THREE.Color('#3a2f18'), emissiveIntensity: 0.6
-    }),
+    line:     std('#3a2b1d', 0.6, 0.05),
     ground:   std(PALETTE.ground, 1.0, 0.0),
     platform: std(PALETTE.stone, 0.92, 0.05),
     riverText: new THREE.MeshStandardMaterial({
-      map: createTextTexture('秦扫', { color: '#efe4c4', glow: PALETTE.gold }),
+      map: createTextTexture('秦扫', { color: '#3d2b18', glow: null }),
       transparent: true,
       roughness: 0.7,
       metalness: 0.05,
@@ -544,7 +542,7 @@ function buildLibrary(): any {
       side: THREE.FrontSide
     }),
     riverText2: new THREE.MeshStandardMaterial({
-      map: createTextTexture('六合', { color: '#efe4c4', glow: PALETTE.gold }),
+      map: createTextTexture('六合', { color: '#3d2b18', glow: null }),
       transparent: true,
       roughness: 0.7,
       metalness: 0.05,

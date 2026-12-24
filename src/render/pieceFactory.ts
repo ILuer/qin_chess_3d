@@ -1434,7 +1434,8 @@ function buildKing(mp: any, M: any, K: any, side: string): void {
   //   ② 顶部「金属圆梁 + 两端球帽」改为屏风**横枨**（上/中两道扁枨），去掉椅背语汇；
   //   ③ 新增**屏座**（压在座垫上）与**侧翼板**（自座身/座垫一路连到屏心主板），
   //      消除侧视「背板柱底悬空、像插在空中的旗杆」的断口（02 §1.2）。
-  //   材质全部复用既有族（woodDeep/wood/accent/accentDim/common.panChi）——
+  //   材质全部复用既有族（woodDeep/wood/accent/accentDim）——屏心改用 faction
+  //   accent（红金/黑银），使将帅一眼可分；共用中性 panChi 不再上屏心。
   //   03 §5.2 DC-1 禁新材质族、DC-2 禁新贴图，本次零新增。
   //   座屏顶 piece-local 0.680 × K_IDLE_SCALE 1.25 = 世界 0.85，落在用户拍板的
   //   「世界 0.75–0.85」区间（02 §1.5 同口径「背板顶由约 1.14 降到约 0.92 量级」）。
@@ -1452,7 +1453,7 @@ function buildKing(mp: any, M: any, K: any, side: string): void {
   Pt.add(box(0.030, 0.290, 0.030), M.accentDim, { pos: [0, FOOT + 0.450, +0.230] }); // 中央竖棂
   Pt.add(box(0.050, 0.210, 0.018), M.accent,    { pos: [+0.090, FOOT + 0.450, +0.228] }); // 侧纹
   Pt.add(box(0.050, 0.210, 0.018), M.accent,    { pos: [-0.090, FOOT + 0.450, +0.228] });
-  Pt.add(box(0.100, 0.300, 0.012), K.panChi,    { pos: [0, FOOT + 0.450, +0.204] }); // 蟠螭纹屏心
+  Pt.add(box(0.100, 0.300, 0.012), M.accent,    { pos: [0, FOOT + 0.450, +0.204] }); // 蟠螭纹屏心
 
   // —— t04 扶手 + 龙首（fx=±0.16，与人物手臂对位；端头鎏金兽首）——
   for (let s = -1; s <= 1; s += 2) {

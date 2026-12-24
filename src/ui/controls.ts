@@ -29,6 +29,12 @@ export class Controls {
   btnAI: any;
   btnResign: any;
   btnNet: any;
+  btnSettings: any;
+  settingsPanel: any;
+  settingsBackdrop: any;
+  btnSettingsClose: any;
+  valSfx: any;
+  valAmbient: any;
   selDifficulty: any;
   rangeAmbient: any;
   rangeSfx: any;
@@ -71,6 +77,12 @@ export class Controls {
     this.btnAI = $('#btn-ai');
     this.btnResign = $('#btn-resign');
     this.btnNet = $('#btn-net');
+    this.btnSettings = $('#btn-settings');
+    this.settingsPanel = $('#settings-panel');
+    this.settingsBackdrop = $('#settings-backdrop');
+    this.btnSettingsClose = $('#btn-settings-close');
+    this.valSfx = $('#val-sfx');
+    this.valAmbient = $('#val-ambient');
     this.selDifficulty = $('#select-difficulty');
     this.rangeAmbient = $('#range-ambient');
     this.rangeSfx = $('#range-sfx');
@@ -158,11 +170,37 @@ export class Controls {
     this._on(this.rangeAmbient, 'input', (ev: Event) => {
       const v = Number((ev.target as HTMLInputElement).value) / 100;
       this._call('setAmbientVolume', v);
+      if (this.valAmbient) this.valAmbient.textContent = String(Math.round(v * 100));
     });
     this._on(this.rangeSfx, 'input', (ev: Event) => {
       const v = Number((ev.target as HTMLInputElement).value) / 100;
       this._call('setSFXVolume', v);
+      if (this.valSfx) this.valSfx.textContent = String(Math.round(v * 100));
     });
+
+    // —— 设置抽屉（视图/辅助分组收纳） ——
+    this._on(this.btnSettings, 'click', () => this.toggleSettings());
+    this._on(this.btnSettingsClose, 'click', () => this.toggleSettings(false));
+    this._on(this.settingsBackdrop, 'click', () => this.toggleSettings(false));
+  }
+
+  /** 设置抽屉开合（唯一入口：主操作栏「设置」按钮 / 关闭按钮 / 遮罩 / Esc）。 */
+  toggleSettings(force?: boolean): void {
+    const el = this.settingsPanel;
+    if (!el) return;
+    const open = force != null ? !!force : !el.classList.contains('is-visible');
+    el.classList.toggle('is-visible', open);
+    el.setAttribute('aria-hidden', open ? 'false' : 'true');
+    if (this.settingsBackdrop) {
+      this.settingsBackdrop.classList.toggle('is-visible', open);
+      this.settingsBackdrop.setAttribute('aria-hidden', open ? 'false' : 'true');
+    }
+    if (this.btnSettings) this.btnSettings.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open && this.actions.toggleHelp) this._call('toggleHelp', false);
+  }
+
+  isSettingsOpen(): boolean {
+    return !!(this.settingsPanel && this.settingsPanel.classList.contains('is-visible'));
   }
 
   _bindKeys(): void {
@@ -225,7 +263,8 @@ export class Controls {
         case 'Escape':
           ev.preventDefault();
           this.disarmAll();
-          // UI-FIX-123：Esc 优先关闭规则浮层；否则取消选择
+          // Esc 优先关闭设置抽屉，再关规则浮层，最后取消选择
+          if (this.isSettingsOpen()) { this.toggleSettings(false); return; }
           if (this.actions.toggleHelp) this._call('toggleHelp', false);
           this._call('cancelSelection');
           break;
@@ -275,8 +314,12 @@ export class Controls {
 
   /** 同步两个音量滑块到当前持久化值（init 时调用） */
   setVolumeStates(ambientVol: number, sfxVol: number): void {
-    if (this.rangeAmbient) this.rangeAmbient.value = String(Math.round(clamp(ambientVol, 0, 1) * 100));
-    if (this.rangeSfx) this.rangeSfx.value = String(Math.round(clamp(sfxVol, 0, 1) * 100));
+    const av = Math.round(clamp(ambientVol, 0, 1) * 100);
+    const sv = Math.round(clamp(sfxVol, 0, 1) * 100);
+    if (this.rangeAmbient) this.rangeAmbient.value = String(av);
+    if (this.rangeSfx) this.rangeSfx.value = String(sv);
+    if (this.valAmbient) this.valAmbient.textContent = String(av);
+    if (this.valSfx) this.valSfx.textContent = String(sv);
   }
 
   setAmbientState(on: boolean): void {
