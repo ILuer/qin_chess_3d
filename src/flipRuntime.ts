@@ -48,7 +48,8 @@ export interface FlipRuntimeHooks {
   getHumanSide(): string;
   sendPeer(text: string): boolean;
   fanoutSpectators(text: string): void;
-  resetXiangqiBoard(): void;
+  /** 传入缓存的象棋棋子网格时复挂，不重建（消除切回卡顿）；缺省首次构建 */
+  resetXiangqiBoard(cachedPieceNodes?: any[]): void;
   syncControls(): void;
   onGameOver(info: any): void;
   onGameReset(): void;
@@ -73,6 +74,10 @@ export class FlipRuntime {
   /** 房间级玩法契约（默认象棋） */
   requestedMode: FlipMode = 'xiangqi';
   state: FlipState | null = null;
+
+  /** 玩法资源池常驻缓存：切换只摘挂节点，不销毁/不重建（消除切回象棋卡顿） */
+  private xiangqiCache: { boards: any[]; pieces: any[] } | null = null;
+  private flipBoardCache: any = null;
 
   private siloGroup: any = null;
   private silos = new Map<number, FlipSiloHandle>();
@@ -254,27 +259,34 @@ export class FlipRuntime {
     playBoardFlip({
       holder,
       onMidpoint: () => {
-        // 过 90° 边缘瞬间替换棋盘尺寸与设计，同时换掉棋子
-        while (holder.children.length) holder.remove(holder.children[0]);
+        // 过 90° 边缘瞬间替换棋盘尺寸与设计：离开的玩法节点摘下缓存，不销毁
         const pg = sceneSys.piecesGroup;
+        if (wantFlip && !this.xiangqiCache) {
+          // 首次离开象棋：缓存 9×10 棋盘 + 32 枚初始棋子（高模，重建最贵）
+          this.xiangqiCache = { boards: holder.children.slice(), pieces: pg.children.slice() };
+        } else if (!wantFlip) {
+          this.flipBoardCache = holder.children.find((c: any) => c.name !== 'flip-silos') || null;
+        }
+        while (holder.children.length) holder.remove(holder.children[0]);
         while (pg.children.length) pg.remove(pg.children[0]);
         this.silos.clear();
         this.pieceMeshes.clear();
         this.siloGroup = null;
         if (wantFlip) {
-          holder.add(createFlipBoard());
+          holder.add(this.flipBoardCache || createFlipBoard());
           this.enterFlipState();
         } else {
           setCoordMapper();
           this.hooks.getEffects()?.setHintLayer?.();
           this.hooks.getHud()?.setRuleMode?.('xiangqi');
-          holder.add(createBoard());
+          holder.add(this.xiangqiCache?.boards?.[0] || createBoard());
           this.active = false;
           this.state = null;
           this.snapshots = [];
           this.endReason = null;
           this.hooks.onGameReset();
-          this.hooks.resetXiangqiBoard();
+          // 有缓存则复挂 32 枚棋子，跳过 createPieceMesh ×32 全量重建（同悔棋卡顿根因）
+          this.hooks.resetXiangqiBoard(this.xiangqiCache?.pieces);
         }
       },
       onComplete: () => {

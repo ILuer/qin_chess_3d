@@ -29,16 +29,14 @@ export const RULE_CHEATSHEET = [
   ['兵 / 卒', '过河前只能向前一步；过河后可向前或左右横走一步；任何时候都不能后退。']
 ];
 
-/** 陷棋（暗棋）规则速查：按玩法切换，与象棋走子规则完全隔离 */
+/** 陷棋规则速查：短句直白，按玩法切换 */
 export const FLIP_RULE_CHEATSHEET = [
-  ['玩法总则', '4×8 共 32 格全暗开局，暗棋身份在翻开前不存在；翻棋占用一回合，翻开瞬间才从牌池抽取。'],
-  ['帥 / 將', '横竖 1 格走空 / 暗格；8 邻敌明棋均可吃。无擒将概念，终局为「溃散」。'],
-  ['仕 / 士 · 相 / 象 · 馬', '斜走 1 格（可压暗格形成叠放）；叠放下层暗棋身份仍不可见，需先移走上方明棋才可翻。'],
-  ['兵 / 卒', '横竖 1 格走空 / 暗格（可压暗）。'],
-  ['俥 / 車 · 炮 / 砲', '非吃子仅横竖 1 格；吃子按射线：车越空 / 暗格吃第一枚明棋，炮隔第一枚明棋吃第二枚。暗棋不挡路、不作炮架。'],
-  ['悔棋下限', '只能退到最近一次翻棋之后；翻棋结果不可撤回，翻棋次数单调不回退。'],
-  ['胜负判定', '某方明棋为 0 且（无可翻暗格或牌池无该方棋子）→ 负；有明棋但无任何合法动作（含翻棋）→ 困毙负。'],
-  ['状态面板', '存活＝场上明棋；击杀＝已吃明棋；剩余＝牌池暗牌数（身份不公开）。']
+  ['开局', '4×8 全暗，翻棋才定身份，翻棋占一回合。'],
+  ['走法', '帅横竖 1 格；士/相/马斜 1 格；兵横竖 1 格；车/炮非吃子仅横竖 1 格。'],
+  ['吃子', '车/炮按射线吃；暗棋不挡路、不作炮架。'],
+  ['压暗', '明棋可压暗棋；先移走上方明棋才能翻下层。'],
+  ['悔棋', '只退到最近一次翻棋后；翻棋不可撤回。'],
+  ['胜负', '无明棋可战或无合法动作即溃散判负。']
 ];
 
 /** 快捷键说明 */
@@ -1294,11 +1292,10 @@ export class HUD {
       `<div class="help-key-row"><kbd>${escapeHtml(k)}</kbd><span>${escapeHtml(d)}</span></div>`
     ).join('');
     const uiHints = isFlip ? `
-        <div class="help-rule"><span class="help-piece">发射井井盖</span><span class="help-desc">未翻暗棋，刻「秦风陷棋」；单击翻棋并占用一回合</span></div>
-        <div class="help-rule"><span class="help-piece">绿色光圈</span><span class="help-desc">可落子的空 / 暗格（可压暗）</span></div>
-        <div class="help-rule"><span class="help-piece">红色准星</span><span class="help-desc">可吃掉的敌方明棋（击杀位在暗棋上、明棋下）</span></div>
-        <div class="help-rule"><span class="help-piece">锁纹井盖</span><span class="help-desc">被明棋压住的暗棋，需先移走上方明棋才可翻</span></div>
-        <div class="help-rule"><span class="help-piece">蓝金方框</span><span class="help-desc">上一步的起点与终点</span></div>`
+        <div class="help-rule"><span class="help-piece">井盖</span><span class="help-desc">点暗棋翻牌，占一回合</span></div>
+        <div class="help-rule"><span class="help-piece">绿圈 / 红圈</span><span class="help-desc">可落点 / 可吃子</span></div>
+        <div class="help-rule"><span class="help-piece">锁纹</span><span class="help-desc">被压暗棋，先移走上方明棋</span></div>
+        <div class="help-rule"><span class="help-piece">蓝金框</span><span class="help-desc">上一步起终点</span></div>`
       : `
         <div class="help-rule"><span class="help-piece">绿色光圈</span><span class="help-desc">可以落子的空点</span></div>
         <div class="help-rule"><span class="help-piece">红色准星</span><span class="help-desc">可以吃掉的敌方棋子</span></div>

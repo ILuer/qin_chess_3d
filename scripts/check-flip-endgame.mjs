@@ -216,6 +216,14 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
     '帮助规则必须按玩法切换（象棋 ↔ 陷棋）');
   check(rt.includes("setRuleMode?.('flip')") && rt.includes("setRuleMode?.('xiangqi')"),
     '切换玩法必须同步切换帮助规则');
+  // 切回象棋复挂缓存棋子，避免 rebuildPieces 全量重建卡顿
+  check(rt.includes('xiangqiCache') && rt.includes('this.hooks.resetXiangqiBoard(this.xiangqiCache?.pieces)'),
+    '切回象棋必须复挂缓存棋子，禁止全量重建');
+  const resetHook = main.slice(main.indexOf('resetXiangqiBoard: ('), main.indexOf('syncControls: () => syncControls()'));
+  check(resetHook.includes('if (cachedPieceNodes && cachedPieceNodes.length)'),
+    'resetXiangqiBoard 必须支持缓存复挂分支');
+  const flipRules = hudSrc.slice(hudSrc.indexOf('FLIP_RULE_CHEATSHEET = ['), hudSrc.indexOf('];', hudSrc.indexOf('FLIP_RULE_CHEATSHEET = [')));
+  check((flipRules.match(/\['/g) || []).length <= 6, '陷棋规则须精简为 ≤6 条');
 }
 
 console.log('── T8/L1 · 迷阵终局 / 重开 / 井盖文字门禁 ──');

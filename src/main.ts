@@ -3782,13 +3782,33 @@ async function boot(): Promise<void> {
       getHumanSide: () => humanSide,
       sendPeer: (text) => !!(net.peer && net.peer.send(text)),
       fanoutSpectators: (text) => { for (const sp of net.spectators) if (sp.ready) sp.peer.send(text); },
-      resetXiangqiBoard: () => {
+      resetXiangqiBoard: (cachedPieceNodes?: any[]) => {
         gs = new GameState();
         renderGs = gs;
         pieceMeshes = [];
         gameOver = false;
         hud.hideGameOver();
-        rebuildPieces();
+        if (cachedPieceNodes && cachedPieceNodes.length) {
+          // 复挂缓存棋子（零 createPieceMesh / 零模板重建），只复位瞬态变换与选中/演出状态
+          for (const m of cachedPieceNodes) {
+            const c = m.userData?.cell;
+            if (!c || c.file < 0 || c.file >= FILES || c.rank < 0 || c.rank >= RANKS) continue;
+            const w = toWorld(c.file, c.rank);
+            m.position.set(w.x, 0, w.z);
+            m.rotation.set(0, 0, 0);
+            m.scale.set(1, 1, 1);
+            m.userData._busy = false;
+            m.userData.__homeY = 0;
+            sceneSys?.piecesGroup?.add(m);
+            if (!pieceMeshes[c.file]) pieceMeshes[c.file] = new Array(RANKS).fill(null);
+            pieceMeshes[c.file]![c.rank] = m;
+          }
+          currentLodFar = null;
+          hardHideSummons();
+          if (sceneSys) sceneSys.invalidateShadow('mode-resume');
+        } else {
+          rebuildPieces();
+        }
         hud.syncAll(gs, {});
       },
       syncControls: () => syncControls(),
