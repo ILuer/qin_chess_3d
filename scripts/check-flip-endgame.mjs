@@ -238,6 +238,14 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
   check(html.includes('id="btn-flip-mode-accept"') && html.includes('id="btn-flip-mode-reject"')
     && rt.includes('respondModeProposal(true)') && rt.includes('respondModeProposal(false)'),
     '联机玩法提议必须有同意/拒绝按钮并绑定 respondModeProposal');
+  check(html.includes('id="mode-negotiate"') && html.includes('id="mode-negotiate-title"')
+    && html.includes('id="mode-negotiate-status"') && html.includes('正在协商……'),
+    '联机玩法协商浮层须含「切换玩法：玩法名称」与「正在协商……」');
+  check(rt.includes('this.showModeNegotiate(next, \'正在协商……\', false)')
+    && rt.includes('this.proposeMode(next)'),
+    '功能菜单玩法按钮在联机态须直接发起协商并显示浮层');
+  check(main.includes('historyBaseline') && main.includes('net.historyBaseline = gs.history.length'),
+    '对局进行中判定须排除恢复的本地存档（historyBaseline）');
 }
 
 /** ⑪ L3 三项修复 + AI 品质（拾取回退 / 终局切玩法 / 规则准确 / AI 难度与反全知） */

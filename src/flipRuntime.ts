@@ -118,6 +118,11 @@ export class FlipRuntime {
   private modeProposalText: HTMLElement | null = null;
   private modeAcceptBtn: HTMLElement | null = null;
   private modeRejectBtn: HTMLElement | null = null;
+  private modeNegotiate: HTMLElement | null = null;
+  private modeNegotiateTitle: HTMLElement | null = null;
+  private modeNegotiateStatus: HTMLElement | null = null;
+  private modeNegotiateActions: HTMLElement | null = null;
+  private modeNegotiateTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(hooks: FlipRuntimeHooks) {
     this.hooks = hooks;
@@ -138,6 +143,10 @@ export class FlipRuntime {
     this.modeProposalText = document.getElementById('flip-mode-proposal-text');
     this.modeAcceptBtn = document.getElementById('btn-flip-mode-accept');
     this.modeRejectBtn = document.getElementById('btn-flip-mode-reject');
+    this.modeNegotiate = document.getElementById('mode-negotiate');
+    this.modeNegotiateTitle = document.getElementById('mode-negotiate-title');
+    this.modeNegotiateStatus = document.getElementById('mode-negotiate-status');
+    this.modeNegotiateActions = document.getElementById('mode-negotiate-actions');
     if (this.btnMode) this.btnMode.addEventListener('click', () => this.onModeButton());
     if (this.modeSelect) {
       this.modeSelect.addEventListener('change', () => {
@@ -152,6 +161,10 @@ export class FlipRuntime {
     });
     if (this.modeAcceptBtn) this.modeAcceptBtn.addEventListener('click', () => this.respondModeProposal(true));
     if (this.modeRejectBtn) this.modeRejectBtn.addEventListener('click', () => this.respondModeProposal(false));
+    const negAccept = document.getElementById('btn-mode-negotiate-accept');
+    const negReject = document.getElementById('btn-mode-negotiate-reject');
+    if (negAccept) negAccept.addEventListener('click', () => this.respondModeProposal(true));
+    if (negReject) negReject.addEventListener('click', () => this.respondModeProposal(false));
   }
 
   /** 显示/隐藏收到的玩法切换提议（同意 / 拒绝） */
@@ -160,6 +173,29 @@ export class FlipRuntime {
     if (show && this.modeProposalText) {
       this.modeProposalText.textContent = `对方提议切换为「${mode === 'flip' ? '陷棋' : '象棋'}」`;
     }
+  }
+
+  /** 联机玩法协商浮层：首行突出「切换玩法：玩法名称」，次行动态状态 */
+  private showModeNegotiate(mode: FlipMode, status: string, showActions = false, autoHideMs = 0): void {
+    if (this.modeNegotiateTimer) { clearTimeout(this.modeNegotiateTimer); this.modeNegotiateTimer = null; }
+    if (!this.modeNegotiate) return;
+    if (this.modeNegotiateTitle) {
+      this.modeNegotiateTitle.textContent = `切换玩法：${mode === 'flip' ? '陷棋' : '象棋'}`;
+    }
+    if (this.modeNegotiateStatus) this.modeNegotiateStatus.textContent = status;
+    if (this.modeNegotiateActions) this.modeNegotiateActions.hidden = !showActions;
+    this.modeNegotiate.classList.add('is-visible');
+    this.modeNegotiate.setAttribute('aria-hidden', 'false');
+    if (autoHideMs > 0) {
+      this.modeNegotiateTimer = setTimeout(() => this.hideModeNegotiate(), autoHideMs);
+    }
+  }
+
+  private hideModeNegotiate(): void {
+    if (this.modeNegotiateTimer) { clearTimeout(this.modeNegotiateTimer); this.modeNegotiateTimer = null; }
+    if (!this.modeNegotiate) return;
+    this.modeNegotiate.classList.remove('is-visible');
+    this.modeNegotiate.setAttribute('aria-hidden', 'true');
   }
 
   private toast(msg: string, type = 'info', life = 2.6): void {
@@ -178,13 +214,16 @@ export class FlipRuntime {
   }
 
   private onModeButton(): void {
+    const next: FlipMode = this.active ? 'xiangqi' : 'flip';
     if (this.isNet()) {
-      this.toast('联机玩法请在联机面板内协商切换', 'warn');
+      // 联机态：功能菜单的「玩法」按钮直接发起协商，浮层显示目标玩法 + 正在协商
+      if (this.hooks.getMySeat() === null) { this.toast('观战席不可发起玩法切换', 'warn'); return; }
+      this.showModeNegotiate(next, '正在协商……', false);
+      this.proposeMode(next);
       return;
     }
     this.recoverStuckTransition();
     if (this.transitioning) { this.toast('棋盘翻转中，请稍候', 'warn'); return; }
-    const next: FlipMode = this.active ? 'xiangqi' : 'flip';
     this.setRequestedMode(next, false);
     void this.switchMode(next);
   }
@@ -311,6 +350,7 @@ export class FlipRuntime {
       },
       onComplete: () => {
         this.transitioning = false;
+        this.hideModeNegotiate();
         this.hooks.getInput()?.setEnabled?.(true);
         this.hooks.onModeSwitchNetReset?.();
         this.hooks.syncControls();
@@ -825,12 +865,14 @@ export class FlipRuntime {
         }
         this.modeProposal = { mode: w.mode, from: w.from };
         this.showModeProposal(true, w.mode);
-        this.toast(`对方提议切换玩法为「${w.mode === 'flip' ? '陷棋' : '象棋'}」，请点「同意 / 拒绝」`, 'info', 4);
+        // 收到对方提议：浮层首行突出目标玩法，第二行提示，附「同意 / 拒绝」
+        this.showModeNegotiate(w.mode, '对方提议切换，是否同意？', true);
         return;
       }
       case 'mode-accept': {
         this.modeProposal = null;
         this.showModeProposal(false);
+        this.showModeNegotiate(w.mode, '对方已同意，正在切换…', false);
         this.setRequestedMode(w.mode, false);
         void this.switchMode(w.mode);
         return;
@@ -838,6 +880,8 @@ export class FlipRuntime {
       case 'mode-reject': {
         this.modeProposal = null;
         this.showModeProposal(false);
+        this.showModeNegotiate(this.requestedMode === 'flip' ? 'xiangqi' : 'flip',
+          `对方拒绝：${w.reason || '对方不同意'}`, false, 2600);
         this.toast(`玩法切换被拒绝：${w.reason || '对方不同意'}`, 'warn', 3.4);
         return;
       }
@@ -947,10 +991,16 @@ export class FlipRuntime {
   /** 提议切换玩法（§7 先联机后选玩法） */
   proposeMode(target: FlipMode): void {
     if (!this.isNet() || this.hooks.getMySeat() === null) return;
-    if (this.hooks.isNetGameInProgress?.()) { this.toast('对局进行中不可切换玩法', 'warn'); return; }
-    if (target === this.requestedMode) { this.toast('当前已是该玩法', 'info', 2); return; }
+    // 两个入口（玩法按钮 / 联机面板提议）统一展示协商浮层
+    this.showModeNegotiate(target, '正在协商……', false);
+    const decline = (reason: string) => {
+      this.showModeNegotiate(target, reason, false, 2400);
+      this.toast(reason, 'warn', 2.6);
+    };
+    if (this.hooks.isNetGameInProgress?.()) { decline('对局进行中不可切换玩法'); return; }
+    if (target === this.requestedMode) { decline('当前已是该玩法'); return; }
     const seat = this.mySeatOf();
-    if (!seat) return;
+    if (!seat) { decline('未就绪，无法发起协商'); return; }
     this.send({ t: 'mode-propose', mode: target, from: seat });
     this.toast(`已提议切换玩法为「${target === 'flip' ? '陷棋' : '象棋'}」，等待对方确认`, 'info', 3);
   }
@@ -963,6 +1013,7 @@ export class FlipRuntime {
     this.modeProposal = null;
     this.showModeProposal(false);
     if (!seat) return;
+    this.showModeNegotiate(target, accept ? '已同意，正在切换…' : '已拒绝切换', false, accept ? 0 : 1800);
     this.send(accept
       ? { t: 'mode-accept', mode: target, from: seat }
       : { t: 'mode-reject', mode: target, from: seat, reason: '对方拒绝切换玩法' });

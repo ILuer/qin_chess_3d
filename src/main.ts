@@ -202,6 +202,7 @@ interface NetRuntime {
   pendingSnapshot: SessionSnapshot | null; // 重连建连后由 host 推送的权威快照
   gameRecorded: boolean;              // 本局是否已记账（认输/自然终局只记一次）
   lastScoreDigest: string | null;     // 本端最近一次战绩摘要，用于跨端比对
+  historyBaseline: number;            // 进入联机时的 gs.history 长度（排除恢复的本地存档）
   undoPending: UndoPending | null;    // T-008：悔棋挂起态唯一真源（不另存第二份）
   undoTimer: ReturnType<typeof setTimeout> | null; // 无应答兜底定时器（只服务于 undoPending）
   uiPhase: NetPhase;                  // T-004：联机面板阶段（唯一交给 HUD 的刷新入参）
@@ -242,7 +243,7 @@ const net: NetRuntime = {
   mySeat: null, ready: false, halted: false, queue: [], prevAiEnabled: true,
   matchSession: null, spectators: [], roomId: null, roomHostUid: null,
   roomCapacity: DEFAULT_ROOM_CAPACITY, roomScope: 'open', roomSecret: null, signalUrl: null, preferredBroker: null, brokerProbes: null, probeAt: null, signalTransport: null, signalLiveBroker: null, publishedOfferCode: null, roomShareRole: 'guest', disconnected: false,
-  pendingSnapshot: null, gameRecorded: false, lastScoreDigest: null,
+  pendingSnapshot: null, gameRecorded: false, lastScoreDigest: null, historyBaseline: 0,
   undoPending: null, undoTimer: null,
   uiPhase: 'idle',
   identity: null, chatStore: new ChatStore(imStorage()), chatSession: null,
@@ -2370,6 +2371,7 @@ function resetBoardForMatch(side: string, ms: MatchSession): void {
     gameOver = false;
     net.gameRecorded = false;
     net.lastScoreDigest = null;
+    net.historyBaseline = 0;
     net.halted = false;
     flipRuntime.resetLocalGame();
     flipRuntime.refreshNetUI();
@@ -2383,6 +2385,7 @@ function resetBoardForMatch(side: string, ms: MatchSession): void {
   gameOver = false;
   net.gameRecorded = false;
   net.lastScoreDigest = null;
+  net.historyBaseline = 0;
   net.halted = false;
   net.queue.length = 0;
   net.mySeat = ms.mySeat(net.modeRole!);
@@ -2626,6 +2629,7 @@ function netBegin(role: Role): void {
     hostName: role === 'host' ? nickname : '房主',
     guestName: role === 'guest' ? nickname : '客人' });
   net.mySeat = net.matchSession.mySeat(role);
+  net.historyBaseline = gs.history.length;
   net.prevAiEnabled = aiEnabled;
   net.session = new SignalingSession({ role, gameIndex: net.matchSession.gameIndex, nickname,
     uid: net.identity?.uid, roomId: net.roomId ?? undefined });
@@ -3869,9 +3873,12 @@ async function boot(): Promise<void> {
         for (let f = 0; f < FILES; f++) for (let r = 0; r < RANKS; r++) if (pieceMeshes[f]?.[r]) n++;
         return gs.history.length === 0 && n === FILES * RANKS;
       },
-      isNetGameInProgress: () => flipRuntime?.active
-        ? !!flipRuntime.state?.actions.length && flipRuntime.state.status() === 'playing'
-        : gs.history.length > 0 && !gameOver,
+      isNetGameInProgress: () => {
+        if (!net.ready) return false;
+        return flipRuntime?.active
+          ? !!flipRuntime.state?.actions.length && flipRuntime.state.status() === 'playing'
+          : gs.history.length > net.historyBaseline && !gameOver;
+      },
       onModeSwitchNetReset: () => {
         netClearUndoPending();
         net.queue.length = 0;

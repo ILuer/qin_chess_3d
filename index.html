@@ -129,6 +129,16 @@
       pointer-events: auto;
       background: rgba(16,17,21,.96); border: 1px solid rgba(201,162,39,.5); border-radius: 16px;
       text-align: center; box-shadow: 0 20px 60px rgba(0,0,0,.6); }
+    .mode-negotiate { position: fixed; inset: 0; z-index: 82; display: none; align-items: center;
+      justify-content: center; background: rgba(5,6,8,.5); backdrop-filter: blur(2px); pointer-events: none; }
+    .mode-negotiate.is-visible { display: flex; }
+    .mode-negotiate-panel { pointer-events: auto; width: min(360px, 86vw); padding: 22px 26px;
+      background: rgba(16,17,21,.96); border: 1px solid rgba(201,162,39,.55); border-radius: 14px;
+      text-align: center; box-shadow: 0 18px 50px rgba(0,0,0,.55); }
+    .mode-negotiate-title { font-size: 20px; font-weight: 700; letter-spacing: .12em; color: var(--qin-gold); }
+    .mode-negotiate-status { margin-top: 12px; font-size: 13px; color: var(--qin-ink); }
+    .mode-negotiate-actions { margin-top: 18px; display: flex; gap: 12px; justify-content: center; }
+    .mode-negotiate-actions[hidden] { display: none; }
     .game-over-panel.tone-win { border-color: #6fd6a8; }
     .game-over-panel.tone-lose { border-color: #ff2b1d; }
     .game-over-title { font-size: 28px; letter-spacing: .2em; margin: 4px 0 10px; color: var(--qin-gold); }
@@ -324,6 +334,18 @@
         <button id="btn-review-gameover" class="btn" type="button">复盘本局</button>
         <button id="btn-net-next" class="btn btn-primary" type="button" hidden>开下一局</button>
         <button id="btn-again" class="btn btn-primary" type="button">再来一局</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 联机玩法切换协商浮层 -->
+  <div id="mode-negotiate" class="mode-negotiate" aria-hidden="true">
+    <div class="mode-negotiate-panel">
+      <div class="mode-negotiate-title" id="mode-negotiate-title">切换玩法：陷棋</div>
+      <div class="mode-negotiate-status" id="mode-negotiate-status">正在协商……</div>
+      <div class="mode-negotiate-actions" id="mode-negotiate-actions" hidden>
+        <button id="btn-mode-negotiate-accept" class="btn btn-primary" type="button">同意</button>
+        <button id="btn-mode-negotiate-reject" class="btn btn-danger" type="button">拒绝</button>
       </div>
     </div>
   </div>
