@@ -678,6 +678,8 @@ function doReset(): void {
   if (netMode()) { hud.showToast('联机对局中不可重开（请先离开对局）', 'warn'); return; }
   if (flipRuntime?.active) {
     animator.killAll(false);
+    hud.hideGameOver();
+    gameOver = false;
     flipRuntime.resetLocalGame();
     return;
   }
@@ -709,13 +711,11 @@ function doReset(): void {
 
 function doResign(): void {
   exitReviewIfActive();   // L2：E9/E10 —— 破坏性操作优先退出复盘再执行
-  if (netMode()) { netResign(); return; }   // T-003：联机认输经 net 同步双方终局
   if (flipRuntime?.active) {
-    gameOver = true;
-    hud.showToast('已认输，迷阵终局（溃散）', 'info', 3);
-    syncControls();
+    flipRuntime.requestResign();   // 迷阵独立终局语义（含联机 flip-resign）
     return;
   }
+  if (netMode()) { netResign(); return; }   // T-003：联机认输经 net 同步双方终局
   if (gameOver) return;
   const side = aiEnabled ? humanSide : gs.sideToMove;
   gs.resign(side);
@@ -1082,6 +1082,32 @@ function onGameOver(): void {
   } else {
     showPanel();
   }
+}
+
+/**
+ * 迷阵终局面板：只取 flipRuntime 的公开视图派生信息，不复用 9×10 GameState 的
+ * winner / getResultText / captured；迷阵不记 MatchSession 战绩（其 recordGame 依赖 FEN）。
+ */
+function onFlipGameOver(info: any): void {
+  gameOver = true;
+  netUndoAbortOnGameOver();
+  net.gameRecorded = true;
+  net.lastScoreDigest = null;
+  const ms = net.matchSession;
+  const sb = (netMode() && ms) ? computeScoreboard(ms.records) : null;
+  const nextRedSeat: Seat | null = (netMode() && ms) ? redSeatOf(ms.gameIndex + 1) : null;
+  lastGameOverInfo = {
+    ...info,
+    stats: [
+      ...(info.stats || []),
+      ...(sb ? [['累计战绩', `房主 ${sb.host.win}胜/${sb.host.loss}负/${sb.host.draw}和 · 客人 ${sb.guest.win}胜/${sb.guest.loss}负/${sb.guest.draw}和`] as [string, string]] : [])
+    ],
+    nextText: nextRedSeat ? `下一局由${seatOwnerName(nextRedSeat)}执红先走` : '',
+    canNext: !!(netMode() && net.modeRole === 'host' && !net.halted)
+  };
+  hud.showGameOver(lastGameOverInfo);
+  refreshChatGate();
+  syncControls();
 }
 
 /** 同步控件启用 / 状态显示 */
@@ -2310,6 +2336,11 @@ function netNextGame(): void {
   if (gameOver && net.lastScoreDigest && net.lastScoreDigest !== ms.digest()) {
     hud.showToast('战绩摘要尚未对齐，暂不能开下一局', 'warn'); return;
   }
+  if (flipRuntime?.active) {
+    if (flipRuntime.requestNextGame()) hud.showToast('迷阵下一局开始', 'success', 2.4);
+    else hud.showToast('无法开始迷阵下一局', 'warn');
+    return;
+  }
   ms.nextGame();             // 🔴 唯一递增点
   startNextGameLocal();      // sideToMove 从 ms.sideToMove() 派生
   const text = encodeMatchWire({ t: 'next', s: ms.buildSnapshot(gs), from: 'host' });
@@ -2328,6 +2359,13 @@ function netNextGame(): void {
 function resetBoardForMatch(side: string, ms: MatchSession): void {
   if (flipRuntime?.active) {
     // 迷阵联机：棋盘与牌池由 flipRuntime 独占，不重建 9×10 GameState
+    exitReviewIfActive();
+    netClearUndoPending();
+    hud.hideGameOver();
+    gameOver = false;
+    net.gameRecorded = false;
+    net.lastScoreDigest = null;
+    net.halted = false;
     flipRuntime.resetLocalGame();
     flipRuntime.refreshNetUI();
     return;
@@ -3747,10 +3785,19 @@ async function boot(): Promise<void> {
         renderGs = gs;
         pieceMeshes = [];
         gameOver = false;
+        hud.hideGameOver();
         rebuildPieces();
         hud.syncAll(gs, {});
       },
-      syncControls: () => syncControls()
+      syncControls: () => syncControls(),
+      onGameOver: (info: any) => onFlipGameOver(info),
+      onGameReset: () => {
+        gameOver = false;
+        hud.hideGameOver();
+        net.gameRecorded = false;
+        net.lastScoreDigest = null;
+        syncControls();
+      }
     });
 
     // 初始 HUD 同步

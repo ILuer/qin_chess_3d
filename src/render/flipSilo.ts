@@ -3,7 +3,9 @@
  *
  * 契约：docs/flip/01-模块契约.md §12
  *   createFlipSilo(file, rank) -> FlipSiloHandle
- *   createFlipSiloTexture()   -> 全局缓存单一 CanvasTexture「迷阵」字样
+ *   createFlipSiloTexture()   -> 全局缓存单一 CanvasTexture「秦风迷阵」字样
+ *   左瓣「秦风」、右瓣「迷阵」；按盖面规格决定竖排 / 横排；
+ *   盖面绕 Y 随视角旋转，文字方向时刻正向可读。
  *
  * 🔴 盲性红线：
  *   root 及全部子孙的 userData 禁出现 type / side / id / pieceType；
@@ -17,7 +19,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   animator, Easing, cloneMaterialsForFade, setTreeOpacity, restoreMaterials
 } from './animator.ts';
-import { createTextTexture, getMaterials, PALETTE } from './materials.ts';
+import { getMaterials, PALETTE } from './materials.ts';
 import { TIMING } from '../core/constants.ts';
 import { flipToWorld, inFlipBoard } from '../core/flip/constants.ts';
 
@@ -26,29 +28,8 @@ export interface FlipSiloHandle {
   setPressed(pressed: boolean): void;     // 被压状态视觉提示（仍可见、不可点翻）
   open(onReveal?: () => void): void;      // 两瓣对开滑离 → 消隐 → 触发 onReveal
   setSelected(selected: boolean): void;
+  faceCamera(camera: any): void;          // 盖面绕 Y 朝向相机，文字时刻正向可读
   dispose(): void;
-}
-
-/* ---------------- 单一共享贴图缓存 ---------------- */
-
-let _siloTexture: any = null;
-
-/** 「迷阵」二字刻纹贴图：走现有 createTextTexture 材质层，全局缓存单一贴图 */
-export function createFlipSiloTexture(): any {
-  if (!_siloTexture) {
-    // 128? 不：512² 与现有河界文字同源；字号与字距使两字中心落在 u≈0.25 / 0.75，
-    // 恰好分别映射到左/右半圆井盖的中心（见 makeGlyphPlane）。
-    _siloTexture = createTextTexture('迷阵', {
-      w: 512,
-      h: 512,
-      color: '#e8d8a8',
-      shadow: 'rgba(0,0,0,0.9)',
-      glow: PALETTE.gold,
-      fontSize: 210,
-      letterSpacing: 0.20
-    });
-  }
-  return _siloTexture;
 }
 
 /* ---------------- 尺寸常量（32 枚完全一致） ---------------- */
@@ -57,10 +38,88 @@ const LEAF_R = 0.365;
 const LEAF_TH = 0.045;
 const LEAF_Y = 0.034;
 const SLIDE = 0.48;
+const GLYPH_W = LEAF_R;
+const GLYPH_H = LEAF_R * 2;
+/** 盖面高宽比足以竖排两字时走「秦风 / 迷阵」左右竖排；否则同两词左右横排 */
+const VERTICAL_COLUMNS = GLYPH_H >= GLYPH_W * 1.8;
+const TEX_SIZE = 512;
+
+/* ---------------- 单一共享贴图缓存 ---------------- */
+
+let _siloTexture: any = null;
+
+/** 按 createTextTexture 同源字风在 canvas 上刻单字（描边 + 阴影 + 鎏金辉） */
+function drawGlyph(ctx: any, ch: string, x: number, y: number, fs: number): void {
+  const color = '#e8d8a8';
+  ctx.font = '700 ' + Math.round(fs) + 'px "STKaiti","KaiTi","STSong","SimSun","Songti SC",serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.9)';
+  ctx.shadowBlur = fs * 0.14;
+  ctx.shadowOffsetY = fs * 0.035;
+  ctx.fillStyle = color;
+  ctx.fillText(ch, x, y);
+  ctx.restore();
+  ctx.save();
+  ctx.lineWidth = 2;
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = color;
+  ctx.strokeText(ch, x, y);
+  ctx.restore();
+  ctx.save();
+  ctx.lineWidth = Math.max(2, fs * 0.028);
+  ctx.strokeStyle = PALETTE.gold;
+  ctx.globalAlpha = 0.55;
+  ctx.strokeText(ch, x, y);
+  ctx.restore();
+}
+
+/**
+ * 「秦风迷阵」四字刻纹：左半贴图对应左瓣、右半对应右瓣（见 makeGlyphPlane）。
+ * 规格高宽比 ≥1.8 时每行两字竖排：左瓣「秦风」、右瓣「迷阵」；
+ * 否则两词各自横排于本瓣。全局缓存单一 CanvasTexture，与 32 枚井盖共享。
+ */
+export function createFlipSiloTexture(): any {
+  if (!_siloTexture) {
+    const cv = document.createElement('canvas');
+    cv.width = TEX_SIZE;
+    cv.height = TEX_SIZE;
+    const ctx = cv.getContext('2d')!;
+    ctx.clearRect(0, 0, TEX_SIZE, TEX_SIZE);
+    const leftX = TEX_SIZE * 0.25;
+    const rightX = TEX_SIZE * 0.75;
+    if (VERTICAL_COLUMNS) {
+      const fs = TEX_SIZE * 0.29;
+      const topY = TEX_SIZE * 0.30;
+      const botY = TEX_SIZE * 0.70;
+      drawGlyph(ctx, '秦', leftX, topY, fs);
+      drawGlyph(ctx, '风', leftX, botY, fs);
+      drawGlyph(ctx, '迷', rightX, topY, fs);
+      drawGlyph(ctx, '阵', rightX, botY, fs);
+    } else {
+      const fs = TEX_SIZE * 0.22;
+      const y = TEX_SIZE * 0.5;
+      drawGlyph(ctx, '秦', leftX - fs * 0.55, y, fs);
+      drawGlyph(ctx, '风', leftX + fs * 0.55, y, fs);
+      drawGlyph(ctx, '迷', rightX - fs * 0.55, y, fs);
+      drawGlyph(ctx, '阵', rightX + fs * 0.55, y, fs);
+    }
+    const tex = new THREE.CanvasTexture(cv);
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.generateMipmaps = false;
+    tex.minFilter = 9729; // LinearFilter：同 createTextTexture，消透明区黑雾
+    tex.needsUpdate = true;
+    _siloTexture = tex;
+  }
+  return _siloTexture;
+}
 
 /** 半圆盖面上的半幅「迷/阵」文字平面（左瓣取 u∈[0,.5]，右瓣取 u∈[.5,1]） */
 function makeGlyphPlane(side: -1 | 1, mat: any): any {
-  const g = new THREE.PlaneGeometry(LEAF_R, LEAF_R * 2);
+  const g = new THREE.PlaneGeometry(GLYPH_W, GLYPH_H);
   const uv = g.attributes.uv;
   for (let i = 0; i < uv.count; i++) {
     const u: number = uv.getX(i);
@@ -222,6 +281,26 @@ export function createFlipSilo(file: number, rank: number): FlipSiloHandle {
   let selected = false;
   let tweenHandle: any = null;
   let fadeBackup: Array<{ mesh: any; orig: any }> | null = null;
+  let lastYaw = NaN;
+
+  /**
+   * 盖面字头（-Z）始终背向相机、左瓣始终在屏幕左：
+   * 相机在父空间相对本井盖的水平方向 d=(dx,dz) ⇒ yaw=atan2(dx,dz)。
+   * 旋转整个圆形盖面（而非单块文字平面），保证两瓣半圆与文字边缘严格贴合。
+   */
+  function faceCamera(camera: any): void {
+    if (disposed || opened || !root.parent || !camera?.getWorldPosition) return;
+    const p = camera.getWorldPosition(new THREE.Vector3());
+    root.parent.updateWorldMatrix(true, false);
+    root.parent.worldToLocal(p);
+    const dx = p.x - root.position.x;
+    const dz = p.z - root.position.z;
+    if (dx * dx + dz * dz < 1e-8) return;
+    const yaw = Math.atan2(dx, dz);
+    if (Number.isFinite(lastYaw) && Math.abs(yaw - lastYaw) < 0.004) return;
+    lastYaw = yaw;
+    coverGroup.rotation.y = yaw;
+  }
 
   function setPressed(next: boolean): void {
     pressed = !!next;
@@ -296,5 +375,5 @@ export function createFlipSilo(file: number, rank: number): FlipSiloHandle {
   setPressed(false);
   setSelected(false);
 
-  return { root, setPressed, open, setSelected, dispose };
+  return { root, setPressed, open, setSelected, faceCamera, dispose };
 }

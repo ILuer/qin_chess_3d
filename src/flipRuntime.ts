@@ -49,9 +49,12 @@ export interface FlipRuntimeHooks {
   fanoutSpectators(text: string): void;
   resetXiangqiBoard(): void;
   syncControls(): void;
+  onGameOver(info: any): void;
+  onGameReset(): void;
 }
 
 type Snapshot = { board: FlipBoard; captured: FlipPiece[]; sideToMove: FlipSide; actions: FlipAction[] };
+type FlipEndReason = { winner: FlipSide; loser: FlipSide; by: 'rout' | 'resign' };
 
 const UNDO_FLOOR_TOAST = '最近一步是翻棋，不能悔棋——翻棋结果不可撤回';
 const CHAIN_SEED_KEY = 'qin-flip-chain-seed-v1';
@@ -75,6 +78,8 @@ export class FlipRuntime {
   private aiCooldown = 0;
   private aiBusy = false;
   private flipBusy = false;
+  /** 认输终局原因（FlipState.status() 只判溃散，不含认输语义） */
+  private endReason: FlipEndReason | null = null;
 
   // —— 联机哈希链状态 ——
   private myChain: FlipChain | null = null;
@@ -210,6 +215,8 @@ export class FlipRuntime {
           this.active = false;
           this.state = null;
           this.snapshots = [];
+          this.endReason = null;
+          this.hooks.onGameReset();
           this.hooks.resetXiangqiBoard();
         }
       },
@@ -227,6 +234,8 @@ export class FlipRuntime {
     this.active = true;
     this.state = new FlipState({ gameIndex: this.hooks.getNet()?.matchSession?.gameIndex ?? 0 });
     this.snapshots = [];
+    this.endReason = null;
+    this.hooks.onGameReset();
     this.checkpoint();
     this.rebuildScene();
     if (this.isNet()) this.startNetChain();
@@ -545,6 +554,38 @@ export class FlipRuntime {
     return checkUndoFloor(this.state.actions, 1);
   }
 
+  /** 认输：本地终局面板 + 联机 flip-resign 同步（不复用 9×10 netResign） */
+  requestResign(): boolean {
+    if (!this.state || this.transitioning || this.isGameOver()) return false;
+    const side = this.mySide();
+    if (!side) { this.toast('观战席位不能认输', 'warn'); return false; }
+    if (this.isNet() && !this.hooks.getNet()?.ready) {
+      this.toast('联机未连接，认输无法同步给对方', 'warn'); return false;
+    }
+    this.endReason = { winner: flipOpposite(side), loser: side, by: 'resign' };
+    this.aiBusy = false;
+    this.flipUndoPending = null;
+    this.clearSelection();
+    if (this.isNet()) {
+      const seat = this.mySeatOf();
+      if (seat) this.send({ t: 'flip-resign', gameIndex: this.state.gameIndex || 1, from: seat });
+    }
+    this.reportGameOver();
+    return true;
+  }
+
+  /** 房主开下一局：递增 matchSession 局号 → 复位 → 新哈希链 → 广播 flip-next */
+  requestNextGame(): boolean {
+    if (!this.isNet() || !this.state || this.hooks.getNetModeRole() !== 'host') return false;
+    const ms = this.hooks.getNet()?.matchSession;
+    if (!ms || this.hooks.getNet()?.halted) return false;
+    const gi = ms.nextGame();
+    this.resetLocalGame();
+    this.startNetChain();
+    this.send({ t: 'flip-next', gameIndex: gi, from: 'host' });
+    return true;
+  }
+
   /** 联机悔棋请求：双方各自从公开历史独立计算 floor，超出即 nack（§1.4） */
   requestNetUndo(): boolean {
     if (!this.state || !this.isNet() || this.flipUndoPending) return false;
@@ -792,11 +833,21 @@ export class FlipRuntime {
       }
       case 'flip-resign': {
         if (w.gameIndex !== gi || !this.state) return;
-        this.toast('对方认输', 'info', 3);
+        if (w.from !== 'host' && w.from !== 'guest') return;
+        const loser = this.hooks.getSeatColor(w.from);
+        if (!this.endReason && !this.isGameOver()) {
+          this.endReason = { winner: flipOpposite(loser), loser, by: 'resign' };
+          this.aiBusy = false;
+          this.flipUndoPending = null;
+          this.clearSelection();
+          this.reportGameOver();
+        }
         return;
       }
       case 'flip-next': {
         if (w.gameIndex !== gi + 1) return;
+        const ms = this.hooks.getNet()?.matchSession;
+        if (ms) ms.nextGame();   // 客端镜像局号：drawIndexChain / chain seed 与房主同源
         this.resetLocalGame();
         this.startNetChain();
         return;
@@ -864,37 +915,109 @@ export class FlipRuntime {
     }
   }
 
+  /** 重开/下一局：清终局与全部瞬态（animator.killAll 可能跳过 onComplete，flipBusy 必须显式归零） */
   resetLocalGame(): void {
     if (!this.active) return;
+    this.transitioning = false;
+    this.flipBusy = false;
+    this.aiBusy = false;
+    this.aiCooldown = 0.45;
+    this.endReason = null;
+    this.flipUndoPending = null;
+    this.pendingIntents.clear();
+    this.reveals.clear();
     this.state = new FlipState({ gameIndex: this.hooks.getNet()?.matchSession?.gameIndex ?? 0 });
     this.snapshots = [];
     this.checkpoint();
     this.clearSelection();
     this.rebuildScene();
+    this.hooks.onGameReset();
     this.updateHud();
+    this.hooks.syncControls();
   }
 
   // -------------------------------------------------------------------------
-  // 回合推进 / AI / HUD
+  // 终局面板 / 回合推进 / AI / HUD
   // -------------------------------------------------------------------------
 
-  private isGameOver(): boolean { return !!this.state && this.state.status() !== 'playing'; }
+  private isGameOver(): boolean {
+    return !!this.endReason || (!!this.state && this.state.status() !== 'playing');
+  }
+
+  /** 终局语义：溃散由 FlipState 判，认输由 endReason 承载 */
+  private endResult(): FlipEndReason | null {
+    if (this.endReason) return this.endReason;
+    if (!this.state) return null;
+    const w = this.state.winner();
+    return w ? { winner: w, loser: flipOpposite(w), by: 'rout' } : null;
+  }
+
+  /** 面板视角：联机取本座位阵营；单机人机取玩家阵营；单机双人保持中立 */
+  private mySide(): FlipSide | null {
+    if (this.isNet()) {
+      const seat = this.hooks.getMySeat();
+      return seat ? this.hooks.getSeatColor(seat) : null;
+    }
+    return this.hooks.getAiEnabled() ? (this.hooks.getHumanSide() as FlipSide) : null;
+  }
+
+  /** 终局信息只由公开视图派生，不泄露暗棋身份 */
+  private buildGameOverInfo(): any | null {
+    const s = this.state;
+    const end = this.endResult();
+    if (!s || !end) return null;
+    const view = projectPublicView(s);
+    const mySide = this.mySide();
+    const tone: 'win' | 'lose' | 'draw' = !mySide ? 'draw' : (end.winner === mySide ? 'win' : 'lose');
+    const visible: Record<FlipSide, number> = { r: 0, b: 0 };
+    for (const cell of view.cells) if (cell.k === 'open') visible[cell.p.side]++;
+    return {
+      title: `${sideName(end.winner)}胜`,
+      detail: end.by === 'resign'
+        ? `迷阵终局 · ${sideName(end.loser)}认输`
+        : `迷阵终局 · ${sideName(end.loser)}溃散（无明棋可战 / 困毙）`,
+      tone,
+      stats: [
+        ['终局方式', end.by === 'resign' ? '认输' : '溃散'],
+        ['翻棋次数', String(view.flipNo)],
+        ['牌池余量', String(view.pool.length)],
+        ['红方明棋', String(visible.r)],
+        ['黑方明棋', String(visible.b)]
+      ],
+      canNext: false,
+      nextText: ''
+    };
+  }
+
+  private reportGameOver(): void {
+    const info = this.buildGameOverInfo();
+    if (info) this.hooks.onGameOver(info);
+  }
 
   private afterAction(): void {
     if (!this.state) return;
-    const status = this.state.status();
-    if (status !== 'playing') {
-      this.aiBusy = false;
-      this.toast(`迷阵终局：${sideName(status === 'win-r' ? 'r' : 'b')}胜（溃散）`, 'success', 5);
-      this.hooks.syncControls();
+    // 🔴 AI 动作落定即解锁：aiBusy 不在这里清零会使 adapter.isLocked() 永久为真（第二回合死锁）
+    this.aiBusy = false;
+    if (this.state.status() !== 'playing') {
+      this.reportGameOver();
       return;
     }
     this.hooks.syncControls();
   }
 
+  /** 井盖文字随视角正向可读：每帧按相机方位旋盖，与联机/AI/终局态无关 */
+  private orientSilos(): void {
+    if (!this.silos.size) return;
+    const cam = this.hooks.getSceneSys()?.camera;
+    if (!cam) return;
+    for (const silo of this.silos.values()) silo.faceCamera(cam);
+  }
+
   /** 主循环每帧调用（仅迷阵态执行） */
   tick(dt: number): void {
-    if (!this.active || !this.state || this.transitioning) return;
+    if (!this.active) return;
+    this.orientSilos();
+    if (!this.state || this.transitioning) return;
     if (this.isNet() || !this.hooks.getAiEnabled() || this.isGameOver()) return;
     if (this.state.sideToMove !== flipOpposite(this.hooks.getHumanSide() as FlipSide)) return;
     if (animator.isBusy || this.flipBusy || this.aiBusy) { this.aiCooldown = 0.18; return; }
