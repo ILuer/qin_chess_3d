@@ -10,7 +10,7 @@
  *   - cellWorldPos：与 src/core/constants.ts 的 toWorld 完全一致（唯一实现）
  */
 
-import { toWorld } from '../../core/constants.ts';
+import { cellWorld } from '../../core/constants.ts';
 
 /**
  * 按 cell 计算声像 pan（−0.7..0.7，与旧 _cellPan 语义逐点一致）。
@@ -41,11 +41,11 @@ export function cellDistance(
 
 /**
  * 棋盘坐标 -> 世界坐标（XZ 平面，棋子站 y=0）。
- * 与 src/core/constants.ts 的 toWorld 一致 —— 供音频 PannerNode source 定位等使用。
+ * 默认与 src/core/constants.ts 的 toWorld 一致（迷阵态由 setCoordMapper 覆写） —— 供音频 PannerNode source 定位等使用。
  * @param {number} file 0..8
  * @param {number} rank 0..9
  * @returns {{x:number, z:number}}
  */
 export function cellWorldPos(file: number, rank: number): { x: number, z: number } {
-  return toWorld(file, rank);
+  return cellWorld(file, rank);
 }

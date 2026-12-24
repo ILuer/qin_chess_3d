@@ -7,7 +7,7 @@
  */
 
 import * as THREE from 'three';
-import { PT, PALETTE, toWorld } from '../../core/constants.ts';
+import { PT, PALETTE, cellWorld } from '../../core/constants.ts';
 import { headingYaw } from '../animator.ts';
 import {
   moveFlourish, resetMovePose,
@@ -245,8 +245,8 @@ export function execute(cd: any, piece: any, fromCell: { file: number, rank: num
     const idleBase = idleGroup.scale.clone();
 
     // ── 位置计算 ──
-    const fromW = toWorld(fromCell.file, fromCell.rank);
-    const toW = toWorld(toCell.file, toCell.rank);
+    const fromW = cellWorld(fromCell.file, fromCell.rank);
+    const toW = cellWorld(toCell.file, toCell.rank);
     const startPos = new THREE.Vector3(fromW.x, 0, fromW.z);
     const endPos = new THREE.Vector3(toW.x, 0, toW.z);
 

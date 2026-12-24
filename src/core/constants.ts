@@ -79,6 +79,15 @@ export function toWorld(file: number, rank: number): { x: number, z: number } {
   return { x: (file - 4) * GRID, z: (rank - 4.5) * GRID };
 }
 
+/** 当前棋盘格→世界映射：默认 9×10 toWorld；迷阵态由 flipRuntime 覆写为 flipToWorld */
+let _coordMapper: (file: number, rank: number) => { x: number; z: number } = toWorld;
+export function setCoordMapper(fn?: ((file: number, rank: number) => { x: number; z: number }) | null): void {
+  _coordMapper = fn || toWorld;
+}
+export function cellWorld(file: number, rank: number): { x: number; z: number } {
+  return _coordMapper(file, rank);
+}
+
 /**
  * 世界坐标 -> 最近的棋盘坐标；超出棋盘（含半格容差）返回 null
  * @param {number} x

@@ -153,8 +153,11 @@ export class InputSystem {
         root.position.y + topY * 0.5,
         root.position.z
       );
-      // 半径：基础 0.7；高棋子（帅/车等）按高度自适应，保证顶部不被漏拾
-      this._sphere.radius = Math.max(PICK_COARSE_RADIUS, topY * 0.62) * s;
+      // 半径：默认 0.7；迷阵 4×8 可由 game.pickRadius 覆写（避免跨格误拾）
+      const base = this.game.pickRadius ?? PICK_COARSE_RADIUS;
+      this._sphere.radius = (this.game.pickRadius != null
+        ? Math.max(base, topY * 0.45)
+        : Math.max(base, topY * 0.62)) * s;
       if (ray.intersectSphere(this._sphere, this._tmpVec)) candidates.push(root);
     }
 

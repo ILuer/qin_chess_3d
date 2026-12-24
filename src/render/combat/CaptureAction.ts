@@ -6,7 +6,7 @@
  */
 
 import * as THREE from 'three';
-import { PT, PALETTE, toWorld } from '../../core/constants.ts';
+import { PT, PALETTE, cellWorld } from '../../core/constants.ts';
 import { headingYaw } from '../animator.ts';
 import {
   getCaptureBeat, clampA0,
@@ -148,8 +148,8 @@ export function execute(cd: any, attacker: any, victim: any, fromCell: { file: n
     const aIdleBase = aIdle.scale.clone();
 
     // ── 位置 ──
-    const fromW = toWorld(fromCell.file, fromCell.rank);
-    const toW = toWorld(toCell.file, toCell.rank);
+    const fromW = cellWorld(fromCell.file, fromCell.rank);
+    const toW = cellWorld(toCell.file, toCell.rank);
     const startPos = new THREE.Vector3(fromW.x, 0, fromW.z);
     const endPos = new THREE.Vector3(toW.x, 0, toW.z);
 
@@ -468,8 +468,8 @@ function executeSummon(cd: any, attacker: any, victim: any, fromCell: { file: nu
     const S1 = Math.max(0.06, SUMMON_S1[kind] * speedMul);   // 🔴 #161/93：单列 .30/.34，不再复用 A0_clamp[0]
     const S2 = Math.max(0.06, (beat.A2 || 0.20) * speedMul);
     const S3 = Math.max(0.06, (beat.A5 || 0.42) * speedMul);
-    const fromW = toWorld(fromCell.file, fromCell.rank);
-    const toW = toWorld(toCell.file, toCell.rank);
+    const fromW = cellWorld(fromCell.file, fromCell.rank);
+    const toW = cellWorld(toCell.file, toCell.rank);
     const startPos = new THREE.Vector3(fromW.x, 0, fromW.z);
     const endPos = new THREE.Vector3(toW.x, 0, toW.z);
     const vType = victim.userData.pieceType;
@@ -650,8 +650,8 @@ function executeCannon(cd: any, attacker: any, victim: any, fromCell: { file: nu
     const impactParam = (IMPACT_LEVELS as Record<string, { shakeIntensity: number, shakeDuration: number, particleCount: number, hitstop: number }>)[impactLevel] || IMPACT_LEVELS.L4;
     const A3 = impactParam.hitstop;
 
-    const fromW = toWorld(fromCell.file, fromCell.rank);
-    const toW = toWorld(toCell.file, toCell.rank);
+    const fromW = cellWorld(fromCell.file, fromCell.rank);
+    const toW = cellWorld(toCell.file, toCell.rank);
     const fromVec = new THREE.Vector3(fromW.x, 0, fromW.z);
     const toVec = new THREE.Vector3(toW.x, 0, toW.z);
     const dist = fromVec.distanceTo(toVec);

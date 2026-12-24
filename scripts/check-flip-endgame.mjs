@@ -17,6 +17,10 @@ const MAIN = fs.readFileSync(path.join(ROOT, 'src', 'main.ts'), 'utf8');
 const RT = fs.readFileSync(path.join(ROOT, 'src', 'flipRuntime.ts'), 'utf8');
 const SILO = fs.readFileSync(path.join(ROOT, 'src', 'render', 'flipSilo.ts'), 'utf8');
 const FLIP_ANIM = fs.readFileSync(path.join(ROOT, 'src', 'render', 'boardFlip.ts'), 'utf8');
+const INPUT = fs.readFileSync(path.join(ROOT, 'src', 'ui', 'input.ts'), 'utf8');
+const CONSTANTS = fs.readFileSync(path.join(ROOT, 'src', 'core', 'constants.ts'), 'utf8');
+const MOVE_ACTION = fs.readFileSync(path.join(ROOT, 'src', 'render', 'combat', 'MoveAction.ts'), 'utf8');
+const CAPTURE_ACTION = fs.readFileSync(path.join(ROOT, 'src', 'render', 'combat', 'CaptureAction.ts'), 'utf8');
 
 let pos = 0, neg = 0;
 function okPositive(name, fn) {
@@ -59,16 +63,16 @@ function assertResignDispatch(main) {
 function assertResignRuntime(rt) {
   const req = fnBody(rt, 'requestResign');
   check(/t:\s*'flip-resign'/.test(req), 'requestResign 必须广播 flip-resign');
-  check(/this\.reportGameOver\(\)/.test(req), 'requestResign 必须上报终局面板');
+  check(/this\.finishWithRout\(\)/.test(req), 'requestResign 必须走 finishWithRout 上报终局面板');
   const handle = rt.slice(rt.indexOf('handleWire('));
   const resignCase = handle.slice(handle.indexOf("case 'flip-resign'"), handle.indexOf("case 'flip-next'"));
-  check(resignCase.includes('this.reportGameOver()'), '对端收到 flip-resign 必须上报终局面板');
+  check(resignCase.includes('this.finishWithRout()'), '对端收到 flip-resign 必须走 finishWithRout 上报终局面板');
 }
 
 /** ③ 溃散终局走统一面板信息，且公开视图派生 */
 function assertRoutPanel(rt) {
   const after = fnBody(rt, 'afterAction');
-  check(/this\.reportGameOver\(\)/.test(after), 'afterAction 终局必须调用 reportGameOver()');
+  check(after.includes('this.finishWithRout()'), 'afterAction 终局必须调用 finishWithRout()');
   const info = fnBody(rt, 'buildGameOverInfo');
   check(/projectPublicView\(s\)/.test(info), '终局信息必须由公开视图派生');
   check(!/\bgs\./.test(info), '终局信息不得读取 9×10 GameState');
@@ -142,6 +146,8 @@ function assertSwitchResets(rt, main, anim) {
   check(rec.includes('abortBoardFlip()') && rec.includes('this.transitioning = false'),
     'recoverStuckTransition 必须自愈 _flipping 与 transitioning 残留标志');
   check(sw.includes('animator.killAll(false)'), 'switchMode 必须清理旧补间');
+  check(sw.includes('this.flipBusy = false') && sw.includes('this.aiBusy = false'),
+    'switchMode 必须显式清 flipBusy / aiBusy（killAll 跳过 onComplete）');
   check(sw.includes('if (wantFlip === this.active)'), 'switchMode 必须含 if (wantFlip === this.active) 同玩法点击＝重新开局');
   check(sw.includes('this.resetLocalGame()') && sw.includes('this.hooks.resetXiangqiBoard()'),
     'switchMode 同玩法分支必须重建目标玩法棋盘');
@@ -150,6 +156,29 @@ function assertSwitchResets(rt, main, anim) {
     '玩法下拉非联机态必须切盘并重新开局');
   check(fnBody(rt, 'onModeButton').includes('this.recoverStuckTransition()'), 'onModeButton 必须调用 recoverStuckTransition');
   check(fnBody(main, 'doReset').includes('abortBoardFlip()'), 'doReset 必须解锁残留转场');
+}
+
+/** ⑨ 全面沿用象棋动作演出 + 4×8 坐标映射 + 井盖几何共享（性能） */
+function assertCombatReuse(rt, main, silo, input, constants, moveAction, captureAction) {
+  const onSelect = rt.slice(rt.indexOf('onSelect: (sel: any)'), rt.indexOf('onDeselect: ()'));
+  check(!onSelect.includes('this.clearSelection()'), 'onSelect 严禁调用 clearSelection()（会抹掉 input.selected）');
+  check(fnBody(rt, 'commitMove').includes('this.hooks.playCombatMove('),
+    'commitMove 必须委托 CombatDirector 演出，不得另写简易位移');
+  const hooks = main.slice(main.indexOf('flipRuntime = new FlipRuntime('));
+  check(/playCombatMove:[\s\S]{0,2000}?combatDirector\.playCapture\(/.test(hooks),
+    '必须沿用 combatDirector.playCapture 吃子演出');
+  check(/playCombatMove:[\s\S]{0,2000}?combatDirector\.playMove\(/.test(hooks),
+    '必须沿用 combatDirector.playMove 走子演出');
+  check(/playRoutEnd:[\s\S]{0,400}?routSequence\.play\(/.test(hooks),
+    '必须沿用 routSequence.play 溃散终局演出');
+  check(rt.includes('setCoordMapper(flipToWorld)'), '迷阵态必须覆写全局格→世界映射');
+  check(constants.includes('export function cellWorld(') && constants.includes('export function setCoordMapper('),
+    'constants 必须提供可覆写 cellWorld 映射');
+  check(moveAction.includes('cellWorld(') && captureAction.includes('cellWorld('),
+    '动作演出必须使用可覆写 cellWorld');
+  check(input.includes('this.game.pickRadius'), '拾取必须支持迷阵 pickRadius 防跨格误拾');
+  check(silo.includes('function siloGeos()') && !silo.includes('for (const g of geos) g.dispose()'),
+    '井盖几何必须 32 枚共享缓存且 dispose 不误删共享几何');
 }
 
 console.log('── T8/L1 · 迷阵终局 / 重开 / 井盖文字门禁 ──');
@@ -163,16 +192,18 @@ okPositive('重开清理：gameOver / 面板 / flipBusy / endReason 归零', () 
 okPositive('第二回合：matchSession 局号递增 + flip-next 广播', () => assertNextGame(MAIN, RT));
 okPositive('井盖「秦风迷阵」竖排 + 视角正向可读', () => assertSiloText(SILO, RT));
 okPositive('切换玩法即重新开局（含同玩法与转场中断自愈）', () => assertSwitchResets(RT, MAIN, FLIP_ANIM));
+okPositive('全面沿用象棋动作演出 + 4×8 坐标映射 + 井盖几何共享', () =>
+  assertCombatReuse(RT, MAIN, SILO, INPUT, CONSTANTS, MOVE_ACTION, CAPTURE_ACTION));
 
 okNegative('负样本：认输退回旧 toast 分支必须被拒', () => {
   const m = MAIN.replace('flipRuntime.requestResign();', 'gameOver = true;');
   assert.notEqual(m, MAIN);
   assert.throws(() => assertResignDispatch(m), /requestResign/);
 });
-okNegative('负样本：溃散终局只弹 toast 不上报面板必须被拒', () => {
-  const r = RT.replace("if (this.state.status() !== 'playing') {\n      this.reportGameOver();", "if (this.state.status() !== 'playing') {\n      this.hooks.syncControls();");
+okNegative('负样本：溃散终局只 syncControls 不上报面板必须被拒', () => {
+  const r = RT.replace("if (this.state.status() !== 'playing') {\n      this.finishWithRout();", "if (this.state.status() !== 'playing') {\n      this.hooks.syncControls();");
   assert.notEqual(r, RT);
-  assert.throws(() => assertRoutPanel(r), /reportGameOver/);
+  assert.throws(() => assertRoutPanel(r), /finishWithRout/);
 });
 okNegative('负样本：重开不清终局面板必须被拒', () => {
   const m = MAIN.replace('    hud.hideGameOver();\n    gameOver = false;\n    flipRuntime.resetLocalGame();', '    gameOver = false;\n    flipRuntime.resetLocalGame();');
@@ -181,8 +212,8 @@ okNegative('负样本：重开不清终局面板必须被拒', () => {
 });
 okNegative('负样本：aiBusy 只在终局分支清零（第二回合死锁）必须被拒', () => {
   const r = RT.replace(
-    '    // 🔴 AI 动作落定即解锁：aiBusy 不在这里清零会使 adapter.isLocked() 永久为真（第二回合死锁）\n    this.aiBusy = false;\n    if (this.state.status() !== \'playing\') {\n      this.reportGameOver();',
-    '    if (this.state.status() !== \'playing\') {\n      this.aiBusy = false;\n      this.reportGameOver();'
+    '    this.aiBusy = false;\n    if (this.state.status() !== \'playing\') {',
+    '    if (this.state.status() !== \'playing\') {\n      this.aiBusy = false;'
   );
   assert.notEqual(r, RT);
   assert.throws(() => assertAiUnlock(r), /aiBusy/);
@@ -212,6 +243,18 @@ okNegative('负样本：同玩法点击不重新开局必须被拒', () => {
   const r = RT.replace("if (wantFlip === this.active) {", 'if (false) {');
   assert.notEqual(r, RT);
   assert.throws(() => assertSwitchResets(r, MAIN, FLIP_ANIM), /wantFlip === this\.active/);
+});
+
+okNegative('负样本：onSelect 调用 clearSelection 抹掉 input.selected 必须被拒', () => {
+  const r = RT.replace('        if (this.selected) this.silos.get(this.selected.rank * 4 + this.selected.file)?.setSelected(false);',
+    '        this.clearSelection();');
+  assert.notEqual(r, RT);
+  assert.throws(() => assertCombatReuse(r, MAIN, SILO, INPUT, CONSTANTS, MOVE_ACTION, CAPTURE_ACTION), /onSelect/);
+});
+okNegative('负样本：迷阵走子退回简易位移（不沿用 CombatDirector）必须被拒', () => {
+  const r = RT.replace('this.hooks.playCombatMove(move, mesh, victim, finish);', 'finish();');
+  assert.notEqual(r, RT);
+  assert.throws(() => assertCombatReuse(r, MAIN, SILO, INPUT, CONSTANTS, MOVE_ACTION, CAPTURE_ACTION), /commitMove|playCombatMove/);
 });
 
 console.log(`── 迷阵终局门禁：正样本 ${pos} / 负样本 ${neg} ──`);

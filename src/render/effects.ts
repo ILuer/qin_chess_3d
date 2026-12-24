@@ -12,7 +12,7 @@
  */
 
 import * as THREE from 'three';
-import { PALETTE, toWorld } from '../core/constants.ts';
+import { PALETTE, toWorld, cellWorld } from '../core/constants.ts';
 import { VFX_INTERVAL } from './combat/CombatConstants.ts';
 
 /**
@@ -367,6 +367,8 @@ export class Effects {
   _checkedMesh: any;
   _flashEl: any;
   _flashT: number;
+  /** 格子→世界坐标映射（迷阵 4×8 覆写为 flipToWorld；默认 9×10 toWorld） */
+  _coord: (file: number, rank: number) => { x: number; z: number } = toWorld;
   _flashDur: number;
   _flashStrength: number;
   _materials: any[];
@@ -585,7 +587,7 @@ export class Effects {
     this.clearHints();
     if (!moves || !moves.length) return;
     for (const m of moves) {
-      const { x, z } = toWorld(m.file, m.rank);
+      const { x, z } = cellWorld(m.file, m.rank);
       const node = m.capture ? this._makeCaptureHint() : this._makeEmptyHint();
       node.position.set(x, 0, z);
       node.userData.phase = Math.random() * Math.PI * 2;
@@ -658,7 +660,7 @@ export class Effects {
     if (!points || !points.length) return;
     const barGeo = geo('blkBar', () => new THREE.PlaneGeometry(0.42, 0.05));
     for (const p of points) {
-      const { x, z } = toWorld(p.file, p.rank);
+      const { x, z } = cellWorld(p.file, p.rank);
       const g = new THREE.Group();
       const a = new THREE.Mesh(barGeo, this.matBlocked);
       flat(a, HINT_Y); a.rotation.z = Math.PI / 4; g.add(a);
@@ -691,7 +693,7 @@ export class Effects {
     this.clearLastMoveMarker();
     if (!from || !to) return;
     const mk = (pos: any, mat: any, inner: number, outer: number) => {
-      const { x, z } = toWorld(pos.file, pos.rank);
+      const { x, z } = cellWorld(pos.file, pos.rank);
       const m = new THREE.Mesh(new THREE.RingGeometry(inner, outer, 4, 1), mat);
       flat(m, MARKER_Y);
       m.rotation.z = Math.PI / 4;    // 4 段环 -> 方框

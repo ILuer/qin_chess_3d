@@ -3795,10 +3795,46 @@ async function boot(): Promise<void> {
       onGameOver: (info: any) => onFlipGameOver(info),
       onGameReset: () => {
         gameOver = false;
+        if (routSequence && routSequence.active) routSequence.abort();
         hud.hideGameOver();
         net.gameRecorded = false;
         net.lastScoreDigest = null;
         syncControls();
+      },
+      playCombatMove: (move: any, movingMesh: any, captureMesh: any, onComplete: () => void) => {
+        const from = move.from, to = move.to;
+        if (movingMesh) movingMesh.userData._busy = true;
+        if (captureMesh) captureMesh.userData._busy = true;
+        const done = () => {
+          if (movingMesh) movingMesh.userData._busy = false;
+          if (captureMesh) captureMesh.userData._busy = false;
+          effects.clearAllHints();
+          effects.showLastMoveMarker(from, to);
+          if (sceneSys) sceneSys.invalidateShadow('move');
+          onComplete();
+        };
+        if (!combatDirector) { done(); return; }
+        if (captureMesh) {
+          const vType = captureMesh.userData.pieceType;
+          combatDirector.playCapture(movingMesh, captureMesh, from, to, {
+            aiFast: false,
+            impactLevel: vType === 'P' ? 'L3' : 'L4',
+            onComplete: done
+          });
+        } else {
+          combatDirector.playMove(movingMesh, from, to, { aiFast: false, onComplete: done });
+        }
+      },
+      playRoutEnd: (winner: any, onComplete: () => void) => {
+        const pieces = flipRuntime?.openPieceMeshes ?? [];
+        if (!routSequence || !pieces.length) { onComplete(); return; }
+        routSequence.play({
+          status: 'rout',
+          winner: winner === 'r' ? RED : BLACK,
+          pieces,
+          onBeat: (beat: string) => { if (beat === 'B2') onComplete(); },
+          onComplete: () => onComplete()
+        });
       }
     });
 

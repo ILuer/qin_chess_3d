@@ -117,8 +117,10 @@ export function createFlipSiloTexture(): any {
   return _siloTexture;
 }
 
-/** 半圆盖面上的半幅「迷/阵」文字平面（左瓣取 u∈[0,.5]，右瓣取 u∈[.5,1]） */
-function makeGlyphPlane(side: -1 | 1, mat: any): any {
+/* ---------------- 32 枚共享几何缓存（性能：避免 32×11 份重复 buffer） ---------------- */
+let _geos: any = null;
+
+function makeGlyphGeo(side: -1 | 1): any {
   const g = new THREE.PlaneGeometry(GLYPH_W, GLYPH_H);
   const uv = g.attributes.uv;
   for (let i = 0; i < uv.count; i++) {
@@ -128,7 +130,45 @@ function makeGlyphPlane(side: -1 | 1, mat: any): any {
   uv.needsUpdate = true;
   g.rotateX(-Math.PI / 2);
   g.translate(side * (LEAF_R / 2), LEAF_Y + LEAF_TH / 2 + 0.004, 0);
-  const m = new THREE.Mesh(g, mat);
+  return g;
+}
+
+function siloGeos(): any {
+  if (_geos) return _geos;
+  const rim = new THREE.TorusGeometry(WELL_R, 0.042, 8, 28);
+  rim.rotateX(Math.PI / 2); rim.translate(0, 0.045, 0);
+  const pit = new THREE.CircleGeometry(LEAF_R + 0.02, 28);
+  pit.rotateX(-Math.PI / 2); pit.translate(0, 0.008, 0);
+  const sel = new THREE.RingGeometry(WELL_R + 0.02, WELL_R + 0.075, 28);
+  sel.rotateX(-Math.PI / 2); sel.translate(0, 0.012, 0);
+  const leftLeaf = new THREE.CylinderGeometry(LEAF_R, LEAF_R, LEAF_TH, 24, 1, false, Math.PI, Math.PI);
+  leftLeaf.translate(0, LEAF_Y, 0);
+  const rightLeaf = new THREE.CylinderGeometry(LEAF_R, LEAF_R, LEAF_TH, 24, 1, false, 0, Math.PI);
+  rightLeaf.translate(0, LEAF_Y, 0);
+  const seam = new THREE.BoxGeometry(0.012, LEAF_TH + 0.004, LEAF_R * 2 - 0.02);
+  seam.translate(0, LEAF_Y, 0);
+  const leftSeam = seam.clone(); leftSeam.translate(-0.006, 0, 0);
+  const rightSeam = seam.clone(); rightSeam.translate(0.006, 0, 0);
+  seam.dispose();
+  const markY = LEAF_Y + LEAF_TH / 2 + 0.008;
+  const b1 = new THREE.BoxGeometry(0.40, 0.012, 0.028);
+  b1.rotateY(Math.PI / 4); b1.translate(0, markY, 0);
+  const b2 = new THREE.BoxGeometry(0.40, 0.012, 0.028);
+  b2.rotateY(-Math.PI / 4); b2.translate(0, markY, 0);
+  const sealMark = new THREE.BoxGeometry(0.10, 0.014, 0.10);
+  sealMark.rotateY(Math.PI / 4); sealMark.translate(0, markY + 0.004, 0);
+  const pressed = mergeGeometries([b1, b2, sealMark], false);
+  b1.dispose(); b2.dispose(); sealMark.dispose();
+  _geos = {
+    rim, pit, sel, leftLeaf, rightLeaf, leftSeam, rightSeam, pressed,
+    glyphLeft: makeGlyphGeo(-1), glyphRight: makeGlyphGeo(1)
+  };
+  return _geos;
+}
+
+function makeGlyphPlane(side: -1 | 1, mat: any): any {
+  const g = siloGeos();
+  const m = new THREE.Mesh(side < 0 ? g.glyphLeft : g.glyphRight, mat);
   m.name = side < 0 ? 'siloGlyphLeft' : 'siloGlyphRight';
   m.castShadow = false;
   m.receiveShadow = false;
@@ -138,16 +178,7 @@ function makeGlyphPlane(side: -1 | 1, mat: any): any {
 
 /** 被压住的「锁纹」十字封记（仅表示公开态 pressed，无任何身份信息） */
 function makePressedMark(mat: any): any {
-  const markY = LEAF_Y + LEAF_TH / 2 + 0.008;
-  const b1 = new THREE.BoxGeometry(0.40, 0.012, 0.028);
-  b1.rotateY(Math.PI / 4); b1.translate(0, markY, 0);
-  const b2 = new THREE.BoxGeometry(0.40, 0.012, 0.028);
-  b2.rotateY(-Math.PI / 4); b2.translate(0, markY, 0);
-  const seal = new THREE.BoxGeometry(0.10, 0.014, 0.10);
-  seal.rotateY(Math.PI / 4); seal.translate(0, markY + 0.004, 0);
-  const geo = mergeGeometries([b1, b2, seal], false);
-  b1.dispose(); b2.dispose(); seal.dispose();
-  const m = new THREE.Mesh(geo, mat);
+  const m = new THREE.Mesh(siloGeos().pressed, mat);
   m.name = 'siloPressedMark';
   m.visible = false;
   m.castShadow = false;
@@ -195,30 +226,23 @@ export function createFlipSilo(file: number, rank: number): FlipSiloHandle {
   root.position.set(pos.x, 0, pos.z);
   root.userData = { kind: 'flip-silo', cell: { file, rank } };
 
+  const G = siloGeos();
+
   /* ---- 井口：深色内凹环 + 井底暗面 ---- */
-  const rimGeo = new THREE.TorusGeometry(WELL_R, 0.042, 8, 28);
-  rimGeo.rotateX(Math.PI / 2);
-  rimGeo.translate(0, 0.045, 0);
-  const rim = new THREE.Mesh(rimGeo, rimMat);
+  const rim = new THREE.Mesh(G.rim, rimMat);
   rim.name = 'siloWellRim';
   rim.castShadow = false;
   rim.receiveShadow = true;
   root.add(rim);
 
-  const pitGeo = new THREE.CircleGeometry(LEAF_R + 0.02, 28);
-  pitGeo.rotateX(-Math.PI / 2);
-  pitGeo.translate(0, 0.008, 0);
-  const pit = new THREE.Mesh(pitGeo, pitMat);
+  const pit = new THREE.Mesh(G.pit, pitMat);
   pit.name = 'siloWellPit';
   pit.castShadow = false;
   pit.receiveShadow = false;
   root.add(pit);
 
   /* ---- 选中光环（默认隐藏） ---- */
-  const selGeo = new THREE.RingGeometry(WELL_R + 0.02, WELL_R + 0.075, 28);
-  selGeo.rotateX(-Math.PI / 2);
-  selGeo.translate(0, 0.012, 0);
-  const selectRing = new THREE.Mesh(selGeo, selectMat);
+  const selectRing = new THREE.Mesh(G.sel, selectMat);
   selectRing.name = 'siloSelectRing';
   selectRing.visible = false;
   selectRing.castShadow = false;
@@ -236,35 +260,24 @@ export function createFlipSilo(file: number, rank: number): FlipSiloHandle {
   rightGroup.name = 'siloLeafRight';
 
   // CylinderGeometry: x = r·sinθ, z = r·cosθ ⇒ θ∈[0,π] 为 +X 半，θ∈[π,2π] 为 −X 半
-  const leftGeo = new THREE.CylinderGeometry(LEAF_R, LEAF_R, LEAF_TH, 24, 1, false, Math.PI, Math.PI);
-  leftGeo.translate(0, LEAF_Y, 0);
-  const leftLeaf = new THREE.Mesh(leftGeo, leafMat);
+  const leftLeaf = new THREE.Mesh(G.leftLeaf, leafMat);
   leftLeaf.name = 'siloLeafLeftBody';
   leftLeaf.castShadow = true;
   leftLeaf.receiveShadow = true;
   leftGroup.add(leftLeaf);
 
-  const rightGeo = new THREE.CylinderGeometry(LEAF_R, LEAF_R, LEAF_TH, 24, 1, false, 0, Math.PI);
-  rightGeo.translate(0, LEAF_Y, 0);
-  const rightLeaf = new THREE.Mesh(rightGeo, leafMat);
+  const rightLeaf = new THREE.Mesh(G.rightLeaf, leafMat);
   rightLeaf.name = 'siloLeafRightBody';
   rightLeaf.castShadow = true;
   rightLeaf.receiveShadow = true;
   rightGroup.add(rightLeaf);
 
   // 中缝鎏金压条（贴合对开切面）
-  const seamGeo = new THREE.BoxGeometry(0.012, LEAF_TH + 0.004, LEAF_R * 2 - 0.02);
-  seamGeo.translate(0, LEAF_Y, 0);
-  const leftSeamGeo = seamGeo.clone();
-  leftSeamGeo.translate(-0.006, 0, 0);
-  const rightSeamGeo = seamGeo.clone();
-  rightSeamGeo.translate(0.006, 0, 0);
-  seamGeo.dispose();
-  const leftSeam = new THREE.Mesh(leftSeamGeo, seamMat);
+  const leftSeam = new THREE.Mesh(G.leftSeam, seamMat);
   leftSeam.name = 'siloSeamLeft';
   leftSeam.castShadow = false;
   leftGroup.add(leftSeam);
-  const rightSeam = new THREE.Mesh(rightSeamGeo, seamMat);
+  const rightSeam = new THREE.Mesh(G.rightSeam, seamMat);
   rightSeam.name = 'siloSeamRight';
   rightSeam.castShadow = false;
   rightGroup.add(rightSeam);
@@ -357,17 +370,15 @@ export function createFlipSilo(file: number, rank: number): FlipSiloHandle {
     disposed = true;
     if (tweenHandle) { animator.kill(tweenHandle); tweenHandle = null; }
     if (fadeBackup) { restoreMaterials(fadeBackup); fadeBackup = null; }
-    const geos = new Set<any>();
     const mats = new Set<any>();
     root.traverse((o: any) => {
-      if (o.geometry) geos.add(o.geometry);
       if (o.material) {
         const arr = Array.isArray(o.material) ? o.material : [o.material];
         for (const m of arr) if (m) mats.add(m);
       }
     });
-    for (const g of geos) g.dispose();
-    for (const m of mats) m.dispose(); // 共享贴图未释放
+    // 几何与贴图为 32 枚井盖共享缓存，此处只释放本枚专属材质
+    for (const m of mats) m.dispose();
     if (root.parent) root.parent.remove(root);
   }
 

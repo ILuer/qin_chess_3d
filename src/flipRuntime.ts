@@ -24,6 +24,7 @@ import {
   FLIP_CELLS, flipFromIndex, flipToWorld, flipFromWorld, flipOpposite,
   type FlipCoord, type FlipPiece, type FlipSide
 } from './core/flip/constants.ts';
+import { setCoordMapper } from './core/constants.ts';
 import { FlipBoard } from './core/flip/board.ts';
 import { derivePool } from './core/flip/pool.ts';
 import { drawIndexChain, drawIndexLocal } from './core/flip/draw.ts';
@@ -51,6 +52,10 @@ export interface FlipRuntimeHooks {
   syncControls(): void;
   onGameOver(info: any): void;
   onGameReset(): void;
+  /** 全面沿用象棋 CombatDirector 走子/吃子演出（步态、接近、击打、消散） */
+  playCombatMove(move: FlipMove, movingMesh: any, captureMesh: any, onComplete: () => void): void;
+  /** 全面沿用象棋 RoutSequence 溃散终局演出 */
+  playRoutEnd(winner: FlipSide, onComplete: () => void): void;
 }
 
 type Snapshot = { board: FlipBoard; captured: FlipPiece[]; sideToMove: FlipSide; actions: FlipAction[] };
@@ -205,6 +210,9 @@ export class FlipRuntime {
     if (isBoardFlipping()) abortBoardFlip();
     holder.rotation.x = 0;
     animator.killAll(false);
+    // killAll(false) 跳过在途动画的 onComplete，必须显式清 flipBusy/aiBusy 防新局锁盘
+    this.flipBusy = false;
+    this.aiBusy = false;
     this.hooks.getHud()?.hideGameOver?.();
 
     // 同玩法再点「玩法」＝重新开局（不静默无响应）
@@ -212,6 +220,7 @@ export class FlipRuntime {
       this.requestedMode = target;
       if (wantFlip) this.resetLocalGame();
       else {
+        setCoordMapper();
         this.active = false;
         this.state = null;
         this.snapshots = [];
@@ -245,6 +254,7 @@ export class FlipRuntime {
           holder.add(createFlipBoard());
           this.enterFlipState();
         } else {
+          setCoordMapper();
           holder.add(createBoard());
           this.active = false;
           this.state = null;
@@ -265,6 +275,7 @@ export class FlipRuntime {
 
   /** 进入迷阵：建立 32 暗格初始态并布置井盖 */
   enterFlipState(): void {
+    setCoordMapper(flipToWorld);   // 棋子演出 / 落点提示 / 阻塞叉 / 声像全走 4×8 坐标
     this.active = true;
     this.state = new FlipState({ gameIndex: this.hooks.getNet()?.matchSession?.gameIndex ?? 0 });
     this.snapshots = [];
@@ -364,9 +375,13 @@ export class FlipRuntime {
   // 输入适配器（main.ts 的 inputGame 在迷阵态分流到这里）
   // -------------------------------------------------------------------------
 
+  /** 终局溃散演出用：当前全部明棋网格 */
+  get openPieceMeshes(): any[] { return [...this.pieceMeshes.values()]; }
+
   get adapter(): any {
     return {
       fromWorld: (x: number, z: number) => this.active ? flipFromWorld(x, z) : null,
+      pickRadius: 0.48,   // 4×8 格距 1.0，默认 0.7 粗筛球会跨格误拾
       isLocked: () => this.transitioning || this.flipBusy || animator.isBusy || this.aiBusy || this.isGameOver()
         || (this.isNet() && (!this.hooks.getNet()?.ready || this.hooks.getNet()?.halted)),
       canControl: (side: string) => {
@@ -395,7 +410,9 @@ export class FlipRuntime {
         ? explainIllegalFlip(this.state.board, from, to, this.state.sideToMove) : '迷阵尚未就绪',
       meshAt: (f: number, r: number) => this.pieceMeshes.get(r * 4 + f) ?? null,
       onSelect: (sel: any) => {
-        this.clearSelection();
+        // 🔴 严禁调用 clearSelection()：其 input.reset() 会抹掉 InputSystem 刚设置的 selected，
+        //    导致下一击永远走「尚未选中」分支（吃子/走子判定异常）。此处只清旧井盖高亮。
+        if (this.selected) this.silos.get(this.selected.rank * 4 + this.selected.file)?.setSelected(false);
         this.selected = { file: sel.file, rank: sel.rank, side: sel.side, mesh: sel.mesh, moves: sel.moves };
         this.hooks.getEffects()?.highlightSelected?.(sel.mesh);
         this.hooks.getEffects()?.showMoveHints?.(sel.moves);
@@ -510,42 +527,22 @@ export class FlipRuntime {
     const fromIdx = move.from.rank * 4 + move.from.file;
     const toIdx = move.to.rank * 4 + move.to.file;
     const mesh = this.pieceMeshes.get(fromIdx);
-    const w = flipToWorld(move.to.file, move.to.rank);
     const victim = move.captured ? this.pieceMeshes.get(toIdx) : null;
     this.pieceMeshes.delete(fromIdx);
-    if (victim) {
-      this.pieceMeshes.delete(toIdx);
-      animator.dissolvePiece(victim, { duration: 0.34, lock: false, onComplete: () => {
-        victim.parent?.remove(victim);
-      } });
-    }
-    // 通用位移 + 通用受击（不接 9×10 专用 CombatDirector 编舞）
+    if (victim) this.pieceMeshes.delete(toIdx);
     if (mesh) {
-      const startX = mesh.position.x, startZ = mesh.position.z;
+      mesh.userData.cell = { file: move.to.file, rank: move.to.rank };
       this.pieceMeshes.set(toIdx, mesh);
-      animator.add({
-        duration: 0.36, lock: true, easing: Easing.easeInOutCubic,
-        onUpdate: (t: number) => {
-          mesh.position.x = startX + (w.x - startX) * t;
-          mesh.position.z = startZ + (w.z - startZ) * t;
-          mesh.position.y = Math.sin(Math.PI * t) * 0.35;
-        },
-        onComplete: () => {
-          mesh.position.set(w.x, 0, w.z);
-          this.refreshCell(move.from);
-          this.refreshCell(move.to);
-          this.flipBusy = false;
-          this.updateHud();
-          this.afterAction();
-        }
-      });
-    } else {
+    }
+    const finish = () => {
       this.refreshCell(move.from);
       this.refreshCell(move.to);
       this.flipBusy = false;
       this.updateHud();
       this.afterAction();
-    }
+    };
+    // 全面沿用象棋 CombatDirector：步态接地 / 接近 / 击打 / 吃子消散 / 冲击等级
+    this.hooks.playCombatMove(move, mesh, victim, finish);
     if (!fromRemote && this.isNet()) this.sendFlipMove(move);
     return true;
   }
@@ -604,8 +601,14 @@ export class FlipRuntime {
       const seat = this.mySeatOf();
       if (seat) this.send({ t: 'flip-resign', gameIndex: this.state.gameIndex || 1, from: seat });
     }
-    this.reportGameOver();
+    this.finishWithRout();
     return true;
+  }
+
+  /** 终局溃散演出（沿用象棋 RoutSequence），演出后弹出终局面板 */
+  private finishWithRout(): void {
+    const w = this.endResult()?.winner ?? 'r';
+    this.hooks.playRoutEnd(w, () => this.reportGameOver());
   }
 
   /** 房主开下一局：递增 matchSession 局号 → 复位 → 新哈希链 → 广播 flip-next */
@@ -874,7 +877,7 @@ export class FlipRuntime {
           this.aiBusy = false;
           this.flipUndoPending = null;
           this.clearSelection();
-          this.reportGameOver();
+          this.finishWithRout();
         }
         return;
       }
@@ -1034,7 +1037,7 @@ export class FlipRuntime {
     // 🔴 AI 动作落定即解锁：aiBusy 不在这里清零会使 adapter.isLocked() 永久为真（第二回合死锁）
     this.aiBusy = false;
     if (this.state.status() !== 'playing') {
-      this.reportGameOver();
+      this.finishWithRout();
       return;
     }
     this.hooks.syncControls();
