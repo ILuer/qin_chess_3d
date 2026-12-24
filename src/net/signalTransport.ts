@@ -28,9 +28,9 @@ import { MqttClient, type MqttSocket } from './mqtt.js';
  *  - broker.emqx.io：EMQX 全球节点（AWS 俄勒冈），TLS_OK，跨境可达性好。
  *  - mqtt.eclipseprojects.io:443：走标准 443，企业/校园等严苛防火墙穿透兜底。
  *  - broker.hivemq.com：HiveMQ 生态最成熟、文档全，作国际末位备用。
- * 🔴 已移除 broker.codenow.cn（Bmob）：2026-12-25 TLS 实测 CERT_HAS_EXPIRED，
- *    WSS 被浏览器拒连，是「房主反复 3 次 WebSocket failed / P2P 连接失败」的根因。
- *    旧房间码短码 b 在 roomLink.SIGNAL_CODES 中重定向到 EMQX 国内节点，历史码仍可用。
+ * 🔴 broker.codenow.cn（Bmob）：2026-12-25 本机 TLS 实测 CERT_HAS_EXPIRED，
+ *    故降至末位兜底（不再抢首选）；若对端网络经代理/中间 CA 仍能连该节点，
+ *    保留末位回退不至于少一个可用信令通道。首选仍是 EMQX 国内。
  *
  * 该静态顺序只是「探测失败时的回退序」；正常建房由 serviceProbe 测速重排，
  * 最快者写进房间链接 sig，客人沿用同一节点（双方必须同 broker 才能收到帧）。
@@ -42,7 +42,8 @@ export const DEFAULT_BROKERS = [
   'wss://broker-cn.emqx.io:8084/mqtt',
   'wss://broker.emqx.io:8084/mqtt',
   'wss://mqtt.eclipseprojects.io:443/mqtt',
-  'wss://broker.hivemq.com:8884/mqtt'
+  'wss://broker.hivemq.com:8884/mqtt',
+  'wss://broker.codenow.cn:8084/mqtt'   // 末位兜底：本机证书过期，但代理网络可能仍可用
 ] as const;
 
 /**

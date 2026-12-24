@@ -31,7 +31,7 @@ export const SIGNAL_CODES: Record<string, string> = {
   e: 'wss://broker.emqx.io:8084/mqtt',
   c: 'wss://broker-cn.emqx.io:8084/mqtt',
   h: 'wss://broker.hivemq.com:8884/mqtt',
-  b: 'wss://broker-cn.emqx.io:8084/mqtt',       // 旧短码 b（原 Bmob 已证书过期）重定向到 EMQX 国内
+  b: 'wss://broker.codenow.cn:8084/mqtt',       // 国内匿名节点（Bmob，保留旧短码兼容）
   w: 'wss://mqtt.eclipseprojects.io:443/mqtt'   // 443 端口：严格防火墙网络穿透兜底
 };
 /** 紧凑码前缀（扫码用，避与完整链接混淆）。 */
