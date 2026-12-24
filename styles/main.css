@@ -1281,13 +1281,6 @@ canvas.game-canvas {
 .captured-row[hidden] { display: none !important; }
 /* 陷棋剩余暗牌：复用象棋 chip 风格，只显数量、不露身份 */
 .captured-chip.is-dark { color: #e8d8a8; background: rgba(56,44,24,0.55); border-color: rgba(201,162,39,0.42); }
-/* 迷阵玩法：房间契约选择与提议（不遮挡既有浮层） */
-.flip-mode-field { display: block; margin: 0 0 10px; }
-.flip-mode-field label { display: block; min-width: 0; margin-bottom: 4px; }
-.flip-mode-row { display: flex; align-items: center; gap: 6px; }
-.flip-mode-row .net-select { flex: 1 1 auto; }
-.flip-mode-row .net-hint { flex: 1 1 auto; }
-.flip-mode-field .net-hint { margin: 4px 0 0; }
 .net-signal-field .net-copy-btn { flex: 0 0 auto; font-size: 11px; padding: 5px 8px; white-space: nowrap; }
 .net-signal-hint { margin: 2px 0 6px; font-size: 11px; color: var(--text-dim); line-height: 1.5; }
 .net-modal-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 8px 14px 14px; }

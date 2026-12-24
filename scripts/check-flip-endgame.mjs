@@ -157,8 +157,8 @@ function assertSwitchResets(rt, main, anim) {
   check(sw.includes('this.resetLocalGame()') && sw.includes('this.hooks.resetXiangqiBoard()'),
     'switchMode 同玩法分支必须重建目标玩法棋盘');
   const init = fnBody(rt, 'initUI');
-  check(/this\.setRequestedMode\(v,\s*!this\.isNet\(\)\)/.test(init),
-    '玩法下拉非联机态必须切盘并重新开局');
+  check(init.includes("document.getElementById('btn-mode')") && !init.includes('flip-mode-select'),
+    '玩法切换唯一入口为功能菜单按钮，联机面板下拉已删除');
   check(fnBody(rt, 'onModeButton').includes('this.recoverStuckTransition()'), 'onModeButton 必须调用 recoverStuckTransition');
   check(fnBody(main, 'doReset').includes('abortBoardFlip()'), 'doReset 必须解锁残留转场');
 }
@@ -235,9 +235,14 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
     'resetXiangqiBoard 必须支持缓存复挂分支');
   const flipRules = hudSrc.slice(hudSrc.indexOf('FLIP_RULE_CHEATSHEET = ['), hudSrc.indexOf('];', hudSrc.indexOf('FLIP_RULE_CHEATSHEET = [')));
   check((flipRules.match(/\['/g) || []).length <= 6, '陷棋规则须精简为 ≤6 条');
-  check(html.includes('id="btn-flip-mode-accept"') && html.includes('id="btn-flip-mode-reject"')
+  check(html.includes('id="btn-mode-negotiate-accept"') && html.includes('id="btn-mode-negotiate-reject"')
     && rt.includes('respondModeProposal(true)') && rt.includes('respondModeProposal(false)'),
-    '联机玩法提议必须有同意/拒绝按钮并绑定 respondModeProposal');
+    '联机玩法协商浮层必须有同意/拒绝按钮并绑定 respondModeProposal');
+  check(!html.includes('id="flip-net-mode"') && !html.includes('id="btn-flip-mode-propose"')
+    && !rt.includes('refreshNetUI'),
+    '联机浮层内玩法提议设计须删除，唯一入口为功能菜单玩法按钮');
+  check(main.includes("getMySeat: () => (net.modeRole === 'host' || net.modeRole === 'guest' ? net.modeRole : null)"),
+    'getMySeat 须用 modeRole（host/guest），不能用阵营色 net.mySeat');
   check(html.includes('id="mode-negotiate"') && html.includes('id="mode-negotiate-title"')
     && html.includes('id="mode-negotiate-status"') && html.includes('正在协商……'),
     '联机玩法协商浮层须含「切换玩法：玩法名称」与「正在协商……」');

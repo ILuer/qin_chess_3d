@@ -372,22 +372,6 @@
         <label for="net-nickname">昵称</label>
         <input id="net-nickname" class="net-input" type="text" maxlength="24" autocomplete="off" />
       </div>
-      <div id="flip-net-mode" class="net-field flip-mode-field">
-        <label for="flip-mode-select">玩法（房间契约）</label>
-        <div class="flip-mode-row">
-          <select id="flip-mode-select" class="net-select" aria-label="选择玩法">
-            <option value="xiangqi" selected>象棋</option>
-            <option value="flip">陷棋（暗棋）</option>
-          </select>
-          <button id="btn-flip-mode-propose" class="btn btn-mini" type="button" hidden>提议切换</button>
-        </div>
-        <div id="flip-mode-hint" class="net-hint"></div>
-        <div id="flip-mode-proposal" class="flip-mode-row" hidden>
-          <span id="flip-mode-proposal-text" class="net-hint"></span>
-          <button id="btn-flip-mode-accept" class="btn btn-mini" type="button">同意</button>
-          <button id="btn-flip-mode-reject" class="btn btn-mini" type="button">拒绝</button>
-        </div>
-      </div>
       <div id="net-roles" class="net-roles" role="group" aria-label="选择角色">
         <button class="net-role btn" type="button" data-role="host">创建对局（执红）</button>
         <!-- 加入对局 + 扫码 合并为分段按钮组：扫码紧贴「加入对局」右侧（同一动作的两种入房方式） -->

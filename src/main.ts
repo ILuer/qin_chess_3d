@@ -2374,7 +2374,6 @@ function resetBoardForMatch(side: string, ms: MatchSession): void {
     net.historyBaseline = 0;
     net.halted = false;
     flipRuntime.resetLocalGame();
-    flipRuntime.refreshNetUI();
     return;
   }
   exitReviewIfActive();
@@ -3782,7 +3781,8 @@ async function boot(): Promise<void> {
       getInput: () => input,
       getNet: () => net,
       getNetModeRole: () => net.modeRole,
-      getMySeat: () => (net.mySeat === 'host' || net.mySeat === 'guest' ? net.mySeat : null),
+      // 🔴 net.mySeat 是阵营色 'r'/'b'，不是座位名；FlipWire 的 from 与链 key 用 modeRole 'host'/'guest'
+      getMySeat: () => (net.modeRole === 'host' || net.modeRole === 'guest' ? net.modeRole : null),
       getSeatColor: (seat) => (net.matchSession?.redSeat() === seat ? RED : BLACK),
       getAiEnabled: () => aiEnabled,
       getDifficulty: () => difficulty,
