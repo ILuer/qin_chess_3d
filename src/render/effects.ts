@@ -369,6 +369,9 @@ export class Effects {
   _flashT: number;
   /** 格子→世界坐标映射（迷阵 4×8 覆写为 flipToWorld；默认 9×10 toWorld） */
   _coord: (file: number, rank: number) => { x: number; z: number } = toWorld;
+  /** 落点/击杀提示层级：迷阵态抬到井盖之上、明棋之下（避免被暗棋盖住或糊在明棋上） */
+  _hintLift = 0;
+  _hintOrder = 3;
   _flashDur: number;
   _flashStrength: number;
   _materials: any[];
@@ -580,6 +583,22 @@ export class Effects {
   // 合法落点提示
   // -------------------------------------------------------------------------
 
+  /** 设置落点/击杀提示的抬升高度与 renderOrder（迷阵态：暗棋之上、明棋之下） */
+  setHintLayer(lift = 0, order = 3): void {
+    this._hintLift = lift;
+    this._hintOrder = order;
+  }
+
+  _applyHintLayer(root: any): void {
+    if (!this._hintLift && this._hintOrder === 3) return;
+    root.traverse((o: any) => {
+      if (o.isMesh) {
+        o.position.y += this._hintLift;
+        o.renderOrder = this._hintOrder;
+      }
+    });
+  }
+
   /**
    * @param {Array<{file:number, rank:number, capture:boolean}>} moves
    */
@@ -589,6 +608,7 @@ export class Effects {
     for (const m of moves) {
       const { x, z } = cellWorld(m.file, m.rank);
       const node = m.capture ? this._makeCaptureHint() : this._makeEmptyHint();
+      this._applyHintLayer(node);
       node.position.set(x, 0, z);
       node.userData.phase = Math.random() * Math.PI * 2;
       node.userData.capture = !!m.capture;
@@ -662,6 +682,7 @@ export class Effects {
     for (const p of points) {
       const { x, z } = cellWorld(p.file, p.rank);
       const g = new THREE.Group();
+      this._applyHintLayer(g);
       const a = new THREE.Mesh(barGeo, this.matBlocked);
       flat(a, HINT_Y); a.rotation.z = Math.PI / 4; g.add(a);
       const b = new THREE.Mesh(barGeo, this.matBlocked);
@@ -696,8 +717,9 @@ export class Effects {
       const { x, z } = cellWorld(pos.file, pos.rank);
       const m = new THREE.Mesh(new THREE.RingGeometry(inner, outer, 4, 1), mat);
       flat(m, MARKER_Y);
+      this._applyHintLayer(m);
       m.rotation.z = Math.PI / 4;    // 4 段环 -> 方框
-      m.position.set(x, MARKER_Y, z);
+      m.position.set(x, MARKER_Y + this._hintLift, z);
       return m;
     };
     const a = mk(from, this.matLastFrom, 0.40, 0.47);

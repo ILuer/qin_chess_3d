@@ -21,6 +21,9 @@ const INPUT = fs.readFileSync(path.join(ROOT, 'src', 'ui', 'input.ts'), 'utf8');
 const CONSTANTS = fs.readFileSync(path.join(ROOT, 'src', 'core', 'constants.ts'), 'utf8');
 const MOVE_ACTION = fs.readFileSync(path.join(ROOT, 'src', 'render', 'combat', 'MoveAction.ts'), 'utf8');
 const CAPTURE_ACTION = fs.readFileSync(path.join(ROOT, 'src', 'render', 'combat', 'CaptureAction.ts'), 'utf8');
+const SCENE = fs.readFileSync(path.join(ROOT, 'src', 'render', 'scene.ts'), 'utf8');
+const EFFECTS = fs.readFileSync(path.join(ROOT, 'src', 'render', 'effects.ts'), 'utf8');
+const HTML = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
 
 let pos = 0, neg = 0;
 function okPositive(name, fn) {
@@ -181,6 +184,28 @@ function assertCombatReuse(rt, main, silo, input, constants, moveAction, capture
     '井盖几何必须 32 枚共享缓存且 dispose 不误删共享几何');
 }
 
+/** ⑩ WebGPU 阴影失效自愈 + 提示层（暗棋上/明棋下）+ 三类棋子状态展示 */
+function assertLivePlayFixes(rt, main, scene, effects, html) {
+  const rec = fnBody(scene, 'recoverFromShadowError');
+  check(rec.includes('this._shadowOnDemand = false') && rec.includes('this.keyLight.castShadow = false'),
+    'recoverFromShadowError 必须关闭阴影按需更新与主光投影');
+  const loopCatch = main.slice(main.indexOf('if (msg.includes('), main.indexOf('主循环单帧异常'));
+  check(loopCatch.includes('depthTexture') && loopCatch.includes('recoverFromShadowError'),
+    '主循环捕获 depthTexture 异常必须调用阴影自愈');
+  check(effects.includes('setHintLayer(') && effects.includes('_applyHintLayer('),
+    'Effects 必须支持落点/击杀提示层级覆写');
+  check(rt.includes('setHintLayer?.(0.068, 4)'),
+    '迷阵态必须把落点/击杀提示抬到井盖之上、明棋之下（0.068 / order 4）');
+  for (const id of ['flip-piece-states', 'flip-alive', 'flip-killed', 'flip-remain']) {
+    check(html.includes('id="' + id + '"'), 'HUD 必须含 #' + id);
+  }
+  const hud = fnBody(rt, 'updateHud');
+  check(hud.includes('this.flipAlive.textContent') && hud.includes('this.flipKilled.textContent')
+    && hud.includes('this.flipRemain.textContent'),
+    'updateHud 必须同时刷新存活 / 击杀 / 剩余三类棋子状态');
+  check(hud.includes('身份未公开'), '剩余牌池只报数量，须含「身份未公开」，不得泄露暗棋身份');
+}
+
 console.log('── T8/L1 · 迷阵终局 / 重开 / 井盖文字门禁 ──');
 
 okPositive('认输分流：迷阵优先于 9×10 netResign', () => assertResignDispatch(MAIN));
@@ -194,6 +219,8 @@ okPositive('井盖「秦风迷阵」竖排 + 视角正向可读', () => assertSi
 okPositive('切换玩法即重新开局（含同玩法与转场中断自愈）', () => assertSwitchResets(RT, MAIN, FLIP_ANIM));
 okPositive('全面沿用象棋动作演出 + 4×8 坐标映射 + 井盖几何共享', () =>
   assertCombatReuse(RT, MAIN, SILO, INPUT, CONSTANTS, MOVE_ACTION, CAPTURE_ACTION));
+okPositive('WebGPU 阴影自愈 + 提示层 + 三类棋子状态', () =>
+  assertLivePlayFixes(RT, MAIN, SCENE, EFFECTS, HTML));
 
 okNegative('负样本：认输退回旧 toast 分支必须被拒', () => {
   const m = MAIN.replace('flipRuntime.requestResign();', 'gameOver = true;');
@@ -255,6 +282,17 @@ okNegative('负样本：迷阵走子退回简易位移（不沿用 CombatDirecto
   const r = RT.replace('this.hooks.playCombatMove(move, mesh, victim, finish);', 'finish();');
   assert.notEqual(r, RT);
   assert.throws(() => assertCombatReuse(r, MAIN, SILO, INPUT, CONSTANTS, MOVE_ACTION, CAPTURE_ACTION), /commitMove|playCombatMove/);
+});
+
+okNegative('负样本：主循环不处理 depthTexture 阴影异常必须被拒', () => {
+  const m = MAIN.replace("msg.includes('depthTexture')", 'false');
+  assert.notEqual(m, MAIN);
+  assert.throws(() => assertLivePlayFixes(RT, m, SCENE, EFFECTS, HTML), /depthTexture/);
+});
+okNegative('负样本：剩余牌池泄露暗棋身份必须被拒', () => {
+  const r = RT.split('身份未公开').join('身份已公开');
+  assert.notEqual(r, RT);
+  assert.throws(() => assertLivePlayFixes(r, MAIN, SCENE, EFFECTS, HTML), /身份未公开/);
 });
 
 console.log(`── 迷阵终局门禁：正样本 ${pos} / 负样本 ${neg} ──`);

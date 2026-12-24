@@ -332,6 +332,7 @@ export class SceneSystem {
   _interactionBusy: boolean;
   // —— L6 阴影按需更新状态（ADR 66）——
   _shadowOnDemand: boolean;
+  _shadowRecoveryDone = false;
   _shadowDirty: boolean;
   _shadowUpdates: number;
   _shadowSkips: number;
@@ -522,6 +523,25 @@ export class SceneSystem {
       this._shadowOnDemand = false;
       console.warn('[RENDER:scene] 阴影按需更新初始化失败，回退逐帧更新', e);
     }
+  }
+
+  /**
+   * WebGPU 阴影渲染目标失效（fl.updateShadow 读 null.depthTexture）时的兜底。
+   * 主循环捕获到该异常后调用一次：关掉阴影投影与按需更新，让后续帧正常渲染，
+   * 避免「DOM 正常但棋盘画面每帧被跳过」的假卡死。
+   */
+  recoverFromShadowError(): void {
+    if (this._shadowRecoveryDone) return;
+    this._shadowRecoveryDone = true;
+    this._shadowOnDemand = false;
+    if (this.keyLight) {
+      this.keyLight.castShadow = false;
+      if (this.keyLight.shadow) {
+        this.keyLight.shadow.needsUpdate = false;
+        this.keyLight.shadow.autoUpdate = false;
+      }
+    }
+    console.warn('[RENDER:scene] 阴影渲染目标失效，已关闭阴影投影以保住画面渲染');
   }
 
   /** 标记阴影需在下一帧重算。reason 仅用于可观测统计（ADR §4）。 */
