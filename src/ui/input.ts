@@ -185,7 +185,8 @@ export class InputSystem {
     this.raycaster.setFromCamera(ndc, this.camera);
     const p = this.raycaster.ray.intersectPlane(this.boardPlane, this._hit);
     if (!p) return null;
-    return fromWorld(p.x, p.z);
+    // 迷阵（4×8）适配器覆写世界→格映射；默认象棋路径逐字不变。
+    return this.game.fromWorld ? this.game.fromWorld(p.x, p.z) : fromWorld(p.x, p.z);
   }
 
   // -------------------------------------------------------------------------

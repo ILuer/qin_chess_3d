@@ -210,6 +210,7 @@
       <span class="turn-label">红方走棋</span>
       <span class="turn-meta">第 1 回合</span>
     </div>
+    <div id="flip-status" class="flip-status" hidden></div>
     <div class="hud-timer">00:00</div>
     <div class="captured-row"><span class="captured-label">吃黑</span><span class="captured-red"></span></div>
     <div class="captured-row"><span class="captured-label">吃红</span><span class="captured-black"></span></div>
@@ -241,6 +242,7 @@
     <button id="btn-restart" class="btn btn-primary" type="button">重新开局</button>
     <button id="btn-resign" class="btn btn-danger" type="button">认输</button>
     <button id="btn-net" class="btn" type="button" aria-pressed="false">联机对战</button>
+    <button id="btn-mode" class="btn" type="button" title="切换玩法：象棋 / 迷阵（暗棋）">玩法：象棋</button>
     <button id="btn-settings" class="btn btn-settings" type="button" aria-expanded="false" aria-controls="settings-panel">设置</button>
   </nav>
 
@@ -344,6 +346,17 @@
       <div class="net-field">
         <label for="net-nickname">昵称</label>
         <input id="net-nickname" class="net-input" type="text" maxlength="24" autocomplete="off" />
+      </div>
+      <div id="flip-net-mode" class="net-field flip-mode-field">
+        <label for="flip-mode-select">玩法（房间契约）</label>
+        <div class="flip-mode-row">
+          <select id="flip-mode-select" class="net-select" aria-label="选择玩法">
+            <option value="xiangqi" selected>象棋</option>
+            <option value="flip">迷阵（暗棋）</option>
+          </select>
+          <button id="btn-flip-mode-propose" class="btn btn-mini" type="button" hidden>提议切换</button>
+        </div>
+        <div id="flip-mode-hint" class="net-hint"></div>
       </div>
       <div id="net-roles" class="net-roles" role="group" aria-label="选择角色">
         <button class="net-role btn" type="button" data-role="host">创建对局（执红）</button>

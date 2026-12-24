@@ -1276,6 +1276,14 @@ canvas.game-canvas {
   font-family: var(--font-sans, inherit);
 }
 .net-select:disabled { opacity: .6; cursor: not-allowed; }
+/* 迷阵玩法：左上 HUD 状态行（仅迷阵态显示） */
+.flip-status { font-size: 11px; color: var(--gold, #c9a227); line-height: 1.5; margin: 2px 0 4px; }
+/* 迷阵玩法：房间契约选择与提议（不遮挡既有浮层） */
+.flip-mode-field { display: block; margin: 0 0 10px; }
+.flip-mode-field label { display: block; min-width: 0; margin-bottom: 4px; }
+.flip-mode-row { display: flex; align-items: center; gap: 6px; }
+.flip-mode-row .net-select { flex: 1 1 auto; }
+.flip-mode-field .net-hint { margin: 4px 0 0; }
 .net-signal-field .net-copy-btn { flex: 0 0 auto; font-size: 11px; padding: 5px 8px; white-space: nowrap; }
 .net-signal-hint { margin: 2px 0 6px; font-size: 11px; color: var(--text-dim); line-height: 1.5; }
 .net-modal-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 8px 14px 14px; }

@@ -48,6 +48,8 @@ export interface RoomLink {
   nick?: string;        // 房主昵称（展示用，可选）
   /** 可选信令地址（wss://...）；缺省表示走离线手动换码。 */
   sig?: string;
+  /** 房间级玩法契约（迷阵新增）；缺省/老链接一律按 'xiangqi' 兼容。 */
+  mode?: 'xiangqi' | 'flip';
 }
 
 type RandomSource = (len: number) => Uint8Array;
@@ -84,9 +86,11 @@ export function normalizeRoomLink(raw: unknown): RoomLink | null {
   const nick = typeof r.nick === 'string' ? r.nick.slice(0, 24) : undefined;
   let sig: string | undefined;
   if (typeof r.sig === 'string' && /^wss:\/\/[^\s]+$/i.test(r.sig)) sig = r.sig.slice(0, 512);
+  let mode: 'xiangqi' | 'flip' | undefined;
+  if (r.mode === 'flip') mode = 'flip';
   return {
     v: ROOM_LINK_VERSION, rid: r.rid, sec: r.sec, g: r.g as number, role: r.role,
-    ...(nick ? { nick } : {}), ...(sig ? { sig } : {})
+    ...(nick ? { nick } : {}), ...(sig ? { sig } : {}), ...(mode ? { mode } : {})
   };
 }
 
@@ -124,10 +128,12 @@ export function roomIdFromLink(url: string): string | null {
 
 // —— 紧凑码（扫码用）：把 RoomLink 压进 ~72 字符，落在 QR v5 容量内 ——
 // 布局(52B)：[ver:1][rid:16][sec:32][g:1][role:1][sigCode:1]
+// 可选第 53B：modeCode（0=象棋/缺省，1=迷阵）；老码 52B 仍按象棋解析。
 // sigCode: 0=无, 1..N=SIGNAL_CODES 的键序, 255=不支持自定义（自定义地址请用完整链接）
 
 const SIG_CODES_ORDER = Object.keys(SIGNAL_CODES); // ['e','c','h']
 const ROLE_CODES: RoomLinkRole[] = ['host', 'guest', 'spectator'];
+const MODE_CODES: Array<'xiangqi' | 'flip'> = ['xiangqi', 'flip'];
 
 /**
  * 编码为扫码紧凑码。nick 与自定义 sig 不进二维码（昵称展示用可省，自定义地址走完整链接）。
@@ -144,11 +150,13 @@ export function encodeRoomCode(link: RoomLink): string | null {
     sigCode = idx + 1;
   }
   const roleIdx = ROLE_CODES.indexOf(clean.role);
+  const modeIdx = clean.mode ? MODE_CODES.indexOf(clean.mode) : 0;
   const body = concatBytes(
     new Uint8Array([ROOM_LINK_VERSION]),
     hexToBytes(clean.rid),
     base64UrlToBytes(clean.sec),
-    new Uint8Array([clean.g, roleIdx, sigCode])
+    new Uint8Array([clean.g, roleIdx, sigCode]),
+    modeIdx > 0 ? new Uint8Array([modeIdx]) : new Uint8Array(0)
   );
   return ROOM_CODE_PREFIX + bytesToBase64Url(body);
 }
@@ -159,7 +167,7 @@ export function decodeRoomCode(code: string): RoomLink | null {
   if (!s.startsWith(ROOM_CODE_PREFIX)) return null;
   try {
     const body = base64UrlToBytes(s.slice(ROOM_CODE_PREFIX.length));
-    if (body.length !== 52) return null; // 1+16+32+1+1+1
+    if (body.length !== 52 && body.length !== 53) return null; // 1+16+32+1+1+1 [+1 mode]
     let p = 0;
     const ver = body[p++]!;
     if (ver !== ROOM_LINK_VERSION) return null;
@@ -169,11 +177,14 @@ export function decodeRoomCode(code: string): RoomLink | null {
     const g = body[p++]!;
     const roleIdx = body[p++]!;
     const sigCode = body[p++]!;
+    const modeIdx = body.length === 53 ? body[p++]! : 0;
     if (g < 1 || !ROLE_CODES[roleIdx]) return null;
     if (sigCode >= 1 + SIG_CODES_ORDER.length) return null;
+    if (!MODE_CODES[modeIdx]) return null;
     return normalizeRoomLink({
       v: ROOM_LINK_VERSION, rid, sec, g, role: ROLE_CODES[roleIdx]!,
-      ...(sigCode > 0 ? { sig: SIGNAL_CODES[SIG_CODES_ORDER[sigCode - 1]!] } : {})
+      ...(sigCode > 0 ? { sig: SIGNAL_CODES[SIG_CODES_ORDER[sigCode - 1]!] } : {}),
+      ...(modeIdx > 0 ? { mode: MODE_CODES[modeIdx] } : {})
     });
   } catch (e) { return null; }
 }
