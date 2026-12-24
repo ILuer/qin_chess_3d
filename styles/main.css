@@ -32,6 +32,8 @@
  * ------------------------------------------------------------------------- */
 :root {
   --bg:            #1a1f2a;
+  /* 底部安全区（全面屏手势条）：无刘海/未启用 cover 时 env() 为 0，不影响现有布局 */
+  --safe-b:        env(safe-area-inset-bottom, 0px);
   --xuan-hei:      #14161a;
   --xuan-hei-light:#272b33;
   --chi-hong:      #b0281f;
@@ -295,7 +297,7 @@ canvas.game-canvas {
  *    状态：.is-armed .is-disabled .is-off .is-on .is-busy
  * ========================================================================= */
 #controls {
-  position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
+  position: fixed; bottom: calc(14px + var(--safe-b)); left: 50%; transform: translateX(-50%);
   z-index: 30;
   display: flex; flex-wrap: wrap; gap: 0;
   align-items: center; justify-content: center;
@@ -743,7 +745,7 @@ canvas.game-canvas {
   #btn-top, #btn-sound, #btn-ai, #btn-resign { height: 28px; padding: 0 7px; font-size: 11px; }
   .help-panel { width: min(320px, 94vw); padding-top: 48px; }
   /* 规则按钮上移到控制栏之上，旧位置与单行控制栏重叠 */
-  .help-toggle { bottom: 58px; right: 8px; }
+  .help-toggle { bottom: calc(58px + var(--safe-b)); right: 8px; }
 }
 
 @media (max-width: 639px), (max-height: 479px) {
@@ -1023,7 +1025,7 @@ canvas.game-canvas {
   color: var(--text); font-size: 11px; cursor: pointer;
 }
 .voice-play-btn:disabled { opacity: .4; cursor: not-allowed; }
-.im-chat-compose #im-chat-mic { flex: 0 0 auto; font-size: 11px; padding: 0 8px; touch-action: none; user-select: none; -webkit-user-select: none; }
+.im-chat-compose #im-chat-mic { flex: 0 0 auto; font-size: 11px; padding: 0 8px; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .im-chat-row.is-mine .im-chat-head { color: #e8cf72; }
 /* 三色语义：红方暖色 / 黑方冷色 / 观战灰；自己额外加边框 + 我 */
 .im-chat-row.seat-red .im-chat-head { color: #e8a24a; }
@@ -1086,7 +1088,7 @@ canvas.game-canvas {
   background: rgba(201,162,39,0.18); color: var(--text);
   font-size: 12px; font-weight: 600; white-space: nowrap;
   box-shadow: var(--shadow-2); cursor: pointer;
-  touch-action: none; user-select: none; -webkit-user-select: none;
+  touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
 }
 .quick-say-mic:disabled { opacity: .45; cursor: not-allowed; }
 .quick-say-mic.is-recording,
@@ -1179,6 +1181,25 @@ canvas.game-canvas {
 .net-quick { margin: 10px 0 14px; padding: 10px; border: 1px solid var(--hairline); border-radius: 8px; }
 .net-quick-row { display: flex; gap: 8px; flex-wrap: wrap; }
 .net-quick-row .btn { flex: 1 1 auto; font-size: 12px; white-space: nowrap; }
+/* 邀请类型切换（对战 / 观战）：分段控件，同一房间共用密钥与信令节点 */
+.net-room-role {
+  display: flex; gap: 0; margin: 8px 0 4px;
+  border: 1px solid var(--hairline); border-radius: 8px; overflow: hidden;
+  background: rgba(0, 0, 0, .18);
+}
+.net-room-role[hidden] { display: none !important; }
+.net-role-tab {
+  flex: 1 1 50%; height: 32px; padding: 0 8px;
+  border: 0; background: transparent; color: var(--text-dim);
+  font-size: 12px; font-weight: 600; cursor: pointer;
+  touch-action: manipulation;
+  transition: background .16s var(--ease), color .16s var(--ease);
+}
+.net-role-tab + .net-role-tab { border-left: 1px solid var(--hairline); }
+.net-role-tab.is-active {
+  background: rgba(201, 162, 39, .18);
+  color: var(--liu-jin-light, #e8cf72);
+}
 .net-qr-box { display: flex; flex-direction: column; align-items: center; gap: 6px; margin-top: 10px; }
 .net-qr-img { width: 160px; height: 160px; image-rendering: pixelated; background: #fff; border: 1px solid var(--hairline); border-radius: 6px; }
 .net-qr-hint { font-size: 11px; color: var(--text-dim); text-align: center; line-height: 1.5; }
@@ -1239,7 +1260,7 @@ canvas.game-canvas {
   .btn-mini { padding: 0 7px; font-size: 11px; height: 24px; }
   /* 手机端：联机会话收成底部抽屉（占据控制栏上方，不再压在控制栏/面板上）；默认收起由气泡唤起 */
   .im-dock {
-    left: 8px !important; right: 8px !important; top: auto !important; bottom: 58px !important;
+    left: 8px !important; right: 8px !important; top: auto !important; bottom: calc(58px + var(--safe-b)) !important;
     width: auto !important; max-width: none; max-height: 52vh; z-index: 45;
   }
   .im-mnemonic-text.is-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1249,15 +1270,15 @@ canvas.game-canvas {
   .danmaku-layer { top: 164px; height: 64px; }
   .danmaku-item { font-size: 11.5px; padding: 1px 6px; }
   /* 气泡默认位置抬高到快捷发言条之上 */
-  .im-bubble { bottom: 104px; }
+  .im-bubble { bottom: calc(104px + var(--safe-b)); }
   /* 快捷发言条：贴控制栏上方通栏（语音键 + 短语芯片） */
-  .quick-say { left: 8px; right: 8px; bottom: 58px; transform: none; max-width: none; }
+  .quick-say { left: 8px; right: 8px; bottom: calc(58px + var(--safe-b)); transform: none; max-width: none; }
   .quick-say-mic { height: 38px; padding: 0 10px; }
   .quick-say-chips { max-width: 100%; }
   /* 预检浮层移动端降噪：只留标题+结论，不占屏、不压 HUD */
   .net-preflight {
     left: 8px; right: auto; transform: none;
-    top: auto; bottom: 58px; width: min(272px, calc(100vw - 96px));
+    top: auto; bottom: calc(58px + var(--safe-b)); width: min(272px, calc(100vw - 96px));
     padding: 6px 10px; border-radius: 10px;
   }
   .net-preflight.is-open { transform: none; }
@@ -1266,7 +1287,7 @@ canvas.game-canvas {
   .net-preflight .pf-summary { margin-top: 4px; padding-top: 4px; font-size: 11px; }
   /* 设置抽屉：移动端底部面板（不遮挡顶部棋盘） */
   .settings-panel {
-    top: auto; left: 8px; right: 8px; bottom: 58px;
+    top: auto; left: 8px; right: 8px; bottom: calc(58px + var(--safe-b));
     width: auto; max-height: 68vh;
     transform: translateY(10px);
     border-radius: 14px;

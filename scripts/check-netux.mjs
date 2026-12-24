@@ -93,4 +93,55 @@ ok('DOM：浮层内只保留对局码/发码区，不再含 net-quick', () => {
   assert.ok(after.includes('id="net-code-field"'), '浮层仍应保留贴码区用于手动换码');
 });
 
+ok('DOM：邀请类型切换（对战 / 观战）在 net-quick 内、二维码之前', () => {
+  const html = loadHtml();
+  const quick = html.indexOf('id="net-quick"');
+  const tabs = html.indexOf('id="net-room-role"');
+  const qr = html.indexOf('id="net-qr-box"');
+  assert.ok(tabs > quick, '邀请类型切换必须位于 net-quick 内');
+  assert.ok(qr > tabs, '切换条应在二维码之前');
+  assert.ok(html.includes('data-room-role="guest"') && html.includes('data-room-role="spectator"'),
+    '必须同时提供对战/观战两种邀请角色');
+});
+
+function loadSrc(rel) {
+  const candidates = [
+    path.resolve(process.cwd(), rel),
+    path.resolve(process.cwd(), 'qin-chess-3d', rel)
+  ];
+  for (const p of candidates) {
+    try { return fs.readFileSync(p, 'utf8'); } catch (e) { /* 试下一个 */ }
+  }
+  throw new Error(`找不到 ${rel}`);
+}
+
+ok('源码：观战链接自动加入 + 重连复用公共信令（无信令才回退手动码）', () => {
+  const main = loadSrc('src/main.ts');
+  assert.match(main, /async function netSpectatorJoinRequest\(/, '缺少观战加入请求入口（链接自动加入/重连共用）');
+  assert.match(main, /const viaSignal = !!net\.signalTransport/, '重连必须区分公共信令与离线手动两条路径');
+  // 房主重连：新 offer 经现有 transport 发布
+  assert.match(main, /if \(viaSignal\) \{\s*net\.publishedOfferCode = code;\s*net\.signalTransport\?\.publish\(code\);/, '房主重连应自动发布新 offer');
+  // 客人重连：发 HELLO 让房主重发/重连
+  assert.match(main, /else if \(role === 'guest'\) \{\s*if \(viaSignal\) \{[\s\S]{0,200}SIG_CTRL_HELLO/, '客人重连应发 HELLO 请求新房主 offer');
+  // 房主收到 HELLO 时若自身已断线/停局，自动重走握手而不是只重发旧 offer
+  assert.match(main, /const hostBroken = [\s\S]{0,200}if \(hostBroken\) \{\s*if \(!netReconnecting\) void netReconnect\(\);/, '房主断线时收到 HELLO 应自动重连');
+  // 观众在信令连上后自动发加入请求，无需手动贴码
+  assert.match(main, /role === 'spectator' && !net\.publishedOfferCode[\s\S]{0,200}netSpectatorJoinRequest\(\)/, '观战链接订阅成功后应自动发加入请求');
+  // 新会话必须带 roomId，否则 answer/join-answer 的自动帧门禁会被整类丢弃
+  assert.match(main, /const fresh = new SignalingSession\(\{[\s\S]{0,220}roomId: net\.roomId \?\? undefined/, '重连新会话必须继承 roomId');
+});
+
+ok('源码：房主自动接入观众与手动接入同语义，且不污染 controller 总线', () => {
+  const main = loadSrc('src/main.ts');
+  const start = main.indexOf('async function netAutoAcceptSpectator');
+  assert.ok(start >= 0, '缺少 netAutoAcceptSpectator');
+  const rest = main.slice(start);
+  const end = rest.indexOf('\n}\n');
+  const fn = end > 0 ? rest.slice(0, end) : rest;
+  assert.equal(/wireNetSession\(/.test(fn), false, '自动接入观众不得 wireNetSession（会给共享 controller.bus 叠加 net:move 监听导致重复发包）');
+  assert.ok(fn.includes('wireSpectatorSession(link)'), '自动接入观众应只订阅本席位错误');
+  assert.ok(fn.includes('link.ready = true'), '自动接入观众连通后必须置 ready');
+  assert.ok(fn.includes("t: 'session'"), '自动接入观众连通后必须推送权威快照');
+});
+
 console.log(`[netux] 通过 ${pass} 项`);

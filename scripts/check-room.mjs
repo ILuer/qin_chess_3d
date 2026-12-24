@@ -230,13 +230,44 @@ ok('门禁：guest idle 收到不同 sid 的 offer 必须受理（实测丢弃�
   assert.equal(shouldHandleAutoFrame(frame('answer', 'OTHER'), 'host', 'offerReady', FRAME_SID, 1), false);
 });
 
-ok('门禁：观战 join/join-answer 按房间号配对，不拿本地 sid 误杀', () => {
+ok('门禁：观战 join 按房间号配对；join-answer 一对一绑定（房间 + 会话 sid + 已发加入请求）', () => {
   const join = { ...frame('join', 'spectator-random-sid', 1), role: 'spectator', roomId: 'R1' };
   const joinAnswer = { ...frame('join-answer', 'spectator-random-sid', 1), roomId: 'R1' };
   assert.equal(shouldHandleAutoFrame(join, 'host', 'connected', FRAME_SID, 1, 'R1'), true);
   assert.equal(shouldHandleAutoFrame(join, 'host', 'connected', FRAME_SID, 1, 'R2'), false);
-  assert.equal(shouldHandleAutoFrame(joinAnswer, 'spectator', 'idle', 'spectator-random-sid', 1, 'R1'), true);
-  assert.equal(shouldHandleAutoFrame(joinAnswer, 'spectator', 'idle', 'spectator-random-sid', 1, 'R2'), false);
+  // 正常路径：观众已发加入请求（joinOfferReady）且回执 sid 匹配
+  assert.equal(shouldHandleAutoFrame(joinAnswer, 'spectator', 'joinOfferReady', 'spectator-random-sid', 1, 'R1'), true);
+  // 错房间
+  assert.equal(shouldHandleAutoFrame(joinAnswer, 'spectator', 'joinOfferReady', 'spectator-random-sid', 1, 'R2'), false);
+  // 多观众并存：B 收到 A 的回执（sid 不同）必须丢弃，避免误用他人 answer
+  assert.equal(shouldHandleAutoFrame(joinAnswer, 'spectator', 'joinOfferReady', 'other-spectator-sid', 1, 'R1'), false);
+  // 未发加入请求（idle）时的回执是旧帧/乱序帧，丢弃
+  assert.equal(shouldHandleAutoFrame(joinAnswer, 'spectator', 'idle', 'spectator-random-sid', 1, 'R1'), false);
+  // 已收过回执后的重复投递丢弃
+  assert.equal(shouldHandleAutoFrame(joinAnswer, 'spectator', 'joinAnswerReceived', 'spectator-random-sid', 1, 'R1'), false);
+});
+
+ok('重连：guest/spectator 在 disconnected/failed 状态仍可受理新房主的 offer', () => {
+  for (const st of ['disconnected', 'failed']) {
+    assert.equal(shouldHandleAutoFrame(frame('offer'), 'guest', st, 'any-sid', 1), true, `guest ${st} 应受理 offer`);
+    assert.equal(shouldHandleAutoFrame(frame('offer'), 'spectator', st, 'any-sid', 1), true, `spectator ${st} 应受理 offer`);
+  }
+  // 已进入握手后（offerReceived/answerReady/joinOfferReady）的重复 offer 仍必须丢弃
+  assert.equal(shouldHandleAutoFrame(frame('offer'), 'guest', 'offerReceived', 'any-sid', 1), false);
+  assert.equal(shouldHandleAutoFrame(frame('offer'), 'guest', 'answerReady', 'any-sid', 1), false);
+  // 状态机层同样放行 disconnected/failed → acceptOffer（与门禁口径一致）
+  const offerCode = (sid) => encodeSignalMessage({
+    v: 2, kind: 'offer', role: 'host', gameIndex: 1, nickname: '房主', sessionId: sid, sdp: 'v=0'
+  });
+  const g = new SignalingSession({ role: 'guest', gameIndex: 1 });
+  g.acceptOffer(offerCode('S1'));
+  g.createAnswer('v=0 a');
+  g.markConnected();
+  g.drop();
+  assert.equal(g.state, 'disconnected');
+  assert.equal(shouldHandleAutoFrame(frame('offer', 'S2', 1), 'guest', g.state, g.sessionId, 1), true);
+  g.acceptOffer(offerCode('S2'));
+  assert.equal(g.state, 'offerReceived');
 });
 
 console.log(`\nROOM: ${pass} passed`);

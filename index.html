@@ -170,6 +170,8 @@
   </style>
 
   <link rel="stylesheet" href="styles/main.css" />
+  <!-- 首屏资源提示：入口模块提前发现，避免 HTML→main.js→chunk 的串行等待 -->
+  <link rel="modulepreload" href="dist/main.js" />
 </head>
 <body>
   <!-- 图示精灵：功能图标 + 状态箭头，全部 inline SVG，禁文本符号/emoji（IM-UE 契约） -->
@@ -370,6 +372,11 @@
           <button id="btn-net-signal-probe" class="btn net-copy-btn" type="button">重新测速</button>
         </div>
         <div id="net-signal-hint" class="net-hint net-signal-hint">正在检测各节点网络质量…</div>
+        <!-- 邀请类型：对战 / 观战共用同一房间（同房间密钥、同信令节点），一键切换二维码与链接 -->
+        <div id="net-room-role" class="net-room-role" role="tablist" aria-label="邀请类型" hidden>
+          <button id="btn-net-room-guest" class="net-role-tab is-active" type="button" role="tab" data-room-role="guest" aria-selected="true">对战邀请</button>
+          <button id="btn-net-room-spectator" class="net-role-tab" type="button" role="tab" data-room-role="spectator" aria-selected="false">观战邀请</button>
+        </div>
         <div id="net-qr-box" class="net-qr-box" hidden>
           <img id="net-qr-img" class="net-qr-img" alt="房间二维码" />
           <span id="net-qr-hint" class="net-qr-hint">手机扫码或复制链接发给对方</span>
@@ -383,7 +390,7 @@
           </div>
         </div>
       </div>
-      <p class="net-hint">房间二维码与链接可随时分享；只有连不上时才需要用「离线手动模式」互贴对局码。</p>
+      <p class="net-hint">房间二维码与链接可随时分享（可切换对战/观战邀请）；只有连不上时才需要用「离线手动模式」互贴对局码。</p>
     </div>
   </div>
 

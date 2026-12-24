@@ -240,12 +240,32 @@ export async function probeGraphics(): Promise<{
 }
 
 /**
- * 创建渲染器：WebGPU 可用 → await import('three/webgpu') 用 WebGPURenderer（r185 双后端，
- * 标准材质/阴影/色调映射与本项目使用面完全兼容）；否则 WebGLRenderer（主 bundle 内联）。
- * WebGL 浏览器不下载 webgpu chunk（动态 import 按需加载）。
+ * 首屏流量档位：移动端/触屏/省流默认走 WebGL，避免额外下载 667KB（≈189KB gzip）的
+ * three.webgpu 懒加载 chunk 与初始化开销；桌面端仍 WebGPU 优先。
+ * 可用 ?webgpu=1 / ?webgpu=0 强制覆盖（便于对拍与排查）。
+ */
+function webgpuAllowedByDevice(): boolean {
+  try {
+    const q = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('webgpu') : null;
+    if (q === '1') return true;
+    if (q === '0') return false;
+    const nav = navigator as any;
+    if (nav.connection && nav.connection.saveData) return false;
+    if (typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches) return false;
+    if (typeof window !== 'undefined' && window.innerWidth > 0 && window.innerWidth < 768) return false;
+    return true;
+  } catch (e) { return true; }
+}
+
+/**
+ * 创建渲染器：WebGPU 可用且设备档位允许 → await import('three/webgpu') 用 WebGPURenderer
+ * （r185 双后端，标准材质/阴影/色调映射与本项目使用面完全兼容）；否则 WebGLRenderer（主 bundle 内联）。
+ * WebGL 浏览器不下载 webgpu chunk（动态 import 按需加载）；移动端即使支持 WebGPU 也默认跳过该 chunk。
+ * 例外：设备完全没有 WebGL（极少数仅 WebGPU 环境）时仍放行 WebGPU，避免两端都不可用。
  */
 async function createRenderer(): Promise<{ renderer: any, backend: string }> {
-  if (await webgpuAvailable()) {
+  const allowWebgpu = webgpuAllowedByDevice() || !probeWebGL().any;
+  if (allowWebgpu && await webgpuAvailable()) {
     try {
       const mod = await import('three/webgpu');
       if (mod && mod.WebGPURenderer) {

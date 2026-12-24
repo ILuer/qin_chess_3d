@@ -158,4 +158,33 @@ ok('容量/角色边界：超上限拒绝、空内容拒绝、观战席拒绝；
   assert.equal(relay, null, '语音不转成文字 relay 给观战');
 });
 
+// —— 按住说话的跨端健壮性（静态源码断言：HUD 触屏/浏览器兼容路径）——
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+function loadHud() {
+  for (const p of [path.resolve(process.cwd(), 'src/ui/hud.ts'), path.resolve(process.cwd(), 'qin-chess-3d/src/ui/hud.ts')]) {
+    try { return readFileSync(p, 'utf8'); } catch (e) { /* 试下一个 */ }
+  }
+  throw new Error('找不到 src/ui/hud.ts');
+}
+const hudSrc = loadHud();
+
+ok('按住说话：pointerdown 捕获指针（手指滑出按钮也能正确松开发送），pointercancel 取消不误发', () => {
+  assert.match(hudSrc, /setPointerCapture\?\.\(ev\.pointerId\)/, '必须 setPointerCapture，避免滑出按钮后录到 4s 上限');
+  assert.match(hudSrc, /pointercancel[\s\S]{0,80}cancelVoiceRecord\(\)/, 'pointercancel 应走取消而非发送');
+  assert.match(hudSrc, /const discard = this\._voiceDiscard;/, '取消标志必须在 finishVoiceRecord 生效');
+});
+
+ok('录音格式协商：覆盖 iOS audio/mp4 与 webm/ogg，并逐个实际构造兜底', () => {
+  assert.ok(hudSrc.includes("'audio/mp4;codecs=mp4a.40.2'"), 'mime 列表应包含 iOS 的 mp4/AAC');
+  assert.match(hudSrc, /try \{ rec = new MediaRecorder\(stream, \{ mimeType: t \}\); break; \}/, 'isTypeSupported 通过后仍要 try 构造兜底');
+  assert.match(hudSrc, /if \(!rec\) \{[\s\S]{0,120}new MediaRecorder\(stream\)/, '全部 mime 失败后应回退默认构造');
+});
+
+ok('麦克风错误按 name 区分文案（拒绝权限/无设备/被占用）', () => {
+  assert.ok(hudSrc.includes('NotAllowedError'), '应识别权限拒绝');
+  assert.ok(hudSrc.includes('NotFoundError'), '应识别无麦克风设备');
+  assert.ok(hudSrc.includes('NotReadableError'), '应识别设备被占用');
+});
+
 console.log(`\nVOICE: ${pass} passed`);

@@ -193,12 +193,19 @@ export function shouldHandleAutoFrame(
     if (msg.kind === 'join') return !!roomId && msg.roomId === roomId;
     return false;
   }
+  /** 断线/失败后重走握手：与 ANSWERER_STATES 的 acceptOffer 合法态保持一致。 */
+  const canReacceptOffer = state === 'idle' || state === 'disconnected' || state === 'failed';
   if (role === 'guest') {
-    return msg.kind === 'offer' && state === 'idle';
+    return msg.kind === 'offer' && canReacceptOffer;
   }
   if (role === 'spectator') {
-    if (msg.kind === 'offer') return state === 'idle';
-    if (msg.kind === 'join-answer') return !!roomId && msg.roomId === roomId;
+    if (msg.kind === 'offer') return canReacceptOffer;
+    // 观战回执必须一对一绑定：同房间 + 同会话（本观众的 sessionId）+ 已发出加入请求。
+    // 多观众经公共信令同时加入时，各观众都会收到全部 join-answer 帧；不校验 sid 会让
+    // B 误收 A 的回执（setRemoteDescription 用错 answer → 观战永久连不上）。
+    if (msg.kind === 'join-answer') {
+      return !!roomId && msg.roomId === roomId && msg.sessionId === sessionId && state === 'joinOfferReady';
+    }
     return false;
   }
   return false;
