@@ -16,7 +16,7 @@ import { animator, Easing } from './render/animator.ts';
 import { createBoard } from './render/boardMesh.ts';
 import { createFlipBoard } from './render/flipBoardMesh.ts';
 import { createFlipSilo, type FlipSiloHandle } from './render/flipSilo.ts';
-import { playBoardFlip, isBoardFlipping } from './render/boardFlip.ts';
+import { playBoardFlip, isBoardFlipping, abortBoardFlip } from './render/boardFlip.ts';
 import { decideFlipAction } from './ai/flipEngine.ts';
 import { createFlipChain, chainTipHex, hexToBytes, bytesToHex, ChainVerifier, type FlipChain } from './net/flipChain.ts';
 import { encodeFlipWire, decodeFlipWire, isFlipWireText, type FlipWire, type FlipMode } from './net/flipWire.ts';
@@ -116,7 +116,8 @@ export class FlipRuntime {
     if (this.modeSelect) {
       this.modeSelect.addEventListener('change', () => {
         const v = this.modeSelect!.value === 'flip' ? 'flip' : 'xiangqi';
-        this.setRequestedMode(v, false);
+        // 非联机态：改玩法即切盘并重新开局；联机态仅暂存请求，走 mode-propose 协商
+        this.setRequestedMode(v, !this.isNet());
       });
     }
     if (this.modeProposeBtn) this.modeProposeBtn.addEventListener('click', () => {
@@ -131,13 +132,24 @@ export class FlipRuntime {
 
   private isNet(): boolean { return !!this.hooks.getNetModeRole(); }
 
+  /** 补间被 animator.killAll 截断后，_flipping / transitioning 残留而 animator 已空闲 ⇒ 自愈 */
+  private recoverStuckTransition(): void {
+    if (isBoardFlipping() && !animator.isBusy) abortBoardFlip();
+    if (this.transitioning && !isBoardFlipping()) {
+      this.transitioning = false;
+      this.hooks.getInput()?.setEnabled?.(true);
+    }
+  }
+
   private onModeButton(): void {
-    if (this.isNet() || this.transitioning) {
+    if (this.isNet()) {
       this.toast('联机玩法请在联机面板内协商切换', 'warn');
       return;
     }
+    this.recoverStuckTransition();
+    if (this.transitioning) { this.toast('棋盘翻转中，请稍候', 'warn'); return; }
     const next: FlipMode = this.active ? 'xiangqi' : 'flip';
-    this.setRequestedMode(next, true);
+    this.setRequestedMode(next, false);
     void this.switchMode(next);
   }
 
@@ -185,10 +197,32 @@ export class FlipRuntime {
 
   async switchMode(target: FlipMode): Promise<void> {
     const wantFlip = target === 'flip';
-    if (wantFlip === this.active || this.transitioning || isBoardFlipping()) return;
+    this.recoverStuckTransition();
+    if (this.transitioning) return;   // 真转场进行中，防重入
     const holder = this.hooks.getBoardGroup();
     const sceneSys = this.hooks.getSceneSys();
     if (!holder || !sceneSys) return;
+    if (isBoardFlipping()) abortBoardFlip();
+    holder.rotation.x = 0;
+    animator.killAll(false);
+    this.hooks.getHud()?.hideGameOver?.();
+
+    // 同玩法再点「玩法」＝重新开局（不静默无响应）
+    if (wantFlip === this.active) {
+      this.requestedMode = target;
+      if (wantFlip) this.resetLocalGame();
+      else {
+        this.active = false;
+        this.state = null;
+        this.snapshots = [];
+        this.endReason = null;
+        this.hooks.onGameReset();
+        this.hooks.resetXiangqiBoard();
+      }
+      this.toast(wantFlip ? '迷阵已重新开局' : '象棋已重新开局', 'info', 2.2);
+      this.syncModeHint();
+      return;
+    }
 
     this.transitioning = true;
     this.hooks.getInput()?.setEnabled?.(false);
@@ -918,6 +952,7 @@ export class FlipRuntime {
   /** 重开/下一局：清终局与全部瞬态（animator.killAll 可能跳过 onComplete，flipBusy 必须显式归零） */
   resetLocalGame(): void {
     if (!this.active) return;
+    if (isBoardFlipping()) abortBoardFlip();
     this.transitioning = false;
     this.flipBusy = false;
     this.aiBusy = false;

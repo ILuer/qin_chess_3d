@@ -106,6 +106,7 @@ import {
 import { flipFromWorld } from './core/flip/constants.ts';
 import { isFlipWireText, decodeFlipWire, type FlipMode } from './net/flipWire.ts';
 import { FlipRuntime } from './flipRuntime.ts';
+import { abortBoardFlip } from './render/boardFlip.ts';
 import { CombatDirector } from './render/combat/CombatDirector.ts';
 // 🔴 59 §7.1：终局 GroupBeat（溃散/弃械待缚/双方同退），与主循环 dt 拆通道接线。
 import { RoutSequence } from './render/combat/routSequence.ts';
@@ -675,6 +676,7 @@ function restoreToMove(idx: number): void {
 
 function doReset(): void {
   exitReviewIfActive();   // L2：E9/E10 —— 破坏性操作优先退出复盘再执行
+  abortBoardFlip();       // killAll 会跳过 onComplete；先解锁转场标志，否则之后切玩法永久无响应
   if (netMode()) { hud.showToast('联机对局中不可重开（请先离开对局）', 'warn'); return; }
   if (flipRuntime?.active) {
     animator.killAll(false);

@@ -27,6 +27,14 @@ export function isBoardFlipping(): boolean {
   return _flipping;
 }
 
+/**
+ * animator.killAll(false) 会跳过 onComplete，_flipping 将永久为真 ⇒ 之后所有
+ * switchMode/playBoardFlip 静默早退（「切换玩法无反应」）。重开/强制切玩法前先解锁。
+ */
+export function abortBoardFlip(): void {
+  _flipping = false;
+}
+
 export function playBoardFlip(opts: BoardFlipOpts): void {
   if (_flipping || !opts || !opts.holder) return;
   const holder = opts.holder;

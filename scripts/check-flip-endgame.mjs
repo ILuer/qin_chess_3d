@@ -16,6 +16,7 @@ const ROOT = [path.resolve(here, '..'), process.cwd()]
 const MAIN = fs.readFileSync(path.join(ROOT, 'src', 'main.ts'), 'utf8');
 const RT = fs.readFileSync(path.join(ROOT, 'src', 'flipRuntime.ts'), 'utf8');
 const SILO = fs.readFileSync(path.join(ROOT, 'src', 'render', 'flipSilo.ts'), 'utf8');
+const FLIP_ANIM = fs.readFileSync(path.join(ROOT, 'src', 'render', 'boardFlip.ts'), 'utf8');
 
 let pos = 0, neg = 0;
 function okPositive(name, fn) {
@@ -29,15 +30,20 @@ function okNegative(name, fn) {
 const check = (cond, msg) => { if (!cond) throw new Error(msg); };
 /** 同时兼容顶层 function 与类方法（按同缩进闭合大括号截断） */
 function fnBody(src, name) {
-  const re = new RegExp('^[ \\t]{0,6}(?:export[ \\t]+)?(?:private[ \\t]+)?(?:function[ \\t]+)?' + name + '[ \\t]*\\([^)\\n]*\\)[ \\t]*(?::[^\\{\\n;]+)?[ \\t]*\\{', 'm');
+  const re = new RegExp('^[ \\t]{0,6}(?:export[ \\t]+)?(?:private[ \\t]+)?(?:async[ \\t]+)?(?:function[ \\t]+)?' + name + '[ \\t]*\\([^)\\n]*\\)[ \\t]*(?::[^\\{\\n;]+)?[ \\t]*\\{', 'm');
   const m = re.exec(src);
   check(!!m, '找不到 ' + name);
   const start = m.index;
   const indent = src.slice(src.lastIndexOf('\n', start) + 1, start).length;
-  const closeRe = new RegExp('^[ \\t]{' + indent + '}\\}', 'm');
-  const cm = closeRe.exec(src.slice(start + m[0].length));
-  check(!!cm, '找不到 ' + name + ' 结束');
-  return src.slice(start, start + m[0].length + cm.index + cm[0].length);
+  // 顶格写的类方法（async switchMode 等）闭合缩进为 +2；顶层 function 闭合为 +0
+  const isClassMethod = m[0].startsWith('async') || (indent === 0 && !m[0].includes('function'));
+  const deltas = isClassMethod ? [2, 0] : [0, 2];
+  for (const d of deltas) {
+    const closeRe = new RegExp('^[ \\t]{' + (indent + d) + '}\\}', 'm');
+    const cm = closeRe.exec(src.slice(start + m[0].length));
+    if (cm) return src.slice(start, start + m[0].length + cm.index + cm[0].length);
+  }
+  throw new Error('找不到 ' + name + ' 结束');
 }
 
 /** ① 认输分流：迷阵先于 netMode，且走 requestResign（不写 gameOver 直接返回） */
@@ -126,6 +132,26 @@ function assertSiloText(silo, rt) {
   check(/for \(const silo of this\.silos\.values\(\)\) silo\.faceCamera\(cam\)/.test(rt), 'tick 必须每帧刷新全部井盖朝向');
 }
 
+/** ⑧ 切换玩法必须重新开局：同玩法点击也重置、下拉非联机即切盘、转场标志可强制解锁 */
+function assertSwitchResets(rt, main, anim) {
+  check(/export function abortBoardFlip\(\): void \{\s*_flipping = false;/.test(anim),
+    'boardFlip 必须提供 abortBoardFlip() 清除 _flipping');
+  const sw = fnBody(rt, 'switchMode');
+  check(/if \(isBoardFlipping\(\)\) abortBoardFlip\(\)/.test(sw), 'switchMode 必须先 if (isBoardFlipping()) abortBoardFlip() 解锁残留转场');
+  const rec = fnBody(rt, 'recoverStuckTransition');
+  check(rec.includes('abortBoardFlip()') && rec.includes('this.transitioning = false'),
+    'recoverStuckTransition 必须自愈 _flipping 与 transitioning 残留标志');
+  check(sw.includes('animator.killAll(false)'), 'switchMode 必须清理旧补间');
+  check(sw.includes('if (wantFlip === this.active)'), 'switchMode 必须含 if (wantFlip === this.active) 同玩法点击＝重新开局');
+  check(sw.includes('this.resetLocalGame()') && sw.includes('this.hooks.resetXiangqiBoard()'),
+    'switchMode 同玩法分支必须重建目标玩法棋盘');
+  const init = fnBody(rt, 'initUI');
+  check(/this\.setRequestedMode\(v,\s*!this\.isNet\(\)\)/.test(init),
+    '玩法下拉非联机态必须切盘并重新开局');
+  check(fnBody(rt, 'onModeButton').includes('this.recoverStuckTransition()'), 'onModeButton 必须调用 recoverStuckTransition');
+  check(fnBody(main, 'doReset').includes('abortBoardFlip()'), 'doReset 必须解锁残留转场');
+}
+
 console.log('── T8/L1 · 迷阵终局 / 重开 / 井盖文字门禁 ──');
 
 okPositive('认输分流：迷阵优先于 9×10 netResign', () => assertResignDispatch(MAIN));
@@ -136,6 +162,7 @@ okPositive('面板接线：onFlipGameOver + hooks 注入', () => assertPanelHook
 okPositive('重开清理：gameOver / 面板 / flipBusy / endReason 归零', () => assertResetClean(MAIN, RT));
 okPositive('第二回合：matchSession 局号递增 + flip-next 广播', () => assertNextGame(MAIN, RT));
 okPositive('井盖「秦风迷阵」竖排 + 视角正向可读', () => assertSiloText(SILO, RT));
+okPositive('切换玩法即重新开局（含同玩法与转场中断自愈）', () => assertSwitchResets(RT, MAIN, FLIP_ANIM));
 
 okNegative('负样本：认输退回旧 toast 分支必须被拒', () => {
   const m = MAIN.replace('flipRuntime.requestResign();', 'gameOver = true;');
@@ -174,6 +201,17 @@ okNegative('负样本：井盖只剩「迷阵」二字必须被拒', () => {
   const s = SILO.split("drawGlyph(ctx, '秦'").join("drawGlyph(ctx, '迷'");
   assert.notEqual(s, SILO);
   assert.throws(() => assertSiloText(s, RT), /秦/);
+});
+okNegative('负样本：切换玩法不解锁残留转场（永久无响应）必须被拒', () => {
+  const sw = fnBody(RT, 'switchMode');
+  const r = RT.replace(sw, sw.replace('if (isBoardFlipping()) abortBoardFlip();', 'void isBoardFlipping();'));
+  assert.notEqual(r, RT);
+  assert.throws(() => assertSwitchResets(r, MAIN, FLIP_ANIM), /abortBoardFlip/);
+});
+okNegative('负样本：同玩法点击不重新开局必须被拒', () => {
+  const r = RT.replace("if (wantFlip === this.active) {", 'if (false) {');
+  assert.notEqual(r, RT);
+  assert.throws(() => assertSwitchResets(r, MAIN, FLIP_ANIM), /wantFlip === this\.active/);
 });
 
 console.log(`── 迷阵终局门禁：正样本 ${pos} / 负样本 ${neg} ──`);
