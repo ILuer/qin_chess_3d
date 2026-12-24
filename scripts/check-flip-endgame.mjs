@@ -177,6 +177,10 @@ function assertCombatReuse(rt, main, silo, input, constants, moveAction, capture
   check(/playRoutEnd:[\s\S]{0,400}?routSequence\.play\(/.test(hooks),
     '必须沿用 routSequence.play 溃散终局演出');
   check(rt.includes('setCoordMapper(flipToWorld)'), '迷阵态必须覆写全局格→世界映射');
+  // 已联机状态下玩法协商：对方提议必须有「同意/拒绝」UI，仅对局进行中拒绝
+  check(rt.includes('this.hooks.isNetGameInProgress?.()')
+    && main.includes('isNetGameInProgress: () =>'),
+    '联机切玩法仅对局进行中拒绝，未开局/局间允许协商');
   check(FLIP_ANIM.includes('isBoardFlippingAlive') && rt.includes('isBoardFlippingAlive()')
     && rt.includes('this.hooks.abortRout?.()') && MAIN.includes('abortRout: () =>'),
     '终局切玩法必须中止溃散演出并用存活判据自愈假 flipping');
@@ -231,6 +235,9 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
     'resetXiangqiBoard 必须支持缓存复挂分支');
   const flipRules = hudSrc.slice(hudSrc.indexOf('FLIP_RULE_CHEATSHEET = ['), hudSrc.indexOf('];', hudSrc.indexOf('FLIP_RULE_CHEATSHEET = [')));
   check((flipRules.match(/\['/g) || []).length <= 6, '陷棋规则须精简为 ≤6 条');
+  check(html.includes('id="btn-flip-mode-accept"') && html.includes('id="btn-flip-mode-reject"')
+    && rt.includes('respondModeProposal(true)') && rt.includes('respondModeProposal(false)'),
+    '联机玩法提议必须有同意/拒绝按钮并绑定 respondModeProposal');
 }
 
 /** ⑪ L3 三项修复 + AI 品质（拾取回退 / 终局切玩法 / 规则准确 / AI 难度与反全知） */

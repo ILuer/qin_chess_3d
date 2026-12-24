@@ -3868,6 +3868,15 @@ async function boot(): Promise<void> {
         let n = 0;
         for (let f = 0; f < FILES; f++) for (let r = 0; r < RANKS; r++) if (pieceMeshes[f]?.[r]) n++;
         return gs.history.length === 0 && n === FILES * RANKS;
+      },
+      isNetGameInProgress: () => flipRuntime?.active
+        ? !!flipRuntime.state?.actions.length && flipRuntime.state.status() === 'playing'
+        : gs.history.length > 0 && !gameOver,
+      onModeSwitchNetReset: () => {
+        netClearUndoPending();
+        net.queue.length = 0;
+        net.gameRecorded = false;
+        net.lastScoreDigest = null;
       }
     });
 

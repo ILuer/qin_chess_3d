@@ -1286,6 +1286,7 @@ canvas.game-canvas {
 .flip-mode-field label { display: block; min-width: 0; margin-bottom: 4px; }
 .flip-mode-row { display: flex; align-items: center; gap: 6px; }
 .flip-mode-row .net-select { flex: 1 1 auto; }
+.flip-mode-row .net-hint { flex: 1 1 auto; }
 .flip-mode-field .net-hint { margin: 4px 0 0; }
 .net-signal-field .net-copy-btn { flex: 0 0 auto; font-size: 11px; padding: 5px 8px; white-space: nowrap; }
 .net-signal-hint { margin: 2px 0 6px; font-size: 11px; color: var(--text-dim); line-height: 1.5; }
