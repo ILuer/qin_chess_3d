@@ -124,11 +124,16 @@ export class ChainVerifier {
     return this.count;
   }
 
-  verify(flipNo: number, node: Uint8Array): boolean {
+  /** 非破坏性预检：双源都通过后才各自 verify 推进状态，避免一方通过另一方失败造成状态漂移 */
+  canVerify(flipNo: number, node: Uint8Array): boolean {
     if (!Number.isInteger(flipNo) || flipNo !== this.count + 1 || flipNo > this.maxLength) return false;
     if (!(node instanceof Uint8Array) || node.length !== FLIP_NODE_BYTES) return false;
+    return equalBytes(sha256(node), this.expected);
+  }
+
+  verify(flipNo: number, node: Uint8Array): boolean {
+    if (!this.canVerify(flipNo, node)) return false;
     const clean = new Uint8Array(node);
-    if (!equalBytes(sha256(clean), this.expected)) return false;
     this.expected = clean;
     this.revealed = clean;
     this.count = flipNo;

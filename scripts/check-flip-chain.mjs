@@ -172,5 +172,15 @@ const peekTop = { ...JSON.parse(stateFrame), view: { ...baseView, truePool: FLIP
 ok('flip-public-state 顶层夹带真实牌池被拒', decodeFlipWire(JSON.stringify(peekTop)) === null);
 throws('encodeFlipWire 拒绝偷看视图', () => encodeFlipWire({ ...wireSamples[11], view: peekView }));
 
+console.log('=== L1 哈希链（双源预检 canVerify 非破坏性）===');
+{
+  const v = new ChainVerifier(hexToBytes(tipA), FLIP_CHAIN_LEN);
+  const n1 = chainA.nodeAt(1);
+  ok('canVerify 合法节为真且不推进状态', v.canVerify(1, n1) && v.verifiedCount === 0);
+  ok('canVerify 可重复调用（双源预检不漂移）', v.canVerify(1, n1) && v.canVerify(1, n1) && v.verifiedCount === 0);
+  ok('canVerify 拒绝伪造/跳节', !v.canVerify(1, randomBytes(32)) && !v.canVerify(2, chainA.nodeAt(2)));
+  ok('预检通过后 verify 正常推进且重放被拒', v.verify(1, n1) && v.verifiedCount === 1 && !v.verify(1, n1));
+}
+
 console.log(`\n[check-flip-chain] PASS ${pass} / FAIL ${fail}`);
 process.exit(fail ? 1 : 0);

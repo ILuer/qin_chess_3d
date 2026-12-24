@@ -243,6 +243,9 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
     '联机浮层内玩法提议设计须删除，唯一入口为功能菜单玩法按钮');
   check(main.includes("getMySeat: () => (net.modeRole === 'host' || net.modeRole === 'guest' ? net.modeRole : null)"),
     'getMySeat 须用 modeRole（host/guest），不能用阵营色 net.mySeat');
+  check(rt.includes('const seat = w.from;') && rt.includes('this.verifiers[seat] = new ChainVerifier(tipBytes);')
+    && rt.includes('vA.canVerify(flipNo, nodeA)'),
+    'chain-tip 须按发件座位存验证器，且双源非破坏性预检');
   check(html.includes('id="mode-negotiate"') && html.includes('id="mode-negotiate-title"')
     && html.includes('id="mode-negotiate-status"') && html.includes('正在协商……'),
     '联机玩法协商浮层须含「切换玩法：玩法名称」与「正在协商……」');

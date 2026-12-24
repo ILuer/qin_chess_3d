@@ -743,11 +743,15 @@ export class FlipRuntime {
     const nodeA = hexToBytes(rec.host);
     const nodeB = hexToBytes(rec.guest);
     if (!nodeA || !nodeB) return;
-    // 双源验链：任一方节点不合法即停局（不私自采用）
+    // 双源验链：先非破坏性预检两条链，全部合法才推进 verifier 状态（避免单方成功造成漂移）
     const vA = this.verifiers.host;
     const vB = this.verifiers.guest;
-    if (vA && !vA.verify(flipNo, nodeA)) { this.toast('对方链节校验失败，已拒绝本次翻牌', 'error', 5); return; }
-    if (vB && !vB.verify(flipNo, nodeB)) { this.toast('我方链节校验失败，已拒绝本次翻牌', 'error', 5); return; }
+    if (!vA || !vB || !vA.canVerify(flipNo, nodeA) || !vB.canVerify(flipNo, nodeB)) {
+      this.toast('链节校验失败，已拒绝本次翻牌', 'error', 5);
+      return;
+    }
+    vA.verify(flipNo, nodeA);
+    vB.verify(flipNo, nodeB);
     const pool = derivePool(this.state.board, this.state.captured);
     if (!pool.length) return;
     const idx = drawIndexChain(nodeA, nodeB, this.state.gameIndex, flipNo, cell, pool.length);
@@ -826,13 +830,15 @@ export class FlipRuntime {
         return;
       }
       case 'chain-tip': {
-        if (w.gameIndex !== gi) return;
-        const peer = w.from === 'host' ? 'guest' : 'host';
-        if (this.tips[peer] === w.tip) return;
+        if (w.gameIndex !== gi || (w.from !== 'host' && w.from !== 'guest')) return;
+        // 🔴 按发件座位存自己的链尖（startNetChain 亦以自身 seat 存自己的 tip）；
+        //    反转为 peer 会用对方链尖验己方链节，导致双端同时报「链节校验失败」。
+        const seat = w.from;
+        if (this.tips[seat] === w.tip) return;
         const tipBytes = hexToBytes(w.tip);
         if (!tipBytes) return;
-        this.tips[peer] = w.tip;
-        this.verifiers[peer] = new ChainVerifier(tipBytes);
+        this.tips[seat] = w.tip;
+        this.verifiers[seat] = new ChainVerifier(tipBytes);
         return;
       }
       case 'flip-intent': {
