@@ -33,7 +33,7 @@ export const RULE_CHEATSHEET = [
 export const FLIP_RULE_CHEATSHEET = [
   ['开局', '4×8 全暗，翻棋才定身份，翻棋占一回合。'],
   ['走法', '帅横竖 1 格；士/相/马斜 1 格；兵横竖 1 格；车/炮非吃子仅横竖 1 格。'],
-  ['吃子', '车/炮按射线吃；暗棋不挡路、不作炮架。'],
+  ['吃子', '帅吃 8 邻敌明棋；车越空/暗吃第一枚明棋；炮隔第一枚明棋吃第二枚。暗棋不挡路、不作炮架。'],
   ['压暗', '明棋可压暗棋；先移走上方明棋才能翻下层。'],
   ['悔棋', '只退到最近一次翻棋后；翻棋不可撤回。'],
   ['胜负', '无明棋可战或无合法动作即溃散判负。']
@@ -1072,6 +1072,33 @@ export class HUD {
     fill(this.capturedBlack, captured && captured[BLACK]);
   }
 
+  /**
+   * 陷棋三类棋子状态：复用象棋 .captured-row / .captured-chip 陈列与配色，
+   * 不另造纯文字面板；剩余暗牌只显数量（「暗」chip），绝不泄露身份。
+   */
+  renderFlipStates(view: any): void {
+    const labelKill = $('#cap-label-kill'), labelAlive = $('#cap-label-alive'), remainRow = $('#flip-remain-row');
+    if (labelKill) labelKill.textContent = '击杀';
+    if (labelAlive) labelAlive.textContent = '存活';
+    if (remainRow) remainRow.hidden = false;
+    const chip = (p: any) =>
+      `<span class="captured-chip ${p.side === RED ? 'is-red' : 'is-black'}">${PIECE_NAMES[p.side]?.[p.type] ?? ''}</span>`;
+    const fill = (el: any, list: any[]) => {
+      if (el) el.innerHTML = list.length ? list.map(chip).join('') : '<span class="captured-none">—</span>';
+    };
+    const alive = (view.cells || []).filter((c: any) => c.k === 'open').map((c: any) => c.p);
+    fill(this.capturedRed, view.captured || []);
+    fill(this.capturedBlack, alive);
+    const remainEl = $('#flip-remain-chips');
+    const n = view.pool?.length || 0;
+    const shown = Math.min(10, n);
+    const remainHtml = n
+      ? Array.from({ length: shown }, () => '<span class="captured-chip is-dark">暗</span>').join('')
+        + (n > shown ? `<span class="captured-chip is-dark">+${n - shown}</span>` : '')
+      : '<span class="captured-none">—</span>';
+    if (remainEl) remainEl.innerHTML = remainHtml;
+  }
+
   // -------------------------------------------------------------------------
   // 计时
   // -------------------------------------------------------------------------
@@ -1844,6 +1871,10 @@ export class HUD {
     const checked = gs.status === 'check' || gs.status === 'checkmate';
     this.setCheck(checked && !gs.isGameOver(), gs.sideToMove);
     this.renderMoveLog(gs.getMoveLog(), extra.activeIndex != null ? extra.activeIndex : gs.history.length - 1);
+    const labelKill = $('#cap-label-kill'), labelAlive = $('#cap-label-alive'), remainRow = $('#flip-remain-row');
+    if (labelKill) labelKill.textContent = '吃黑';
+    if (labelAlive) labelAlive.textContent = '吃红';
+    if (remainRow) remainRow.hidden = true;
     this.renderCaptured(gs.captured);
   }
 

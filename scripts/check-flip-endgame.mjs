@@ -25,6 +25,7 @@ const SCENE = fs.readFileSync(path.join(ROOT, 'src', 'render', 'scene.ts'), 'utf
 const EFFECTS = fs.readFileSync(path.join(ROOT, 'src', 'render', 'effects.ts'), 'utf8');
 const HTML = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
 const HUD = fs.readFileSync(path.join(ROOT, 'src', 'ui', 'hud.ts'), 'utf8');
+const AI = fs.readFileSync(path.join(ROOT, 'src', 'ai', 'flipEngine.ts'), 'utf8');
 
 let pos = 0, neg = 0;
 function okPositive(name, fn) {
@@ -197,14 +198,14 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
     'Effects 必须支持落点/击杀提示层级覆写');
   check(rt.includes('setHintLayer?.(0.068, 4)'),
     '迷阵态必须把落点/击杀提示抬到井盖之上、明棋之下（0.068 / order 4）');
-  for (const id of ['flip-piece-states', 'flip-alive', 'flip-killed', 'flip-remain']) {
+  for (const id of ['cap-label-kill', 'cap-label-alive', 'flip-remain-row', 'flip-remain-chips']) {
     check(html.includes('id="' + id + '"'), 'HUD 必须含 #' + id);
   }
+  check(!html.includes('id="flip-piece-states"'), '禁止另起纯文字状态面板，须复用象棋 chip UI');
+  check(hudSrc.includes('renderFlipStates(') && hudSrc.includes('captured-chip is-dark'),
+    '击杀/存活/剩余必须复用象棋 .captured-chip 风格且暗牌统一 is-dark');
   const hud = fnBody(rt, 'updateHud');
-  check(hud.includes('this.flipAlive.textContent') && hud.includes('this.flipKilled.textContent')
-    && hud.includes('this.flipRemain.textContent'),
-    'updateHud 必须同时刷新存活 / 击杀 / 剩余三类棋子状态');
-  check(hud.includes('身份未公开'), '剩余牌池只报数量，须含「身份未公开」，不得泄露暗棋身份');
+  check(hud.includes('renderFlipStates'), 'updateHud 必须通过 hud.renderFlipStates 刷新三类状态');
   // WebGPU 侧根治：初始化即关主光投影，杜绝 updateShadow 读 null.depthTexture
   check(fnBody(scene, '_initShadowAutoUpdate').includes('this.keyLight.castShadow = false'),
     'WebGPU 后端初始化必须关闭主光投影（防 depthTexture=null 崩溃）');
@@ -226,6 +227,23 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
   check((flipRules.match(/\['/g) || []).length <= 6, '陷棋规则须精简为 ≤6 条');
 }
 
+/** ⑪ L3 三项修复 + AI 品质（拾取回退 / 终局切玩法 / 规则准确 / AI 难度与反全知） */
+function assertL3Fixes(main, html, hudSrc, aiSrc, rt) {
+  check(main.includes('flipRuntime?.active ? flipFromWorld(x, z) : fromWorld(x, z)'),
+    'inputGame.fromWorld 非迷阵态必须回退 9×10 fromWorld（防象棋无法走子）');
+  check(/#game-over\s*\{[^}]*pointer-events:\s*none/.test(html)
+    && /\.game-over-panel\s*\{[^}]*pointer-events:\s*auto/s.test(html),
+    '终局面板必须 pointer-events: none 不挡 HUD 玩法按钮（允许终局切玩法）');
+  const rules = hudSrc.slice(hudSrc.indexOf('FLIP_RULE_CHEATSHEET = ['), hudSrc.indexOf('];', hudSrc.indexOf('FLIP_RULE_CHEATSHEET = [')));
+  check(rules.includes('8 邻') && rules.includes('炮隔第一枚明棋吃第二枚'),
+    '陷棋规则须含帅/将 8 邻吃子，且炮吃子与车区分');
+  check(/allCandidates\(board, toMove, maximize\)/.test(aiSrc)
+    && aiSrc.includes('includeFlips=false'),
+    'AI 对手层不得按 hidden 翻指定暗格（反策略融合作弊）');
+  check(rt.includes('detByLevel') && rt.includes('determinizations:'),
+    '陷棋 AI 必须按难度接线 determinizations');
+}
+
 console.log('── T8/L1 · 迷阵终局 / 重开 / 井盖文字门禁 ──');
 
 okPositive('认输分流：迷阵优先于 9×10 netResign', () => assertResignDispatch(MAIN));
@@ -241,6 +259,8 @@ okPositive('全面沿用象棋动作演出 + 4×8 坐标映射 + 井盖几何共
   assertCombatReuse(RT, MAIN, SILO, INPUT, CONSTANTS, MOVE_ACTION, CAPTURE_ACTION));
 okPositive('WebGPU 阴影自愈 + 提示层 + 三类棋子状态 + 规则随玩法切换', () =>
   assertLivePlayFixes(RT, MAIN, SCENE, EFFECTS, HTML, HUD));
+okPositive('L3 拾取回退 / 终局切玩法 / 规则准确 / AI 难度与反全知', () =>
+  assertL3Fixes(MAIN, HTML, HUD, AI, RT));
 
 okNegative('负样本：认输退回旧 toast 分支必须被拒', () => {
   const m = MAIN.replace('flipRuntime.requestResign();', 'gameOver = true;');
@@ -309,10 +329,21 @@ okNegative('负样本：主循环不处理 depthTexture 阴影异常必须被拒
   assert.notEqual(m, MAIN);
   assert.throws(() => assertLivePlayFixes(RT, m, SCENE, EFFECTS, HTML, HUD), /depthTexture/);
 });
-okNegative('负样本：剩余牌池泄露暗棋身份必须被拒', () => {
-  const r = RT.split('身份未公开').join('身份已公开');
-  assert.notEqual(r, RT);
-  assert.throws(() => assertLivePlayFixes(r, MAIN, SCENE, EFFECTS, HTML, HUD), /身份未公开/);
+okNegative('负样本：剩余牌池改用纯文字面板必须被拒', () => {
+  const h = HTML.replace('id="flip-remain-row"', 'id="flip-piece-states"');
+  assert.notEqual(h, HTML);
+  assert.throws(() => assertLivePlayFixes(RT, MAIN, SCENE, EFFECTS, h, HUD), /flip-remain-row|flip-piece-states/);
+});
+
+okNegative('负样本：inputGame.fromWorld 非迷阵态返回 null 必须被拒', () => {
+  const m = MAIN.replace('flipRuntime?.active ? flipFromWorld(x, z) : fromWorld(x, z)', 'flipRuntime?.active ? flipFromWorld(x, z) : null');
+  assert.notEqual(m, MAIN);
+  assert.throws(() => assertL3Fixes(m, HTML, HUD, AI, RT), /fromWorld/);
+});
+okNegative('负样本：终局面板挡住 HUD 玩法按钮必须被拒', () => {
+  const h = HTML.replace('pointer-events: none; }   /* 终局面板不挡 HUD 玩法按钮，允许终局直接切玩法 */', 'pointer-events: auto; }');
+  assert.notEqual(h, HTML);
+  assert.throws(() => assertL3Fixes(MAIN, h, HUD, AI, RT), /pointer-events/);
 });
 
 console.log(`── 迷阵终局门禁：正样本 ${pos} / 负样本 ${neg} ──`);

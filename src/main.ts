@@ -12,7 +12,7 @@
 
 import * as THREE from 'three';
 import {
-  RED, BLACK, PT, FILES, RANKS, GRID, BOARD_HALF_W, PALETTE, TIMING, toWorld, INITIAL_FEN
+  RED, BLACK, PT, FILES, RANKS, GRID, BOARD_HALF_W, PALETTE, TIMING, toWorld, fromWorld, INITIAL_FEN
 } from './core/constants.ts';
 import { GameState } from './core/gameState.ts';
 import { ReviewController } from './core/reviewController.ts';   // L2：复盘状态机（纯逻辑）
@@ -739,7 +739,7 @@ function toggleAI(): void {
 
 function setDifficulty(level: number): void {
   // D10：大师档（4）仅 worker 模式开放——controls 已灰显，此处兜底拦截
-  if (Number(level) === 4 && aiEngine && aiEngine.mode === 'sliced') {
+  if (Number(level) === 4 && aiEngine && aiEngine.mode === 'sliced' && !flipRuntime?.active) {
     hud.showToast('大师难度仅在 AI 独立线程模式可用（已保持当前难度）', 'warn', 2.4);
     syncControls();
     return;
@@ -1122,8 +1122,10 @@ function syncControls(): void {
     controls.setUndoEnabled(canFlipUndo);
     controls.setUndoLabel('悔棋');
     controls.setNetState(netMode());
+    controls.setMasterAvailable(true);   // 陷棋 AI 不依赖 worker，大师档可用
     return;
   }
+  if (aiEngine) controls.setMasterAvailable(aiEngine.mode !== 'sliced');
   // T-008：联机按钮不再一刀切禁用——可请求时放行，挂起且自己是请求方时变成「撤回请求」。
   const myUndoRequest = !!(net.undoPending && net.undoPending.requester === net.modeRole);
   const localUndo = !netMode() && gs.canUndo() && !animator.isBusy && !aiBusy && !gameOver;
@@ -1205,7 +1207,8 @@ function restoreFromSave(save: any): { restored: boolean, full: boolean } {
 // ---------------------------------------------------------------------------
 
 const inputGame = {
-  fromWorld: (x: number, z: number): any => flipRuntime?.active ? flipFromWorld(x, z) : null,
+  // 🔴 非迷阵态必须回退 9×10 fromWorld：返回 null 会让 pickCell 恒失败（象棋点空格=取消选中，无法走子）
+  fromWorld: (x: number, z: number): any => flipRuntime?.active ? flipFromWorld(x, z) : fromWorld(x, z),
   isLocked: (): boolean => flipRuntime?.active ? flipRuntime.adapter.isLocked()
     : reviewActive || animator.isBusy || aiBusy || gameOver
     || (netMode() && (net.queue.length > 0 || net.halted || net.undoPending !== null)),

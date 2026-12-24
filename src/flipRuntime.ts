@@ -103,10 +103,6 @@ export class FlipRuntime {
   // —— UI 元素 ——
   private btnMode: HTMLElement | null = null;
   private flipStatus: HTMLElement | null = null;
-  private flipPieceStates: HTMLElement | null = null;
-  private flipAlive: HTMLElement | null = null;
-  private flipKilled: HTMLElement | null = null;
-  private flipRemain: HTMLElement | null = null;
   private modeSelect: HTMLSelectElement | null = null;
   private modeProposeBtn: HTMLElement | null = null;
   private modeHint: HTMLElement | null = null;
@@ -123,10 +119,6 @@ export class FlipRuntime {
   private initUI(): void {
     this.btnMode = document.getElementById('btn-mode');
     this.flipStatus = document.getElementById('flip-status');
-    this.flipPieceStates = document.getElementById('flip-piece-states');
-    this.flipAlive = document.getElementById('flip-alive');
-    this.flipKilled = document.getElementById('flip-killed');
-    this.flipRemain = document.getElementById('flip-remain');
     this.modeSelect = document.getElementById('flip-mode-select') as HTMLSelectElement | null;
     this.modeProposeBtn = document.getElementById('btn-flip-mode-propose');
     this.modeHint = document.getElementById('flip-mode-hint');
@@ -254,7 +246,8 @@ export class FlipRuntime {
     this.requestedMode = target;
     if (this.btnMode) this.btnMode.textContent = wantFlip ? '玩法：陷棋' : '玩法：象棋';
     if (this.flipStatus) this.flipStatus.hidden = !wantFlip;
-    if (this.flipPieceStates) this.flipPieceStates.hidden = !wantFlip;
+    const remainRow = document.getElementById('flip-remain-row');
+    if (remainRow) remainRow.hidden = !wantFlip;
 
     playBoardFlip({
       holder,
@@ -978,12 +971,7 @@ export class FlipRuntime {
     if (this.flipStatus) {
       this.flipStatus.textContent = `陷棋（观战）· 已翻 ${view.flipNo} 次 · 牌池 ${view.pool.length} 枚`;
     }
-    if (this.flipAlive) {
-      const alive = view.cells.filter((c: any) => c.k === 'open').map((c: any) => c.p);
-      this.flipAlive.textContent = this.sideSummary(alive);
-      this.flipKilled!.textContent = this.sideSummary(view.captured);
-      this.flipRemain!.textContent = `${view.pool.length} 枚（身份未公开）`;
-    }
+    this.hooks.getHud()?.renderFlipStates?.(view);
   }
 
   /** 重开/下一局：清终局与全部瞬态（animator.killAll 可能跳过 onComplete，flipBusy 必须显式归零） */
@@ -1030,7 +1018,8 @@ export class FlipRuntime {
       const seat = this.hooks.getMySeat();
       return seat ? this.hooks.getSeatColor(seat) : null;
     }
-    return this.hooks.getAiEnabled() ? (this.hooks.getHumanSide() as FlipSide) : null;
+    if (this.hooks.getAiEnabled()) return this.hooks.getHumanSide() as FlipSide;
+    return this.state?.sideToMove ?? null;   // 双人本地：当前行棋方认输
   }
 
   /** 终局信息只由公开视图派生，不泄露暗棋身份 */
@@ -1099,7 +1088,12 @@ export class FlipRuntime {
     this.aiBusy = true;
     try {
       const view = projectPublicView(this.state);
-      const decision = decideFlipAction({ view, side: this.state.sideToMove });
+      // 难度接线：入门/进阶/高手/大师 → different determinizations（此前全档恒 4）
+      const detByLevel: Record<number, number> = { 1: 2, 2: 4, 3: 8, 4: 12 };
+      const decision = decideFlipAction({
+        view, side: this.state.sideToMove,
+        determinizations: detByLevel[this.hooks.getDifficulty()] ?? 4
+      });
       if (!decision) { this.aiBusy = false; return; }
       let ok = false;
       if (decision.kind === 'flip' && decision.cell) {
@@ -1117,24 +1111,6 @@ export class FlipRuntime {
     }
   }
 
-  /** 兵种中文名（按阵营区分将/帅、士/仕、相/象、兵/卒） */
-  private glyphName(p: FlipPiece): string {
-    const red: Record<string, string> = { K: '帅', A: '仕', B: '相', N: '马', R: '车', C: '炮', P: '兵' };
-    const black: Record<string, string> = { K: '将', A: '士', B: '象', N: '马', R: '车', C: '炮', P: '卒' };
-    return (p.side === 'r' ? red : black)[p.type] || p.type;
-  }
-
-  /** 按阵营汇总棋子中文名（如「红 3（帅马车）· 黑 2（将炮）」） */
-  private sideSummary(items: readonly FlipPiece[]): string {
-    const out: string[] = [];
-    for (const side of ['r', 'b'] as const) {
-      const list = items.filter(p => p.side === side);
-      if (!list.length) continue;
-      out.push(`${side === 'r' ? '红' : '黑'} ${list.length}（${list.map(p => this.glyphName(p)).join('')}）`);
-    }
-    return out.length ? out.join(' · ') : '无';
-  }
-
   private updateHud(): void {
     if (!this.state) return;
     const hud = this.hooks.getHud();
@@ -1148,10 +1124,7 @@ export class FlipRuntime {
       this.flipStatus.textContent = `陷棋 · 已翻 ${view.flipNo} 次 · 牌池 ${view.pool.length} 枚 · 可悔 ${undoMax} 步`;
     }
     // 三类公开棋子状态：存活（场上明棋）/ 击杀（已吃明棋）/ 剩余（牌池只报数量，不泄露暗棋身份）
-    const alive = view.cells.filter((c): c is Extract<typeof c, { k: 'open' }> => c.k === 'open').map(c => c.p);
-    if (this.flipAlive) this.flipAlive.textContent = this.sideSummary(alive);
-    if (this.flipKilled) this.flipKilled.textContent = this.sideSummary(view.captured);
-    if (this.flipRemain) this.flipRemain.textContent = `${view.pool.length} 枚（身份未公开）`;
+    this.hooks.getHud()?.renderFlipStates?.(view);
     void hud;
   }
 

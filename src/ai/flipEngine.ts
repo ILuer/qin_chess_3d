@@ -12,7 +12,7 @@
  */
 import { assertPublicView, serializePublicView, type FlipPublicView } from '../core/flip/publicView.ts';
 import {
-  FLIP_CELLS, FLIP_DECK, flipFromIndex, type FlipCoord, type FlipPiece, type FlipSide
+  FLIP_CELLS, FLIP_DECK, flipFromIndex, flipIndex, type FlipCoord, type FlipPiece, type FlipSide
 } from '../core/flip/constants.ts';
 import { FlipBoard, type FlipCell } from '../core/flip/board.ts';
 import { applyFlipMove, generateAllFlipMoves, type FlipMove } from '../core/flip/rules.ts';
@@ -42,7 +42,7 @@ const MAX_DETERMINIZATIONS = 12;
 const SEARCH_DEPTH = 2; // 根动作 + 对手最佳应手
 
 const PIECE_VALUE: Readonly<Record<string, number>> = {
-  K: 10000, R: 900, C: 450, N: 400, B: 200, A: 200, P: 100
+  K: 1200, R: 900, C: 500, N: 450, B: 220, A: 220, P: 100
 };
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -154,8 +154,10 @@ function flipCandidates(board: FlipBoard): Candidate[] {
   return out;
 }
 
-function allCandidates(board: FlipBoard, side: FlipSide): Candidate[] {
-  const out = flipCandidates(board);
+function allCandidates(board: FlipBoard, side: FlipSide, includeFlips = true): Candidate[] {
+  // includeFlips=false 供对手极小化层使用：暗棋身份对双方都不可知，
+  // 若允许对手按 hidden 翻指定暗格，等于让对手全知作弊（策略融合）。
+  const out = includeFlips ? flipCandidates(board) : [];
   for (const m of generateAllFlipMoves(board, side)) out.push({ kind: 'move', move: m });
   return out;
 }
@@ -174,11 +176,9 @@ function pieceValue(p: FlipPiece): number {
   return PIECE_VALUE[p.type] ?? 150;
 }
 
-/** 静态评估（固定从 aiSide 视角）：明棋子力 + 轻量中心/机动性项；暗格不计子力。 */
+/** 静态评估（固定从 aiSide 视角）：明棋子力 + 中心/机动性 + 悬子攻防；暗格不计子力。 */
 function evaluate(board: FlipBoard, aiSide: FlipSide): number {
   let score = 0;
-  let myMoves = 0;
-  let oppMoves = 0;
   for (let i = 0; i < FLIP_CELLS; i++) {
     const c = board.cells[i]!;
     if (c.k === 'open' || c.k === 'stack') {
@@ -189,9 +189,21 @@ function evaluate(board: FlipBoard, aiSide: FlipSide): number {
       score += p.side === aiSide ? v : -v;
     }
   }
-  myMoves = generateAllFlipMoves(board, aiSide).length;
-  oppMoves = generateAllFlipMoves(board, other(aiSide)).length;
-  score += (myMoves - oppMoves) * 3;
+  const myMoves = generateAllFlipMoves(board, aiSide);
+  const oppMoves = generateAllFlipMoves(board, other(aiSide));
+  // 悬子项：可被对方明棋立即吃掉的棋子扣 0.55×子力；己方可吃对方则加 0.55×
+  const oppThreat = new Set<number>();
+  for (const m of oppMoves) if (m.kind === 'capture' && m.captured) oppThreat.add(flipIndex(m.to.file, m.to.rank));
+  const myThreat = new Set<number>();
+  for (const m of myMoves) if (m.kind === 'capture' && m.captured) myThreat.add(flipIndex(m.to.file, m.to.rank));
+  for (let i = 0; i < FLIP_CELLS; i++) {
+    const c = board.cells[i]!;
+    if (c.k !== 'open' && c.k !== 'stack') continue;
+    const v = pieceValue(c.p) * 0.55;
+    if (c.p.side === aiSide && oppThreat.has(i)) score -= v;
+    if (c.p.side !== aiSide && myThreat.has(i)) score += v;
+  }
+  score += (myMoves.length - oppMoves.length) * 3;
   return score;
 }
 
@@ -200,9 +212,9 @@ function search(
   hidden: Map<number, FlipPiece>, counter: { nodes: number }
 ): number {
   counter.nodes++;
-  const actions = allCandidates(board, toMove);
-  if (depth <= 0 || actions.length === 0) return evaluate(board, aiSide);
   const maximize = toMove === aiSide;
+  const actions = allCandidates(board, toMove, maximize);
+  if (depth <= 0 || actions.length === 0) return evaluate(board, aiSide);
   let best = maximize ? -Infinity : Infinity;
   for (const a of actions) {
     const next = board.clone();
@@ -248,7 +260,10 @@ export function decideFlipAction(input: FlipAiInput): FlipAiDecision | null {
       applyCandidate(next, cand, hidden);
       const v = search(next, other(side), SEARCH_DEPTH - 1, side, hidden, counter);
       const key = decisionKey(cand);
-      totals.set(key, (totals.get(key) ?? 0) + v);
+      // 翻棋各暗格期望相同，加轻量中心探索偏好，避免总翻固定角落
+      const hint = cand.kind === 'flip'
+        ? (5 - (Math.abs(cand.cell.file - 1.5) + Math.abs(cand.cell.rank - 3.5))) * 2 : 0;
+      totals.set(key, (totals.get(key) ?? 0) + v + hint);
     }
   }
 

@@ -122,9 +122,11 @@
     .btn.is-off { opacity: .55; }
 
     #game-over { position: fixed; inset: 0; z-index: 80; display: none; align-items: center;
-      justify-content: center; background: rgba(5,6,8,.6); backdrop-filter: blur(3px); }
+      justify-content: center; background: rgba(5,6,8,.6); backdrop-filter: blur(3px);
+      pointer-events: none; }   /* 终局面板不挡 HUD 玩法按钮，允许终局直接切玩法 */
     #game-over.is-visible { display: flex; }
     .game-over-panel { position: relative; width: min(440px, 88vw); padding: 26px 28px;
+      pointer-events: auto;
       background: rgba(16,17,21,.96); border: 1px solid rgba(201,162,39,.5); border-radius: 16px;
       text-align: center; box-shadow: 0 20px 60px rgba(0,0,0,.6); }
     .game-over-panel.tone-win { border-color: #6fd6a8; }
@@ -211,14 +213,10 @@
       <span class="turn-meta">第 1 回合</span>
     </div>
     <div id="flip-status" class="flip-status" hidden></div>
-    <div id="flip-piece-states" class="flip-piece-states" hidden>
-      <div class="flip-state-row"><span class="flip-state-k">存活</span><span class="flip-state-v" id="flip-alive"></span></div>
-      <div class="flip-state-row"><span class="flip-state-k">击杀</span><span class="flip-state-v" id="flip-killed"></span></div>
-      <div class="flip-state-row"><span class="flip-state-k">剩余</span><span class="flip-state-v" id="flip-remain"></span></div>
-    </div>
     <div class="hud-timer">00:00</div>
-    <div class="captured-row"><span class="captured-label">吃黑</span><span class="captured-red"></span></div>
-    <div class="captured-row"><span class="captured-label">吃红</span><span class="captured-black"></span></div>
+    <div class="captured-row"><span class="captured-label" id="cap-label-kill">吃黑</span><span class="captured-red"></span></div>
+    <div class="captured-row"><span class="captured-label" id="cap-label-alive">吃红</span><span class="captured-black"></span></div>
+    <div class="captured-row" id="flip-remain-row" hidden><span class="captured-label">剩余</span><span class="captured-red" id="flip-remain-chips"></span></div>
   </aside>
 
   <!-- 将军横幅 -->
