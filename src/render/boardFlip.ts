@@ -21,10 +21,16 @@ export interface BoardFlipOpts {
 }
 
 let _flipping = false;
+let _handle: any = null;
 
 /** 当前是否有棋盘翻转转场在跑 */
 export function isBoardFlipping(): boolean {
   return _flipping;
+}
+
+/** 转场补间是否仍存活（区分「真在转」与「killAll / 世界时间冻结导致的假 flipping」） */
+export function isBoardFlippingAlive(): boolean {
+  return _flipping && !!_handle && !_handle.dead;
 }
 
 /**
@@ -33,6 +39,7 @@ export function isBoardFlipping(): boolean {
  */
 export function abortBoardFlip(): void {
   _flipping = false;
+  _handle = null;
 }
 
 export function playBoardFlip(opts: BoardFlipOpts): void {
@@ -46,12 +53,13 @@ export function playBoardFlip(opts: BoardFlipOpts): void {
     if (settled) return;
     settled = true;
     _flipping = false;
+    _handle = null;
   };
 
   _flipping = true;
   holder.rotation.x = 0;
 
-  animator.add({
+  _handle = animator.add({
     duration,
     lock: true,
     easing: Easing.easeInOutCubic,

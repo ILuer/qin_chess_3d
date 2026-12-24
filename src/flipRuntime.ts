@@ -16,7 +16,7 @@ import { animator, Easing } from './render/animator.ts';
 import { createBoard } from './render/boardMesh.ts';
 import { createFlipBoard } from './render/flipBoardMesh.ts';
 import { createFlipSilo, type FlipSiloHandle } from './render/flipSilo.ts';
-import { playBoardFlip, isBoardFlipping, abortBoardFlip } from './render/boardFlip.ts';
+import { playBoardFlip, isBoardFlipping, isBoardFlippingAlive, abortBoardFlip } from './render/boardFlip.ts';
 import { decideFlipAction } from './ai/flipEngine.ts';
 import { createFlipChain, chainTipHex, hexToBytes, bytesToHex, ChainVerifier, type FlipChain } from './net/flipChain.ts';
 import { encodeFlipWire, decodeFlipWire, isFlipWireText, type FlipWire, type FlipMode } from './net/flipWire.ts';
@@ -57,6 +57,8 @@ export interface FlipRuntimeHooks {
   playCombatMove(move: FlipMove, movingMesh: any, captureMesh: any, onComplete: () => void): void;
   /** 全面沿用象棋 RoutSequence 溃散终局演出 */
   playRoutEnd(winner: FlipSide, onComplete: () => void): void;
+  /** 切玩法前中止终局演出（其 worldDt=0 会冻结棋盘翻转补间） */
+  abortRout(): void;
 }
 
 type Snapshot = { board: FlipBoard; captured: FlipPiece[]; sideToMove: FlipSide; actions: FlipAction[] };
@@ -142,9 +144,9 @@ export class FlipRuntime {
 
   private isNet(): boolean { return !!this.hooks.getNetModeRole(); }
 
-  /** 补间被 animator.killAll 截断后，_flipping / transitioning 残留而 animator 已空闲 ⇒ 自愈 */
+  /** 补间被 killAll / 终局 worldDt=0 冻结后，_flipping / transitioning 残留 ⇒ 自愈 */
   private recoverStuckTransition(): void {
-    if (isBoardFlipping() && !animator.isBusy) abortBoardFlip();
+    if (isBoardFlipping() && !isBoardFlippingAlive()) abortBoardFlip();
     if (this.transitioning && !isBoardFlipping()) {
       this.transitioning = false;
       this.hooks.getInput()?.setEnabled?.(true);
@@ -207,6 +209,8 @@ export class FlipRuntime {
 
   async switchMode(target: FlipMode): Promise<void> {
     const wantFlip = target === 'flip';
+    // 🔴 终局溃散演出期间 worldDt=0 会冻结棋盘翻转补间；先中止演出恢复世界时间
+    this.hooks.abortRout?.();
     this.recoverStuckTransition();
     if (this.transitioning) return;   // 真转场进行中，防重入
     const holder = this.hooks.getBoardGroup();

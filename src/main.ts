@@ -3858,6 +3858,9 @@ async function boot(): Promise<void> {
           onBeat: (beat: string) => { if (beat === 'B2') onComplete(); },
           onComplete: () => onComplete()
         });
+      },
+      abortRout: () => {
+        if (routSequence && routSequence.active) routSequence.abort();
       }
     });
 

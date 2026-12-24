@@ -177,6 +177,9 @@ function assertCombatReuse(rt, main, silo, input, constants, moveAction, capture
   check(/playRoutEnd:[\s\S]{0,400}?routSequence\.play\(/.test(hooks),
     '必须沿用 routSequence.play 溃散终局演出');
   check(rt.includes('setCoordMapper(flipToWorld)'), '迷阵态必须覆写全局格→世界映射');
+  check(FLIP_ANIM.includes('isBoardFlippingAlive') && rt.includes('isBoardFlippingAlive()')
+    && rt.includes('this.hooks.abortRout?.()') && MAIN.includes('abortRout: () =>'),
+    '终局切玩法必须中止溃散演出并用存活判据自愈假 flipping');
   check(constants.includes('export function cellWorld(') && constants.includes('export function setCoordMapper('),
     'constants 必须提供可覆写 cellWorld 映射');
   check(moveAction.includes('cellWorld(') && captureAction.includes('cellWorld('),
