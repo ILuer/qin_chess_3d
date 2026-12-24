@@ -3,7 +3,7 @@
  *
  * 判据（源码契约）与被判对象（当前实现）不同源；每条判据都配原位突变负样本，
  * 证明判据确实会报警（非恒真）。防止回归：认输无终局画面、无法重开、无法第二回合、
- * 井盖文字非「秦风迷阵」或随视角倒读。
+ * 井盖文字非「秦风陷棋」或随视角倒读。
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -128,10 +128,10 @@ function assertNextGame(main, rt) {
   check(req.includes('this.resetLocalGame()'), 'requestNextGame 必须复位本地局面');
 }
 
-/** ⑦ 井盖「秦风迷阵」竖排 + 随视角正向可读 */
+/** ⑦ 井盖「秦风陷棋」竖排 + 随视角正向可读 */
 function assertSiloText(silo, rt) {
   const tex = fnBody(silo, 'createFlipSiloTexture');
-  for (const ch of ['秦', '风', '迷', '阵']) check(tex.includes("'" + ch + "'"), '井盖贴图必须刻「' + ch + '」');
+  for (const ch of ['秦', '风', '陷', '棋']) check(tex.includes("'" + ch + "'"), '井盖贴图必须刻「' + ch + '」');
   check(/VERTICAL_COLUMNS\s*=\s*GLYPH_H\s*>=\s*GLYPH_W/.test(silo), '竖排须按规格尺寸派生');
   const face = fnBody(silo, 'faceCamera');
   check(/Math\.atan2\(dx,\s*dz\)/.test(face), 'faceCamera 必须按相机水平方位 Math.atan2(dx,dz) 求 yaw');
@@ -215,7 +215,7 @@ okPositive('AI 落定解锁：aiBusy 在终局分支外清零', () => assertAiUn
 okPositive('面板接线：onFlipGameOver + hooks 注入', () => assertPanelHook(MAIN));
 okPositive('重开清理：gameOver / 面板 / flipBusy / endReason 归零', () => assertResetClean(MAIN, RT));
 okPositive('第二回合：matchSession 局号递增 + flip-next 广播', () => assertNextGame(MAIN, RT));
-okPositive('井盖「秦风迷阵」竖排 + 视角正向可读', () => assertSiloText(SILO, RT));
+okPositive('井盖「秦风陷棋」竖排 + 视角正向可读', () => assertSiloText(SILO, RT));
 okPositive('切换玩法即重新开局（含同玩法与转场中断自愈）', () => assertSwitchResets(RT, MAIN, FLIP_ANIM));
 okPositive('全面沿用象棋动作演出 + 4×8 坐标映射 + 井盖几何共享', () =>
   assertCombatReuse(RT, MAIN, SILO, INPUT, CONSTANTS, MOVE_ACTION, CAPTURE_ACTION));
@@ -255,7 +255,7 @@ okNegative('负样本：井盖文字不随视角旋转必须被拒', () => {
   assert.notEqual(s, SILO);
   assert.throws(() => assertSiloText(s, RT), /atan2/);
 });
-okNegative('负样本：井盖只剩「迷阵」二字必须被拒', () => {
+okNegative('负样本：井盖只剩「陷棋」二字必须被拒', () => {
   const s = SILO.split("drawGlyph(ctx, '秦'").join("drawGlyph(ctx, '迷'");
   assert.notEqual(s, SILO);
   assert.throws(() => assertSiloText(s, RT), /秦/);

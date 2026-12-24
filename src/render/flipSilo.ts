@@ -1,10 +1,10 @@
 /**
- * src/render/flipSilo.ts —— 秦风·迷阵「发射井井盖」暗棋造型
+ * src/render/flipSilo.ts —— 秦风·陷棋「发射井井盖」暗棋造型
  *
  * 契约：docs/flip/01-模块契约.md §12
  *   createFlipSilo(file, rank) -> FlipSiloHandle
- *   createFlipSiloTexture()   -> 全局缓存单一 CanvasTexture「秦风迷阵」字样
- *   左瓣「秦风」、右瓣「迷阵」；按盖面规格决定竖排 / 横排；
+ *   createFlipSiloTexture()   -> 全局缓存单一 CanvasTexture「秦风陷棋」字样
+ *   左瓣「秦风」、右瓣「陷棋」；按盖面规格决定竖排 / 横排；
  *   盖面绕 Y 随视角旋转，文字方向时刻正向可读。
  *
  * 🔴 盲性红线：
@@ -40,7 +40,7 @@ const LEAF_Y = 0.034;
 const SLIDE = 0.48;
 const GLYPH_W = LEAF_R;
 const GLYPH_H = LEAF_R * 2;
-/** 盖面高宽比足以竖排两字时走「秦风 / 迷阵」左右竖排；否则同两词左右横排 */
+/** 盖面高宽比足以竖排两字时走「秦风 / 陷棋」左右竖排；否则同两词左右横排 */
 const VERTICAL_COLUMNS = GLYPH_H >= GLYPH_W * 1.8;
 const TEX_SIZE = 512;
 
@@ -76,8 +76,8 @@ function drawGlyph(ctx: any, ch: string, x: number, y: number, fs: number): void
 }
 
 /**
- * 「秦风迷阵」四字刻纹：左半贴图对应左瓣、右半对应右瓣（见 makeGlyphPlane）。
- * 规格高宽比 ≥1.8 时每行两字竖排：左瓣「秦风」、右瓣「迷阵」；
+ * 「秦风陷棋」四字刻纹：左半贴图对应左瓣、右半对应右瓣（见 makeGlyphPlane）。
+ * 规格高宽比 ≥1.8 时每行两字竖排：左瓣「秦风」、右瓣「陷棋」；
  * 否则两词各自横排于本瓣。全局缓存单一 CanvasTexture，与 32 枚井盖共享。
  */
 export function createFlipSiloTexture(): any {
@@ -95,15 +95,15 @@ export function createFlipSiloTexture(): any {
       const botY = TEX_SIZE * 0.70;
       drawGlyph(ctx, '秦', leftX, topY, fs);
       drawGlyph(ctx, '风', leftX, botY, fs);
-      drawGlyph(ctx, '迷', rightX, topY, fs);
-      drawGlyph(ctx, '阵', rightX, botY, fs);
+      drawGlyph(ctx, '陷', rightX, topY, fs);
+      drawGlyph(ctx, '棋', rightX, botY, fs);
     } else {
       const fs = TEX_SIZE * 0.22;
       const y = TEX_SIZE * 0.5;
       drawGlyph(ctx, '秦', leftX - fs * 0.55, y, fs);
       drawGlyph(ctx, '风', leftX + fs * 0.55, y, fs);
-      drawGlyph(ctx, '迷', rightX - fs * 0.55, y, fs);
-      drawGlyph(ctx, '阵', rightX + fs * 0.55, y, fs);
+      drawGlyph(ctx, '陷', rightX - fs * 0.55, y, fs);
+      drawGlyph(ctx, '棋', rightX + fs * 0.55, y, fs);
     }
     const tex = new THREE.CanvasTexture(cv);
     tex.wrapS = THREE.ClampToEdgeWrapping;

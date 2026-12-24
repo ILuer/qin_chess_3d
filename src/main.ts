@@ -2339,8 +2339,8 @@ function netNextGame(): void {
     hud.showToast('战绩摘要尚未对齐，暂不能开下一局', 'warn'); return;
   }
   if (flipRuntime?.active) {
-    if (flipRuntime.requestNextGame()) hud.showToast('迷阵下一局开始', 'success', 2.4);
-    else hud.showToast('无法开始迷阵下一局', 'warn');
+    if (flipRuntime.requestNextGame()) hud.showToast('陷棋下一局开始', 'success', 2.4);
+    else hud.showToast('无法开始陷棋下一局', 'warn');
     return;
   }
   ms.nextGame();             // 🔴 唯一递增点
@@ -2745,7 +2745,7 @@ async function shareRoomLink(link: string): Promise<void> {
   const nav = navigator as Navigator & { share?: (data: { title?: string; text?: string; url?: string }) => Promise<void> };
   if (typeof nav.share === 'function') {
     try {
-      await nav.share({ title: '秦棋 · 3D 中国象棋', text: '点开链接直接加入我的对局：', url: link });
+      await nav.share({ title: '秦风 · 3D 列棋', text: '点开链接直接加入我的对局：', url: link });
       return;
     } catch (e) {
       if ((e as { name?: string })?.name === 'AbortError') return;   // 用户主动取消，不兜底
