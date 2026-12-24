@@ -3791,6 +3791,8 @@ async function boot(): Promise<void> {
         pieceMeshes = [];
         gameOver = false;
         hud.hideGameOver();
+        // 🔴 引用计数 dispose 可能不从父容器摘净（存档恢复残局时实测 31+32=63），显式清空
+        if (sceneSys) while (sceneSys.piecesGroup.children.length) sceneSys.piecesGroup.remove(sceneSys.piecesGroup.children[0]);
         if (cachedPieceNodes && cachedPieceNodes.length) {
           // 复挂缓存棋子（零 createPieceMesh / 零模板重建），只复位瞬态变换与选中/演出状态
           for (const m of cachedPieceNodes) {
