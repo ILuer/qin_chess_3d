@@ -144,4 +144,28 @@ ok('源码：房主自动接入观众与手动接入同语义，且不污染 con
   assert.ok(fn.includes("t: 'session'"), '自动接入观众连通后必须推送权威快照');
 });
 
+ok('源码：扫码加入按钮位于「加入对局」右侧，扫码浮层含视频与回退入口', () => {
+  const html = loadHtml();
+  const roles = html.indexOf('id="net-roles"');
+  const guest = html.indexOf('data-role="guest"');
+  const scan = html.indexOf('id="btn-net-scan"');
+  const spec = html.indexOf('data-role="spectator"');
+  assert.ok(roles >= 0 && guest > roles && scan > guest && spec > scan, '扫码按钮必须紧跟「加入对局」按钮之后（右侧）');
+  assert.ok(html.includes('id="qr-scan-modal"'), '缺少扫码浮层');
+  assert.ok(html.includes('id="qr-scan-video"'), '扫码浮层缺少摄像头视频元素');
+  assert.ok(html.includes('id="btn-qr-scan-manual"'), '扫码浮层缺少手动加入回退按钮');
+  assert.ok(html.includes('id="ic-scan"'), '缺少扫码图标 symbol');
+});
+
+ok('源码：扫码走动态 import（不增首屏体积），识别文本交 main 解析房间协议', () => {
+  const hud = loadSrc('src/ui/hud.ts');
+  const main = loadSrc('src/main.ts');
+  assert.match(hud, /await import\('\.\.\/qrScan\.ts'\)/, 'hud 必须动态 import qrScan（懒加载 chunk）');
+  assert.equal(/^import[^\n]*qrScan/m.test(hud), false, 'hud 不得静态 import qrScan');
+  assert.equal(/jsqr|qrScan/.test(main.split('\n').filter(l => /^import\s/.test(l)).join('\n')), false, 'main 不得静态 import qrScan/jsqr');
+  assert.match(main, /onNetScanText: \(text: string\) => netHandleScannedText\(text\)/, 'main 必须接线扫码文本回调');
+  assert.match(main, /function netHandleScannedText[\s\S]{0,240}parseRoomQrText\(text\)/, '扫码文本必须先经 parseRoomQrText 协议解析');
+  assert.match(main, /function attachRoomLinkToCurrent[\s\S]{0,900}startSignalTransport\(target\)/, '已选角未连接时扫码应接入当前会话并自动走信令');
+});
+
 console.log(`[netux] 通过 ${pass} 项`);

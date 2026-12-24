@@ -65,7 +65,8 @@ import {
 // 房间链接/扫码紧凑码：点开链接自动进入对应角色，二维码供手机互扫
 import {
   decodeRoomLink, decodeRoomCode, encodeRoomLink,
-  encodeRoomShortLink, createRoomSecret, type RoomLink, type RoomLinkRole
+  encodeRoomShortLink, createRoomSecret, parseRoomQrText,
+  type RoomLink, type RoomLinkRole
 } from './net/roomLink.ts';
 // 二维码渲染：紧凑码 → QR 矩阵 → SVG data URL（<img src>，不碰 innerHTML）
 import { encodeQr, qrToSvg } from './qr.ts';
@@ -1686,6 +1687,38 @@ async function netSpectatorJoinRequest(): Promise<void> {
 }
 
 /**
+ * 扫码成功回调：把识别出的文本还原为 RoomLink 并接入联机流程。
+ * - 尚未选角色（idle）：等价「点开房间链接」，直接进入 guest/spectator 自动握手；
+ * - 已经点了「加入对局 / 观战」但尚未连接：把房间坐标接到当前会话再走信令（免退出重来）；
+ * - 已连接 / 角色不符：提示先离开。
+ */
+function netHandleScannedText(text: string): void {
+  const link = parseRoomQrText(text);
+  if (!link) { hud.showToast('未识别到本游戏的房间二维码，请对准房主分享的二维码重试', 'warn', 3.4); return; }
+  const target: 'guest' | 'spectator' = link.role === 'spectator' ? 'spectator' : 'guest';
+  if (!net.modeRole) { enterFromRoomLink(link); return; }
+  if (attachRoomLinkToCurrent(link, target)) return;
+  hud.showToast('已在联机对局中，请先离开当前对局再扫码加入', 'warn', 3.6);
+}
+
+/** 把扫到的房间坐标接到「已选角但未连接」的当前会话；不可接入返回 false。 */
+function attachRoomLinkToCurrent(link: RoomLink, target: 'guest' | 'spectator'): boolean {
+  if (net.modeRole !== target || net.ready || net.signalTransport || net.halted) return false;
+  if (!link.sig) {
+    hud.showToast('该二维码是离线房间链接（无公共信令），仍需对方发对局码手动加入', 'warn', 4);
+    return true;
+  }
+  net.roomId = link.rid;
+  if (net.session) { net.session.roomId = link.rid; net.session.gameIndex = link.g; }
+  net.roomSecret = link.sec;
+  net.signalUrl = link.sig;
+  netRefreshPhase('signal-connecting', '', '');
+  startSignalTransport(target);
+  hud.showToast('已扫码识别房间，正在自动连接…', 'info', 3);
+  return true;
+}
+
+/**
  * 启动公共信令：以链接提供的 sig 为首选 broker，按房间号派生 topic 订阅。
  * 收到的加密帧经 onAutoSignal 自动推进握手（host/guest 对战链路；观战仍需手动三步）。
  */
@@ -3177,6 +3210,7 @@ function netLeave(): void {
   netClearUndoPending();
   preflightRound++;  // 作废在途预检回调，避免离场后浮层又冒出来
   hud.hidePreflight();
+  hud.closeQrScan?.();   // 离场同时关摄像头扫码，避免相机长开耗电/隐私误解
   if (net.peer) net.peer.close();
   for (const sp of net.spectators) sp.peer.close();
   net.spectators.length = 0;
@@ -3346,6 +3380,9 @@ async function boot(): Promise<void> {
     onNetNicknameChange: (value: string): void => { saveSettings({ nickname: String(value || '').slice(0, 24) }); },
     // T-002：联机面板回调（UI 只派发语义动作，逻辑留在 main / net 层）
     onNetRole: (role: string) => netBegin(role as Role),
+    // 扫码加入：识别文本 → 房间链接解析 → 自动入房；手动回退 = 走「加入对局」手动贴码流程
+    onNetScanText: (text: string) => netHandleScannedText(text),
+    onQrScanManualFallback: () => { if (!net.modeRole) netBegin('guest'); },
     onNetOffer: () => { void netOffer(); },
     onNetAnswer: () => { void netAnswer(); },
     onNetConnect: () => { void netConnect(); },

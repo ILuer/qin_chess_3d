@@ -186,6 +186,7 @@
       <symbol id="ic-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
       <symbol id="ic-send" viewBox="0 0 24 24"><path d="M3 12l18-8-6 18-3-7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
       <symbol id="ic-horn" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9z" fill="currentColor"/><path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+      <symbol id="ic-scan" viewBox="0 0 24 24"><path d="M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 12h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
     </defs>
   </svg>
 
@@ -346,7 +347,13 @@
       </div>
       <div id="net-roles" class="net-roles" role="group" aria-label="选择角色">
         <button class="net-role btn" type="button" data-role="host">创建对局（执红）</button>
-        <button class="net-role btn" type="button" data-role="guest">加入对局（执黑）</button>
+        <!-- 加入对局 + 扫码 合并为分段按钮组：扫码紧贴「加入对局」右侧（同一动作的两种入房方式） -->
+        <div class="net-role-join">
+          <button class="net-role btn net-role-guest" type="button" data-role="guest">加入对局（执黑）</button>
+          <button id="btn-net-scan" class="btn net-scan-btn" type="button" aria-label="扫码加入对局" title="扫码加入对局">
+            <svg class="fn-icon" aria-hidden="true"><use href="#ic-scan"/></svg>
+          </button>
+        </div>
         <button class="net-role btn" type="button" data-role="spectator">观战（只读）</button>
       </div>
       <div class="net-status" id="net-status">未选择角色</div>
@@ -393,6 +400,26 @@
       <p class="net-hint">房间二维码与链接可随时分享（可切换对战/观战邀请）；只有连不上时才需要用「离线手动模式」互贴对局码。</p>
     </div>
   </div>
+
+  <!-- 扫码加入对局浮层：摄像头预览 + 取景框；识别到房间二维码即自动入房。页面不出设备。 -->
+  <div id="qr-scan-backdrop" class="qr-scan-backdrop" aria-hidden="true"></div>
+  <section id="qr-scan-modal" class="qr-scan-modal" role="dialog" aria-modal="true" aria-labelledby="qr-scan-title" aria-hidden="true">
+    <header class="qr-scan-head">
+      <span id="qr-scan-title" class="export-title">扫码加入对局</span>
+      <button id="btn-qr-scan-close" class="panel-close" type="button" aria-label="关闭扫码">×</button>
+    </header>
+    <div class="qr-scan-body">
+      <div class="qr-scan-view">
+        <video id="qr-scan-video" class="qr-scan-video" playsinline muted></video>
+        <div class="qr-scan-frame" aria-hidden="true"></div>
+      </div>
+      <p id="qr-scan-hint" class="qr-scan-hint">正在启动摄像头…</p>
+      <div class="qr-scan-actions">
+        <button id="btn-qr-scan-switch" class="btn" type="button">切换镜头</button>
+        <button id="btn-qr-scan-manual" class="btn btn-primary" type="button">手动加入</button>
+      </div>
+    </div>
+  </section>
 
   <!-- 联机会话面板：仅联机态显示。顶部分「聊天 / 身份」两个 Tab，各管一件事，避免把身份/保险箱/安全码/聊天全堆一列。 -->
   <section id="im-dock" class="im-dock" aria-hidden="true">

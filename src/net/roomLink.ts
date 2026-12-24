@@ -178,6 +178,33 @@ export function decodeRoomCode(code: string): RoomLink | null {
   } catch (e) { return null; }
 }
 
+/**
+ * 扫码结果解析：把摄像头/图片识别出的文本还原为 RoomLink。
+ * 兼容四类输入：
+ *   - 完整房间链接（#qin=<base64url(json)>，可带其它 query/hash）
+ *   - 扫码短链（#qin=Q1<紧凑码>）
+ *   - 裸 fragment（qin=Q1...）与裸紧凑码（Q1...）
+ * 非本协议 / 坏数据一律 null（调用方提示「未识别到本游戏的房间二维码」）。
+ */
+export function parseRoomQrText(raw: string): RoomLink | null {
+  const s = String(raw || '').trim();
+  if (!s || s.length > 4096) return null;
+  const direct = decodeRoomLink(s);
+  if (direct) return direct;
+  // 短链 / 裸 fragment：在任意位置找 qin=Q1... 或独立出现的 Q1...
+  const hashIdx = s.indexOf('#');
+  const frag = hashIdx >= 0 ? s.slice(hashIdx + 1) : s;
+  for (const part of frag.split('&')) {
+    const eq = part.indexOf('=');
+    const val = (eq >= 0 ? part.slice(eq + 1) : part).trim();
+    if (val.startsWith(ROOM_CODE_PREFIX)) {
+      const code = decodeRoomCode(val);
+      if (code) return code;
+    }
+  }
+  return null;
+}
+
 /** 把紧凑码还原成可点开的完整链接（baseUrl 由调用方给当前站点根）。 */
 export function roomCodeToLink(code: string, baseUrl: string): string | null {
   const link = decodeRoomCode(code);

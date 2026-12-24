@@ -15,7 +15,7 @@
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   X-Frame-Options: SAMEORIGIN
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self' wss://broker-cn.emqx.io:8084 wss://broker.codenow.cn:8084 wss://broker.emqx.io:8084 wss://mqtt.eclipseprojects.io:443 wss://broker.hivemq.com:8884
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; connect-src 'self' wss://broker-cn.emqx.io:8084 wss://broker.codenow.cn:8084 wss://broker.emqx.io:8084 wss://mqtt.eclipseprojects.io:443 wss://broker.hivemq.com:8884
 
 # 入口 HTML 不缓存，保证部署后立即生效
 /index.html
@@ -83,4 +83,4 @@
 # 故 script-src / style-src 放开 'unsafe-inline'；worker-src 放开 blob:（AI module worker）；
 # img-src 放开 data: blob:（CanvasTexture）；connect-src 额外放行五个公共信令 broker。
 # 已启用值：
-#   Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self' wss://broker-cn.emqx.io:8084 wss://broker.codenow.cn:8084 wss://broker.emqx.io:8084 wss://mqtt.eclipseprojects.io:443 wss://broker.hivemq.com:8884
+#   Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; connect-src 'self' wss://broker-cn.emqx.io:8084 wss://broker.codenow.cn:8084 wss://broker.emqx.io:8084 wss://mqtt.eclipseprojects.io:443 wss://broker.hivemq.com:8884

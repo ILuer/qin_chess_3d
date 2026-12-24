@@ -46,4 +46,13 @@ ok('保留 ?webgpu=1 / ?webgpu=0 强制覆盖（便于对拍排查）', () => {
   assert.match(scene, /q === '0'/);
 });
 
+ok('扫码解码器（jsQR）不进首屏：仅动态 import 懒加载', () => {
+  const main = load('src/main.ts');
+  const hud = load('src/ui/hud.ts');
+  assert.match(hud, /await import\('\.\.\/qrScan\.ts'\)/, 'hud 需动态 import qrScan');
+  const staticImports = (src) => src.split('\n').filter(l => /^import\s/.test(l)).join('\n');
+  assert.equal(/qrScan|jsqr/.test(staticImports(main)), false, 'main 不得静态引入扫码/解码器');
+  assert.equal(/qrScan|jsqr/.test(staticImports(hud)), false, 'hud 不得静态引入扫码/解码器');
+});
+
 console.log(`\nFIRSTLOAD: ${pass} passed`);

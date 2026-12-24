@@ -317,6 +317,15 @@ export class HUD {
   netPanel: any;
   netRoles: any;        // 三个 .net-role 角色按钮
   netRolesBox: any;     // 角色选择容器（仅 idle 显示）
+  btnNetScan: any;      // 「加入对局」右侧的扫码按钮
+  qrScanModal: any;     // 扫码加入浮层
+  qrScanBackdrop: any;
+  qrScanVideo: any;
+  qrScanHint: any;
+  btnQrScanClose: any;
+  btnQrScanSwitch: any;
+  btnQrScanManual: any;
+  _qrScanCtl: { stop: () => void; switchCamera: () => void } | null = null;
   netNickname: any;
   netCodeField: any;    // code 输入框那一 .net-field 容器（含 label）
   netCodeLabel: any;    // ① label 文案
@@ -531,6 +540,14 @@ export class HUD {
     this.netPanel = $('#net-panel');
     this.netRoles = Array.from(document.querySelectorAll('.net-role'));
     this.netRolesBox = $('#net-roles');
+    this.btnNetScan = $('#btn-net-scan');
+    this.qrScanModal = $('#qr-scan-modal');
+    this.qrScanBackdrop = $('#qr-scan-backdrop');
+    this.qrScanVideo = $('#qr-scan-video');
+    this.qrScanHint = $('#qr-scan-hint');
+    this.btnQrScanClose = $('#btn-qr-scan-close');
+    this.btnQrScanSwitch = $('#btn-qr-scan-switch');
+    this.btnQrScanManual = $('#btn-qr-scan-manual');
     this.netNickname = $('#net-nickname');
     this.netCodeField = $('#net-code-field');
     this.netCodeLabel = $('#net-code-label');
@@ -772,6 +789,15 @@ export class HUD {
         if (this.opts.onNetRole) this.opts.onNetRole(String((btn as HTMLElement).dataset.role || ''));
       });
     }
+    // 扫码加入（「加入对局」右侧按钮）：懒加载摄像头/解码模块 → 识别文本交 main 解析入房。
+    if (this.btnNetScan) this.btnNetScan.addEventListener('click', () => { void this.openQrScan(); });
+    if (this.btnQrScanClose) this.btnQrScanClose.addEventListener('click', () => this.closeQrScan());
+    if (this.qrScanBackdrop) this.qrScanBackdrop.addEventListener('click', () => this.closeQrScan());
+    if (this.btnQrScanSwitch) this.btnQrScanSwitch.addEventListener('click', () => { this._qrScanCtl?.switchCamera?.(); });
+    if (this.btnQrScanManual) this.btnQrScanManual.addEventListener('click', () => {
+      this.closeQrScan();
+      this.opts.onQrScanManualFallback?.();
+    });
     const netBind = (el: any, action: string) => {
       if (!el) return;
       el.addEventListener('click', () => { if (this.opts[action]) this.opts[action](); });
@@ -1681,6 +1707,62 @@ export class HUD {
     const link = this.netLink ? String((this.netLink as HTMLTextAreaElement).value || '') : '';
     if (!link) { this.showToast('请先生成房间链接', 'warn'); return; }
     this.opts.onNetLinkCopy?.(link);
+  }
+
+  // —— 扫码加入（摄像头） ——
+
+  private setQrScanHint(text: string, isError = false): void {
+    if (!this.qrScanHint) return;
+    this.qrScanHint.textContent = text;
+    this.qrScanHint.classList.toggle('is-error', !!isError);
+  }
+
+  /**
+   * 打开扫码浮层：动态 import('../qrScan.ts') —— 含 jsQR 的懒加载 chunk 只有点扫码才下载
+   * （单机/普通联机用户零下载，首屏体积不变）。关闭时立即停摄像头并释放轨道。
+   */
+  async openQrScan(): Promise<void> {
+    if (!this.qrScanModal || this.qrScanModal.classList.contains('is-visible')) return;
+    this.qrScanModal.classList.add('is-visible');
+    this.qrScanModal.setAttribute('aria-hidden', 'false');
+    if (this.qrScanBackdrop) {
+      this.qrScanBackdrop.classList.add('is-visible');
+      this.qrScanBackdrop.setAttribute('aria-hidden', 'false');
+    }
+    this.setQrScanHint('正在启动摄像头…');
+    try {
+      const mod = await import('../qrScan.ts');
+      if (!this.qrScanModal.classList.contains('is-visible')) return;  // 加载期间已被关闭
+      this._qrScanCtl?.stop?.();
+      this._qrScanCtl = mod.startQrScanner({
+        video: this.qrScanVideo as HTMLVideoElement,
+        onDetect: (text: string) => {
+          this.closeQrScan();
+          this.opts.onNetScanText?.(text);
+        },
+        onError: (msg: string) => {
+          if (!this.qrScanModal.classList.contains('is-visible')) return;
+          this.setQrScanHint(msg, true);
+        }
+      });
+      this.setQrScanHint('对准房主分享的房间二维码，识别后自动进入');
+    } catch (e) {
+      this.setQrScanHint('扫码模块加载失败，请检查网络后重试，或改用手动加入', true);
+    }
+  }
+
+  /** 关闭扫码浮层并释放摄像头（仅可见时操作，可安全重复调用）。 */
+  closeQrScan(): void {
+    try { this._qrScanCtl?.stop?.(); } catch (e) { /* 忽略 */ }
+    this._qrScanCtl = null;
+    if (this.qrScanModal) {
+      this.qrScanModal.classList.remove('is-visible');
+      this.qrScanModal.setAttribute('aria-hidden', 'true');
+    }
+    if (this.qrScanBackdrop) {
+      this.qrScanBackdrop.classList.remove('is-visible');
+      this.qrScanBackdrop.setAttribute('aria-hidden', 'true');
+    }
   }
 
   /** 一键分享房间：优先系统分享面板（onNetShare 内调用 navigator.share），不支持时由 main 回退复制。 */
