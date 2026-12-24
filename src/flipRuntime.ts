@@ -52,9 +52,9 @@ export interface FlipRuntimeHooks {
   syncControls(): void;
   onGameOver(info: any): void;
   onGameReset(): void;
-  /** 全面沿用列棋 CombatDirector 走子/吃子演出（步态、接近、击打、消散） */
+  /** 全面沿用象棋 CombatDirector 走子/吃子演出（步态、接近、击打、消散） */
   playCombatMove(move: FlipMove, movingMesh: any, captureMesh: any, onComplete: () => void): void;
-  /** 全面沿用列棋 RoutSequence 溃散终局演出 */
+  /** 全面沿用象棋 RoutSequence 溃散终局演出 */
   playRoutEnd(winner: FlipSide, onComplete: () => void): void;
 }
 
@@ -70,7 +70,7 @@ export class FlipRuntime {
   readonly hooks: FlipRuntimeHooks;
   /** 当前画面是否为陷棋（boot 默认 false） */
   active = false;
-  /** 房间级玩法契约（默认列棋） */
+  /** 房间级玩法契约（默认象棋） */
   requestedMode: FlipMode = 'xiangqi';
   state: FlipState | null = null;
 
@@ -170,7 +170,7 @@ export class FlipRuntime {
   setRequestedMode(mode: FlipMode, withTransition = false): void {
     this.requestedMode = mode;
     if (this.modeSelect) this.modeSelect.value = mode;
-    if (this.btnMode) this.btnMode.textContent = mode === 'flip' ? '玩法：陷棋' : '玩法：列棋';
+    if (this.btnMode) this.btnMode.textContent = mode === 'flip' ? '玩法：陷棋' : '玩法：象棋';
     this.syncModeHint();
     if (withTransition && this.active !== (mode === 'flip')) void this.switchMode(mode);
   }
@@ -191,7 +191,7 @@ export class FlipRuntime {
       return;
     }
     const canPropose = role !== 'spectator' && !this.active && this.requestedMode !== 'flip';
-    this.modeHint.textContent = `当前玩法：${this.requestedMode === 'flip' ? '陷棋（暗棋）' : '列棋'}${role === 'spectator' ? '（观战只读）' : ''}`;
+    this.modeHint.textContent = `当前玩法：${this.requestedMode === 'flip' ? '陷棋（暗棋）' : '象棋'}${role === 'spectator' ? '（观战只读）' : ''}`;
     if (this.modeProposeBtn) this.modeProposeBtn.hidden = !(role !== 'spectator' && this.hooks.getNet()?.ready);
     // 对局进行中禁止切玩法：按钮显隐由 ready 与 active 共同决定（提议到达时再 toast 拒绝）
     if (this.modeProposeBtn) this.modeProposeBtn.title = canPropose ? '提议切换玩法' : '';
@@ -230,6 +230,7 @@ export class FlipRuntime {
       else {
         setCoordMapper();
         this.hooks.getEffects()?.setHintLayer?.();
+        this.hooks.getHud()?.setRuleMode?.('xiangqi');
         this.active = false;
         this.state = null;
         this.snapshots = [];
@@ -237,7 +238,7 @@ export class FlipRuntime {
         this.hooks.onGameReset();
         this.hooks.resetXiangqiBoard();
       }
-      this.toast(wantFlip ? '陷棋已重新开局' : '列棋已重新开局', 'info', 2.2);
+      this.toast(wantFlip ? '陷棋已重新开局' : '象棋已重新开局', 'info', 2.2);
       this.syncModeHint();
       return;
     }
@@ -246,7 +247,7 @@ export class FlipRuntime {
     this.hooks.getInput()?.setEnabled?.(false);
     this.clearSelection();
     this.requestedMode = target;
-    if (this.btnMode) this.btnMode.textContent = wantFlip ? '玩法：陷棋' : '玩法：列棋';
+    if (this.btnMode) this.btnMode.textContent = wantFlip ? '玩法：陷棋' : '玩法：象棋';
     if (this.flipStatus) this.flipStatus.hidden = !wantFlip;
     if (this.flipPieceStates) this.flipPieceStates.hidden = !wantFlip;
 
@@ -266,6 +267,7 @@ export class FlipRuntime {
         } else {
           setCoordMapper();
           this.hooks.getEffects()?.setHintLayer?.();
+          this.hooks.getHud()?.setRuleMode?.('xiangqi');
           holder.add(createBoard());
           this.active = false;
           this.state = null;
@@ -286,6 +288,7 @@ export class FlipRuntime {
 
   /** 进入陷棋：建立 32 暗格初始态并布置井盖 */
   enterFlipState(): void {
+    this.hooks.getHud()?.setRuleMode?.('flip');   // 帮助面板规则随玩法切换
     setCoordMapper(flipToWorld);   // 棋子演出 / 落点提示 / 阻塞叉 / 声像全走 4×8 坐标
     // 落点/击杀提示抬到井盖之上（0.0605）、明棋之下（靠深度测试被明棋遮挡）
     this.hooks.getEffects()?.setHintLayer?.(0.068, 4);
@@ -554,7 +557,7 @@ export class FlipRuntime {
       this.updateHud();
       this.afterAction();
     };
-    // 全面沿用列棋 CombatDirector：步态接地 / 接近 / 击打 / 吃子消散 / 冲击等级
+    // 全面沿用象棋 CombatDirector：步态接地 / 接近 / 击打 / 吃子消散 / 冲击等级
     this.hooks.playCombatMove(move, mesh, victim, finish);
     if (!fromRemote && this.isNet()) this.sendFlipMove(move);
     return true;
@@ -618,7 +621,7 @@ export class FlipRuntime {
     return true;
   }
 
-  /** 终局溃散演出（沿用列棋 RoutSequence），演出后弹出终局面板 */
+  /** 终局溃散演出（沿用象棋 RoutSequence），演出后弹出终局面板 */
   private finishWithRout(): void {
     const w = this.endResult()?.winner ?? 'r';
     this.hooks.playRoutEnd(w, () => this.reportGameOver());
@@ -749,7 +752,7 @@ export class FlipRuntime {
 
   /** 观众白名单扇出：只转发 FlipWire 合法帧（结构上不含暗棋身份） */
   fanoutToSpectators(text: string): void {
-    if (!decodeFlipWire(text)) return;   // 白名单：拒绝任何列棋原帧或未知字段
+    if (!decodeFlipWire(text)) return;   // 白名单：拒绝任何象棋原帧或未知字段
     this.hooks.fanoutSpectators(text);
     this.pushPublicStateToSpectators();
   }
@@ -774,7 +777,7 @@ export class FlipRuntime {
     return out;
   }
 
-  /** 收到联机帧；mode-* 可在列棋态提前到达 */
+  /** 收到联机帧；mode-* 可在象棋态提前到达 */
   handleWire(text: string): void {
     const w = decodeFlipWire(text);
     if (!w) { this.toast('收到无法识别的陷棋联机消息', 'warn'); return; }
@@ -787,7 +790,7 @@ export class FlipRuntime {
           return;
         }
         this.modeProposal = { mode: w.mode, from: w.from };
-        this.toast(`对方提议切换玩法为「${w.mode === 'flip' ? '陷棋' : '列棋'}」`, 'info', 4);
+        this.toast(`对方提议切换玩法为「${w.mode === 'flip' ? '陷棋' : '象棋'}」`, 'info', 4);
         return;
       }
       case 'mode-accept': {
@@ -913,7 +916,7 @@ export class FlipRuntime {
     const seat = this.mySeatOf();
     if (!seat) return;
     this.send({ t: 'mode-propose', mode: target, from: seat });
-    this.toast(`已提议切换玩法为「${target === 'flip' ? '陷棋' : '列棋'}」，等待对方确认`, 'info', 3);
+    this.toast(`已提议切换玩法为「${target === 'flip' ? '陷棋' : '象棋'}」，等待对方确认`, 'info', 3);
   }
 
   /** 响应对方玩法提议（由 UI 确认按钮/快捷键调用） */

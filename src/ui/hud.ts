@@ -29,6 +29,18 @@ export const RULE_CHEATSHEET = [
   ['兵 / 卒', '过河前只能向前一步；过河后可向前或左右横走一步；任何时候都不能后退。']
 ];
 
+/** 陷棋（暗棋）规则速查：按玩法切换，与象棋走子规则完全隔离 */
+export const FLIP_RULE_CHEATSHEET = [
+  ['玩法总则', '4×8 共 32 格全暗开局，暗棋身份在翻开前不存在；翻棋占用一回合，翻开瞬间才从牌池抽取。'],
+  ['帥 / 將', '横竖 1 格走空 / 暗格；8 邻敌明棋均可吃。无擒将概念，终局为「溃散」。'],
+  ['仕 / 士 · 相 / 象 · 馬', '斜走 1 格（可压暗格形成叠放）；叠放下层暗棋身份仍不可见，需先移走上方明棋才可翻。'],
+  ['兵 / 卒', '横竖 1 格走空 / 暗格（可压暗）。'],
+  ['俥 / 車 · 炮 / 砲', '非吃子仅横竖 1 格；吃子按射线：车越空 / 暗格吃第一枚明棋，炮隔第一枚明棋吃第二枚。暗棋不挡路、不作炮架。'],
+  ['悔棋下限', '只能退到最近一次翻棋之后；翻棋结果不可撤回，翻棋次数单调不回退。'],
+  ['胜负判定', '某方明棋为 0 且（无可翻暗格或牌池无该方棋子）→ 负；有明棋但无任何合法动作（含翻棋）→ 困毙负。'],
+  ['状态面板', '存活＝场上明棋；击杀＝已吃明棋；剩余＝牌池暗牌数（身份不公开）。']
+];
+
 /** 快捷键说明 */
 export const SHORTCUTS = [
   ['R', '复位视角'],
@@ -311,6 +323,8 @@ export class HUD {
   helpPanel: any;
   helpToggle: any;
   helpContent: any;
+  /** 帮助面板当前玩法：切换玩法时规则内容随之切换 */
+  ruleMode: 'xiangqi' | 'flip' = 'xiangqi';
   helpClose: any;
   helpBackdrop: any;
   /** T-002 联机面板：昵称/状态/座位一律 textContent 写入，禁 innerHTML。 */
@@ -1260,9 +1274,16 @@ export class HUD {
   // 帮助面板
   // -------------------------------------------------------------------------
 
+  /** 切换玩法时同步刷新帮助面板规则（象棋 ↔ 陷棋） */
+  setRuleMode(mode: 'xiangqi' | 'flip'): void {
+    this.ruleMode = mode === 'flip' ? 'flip' : 'xiangqi';
+    this.renderHelp();
+  }
+
   renderHelp(): void {
     if (!this.helpContent) return;
-    const rules = RULE_CHEATSHEET.map(([name, desc]) =>
+    const isFlip = this.ruleMode === 'flip';
+    const rules = (isFlip ? FLIP_RULE_CHEATSHEET : RULE_CHEATSHEET).map(([name, desc]) =>
       `<div class="help-rule"><span class="help-piece">${escapeHtml(name)}</span><span class="help-desc">${(desc ?? '').replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')}</span></div>`
     ).join('');
     const keys = SHORTCUTS.map(([k, d]) =>
@@ -1272,29 +1293,39 @@ export class HUD {
     const reviewKeys = REVIEW_SHORTCUTS.map(([k, d]) =>
       `<div class="help-key-row"><kbd>${escapeHtml(k)}</kbd><span>${escapeHtml(d)}</span></div>`
     ).join('');
-    this.helpContent.innerHTML = `
-      <section class="help-section">
-        <h3 class="help-title">走子规则速查</h3>
-        ${rules}
-      </section>
-      <section class="help-section">
-        <h3 class="help-title">界面提示</h3>
+    const uiHints = isFlip ? `
+        <div class="help-rule"><span class="help-piece">发射井井盖</span><span class="help-desc">未翻暗棋，刻「秦风陷棋」；单击翻棋并占用一回合</span></div>
+        <div class="help-rule"><span class="help-piece">绿色光圈</span><span class="help-desc">可落子的空 / 暗格（可压暗）</span></div>
+        <div class="help-rule"><span class="help-piece">红色准星</span><span class="help-desc">可吃掉的敌方明棋（击杀位在暗棋上、明棋下）</span></div>
+        <div class="help-rule"><span class="help-piece">锁纹井盖</span><span class="help-desc">被明棋压住的暗棋，需先移走上方明棋才可翻</span></div>
+        <div class="help-rule"><span class="help-piece">蓝金方框</span><span class="help-desc">上一步的起点与终点</span></div>`
+      : `
         <div class="help-rule"><span class="help-piece">绿色光圈</span><span class="help-desc">可以落子的空点</span></div>
         <div class="help-rule"><span class="help-piece">红色准星</span><span class="help-desc">可以吃掉的敌方棋子</span></div>
         <div class="help-rule"><span class="help-piece">灰色叉号</span><span class="help-desc">因蹩马腿 / 塞象眼 / 不可过河而走不到的点</span></div>
         <div class="help-rule"><span class="help-piece">蓝金方框</span><span class="help-desc">上一步的起点与终点</span></div>
-        <div class="help-rule"><span class="help-piece">红色脉冲环</span><span class="help-desc">正在被将军的将 / 帅</span></div>
-      </section>
-      <section class="help-section">
-        <h3 class="help-title">快捷键</h3>
-        ${keys}
-      </section>
+        <div class="help-rule"><span class="help-piece">红色脉冲环</span><span class="help-desc">正在被将军的将 / 帅</span></div>`;
+    const reviewSection = isFlip ? '' : `
       <section class="help-section">
         <h3 class="help-title">复盘模式</h3>
         ${reviewKeys}
         <div class="help-rule"><span class="help-piece">入口</span><span class="help-desc">move-log「复盘」按钮，或双击某步着法；结束面板「复盘本局」</span></div>
         <div class="help-rule"><span class="help-piece">说明</span><span class="help-desc">复盘期间输入与 AI 冻结，Esc 退出后原样恢复</span></div>
+      </section>`;
+    this.helpContent.innerHTML = `
+      <section class="help-section">
+        <h3 class="help-title">${isFlip ? '陷棋规则速查' : '走子规则速查'}</h3>
+        ${rules}
       </section>
+      <section class="help-section">
+        <h3 class="help-title">界面提示</h3>
+        ${uiHints}
+      </section>
+      <section class="help-section">
+        <h3 class="help-title">快捷键</h3>
+        ${keys}
+      </section>
+      ${reviewSection}
       <section class="help-section">
         <h3 class="help-title">操作方式</h3>
         <div class="help-rule"><span class="help-piece">选子</span><span class="help-desc">单击己方棋子，再单击目标点落子（无需拖拽）</span></div>

@@ -509,7 +509,11 @@ export class SceneSystem {
     if (!this._shadowOnDemand) return;   // 回滚模式：保留 three 默认 autoUpdate=true
     try {
       if (this.backend === 'webgpu') {
-        // per-light：即使当前该灯还没 castShadow，也先关掉，避免切档开阴影后出现逐帧更新
+        // 🔴 WebGPU r185 阴影目标在切档/切玩法后可能出现 depthTexture=null，
+        //    每帧 needsUpdate 会持续触发 updateShadow 异常 ⇒ 棋盘假卡死。
+        //    WebGPU 后端先关闭主光投影（casters=0 ⇒ shadow pass 整体跳过），
+        //    WebGL 仍保持完整阴影；保留 per-light 分支供策略与门禁校验。
+        if (this.keyLight) this.keyLight.castShadow = false;
         for (const k of ['keyLight', 'fillLight', 'headLight', 'rimLight', 'underLight', 'bottomLightR', 'bottomLightB']) {
           const l = (this as any)[k];
           if (l && l.shadow) { l.shadow.autoUpdate = false; l.shadow.needsUpdate = true; }

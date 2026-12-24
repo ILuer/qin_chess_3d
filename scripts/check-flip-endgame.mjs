@@ -24,6 +24,7 @@ const CAPTURE_ACTION = fs.readFileSync(path.join(ROOT, 'src', 'render', 'combat'
 const SCENE = fs.readFileSync(path.join(ROOT, 'src', 'render', 'scene.ts'), 'utf8');
 const EFFECTS = fs.readFileSync(path.join(ROOT, 'src', 'render', 'effects.ts'), 'utf8');
 const HTML = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+const HUD = fs.readFileSync(path.join(ROOT, 'src', 'ui', 'hud.ts'), 'utf8');
 
 let pos = 0, neg = 0;
 function okPositive(name, fn) {
@@ -185,7 +186,7 @@ function assertCombatReuse(rt, main, silo, input, constants, moveAction, capture
 }
 
 /** ⑩ WebGPU 阴影失效自愈 + 提示层（暗棋上/明棋下）+ 三类棋子状态展示 */
-function assertLivePlayFixes(rt, main, scene, effects, html) {
+function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
   const rec = fnBody(scene, 'recoverFromShadowError');
   check(rec.includes('this._shadowOnDemand = false') && rec.includes('this.keyLight.castShadow = false'),
     'recoverFromShadowError 必须关闭阴影按需更新与主光投影');
@@ -204,6 +205,17 @@ function assertLivePlayFixes(rt, main, scene, effects, html) {
     && hud.includes('this.flipRemain.textContent'),
     'updateHud 必须同时刷新存活 / 击杀 / 剩余三类棋子状态');
   check(hud.includes('身份未公开'), '剩余牌池只报数量，须含「身份未公开」，不得泄露暗棋身份');
+  // WebGPU 侧根治：初始化即关主光投影，杜绝 updateShadow 读 null.depthTexture
+  check(fnBody(scene, '_initShadowAutoUpdate').includes('this.keyLight.castShadow = false'),
+    'WebGPU 后端初始化必须关闭主光投影（防 depthTexture=null 崩溃）');
+  // 玩法规则随切换：应用名「列棋」/ 玩法名「象棋」「陷棋」/ 帮助规则双套
+  check(html.includes('<title>秦风 · 3D 列棋</title>') && html.includes('>玩法：象棋</button>')
+    && html.includes('陷棋（暗棋）'), '页面标题用列棋、玩法按钮用当前玩法名象棋/陷棋');
+  check(hudSrc.includes('FLIP_RULE_CHEATSHEET') && hudSrc.includes('setRuleMode(')
+    && hudSrc.includes('isFlip ? FLIP_RULE_CHEATSHEET : RULE_CHEATSHEET'),
+    '帮助规则必须按玩法切换（象棋 ↔ 陷棋）');
+  check(rt.includes("setRuleMode?.('flip')") && rt.includes("setRuleMode?.('xiangqi')"),
+    '切换玩法必须同步切换帮助规则');
 }
 
 console.log('── T8/L1 · 迷阵终局 / 重开 / 井盖文字门禁 ──');
@@ -219,8 +231,8 @@ okPositive('井盖「秦风陷棋」竖排 + 视角正向可读', () => assertSi
 okPositive('切换玩法即重新开局（含同玩法与转场中断自愈）', () => assertSwitchResets(RT, MAIN, FLIP_ANIM));
 okPositive('全面沿用象棋动作演出 + 4×8 坐标映射 + 井盖几何共享', () =>
   assertCombatReuse(RT, MAIN, SILO, INPUT, CONSTANTS, MOVE_ACTION, CAPTURE_ACTION));
-okPositive('WebGPU 阴影自愈 + 提示层 + 三类棋子状态', () =>
-  assertLivePlayFixes(RT, MAIN, SCENE, EFFECTS, HTML));
+okPositive('WebGPU 阴影自愈 + 提示层 + 三类棋子状态 + 规则随玩法切换', () =>
+  assertLivePlayFixes(RT, MAIN, SCENE, EFFECTS, HTML, HUD));
 
 okNegative('负样本：认输退回旧 toast 分支必须被拒', () => {
   const m = MAIN.replace('flipRuntime.requestResign();', 'gameOver = true;');
@@ -287,12 +299,12 @@ okNegative('负样本：迷阵走子退回简易位移（不沿用 CombatDirecto
 okNegative('负样本：主循环不处理 depthTexture 阴影异常必须被拒', () => {
   const m = MAIN.replace("msg.includes('depthTexture')", 'false');
   assert.notEqual(m, MAIN);
-  assert.throws(() => assertLivePlayFixes(RT, m, SCENE, EFFECTS, HTML), /depthTexture/);
+  assert.throws(() => assertLivePlayFixes(RT, m, SCENE, EFFECTS, HTML, HUD), /depthTexture/);
 });
 okNegative('负样本：剩余牌池泄露暗棋身份必须被拒', () => {
   const r = RT.split('身份未公开').join('身份已公开');
   assert.notEqual(r, RT);
-  assert.throws(() => assertLivePlayFixes(r, MAIN, SCENE, EFFECTS, HTML), /身份未公开/);
+  assert.throws(() => assertLivePlayFixes(r, MAIN, SCENE, EFFECTS, HTML, HUD), /身份未公开/);
 });
 
 console.log(`── 迷阵终局门禁：正样本 ${pos} / 负样本 ${neg} ──`);
