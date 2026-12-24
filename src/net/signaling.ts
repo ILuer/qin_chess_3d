@@ -760,17 +760,16 @@ function waitIceGathering(pc: RTCPeerConnection, onDone?: (elapsedMs: number, ti
 }
 
 /**
- * 强制 IPv6：ICE 收集完成后过滤本地 SDP，只保留全局单播 IPv6 候选。
- * 无全局 IPv6 候选 → 抛 NO_IPV6，绝不退回 IPv4 / TURN。
- * 远端 SDP 不过滤（不能替对端决定地址族）；对端 IPv4-only 时其候选在 ICE 层自然失败。
+ * IPv6 优先 + 局域网直连（2026-12-25 用户裁定，取代旧「强制 IPv6」红线）：
+ * 本地 SDP 原样发送，不剔除任何 ICE 候选 —— 保留 IPv4 / mDNS(.local) / ULA / link-local host 候选，
+ * 同局域网多设备、同设备双浏览器直接 host 直连；跨网继续走 STUN srflx；无 TURN、零费用。
+ * IPv6 优先由浏览器 ICE 原生优先级（RFC 8445：host > srflx，IPv6 优先）承担。
+ * filterSdpToGlobalIpv6 仅用于统计全局 IPv6 候选数供 netDiag 观测，不改写 SDP。
  */
-function enforceIpv6LocalSdp(sdp: string): string {
+function observeLocalSdp(sdp: string): string {
   const r = filterSdpToGlobalIpv6(sdp);
   netDiag.setIpv6Filter(r.stats);
-  if (r.stats.globalV6 === 0) {
-    throw new SignalError('NO_IPV6', '当前网络没有可用的全局 IPv6 地址，无法建立纯 P2P 直连（本版本强制 IPv6）');
-  }
-  return r.sdp;
+  return sdp;
 }
 
 /** 独立 IM 通道标签：与主通道 qin-move 共用同一 PC / 同一次 SDP 握手 / 同一份连接码。 */
@@ -907,8 +906,8 @@ export class NetPeer {
     let gatherMs = 0, gatherTimedOut = false;
     await waitIceGathering(pc, (ms, timedOut) => { gatherMs = ms; gatherTimedOut = timedOut; });
     const gathered = pc.localDescription?.sdp || sdp;
-    const filtered = enforceIpv6LocalSdp(gathered);
-    netDiag.setLocalSdp(filtered);   // 诊断展示实际发出的 SDP（已强制 IPv6）
+    const filtered = observeLocalSdp(gathered);
+    netDiag.setLocalSdp(filtered);   // 诊断展示实际发出的 SDP（默认全候选，IPv6 优先）
     netDiag.gatheringDone(gatherMs, gatherTimedOut);
     return filtered;
   }
@@ -922,7 +921,7 @@ export class NetPeer {
     let gatherMs = 0, gatherTimedOut = false;
     await waitIceGathering(pc, (ms, timedOut) => { gatherMs = ms; gatherTimedOut = timedOut; });
     const gathered = pc.localDescription?.sdp || sdp;
-    const filtered = enforceIpv6LocalSdp(gathered);
+    const filtered = observeLocalSdp(gathered);
     netDiag.setLocalSdp(filtered);
     netDiag.gatheringDone(gatherMs, gatherTimedOut);
     return filtered;

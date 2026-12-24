@@ -1,17 +1,10 @@
 /**
- * ipv6.ts —— 强制 IPv6 直连的纯逻辑层（T-NET-V6）
+ * ipv6.ts —— 全局 IPv6 候选统计纯逻辑层（2026-12-25 起）
  *
- * 设计铁律：
- *  - 只用浏览器原生 RTCPeerConnection 的 host 候选；无 TURN、无 SFU、无任何数据中继。
- *  - 信令服务只搬运 SDP 文本，不碰走子 / 聊天 / 观战数据。
- *  - 强制 IPv6 = 本地发出的 SDP 只保留全局单播 IPv6（2000::/3）候选；
- *    IPv4 / mDNS(.local) / ULA(fc00::/7) / link-local(fe80::/10) / loopback / IPv4-mapped 一律剔除。
- *
- * 为什么要剔除：
- *  - mDNS 混淆候选（Chrome M75+）的文本是 UUID.local，本身不是地址，无法判定地址族 → 剔除。
- *  - 全局 IPv6 是浏览器少数不会 mDNS 混淆的 host 候选（RFC 4941 临时地址有短生命周期 + 无状态信息），
- *    因此"只看 SDP 文本"在强制 IPv6 场景下是可行的。
- *  - ULA / link-local 不是公网可路由地址，留着只会让 ICE 白试。
+ * 政策变更：用户裁定「IPv6 优先 + 局域网直连」，取代旧 T-NET-V6「强制 IPv6」。
+ * 本模块只提供 isGlobalIpv6 / filterSdpToGlobalIpv6 / hasGlobalIpv6 供 netDiag
+ * 统计全局 IPv6 候选数；signaling.ts 不再用其结果过滤本地 SDP（默认候选全保留，
+ * 同 LAN 多设备 / 同设备双浏览器走 host 直连，跨网走 STUN srflx，无 TURN）。
  *
  * 纪律：纯函数，不 import three / DOM / RTCPeerConnection；node 可直接 import 做断言。
  */

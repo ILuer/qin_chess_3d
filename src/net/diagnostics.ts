@@ -124,7 +124,7 @@ export class NetDiagnostics {
       globalV6: Math.max(0, stats.globalV6 | 0),
       dropped: Math.max(0, stats.dropped | 0)
     };
-    this.log('ipv6', `原始候选 ${this.ipv6Filter.total} · 保留全局 IPv6 ${this.ipv6Filter.globalV6} · 剔除 ${this.ipv6Filter.dropped}`);
+    this.log('ipv6', `原始候选 ${this.ipv6Filter.total} · 全局 IPv6 ${this.ipv6Filter.globalV6}（仅统计，默认候选全保留）`);
   }
 
   gatheringDone(elapsedMs: number, timedOut: boolean): void {
@@ -193,7 +193,7 @@ export class NetDiagnostics {
     lines.push(`对端候选: host=${rc.host} srflx=${rc.srflx} prflx=${rc.prflx} relay=${rc.relay}`);
     if (s.ipv6Filter) {
       const f = s.ipv6Filter;
-      lines.push(`IPv6 强制过滤: 原始=${f.total} 保留=${f.globalV6} 剔除=${f.dropped}`);
+      lines.push(`IPv6 候选统计(IPv6优先·未过滤): 原始=${f.total} 全局IPv6=${f.globalV6} 其余=${f.dropped}`);
     }
     lines.push(`判定: ${s.verdict}`);
     lines.push('--- 状态序列 ---');

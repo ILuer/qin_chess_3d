@@ -1,9 +1,9 @@
 /**
- * check-ipv6.mjs —— 强制 IPv6 纯逻辑门禁
+ * check-ipv6.mjs —— IPv6 优先 + 局域网直连（默认候选全保留）门禁
  *
- * 覆盖：全局 IPv6 地址族判定（2000::/3）/ mDNS .local 剔除 / 私网 IPv4 剔除 /
- *       ULA / link-local / loopback / IPv4-mapped 剔除 / SDP 行保真 /
- *       空 SDP 与畸形输入 / NO_IPV6 错误码常量 / 诊断统计字段。
+ * 2026-12-25 用户裁定取代旧「强制 IPv6 / 剔除 IPv4」红线：
+ *   signaling.ts 不再过滤本地 SDP（observeLocalSdp 仅统计，原样返回）；
+ *   filterSdpToGlobalIpv6 保留为纯统计工具，供 netDiag 观测全局 IPv6 候选数。
  */
 import assert from 'node:assert/strict';
 import {
@@ -11,11 +11,22 @@ import {
 } from '../src/net/ipv6.ts';
 import { NetDiagnostics } from '../src/net/diagnostics.ts';
 import { SignalError } from '../src/net/signaling.ts';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = [path.resolve(here, '..'), process.cwd()]
+  .find(d => fs.existsSync(path.join(d, 'src', 'net', 'signaling.ts'))) ?? process.cwd();
 
 let pass = 0;
 function ok(name, fn) {
   try { fn(); pass++; console.log('  ✅ ' + name); }
   catch (e) { console.error('  ❌ ' + name + '\n     ' + (e.stack || e.message)); process.exitCode = 1; }
+}
+function okNegative(name, fn) {
+  try { fn(); console.error('  ❌ ' + name + '\n     Missing expected exception'); process.exitCode = 1; }
+  catch (e) { pass++; console.log('  ✅ ' + name); }
 }
 
 const V6_GLOBAL = '240e:3b1:4c2:900::5';       // 中国电信全局单播
@@ -106,9 +117,29 @@ ok('诊断记录 IPv6 过滤统计并在文本中体现', () => {
   d.setIpv6Filter({ total: 6, globalV6: 2, dropped: 4 });
   const s = d.snapshot();
   assert.deepEqual(s.ipv6Filter, { total: 6, globalV6: 2, dropped: 4 });
-  assert.match(d.formatText(), /IPv6 强制过滤: 原始=6 保留=2 剔除=4/);
+  assert.match(d.formatText(), /IPv6 候选统计\(IPv6优先·未过滤\): 原始=6 全局IPv6=2 其余=4/);
   d.reset('guest');
   assert.equal(d.snapshot().ipv6Filter, null);
+});
+
+function assertDefaultCandidates(src) {
+  const fnAt = src.indexOf('function observeLocalSdp(');
+  assert.ok(fnAt >= 0, '必须存在 observeLocalSdp 而非 enforceIpv6LocalSdp');
+  assert.ok(!src.includes('enforceIpv6LocalSdp'), '禁止恢复强制 IPv6 硬过滤');
+  const body = src.slice(fnAt, src.indexOf('\n}', fnAt) + 2);
+  assert.ok(body.includes('return sdp;'), 'observeLocalSdp 必须原样返回 SDP');
+  assert.ok(!body.includes('return r.sdp;'), 'observeLocalSdp 不得返回过滤后的 SDP');
+  assert.ok(!body.includes('NO_IPV6'), '不得因无全局 IPv6 抛错阻断局域网直连');
+  assert.equal((src.match(/observeLocalSdp\(gathered\)/g) || []).length, 2, 'offer 与 answer 均走原样观察');
+}
+
+const signalingSrc = fs.readFileSync(path.join(root, 'src', 'net', 'signaling.ts'), 'utf8');
+ok('signaling.ts 本地 SDP 原样发送（IPv6 优先 + 局域网 host 候选保留）', () => {
+  assertDefaultCandidates(signalingSrc);
+});
+
+okNegative('负样本：恢复强制 IPv6 硬过滤（返回 r.sdp）必须被拒', () => {
+  assertDefaultCandidates(signalingSrc.replace('return sdp;', 'return r.sdp;'));
 });
 
 console.log(`\nIPV6: ${pass} passed`);
