@@ -69,9 +69,11 @@ const assertEmptyBoardSilo = (t, b) => {
   assert.ok(b.includes('dropHidden: boolean;') && b.includes('setDropAll(y: number)')
     && b.includes('dropHidden = true;  // 全部待落 ⇒ 空棋盘')
     && b.includes('show = !st.dropHidden'), '折叠展开后须全格隐藏为空棋盘');
-  assert.ok(b.includes('dropY: number;') && b.includes('_t.y += st.dropY;')
+  assert.ok(b.includes('dropY: number;')
+    && b.includes('for (const k of STATIC_KEYS)') && b.includes('_t.y += st.dropY;')
+    && !b.includes("if (k === 'pressed') _t.y += st.dropY;")
     && b.includes('setDrop(file: number, rank: number, y: number)')
-    && b.includes('slots[i]!.dropHidden = false;'), '落位须整座井（含井口环）从高处显现并下落');
+    && b.includes('slots[i]!.dropHidden = false;'), '落位须整座井（含井口环）从高处一同显现并下落');
   assert.ok(t.includes('siloColDelay: 0.012') && t.includes('easing: Easing.easeOutCubic')
     && t.includes('delay: rank * MODE_TRANSITION.siloRowDelay + file * MODE_TRANSITION.siloColDelay')
     && t.includes('siloRows * MODE_TRANSITION.siloCols'),
@@ -120,6 +122,11 @@ okNegative('负样本：棋盘退回整块 90° 翻转必须被拒', () => {
 
 okNegative('负样本：井盖环预先出现（空棋盘失效）必须被拒', () => {
   const s = all({ batch: SRC.batch.replace('dropHidden = true;  // 全部待落 ⇒ 空棋盘', 'dropHidden = false;') });
+  assertEmptyBoardSilo(s.trans, s.batch);
+});
+
+okNegative('负样本：井口环先于盖板贴盘必须被拒', () => {
+  const s = all({ batch: SRC.batch.replace('      _t.y += st.dropY;', "      if (k === 'pressed') _t.y += st.dropY;") });
   assertEmptyBoardSilo(s.trans, s.batch);
 });
 

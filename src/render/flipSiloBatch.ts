@@ -118,13 +118,14 @@ export function createFlipSiloBatch(): FlipSiloBatch {
     const st = slots[i]!;
     const p = pos[i]!;
     // 静态层：rim/pit/sel 井口常驻；pressed 锁纹随盖板起落。
-    // 盖落转场未轮到该格时 dropHidden=true ⇒ 整座井（含井口环/井底）全部隐藏，棋盘为空。
+    // 盖落转场未轮到该格时 dropHidden=true ⇒ 整座井（含井口环/井底）全部隐藏，棋盘为空；
+    // 轮到该格后整座井（含井口环/井底）随盖板一起从高处落位，井口环绝不先于盖板贴盘。
     for (const k of STATIC_KEYS) {
       const show = !st.dropHidden && (k === 'sel' ? (st.selected && !st.opened)
         : k === 'pressed' ? (st.pressed && !st.opened) : true);
       const sc = show ? 1 : 0.00001;
       _t.copy(p);
-      if (k === 'pressed') _t.y += st.dropY;
+      _t.y += st.dropY;
       _m.compose(_t, _q.identity(), _s.set(sc, sc, sc));
       meshes[k]!.setMatrixAt(i, _m);
     }
