@@ -18,7 +18,7 @@ import { createFlipBoard } from './render/flipBoardMesh.ts';
 import { createFlipSiloBatch, type FlipSiloBatch, type FlipSiloHandle } from './render/flipSiloBatch.ts';
 import { playBoardFlip, isBoardFlipping, isBoardFlippingAlive, abortBoardFlip } from './render/boardFlip.ts';
 import { playBoardContractTransition, playBoardExpandTransition, abortBoardFold, isBoardFoldAlive } from './render/boardFold.ts';
-import { playPieceExit, playSiloRowsDrop, MODE_TRANSITION } from './render/modeTransition.ts';
+import { playPieceExit, playSiloRowsDrop, playSiloLift, playPieceEnter, MODE_TRANSITION } from './render/modeTransition.ts';
 import { decideFlipAction } from './ai/flipEngine.ts';
 import { createFlipChain, chainTipHex, hexToBytes, bytesToHex, ChainVerifier, type FlipChain } from './net/flipChain.ts';
 import { encodeFlipWire, decodeFlipWire, isFlipWireText, type FlipWire, type FlipMode } from './net/flipWire.ts';
@@ -352,13 +352,19 @@ export class FlipRuntime {
       playBoardExpandTransition({
         holder,
         sourceBoard,
-        onMidpoint: () => swapAtMidpoint(oldBoards, true, false),
-        onComplete: () => finishTransition()
+        onMidpoint: () => {
+          const b = swapAtMidpoint(oldBoards, true, false);
+          // 延伸期间先隐藏在场棋子（可能由缓存复挂或全量重建），待阶段③随机错峰回落
+          for (const p of sceneSys.piecesGroup.children) p.visible = false;
+          return b;
+        },
+        onComplete: () => playPieceEnter(sceneSys.piecesGroup.children.slice(), finishTransition)
       });
     };
 
-    // 阶段①：象棋→陷棋先播棋子退场（普通飞起消隐 / 终局破败原地消散），再进入折叠
+    // 阶段①：象棋→陷棋播棋子退场；陷棋→象棋播井盖随机掀离；随后进入阶段②收缩/延伸
     if (wantFlip && !this.active) playPieceExit(exitPieces, isEndgame, startFold);
+    else if (!wantFlip && this.active) playSiloLift(this.siloBatch, startFold);
     else startFold();
   }
 

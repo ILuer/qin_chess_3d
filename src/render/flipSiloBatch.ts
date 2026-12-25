@@ -32,6 +32,8 @@ export interface FlipSiloBatch {
   setDrop(file: number, rank: number, y: number): void;
   /** 转场盖落：批量设置全部 32 枚盖板离盘高度 */
   setDropAll(y: number): void;
+  /** 转场掀盖：单格整座井（含井口环）隐去 */
+  hideSlot(file: number, rank: number): void;
   reset(): void;
   dispose(): void;
 }
@@ -175,6 +177,14 @@ export function createFlipSiloBatch(): FlipSiloBatch {
     }
   }
 
+  function hideSlot(file: number, rank: number): void {
+    if (!inFlipBoard(file, rank)) return;
+    const i = flipIndex(file, rank);
+    slots[i]!.dropHidden = true;
+    slots[i]!.dropY = 0;
+    updateInstance(i);
+  }
+
   function reset(): void {
     for (let i = 0; i < 32; i++) {
       const st = slots[i]!;
@@ -260,5 +270,5 @@ export function createFlipSiloBatch(): FlipSiloBatch {
     return h;
   }
 
-  return { root, get, faceAll, setDrop, setDropAll, reset, dispose };
+  return { root, get, faceAll, setDrop, setDropAll, hideSlot, reset, dispose };
 }

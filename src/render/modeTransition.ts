@@ -1,17 +1,16 @@
 /**
- * modeTransition.ts —— 象棋 → 陷棋三段式转场编排
+ * modeTransition.ts —— 象棋 ↔ 陷棋三段式转场编排
  *
- * 时序（全程补间打 TRANSITION_TAG，转场中复位保留、主动切玩法强杀）：
- *  ① 棋子退场：
- *     - 普通态：原地起飞（高飞 + 随机错峰 + 保持原尺寸，后半段材质淡出消隐）；
- *     - 终局态：残存破败棋子**就地部件级崩解**（基于当前破败姿态增量散架 + 淡出，
- *       不复位、不移动 root、不缩小整体、不沿盘面滑出）。
- *  ② 棋盘折叠：boardFold.playBoardFoldTransition 沿 z=0 对折合拢 → 换盘 → 展开。
- *  ③ 井盖盖落：32 枚井盖按 rank 0..7 逐排从高处以 easeOutBounce 落到井口。
+ * 象棋 → 陷棋（全程补间打 TRANSITION_TAG，转场中复位保留、主动切玩法强杀）：
+ *  ① 棋子退场：普通态原地高飞随机错峰淡出 / 终局破败就地部件级崩解；
+ *  ② 棋盘收缩：boardFold.playBoardContractTransition（红框连续形变 + 格子同步渐变）；
+ *  ③ 井盖盖落：32 枚井盖随机错峰从高处顺滑落到井口。
+ * 陷棋 → 象棋（对称逆序）：
+ *  ① 井盖随机错峰高飞消隐 → ② 棋盘向外延伸 → ③ 象棋棋子随机错峰高飞回落入场。
  *
  * 本模块只编排共享补间，不碰玩法状态 / 棋盘容器 / 网络帧。
  */
-import { animator, Easing, cloneMaterialsForFade, setTreeOpacity } from './animator.ts';
+import { animator, Easing, cloneMaterialsForFade, restoreMaterials, setTreeOpacity } from './animator.ts';
 import type { FlipSiloBatch } from './flipSiloBatch.ts';
 
 export const TRANSITION_TAG = 'mode-transition';
@@ -29,7 +28,15 @@ export const MODE_TRANSITION = {
   siloDropJitter: 0.015,
   siloDropHeight: 1.9,
   siloRows: 8,
-  siloCols: 4
+  siloCols: 4,
+  /** 陷棋→象棋：井盖掀离 */
+  siloLiftDuration: 0.42,
+  siloLiftSpread: 0.55,
+  siloLiftHeight: 3.2,
+  /** 陷棋→象棋：棋子回落入场 */
+  enterDuration: 0.62,
+  enterHeight: 3.2,
+  enterDelayMax: 0.52
 } as const;
 
 export function tagTransitionTween(handle: any): void {
@@ -139,4 +146,65 @@ export function playSiloRowsDrop(batch: FlipSiloBatch | null, onComplete: () => 
     });
     tagTransitionTween(h);
   });
+}
+
+/** 陷棋→象棋阶段①：32 枚井盖（含井口环）随机错峰高飞消隐，露出空棋盘 */
+export function playSiloLift(batch: FlipSiloBatch | null, onComplete: () => void): void {
+  if (!batch) { onComplete(); return; }
+  const total = MODE_TRANSITION.siloRows * MODE_TRANSITION.siloCols;
+  const cells = Array.from({ length: total }, (_, i) => i);
+  for (let i = total - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = cells[i]!; cells[i] = cells[j]!; cells[j] = tmp;
+  }
+  let pending = total;
+  const done = () => { if (--pending === 0) onComplete(); };
+  cells.forEach((cell, order) => {
+    const file = cell % MODE_TRANSITION.siloCols;
+    const rank = Math.floor(cell / MODE_TRANSITION.siloCols);
+    const delay = Math.max(0, (order / Math.max(1, total - 1)) * MODE_TRANSITION.siloLiftSpread
+      + (Math.random() - 0.5) * MODE_TRANSITION.siloDropJitter);
+    const duration = MODE_TRANSITION.siloLiftDuration + (Math.random() - 0.5) * 0.06;
+    const h = animator.add({
+      duration,
+      delay,
+      easing: Easing.easeInCubic,
+      lock: false,
+      onUpdate: (t: number) => batch.setDrop(file, rank, MODE_TRANSITION.siloLiftHeight * t),
+      onComplete: () => { batch.hideSlot(file, rank); done(); }
+    });
+    tagTransitionTween(h);
+  });
+}
+
+/** 陷棋→象棋阶段③：象棋棋子随机错峰从高处回落入场（保持原尺寸，不缩小） */
+export function playPieceEnter(pieces: any[], onComplete: () => void): void {
+  const list = pieces.filter(Boolean);
+  if (!list.length) { onComplete(); return; }
+  let pending = list.length;
+  const done = () => { if (--pending === 0) onComplete(); };
+  for (const mesh of list) {
+    const baseY = mesh.position.y || 0;
+    const backup = cloneMaterialsForFade(mesh);
+    mesh.visible = true;
+    setTreeOpacity(mesh, 0);
+    mesh.position.y = baseY + MODE_TRANSITION.enterHeight;
+    const h = animator.add({
+      duration: MODE_TRANSITION.enterDuration,
+      delay: Math.random() * MODE_TRANSITION.enterDelayMax,
+      easing: Easing.easeOutCubic,
+      lock: false,
+      onUpdate: (t: number) => {
+        mesh.position.y = baseY + MODE_TRANSITION.enterHeight * (1 - t);
+        setTreeOpacity(mesh, Math.min(1, t * 2.4));
+      },
+      onComplete: () => {
+        mesh.position.y = baseY;
+        setTreeOpacity(mesh, 1);
+        restoreMaterials(backup);
+        done();
+      }
+    });
+    tagTransitionTween(h);
+  }
 }

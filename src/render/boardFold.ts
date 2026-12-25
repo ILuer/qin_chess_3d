@@ -33,12 +33,7 @@ const FRAME_FLIP = { hx: FLIP_TOP_W / 2 + 0.23, hz: FLIP_TOP_D / 2 + 0.23, rail:
 const FRAME_H = 0.055;
 
 let activeTweens = 0;
-let pendingPieces: any[] = [];
-function showPendingPieces(): void {
-  for (const p of pendingPieces) p.visible = true;
-  pendingPieces = [];
-}
-export function abortBoardFold(): void { activeTweens = 0; showPendingPieces(); }
+export function abortBoardFold(): void { activeTweens = 0; }
 export function isBoardFoldAlive(): boolean { return activeTweens > 0; }
 function tag(t: any): any {
   if (t) { t.tag = FOLD_TAG; activeTweens++; }
@@ -215,10 +210,6 @@ export function playBoardExpandTransition(opts: {
   const newBoard = onMidpoint();
   holder.add(newBoard);
   newBoard.scale.set(SHRINK_SX, 1, SHRINK_SZ);
-  // 棋子已在换盘时按全尺寸格位复挂：延伸前段先隐藏，待台面接近全尺寸再浮现，避免悬空
-  const piecesGroup = holder.parent?.getObjectByName?.('pieces');
-  pendingPieces = piecesGroup ? piecesGroup.children.slice() : [];
-  for (const p of pendingPieces) p.visible = false;
   const frame = createFrameProxy();
   const flipGrid = createFlipGridOverlay();
   frame.set(...lerpFrame(1));
@@ -234,7 +225,6 @@ export function playBoardExpandTransition(opts: {
     onUpdate: (t: number) => {
       const sx = SHRINK_SX + (1 - SHRINK_SX) * t, sz = SHRINK_SZ + (1 - SHRINK_SZ) * t;
       newBoard.scale.set(sx, 1, sz);
-      if (t >= 0.72) showPendingPieces();
       frame.set(...lerpFrame(1 - t));
       setFade(newGrid, t);
       flipGrid.root.scale.set(sx / SHRINK_SX, 1, sz / SHRINK_SZ);
@@ -247,7 +237,6 @@ export function playBoardExpandTransition(opts: {
       restoreMaterials(nb);
       restoreVisible(hiddenNewFrame);
       newBoard.scale.set(1, 1, 1);
-      showPendingPieces();
       activeTweens = 0;
       frame.dispose();
       flipGrid.dispose();

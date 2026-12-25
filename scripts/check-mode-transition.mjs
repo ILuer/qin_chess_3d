@@ -133,8 +133,27 @@ const assertSequence = rt => {
     '阶段①棋子退场完成后才进入阶段②收缩');
   assert.ok(rt.includes('onComplete: () => playSiloRowsDrop(this.siloBatch, finishTransition)'),
     '阶段②收缩完成后才进入阶段③井盖盖落');
+  assert.ok(rt.includes('playSiloLift(this.siloBatch, startFold)')
+    && rt.includes('onComplete: () => playPieceEnter(sceneSys.piecesGroup.children.slice(), finishTransition)'),
+    '陷棋→象棋须先井盖随机掀离、再延伸、最后棋子随机回落入场');
   assert.ok(rt.indexOf('this.hooks.abortRout?.();') > rt.indexOf('const swapAtMidpoint'),
     '溃散演出回滚须延到换盘中点（退场棋子已摘下）');
+};
+const assertReverseAnim = (t, b) => {
+  assert.ok(t.includes('export function playSiloLift(') && t.includes('siloLiftDuration: 0.42')
+    && t.includes('siloLiftSpread: 0.55') && t.includes('siloLiftHeight: 3.2')
+    && t.includes('Easing.easeInCubic') && t.includes('batch.setDrop(file, rank, MODE_TRANSITION.siloLiftHeight * t)')
+    && t.includes('batch.hideSlot(file, rank)'),
+    '井盖掀离须随机错峰高飞并隐去（含井口环）');
+  assert.ok(b.includes('hideSlot(file: number, rank: number): void')
+    && b.includes('function hideSlot(') && b.includes('return { root, get, faceAll, setDrop, setDropAll, hideSlot,'),
+    '井盖合批须提供单格隐去接口');
+  assert.ok(t.includes('export function playPieceEnter(') && t.includes('enterDuration: 0.62')
+    && t.includes('enterHeight: 3.2') && t.includes('enterDelayMax: 0.52')
+    && t.includes('mesh.position.y = baseY + MODE_TRANSITION.enterHeight * (1 - t)')
+    && t.includes('restoreMaterials(backup)')
+    && !/playPieceEnter[\s\S]*?mesh\.scale/.test(t.slice(t.indexOf('export function playPieceEnter'))),
+    '棋子入场须随机错峰从高处回落淡入，保持原尺寸不缩小');
 };
 const all = (o = {}) => ({ ...SRC, ...o });
 
@@ -150,6 +169,8 @@ ok('空棋盘上 32 枚井盖随机错峰细腻落盖（含井口环同落）', 
   assertEmptyBoardSilo(SRC.batch);
 });
 ok('井盖整盖（含文字）随视角旋转，yaw 不被局部矩阵清掉', () => assertGlyphYaw(SRC.batch));
+ok('陷棋→象棋井盖随机掀离 + 棋子随机回落入场', () =>
+  assertReverseAnim(SRC.trans, SRC.batch));
 ok('三段严格串行且终局回滚延后', () => assertSequence(SRC.rt));
 
 okNegative('负样本：普通态起飞缩小棋子必须被拒', () => {
@@ -197,7 +218,7 @@ okNegative('负样本：红色长边恢复地下导轨（突现）必须被拒',
 });
 
 okNegative('负样本：井盖退回逐排固定波浪必须被拒', () => {
-  const s = all({ trans: SRC.trans.replace('cells.forEach((cell, order) => {',
+  const s = all({ trans: SRC.trans.replaceAll('cells.forEach((cell, order) => {',
     'for (let order = 0; order < total; order++) { const cell = order;') });
   assertRandomSiloDrop(s.trans);
 });
@@ -215,6 +236,17 @@ okNegative('负样本：井口环先于盖板贴盘必须被拒', () => {
 okNegative('负样本：局部矩阵复用 _q.identity() 清掉文字 yaw 必须被拒', () => {
   const s = all({ batch: SRC.batch.replace('_mLocal.compose(_tLocal, _qId,', '_mLocal.compose(_tLocal, _q.identity(),') });
   assertGlyphYaw(s.batch);
+});
+
+okNegative('负样本：陷棋→象棋缺井盖掀离或棋子入场必须被拒', () => {
+  const s = all({ rt: SRC.rt.replace('playSiloLift(this.siloBatch, startFold)', 'startFold()') });
+  assertSequence(s.rt);
+});
+
+okNegative('负样本：棋子入场缩小或固定排队必须被拒', () => {
+  const s = all({ trans: SRC.trans.replace('mesh.position.y = baseY + MODE_TRANSITION.enterHeight * (1 - t);',
+    'mesh.position.y = baseY + MODE_TRANSITION.enterHeight * (1 - t); mesh.scale.multiplyScalar(0.9);') });
+  assertReverseAnim(s.trans, SRC.batch);
 });
 
 console.log(`── 三段转场门禁：正 ${pos} / 负 ${neg} ──`);
