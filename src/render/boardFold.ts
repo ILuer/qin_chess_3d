@@ -28,7 +28,9 @@ export const FOLD_TIMING = {
   shortFoldDuration: 0.48,   // 短边向内 180° 覆盖
   stagger: 0.085,            // 同组两侧轻微错峰，机械节奏细腻
   foldAngle: Math.PI,        // 180° 平铺覆盖，非 90° 竖起
-  hingeY: -XIANGQI_TOP_TH / 2
+  hingeY: -XIANGQI_TOP_TH / 2,
+  /** 陷棋红色长边从板下升出的起始深度（0=就位，正值=藏在地下） */
+  frameRiseDepth: 0.55
 } as const;
 
 /** 陷棋台面半尺寸（2.35 × 4.35），即折叠收缩目标 */
@@ -147,8 +149,11 @@ export interface ContractBoard {
   panels: FoldPanel[];
   longPanels: FoldPanel[];
   shortPanels: FoldPanel[];
+  frameRails: { left: any; right: any };
   setPanelFold(p: FoldPanel, angle: number): void;
   setFold(angle: number): void;
+  /** 0=红边藏于板下，1=红边升至陷棋盘面 */
+  setFrameRise(t: number): void;
   dispose(): void;
 }
 
@@ -184,7 +189,16 @@ export function createContractBoard(source: any, innerHalfW = CONTRACT_HALF_W, i
     p.group = g;
     root.add(g);
   }
-  const byName = new Map(panelDefs.map(p => [p.name, p]));
+  // 陷棋红色长边导轨：长边折页宽度只够翻出 4.70 台面，外侧红框（±2.30~±2.58）
+  // 从板下平滑升起就位，避免换盘瞬间突现（与几何变化一致）。
+  const railLeft = new THREE.Group(); railLeft.name = 'frameRail_left';
+  const railRight = new THREE.Group(); railRight.name = 'frameRail_right';
+  root.add(railLeft, railRight);
+  const railRects: Record<string, [number, number, number, number]> = {
+    left:  [-innerHalfW - 0.35, -innerHalfW + 0.05, -innerHalfD - 0.35, innerHalfD + 0.35],
+    right: [innerHalfW - 0.05, innerHalfW + 0.35, -innerHalfD - 0.35, innerHalfD + 0.35]
+  };
+  const railGroups: Record<string, any> = { left: railLeft, right: railRight };
 
   // 象棋盘正面分片（原始坐标）+ 陷棋盘背面逆折叠映射（刚体旋转 π）
   const frontRects: Record<string, [number, number, number, number]> = {
@@ -244,6 +258,13 @@ export function createContractBoard(source: any, innerHalfW = CONTRACT_HALF_W, i
       g.applyMatrix4(backMatrices[p.name]!);
       addMesh(g, p.group, o.material, o, p.name + '_flipback', p.hingeX, p.hingeZ);
     }
+    // 只截取陷棋朱漆外框与鎏金角，作为从地下升起的长边导轨
+    if (/frame|corner/i.test(o.name || '')) {
+      for (const side of ['left', 'right'] as const) {
+        const r = railRects[side]!;
+        addMesh(sliceGeometryByRect(geo, r[0], r[1], r[2], r[3]), railGroups[side]!, o.material, o, side + '_rail', 0, 0, 0);
+      }
+    }
     geo.dispose();
   });
 
@@ -251,12 +272,20 @@ export function createContractBoard(source: any, innerHalfW = CONTRACT_HALF_W, i
     if (p.axis === 'x') p.group.rotation.x = p.sign * angle;
     else p.group.rotation.z = p.sign * angle;
   };
+  const setFrameRise = (t: number): void => {
+    const y = -FOLD_TIMING.frameRiseDepth * (1 - t);
+    railLeft.position.y = y;
+    railRight.position.y = y;
+  };
+  setFrameRise(0);
   return {
     root, center, panels: panelDefs,
     longPanels: panelDefs.filter(p => p.stage === 'long'),
     shortPanels: panelDefs.filter(p => p.stage === 'short'),
+    frameRails: { left: railLeft, right: railRight },
     setPanelFold,
     setFold(angle: number): void { for (const p of panelDefs) setPanelFold(p, angle); },
+    setFrameRise,
     dispose(): void { for (const g of owned) g.dispose(); }
   };
 }
@@ -283,6 +312,18 @@ function foldPanels(opts: {
     });
     if (h) { h.tag = FOLD_TAG; activeTweens++; }
   }
+}
+
+/** 红色长边导轨从板下升起 / 沉回地下的平滑补间 */
+function animateFrameRise(proxy: ContractBoard, from: number, to: number): void {
+  const h = animator.add({
+    duration: FOLD_TIMING.shortFoldDuration,
+    easing: Easing.easeOutCubic,
+    lock: false,
+    onUpdate: (t: number) => proxy.setFrameRise(from + (to - from) * t),
+    onComplete: () => proxy.setFrameRise(to)
+  });
+  if (h) { h.tag = FOLD_TAG; activeTweens++; }
 }
 
 /** 阶段②（象棋→陷棋）：先长边向内 180° 覆盖，再短边向内 180° 覆盖 → 换盘落盖 */
@@ -313,6 +354,8 @@ export function playBoardContractTransition(opts: {
       activeTweens = 0;
       // 长边已完全覆盖中央：藏起静止象棋核心（其线/河字/外框高出板面 1~5cm，会穿出背面陷棋面）
       proxy.center.visible = false;
+      // 短边折叠期间，陷棋红色长边自板下平滑升起就位（不突现）
+      animateFrameRise(proxy, 0, 1);
       foldPanels({
         proxy, panels: proxy.shortPanels, duration: FOLD_TIMING.shortFoldDuration,
         from: 0, to: FOLD_TIMING.foldAngle,
@@ -334,6 +377,7 @@ export function playBoardExpandTransition(opts: {
   const proxy = createContractBoard(sourceBoard);
   while (holder.children.length) holder.remove(holder.children[0]);
   proxy.setFold(FOLD_TIMING.foldAngle);
+  proxy.setFrameRise(1);          // 折叠态红边已就位，随短边摊开沉回地下
   proxy.center.visible = false;   // 折叠态由陷棋背面覆盖，长边摊开时再显露象棋核心
   holder.add(proxy.root);
   activeFolds.push(proxy);
@@ -345,6 +389,7 @@ export function playBoardExpandTransition(opts: {
     holder.add(newBoard);
     onComplete();
   };
+  animateFrameRise(proxy, 1, 0);
   foldPanels({
     proxy, panels: proxy.shortPanels.slice().reverse(), duration: FOLD_TIMING.shortFoldDuration,
     from: FOLD_TIMING.foldAngle, to: 0,

@@ -86,6 +86,10 @@ const assertTrueFold = (f, rt, main, bm, fm) => {
     && f.includes('makeRotationZ(Math.PI)')
     && f.includes('makeRotationX(Math.PI)') && f.includes('_flipback'),
     '象棋棋盘背面即陷棋盘面：须由 createFlipBoard 几何经逆折叠刚体映射铺到各折页背面');
+  assert.ok(f.includes('frameRiseDepth: 0.55') && f.includes('frameRail_left') && f.includes('frameRail_right')
+    && f.includes('setFrameRise(t: number)') && f.includes('animateFrameRise(proxy, 0, 1)')
+    && f.includes('animateFrameRise(proxy, 1, 0)'),
+    '陷棋红色长边须自板下平滑升起/沉回，禁止换盘瞬间突现');
   assert.ok(rt.includes('playBoardContractTransition({') && rt.includes('playBoardExpandTransition({')
     && rt.includes('onMidpoint: () => swapAtMidpoint([oldBoard], true, true)')
     && !rt.includes('playBoardFlip({'),
@@ -192,6 +196,11 @@ okNegative('负样本：短边先折或长边缺失必须被拒', () => {
 
 okNegative('负样本：覆盖后未藏起象棋核心（线框穿出背面）必须被拒', () => {
   const s = all({ fold: SRC.fold.replaceAll('proxy.center.visible = false;', 'proxy.center.visible = true;') });
+  assertTrueFold(s.fold, s.rt, s.main, s.boardMesh, s.flipMesh);
+});
+
+okNegative('负样本：红色长边无地下升起（换盘突现）必须被拒', () => {
+  const s = all({ fold: SRC.fold.replace('animateFrameRise(proxy, 0, 1);', '') });
   assertTrueFold(s.fold, s.rt, s.main, s.boardMesh, s.flipMesh);
 });
 
