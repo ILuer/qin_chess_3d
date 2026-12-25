@@ -253,6 +253,14 @@ export function createFlipSiloBatch(): FlipSiloBatch {
     const anchor = new THREE.Group();
     anchor.position.copy(pos[i]!);
     const st = slots[i]!;
+    // 已翻开格被重建句柄（如悔棋回退到暗格）时，恢复完整可见盖板
+    st.opened = false;
+    st.scale = 1;
+    st.fade = 1;
+    st.shift = 0;
+    st.wellScale = 1;
+    st.dropY = 0;
+    st.dropHidden = false;
     h = {
       root: anchor,
       setPressed(v: boolean) { st.pressed = !!v; updateInstance(i); },
@@ -282,7 +290,19 @@ export function createFlipSiloBatch(): FlipSiloBatch {
         });
       },
       faceCamera(camera: any) { faceAll(camera); },
-      dispose() { handles.delete(i); st.pressed = false; st.selected = false; st.opened = false; st.yaw = 0; st.shift = 0; st.scale = 1; st.fade = 1; st.dropY = 0; st.dropHidden = false; st.wellScale = 1; updateInstance(i); }
+      dispose() {
+        handles.delete(i);
+        st.pressed = false; st.selected = false; st.yaw = 0; st.shift = 0;
+        if (st.opened) {
+          // 🔴 已翻开格：refreshCell 释放句柄时绝不能复位成可见盖板，
+          //    否则「翻转过的井盖」会重新出现且不随切玩法退场消失；
+          //    仅保留井口环，待切玩法时由 setWellFade / hideSlot 收没。
+          st.scale = 0.00001; st.fade = 0.001; st.dropY = 0; st.dropHidden = false;
+        } else {
+          st.scale = 1; st.fade = 1; st.dropY = 0; st.dropHidden = false; st.wellScale = 1;
+        }
+        updateInstance(i);
+      }
     };
     handles.set(i, h);
     return h;

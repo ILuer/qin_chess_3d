@@ -157,6 +157,10 @@ const assertReverseAnim = (t, b) => {
     && b.includes('const sc = show ? Math.max(0.00001, st.wellScale) : 0.00001;')
     && b.includes('return { root, get, faceAll, setDrop, setDropAll, hideSlot, isOpen, setWellFade,'),
     '井盖合批须支持已翻井口环渐隐与单格彻底隐去');
+  assert.ok(b.includes('if (st.opened) {\n          // 🔴 已翻开格：refreshCell 释放句柄时绝不能复位成可见盖板')
+    && b.includes('st.scale = 0.00001; st.fade = 0.001; st.dropY = 0; st.dropHidden = false;')
+    && b.includes('// 已翻开格被重建句柄（如悔棋回退到暗格）时，恢复完整可见盖板'),
+    '已翻开井盖释放句柄时须保持消隐，重建暗格句柄时才恢复可见');
   assert.ok(t.includes('export function playPieceEnter(') && t.includes('enterDuration: 0.62')
     && t.includes('enterHeight: 3.2') && t.includes('enterDelayMax: 0.52')
     && t.includes('mesh.position.y = baseY + MODE_TRANSITION.enterHeight * (1 - t)')
@@ -255,6 +259,12 @@ okNegative('负样本：陷棋→象棋缺井盖/棋子状态退场必须被拒'
 okNegative('负样本：翻转过的井盖不渐隐（残留井口环）必须被拒', () => {
   const s = all({ trans: SRC.trans.replace('batch.setWellFade(file, rank, 1 - t);', '') });
   assertReverseAnim(s.trans, SRC.batch);
+});
+
+okNegative('负样本：dispose 释放已翻句柄时复位成可见盖板必须被拒', () => {
+  const s = all({ batch: SRC.batch.replace('if (st.opened) {\n          // 🔴 已翻开格：refreshCell 释放句柄时绝不能复位成可见盖板',
+    'if (false) {\n          // 🔴 已翻开格：refreshCell 释放句柄时绝不能复位成可见盖板') });
+  assertReverseAnim(s.trans, s.batch);
 });
 
 okNegative('负样本：终局未先崩解破败棋子就飞井盖必须被拒', () => {
