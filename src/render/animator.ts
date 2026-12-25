@@ -182,6 +182,8 @@ export interface TweenHandle {
   started: boolean;
   dead: boolean;
   gap?: number;
+  /** 转场补间标记（board-flip / board-fold / mode-transition），供共享舞台复位选择保留 */
+  tag?: string;
 }
 
 /** 补间配置（add/seq 通用） */

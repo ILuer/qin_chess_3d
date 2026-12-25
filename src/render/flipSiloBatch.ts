@@ -46,6 +46,8 @@ interface Slot {
   fade: number;
   /** 盖板离盘高度（逐排盖落转场用；0=落位，正值=悬空） */
   dropY: number;
+  /** 待落位期间整座井（含井口环/井底）隐藏，保证折叠展开后是空棋盘 */
+  dropHidden: boolean;
 }
 
 const DYNAMIC_KEYS = ['leftLeaf', 'leftSeam', 'glyphLeft', 'rightLeaf', 'rightSeam', 'glyphRight'] as const;
@@ -96,7 +98,7 @@ export function createFlipSiloBatch(): FlipSiloBatch {
 
   const slots: Slot[] = Array.from({ length: 32 }, () => ({
     pressed: false, selected: false, opened: false,
-    yaw: 0, shift: 0, scale: 1, fade: 1, dropY: 0
+    yaw: 0, shift: 0, scale: 1, fade: 1, dropY: 0, dropHidden: false
   }));
   const pos: THREE.Vector3[] = Array.from({ length: 32 }, (_, i) => {
     const file = i % 4, rank = Math.floor(i / 4);
@@ -115,10 +117,11 @@ export function createFlipSiloBatch(): FlipSiloBatch {
   function updateInstance(i: number): void {
     const st = slots[i]!;
     const p = pos[i]!;
-    // 静态层：rim/pit/sel 井口常驻；pressed 锁纹随盖板起落（盖落转场中不悬空显示）
+    // 静态层：rim/pit/sel 井口常驻；pressed 锁纹随盖板起落。
+    // 盖落转场未轮到该格时 dropHidden=true ⇒ 整座井（含井口环/井底）全部隐藏，棋盘为空。
     for (const k of STATIC_KEYS) {
-      const show = k === 'sel' ? (st.selected && !st.opened)
-        : k === 'pressed' ? (st.pressed && !st.opened) : true;
+      const show = !st.dropHidden && (k === 'sel' ? (st.selected && !st.opened)
+        : k === 'pressed' ? (st.pressed && !st.opened) : true);
       const sc = show ? 1 : 0.00001;
       _t.copy(p);
       if (k === 'pressed') _t.y += st.dropY;
@@ -127,7 +130,7 @@ export function createFlipSiloBatch(): FlipSiloBatch {
     }
     // 动态层：绕盖心 yaw 旋转；左瓣 -shift、右瓣 +shift；open 时缩放到 0；dropY 驱动逐排盖落
     _q.setFromAxisAngle(_yAxis, st.yaw);
-    const sc = Math.max(0.00001, st.scale);
+    const sc = st.dropHidden ? 0.00001 : Math.max(0.00001, st.scale);
     for (const k of DYNAMIC_KEYS) {
       const side = k.startsWith('left') ? -1 : 1;
       _tLocal.set(side * st.shift, 0, 0);
@@ -158,12 +161,14 @@ export function createFlipSiloBatch(): FlipSiloBatch {
     if (!inFlipBoard(file, rank)) return;
     const i = flipIndex(file, rank);
     slots[i]!.dropY = y;
+    slots[i]!.dropHidden = false;   // 该格开始落位 ⇒ 整座井从高处显现
     updateInstance(i);
   }
 
   function setDropAll(y: number): void {
     for (let i = 0; i < 32; i++) {
       slots[i]!.dropY = y;
+      slots[i]!.dropHidden = true;  // 全部待落 ⇒ 空棋盘
       updateInstance(i);
     }
   }
@@ -172,7 +177,7 @@ export function createFlipSiloBatch(): FlipSiloBatch {
     for (let i = 0; i < 32; i++) {
       const st = slots[i]!;
       st.pressed = false; st.selected = false; st.opened = false;
-      st.yaw = 0; st.shift = 0; st.scale = 1; st.fade = 1; st.dropY = 0;
+      st.yaw = 0; st.shift = 0; st.scale = 1; st.fade = 1; st.dropY = 0; st.dropHidden = false;
       updateInstance(i);
     }
   }
@@ -247,7 +252,7 @@ export function createFlipSiloBatch(): FlipSiloBatch {
         });
       },
       faceCamera(camera: any) { faceAll(camera); },
-      dispose() { handles.delete(i); st.pressed = false; st.selected = false; st.opened = false; st.yaw = 0; st.shift = 0; st.scale = 1; st.fade = 1; st.dropY = 0; updateInstance(i); }
+      dispose() { handles.delete(i); st.pressed = false; st.selected = false; st.opened = false; st.yaw = 0; st.shift = 0; st.scale = 1; st.fade = 1; st.dropY = 0; st.dropHidden = false; updateInstance(i); }
     };
     handles.set(i, h);
     return h;

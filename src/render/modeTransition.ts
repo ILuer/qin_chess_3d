@@ -2,9 +2,11 @@
  * modeTransition.ts —— 象棋 → 陷棋三段式转场编排
  *
  * 时序（全程补间打 TRANSITION_TAG，转场中复位保留、主动切玩法强杀）：
- *  ① 棋子退场：普通态「原地飞起 + 消隐」；终局态「残存破败棋子原地消散」
- *     （复用 dissolvePiece 的部件级崩解，knockDist=0 禁滑出）。
- *  ② 棋盘折叠：由 boardFlip.playBoardFlip 承担 0→90° 边缘换盘 + -90°→0 落位。
+ *  ① 棋子退场：
+ *     - 普通态：原地起飞（高飞 + 随机错峰 + 保持原尺寸，后半段材质淡出消隐）；
+ *     - 终局态：残存破败棋子**就地部件级崩解**（基于当前破败姿态增量散架 + 淡出，
+ *       不复位、不移动 root、不缩小整体、不沿盘面滑出）。
+ *  ② 棋盘折叠：boardFold.playBoardFoldTransition 沿 z=0 对折合拢 → 换盘 → 展开。
  *  ③ 井盖盖落：32 枚井盖按 rank 0..7 逐排从高处以 easeOutBounce 落到井口。
  *
  * 本模块只编排共享补间，不碰玩法状态 / 棋盘容器 / 网络帧。
@@ -16,13 +18,14 @@ export const TRANSITION_TAG = 'mode-transition';
 
 /** 冻结时序参数（秒 / 世界单位）；调整只需改此表并同步门禁 */
 export const MODE_TRANSITION = {
-  launchDuration: 0.62,
-  launchHeight: 1.45,
-  launchRowDelay: 0.018,
-  dissolveDuration: 0.72,
-  dissolveRowDelay: 0.014,
-  siloDropDuration: 0.42,
-  siloRowDelay: 0.075,
+  launchDuration: 0.78,
+  launchHeight: 3.2,
+  launchDelayMax: 0.52,
+  collapseDuration: 0.86,
+  collapseDelayMax: 0.28,
+  siloDropDuration: 0.46,
+  siloRowDelay: 0.055,
+  siloColDelay: 0.012,
   siloDropHeight: 1.9,
   siloRows: 8,
   siloCols: 4
@@ -32,6 +35,44 @@ export function tagTransitionTween(handle: any): void {
   if (handle) handle.tag = TRANSITION_TAG;
 }
 
+/** 终局破败棋子就地崩解：以当前破败姿态为起点做增量部件散架，绝不复位/位移 root/缩小 */
+function collapseBatteredPiece(mesh: any, delay: number, onDone: () => void): void {
+  const sub = mesh.userData?.subGroups || {};
+  const start = new Map<any, { rx: number; ry: number; rz: number; px: number; py: number; pz: number; sy: number }>();
+  for (const b of Object.values(sub) as any[]) {
+    if (b && typeof b === 'object' && b.rotation && b.position) {
+      start.set(b, {
+        rx: b.rotation.x || 0, ry: b.rotation.y || 0, rz: b.rotation.z || 0,
+        px: b.position.x || 0, py: b.position.y || 0, pz: b.position.z || 0,
+        sy: b.scale?.y ?? 1
+      });
+    }
+  }
+  cloneMaterialsForFade(mesh);
+  const h = animator.add({
+    duration: MODE_TRANSITION.collapseDuration,
+    delay,
+    easing: Easing.easeInOutCubic,
+    lock: false,
+    onUpdate: (t: number) => {
+      for (const [b, s] of start) {
+        // 通用散架：骨向下沉、向外倾、微旋，各自保留破败基准姿态
+        b.rotation.x = s.rx + 0.32 * t;
+        b.rotation.z = s.rz + ((s.px >= 0 ? 1 : -1) * 0.45 * t);
+        b.position.y = s.py - 0.16 * t;
+      }
+      if (sub.hips) sub.hips.position.y = (start.get(sub.hips)?.py ?? 0) - 0.22 * t;
+      if (sub.seat?.scale) sub.seat.scale.y = (start.get(sub.seat)?.sy ?? 1) * (1 - 0.32 * t);
+      if (sub.crown) sub.crown.rotation.z = (start.get(sub.crown)?.rz ?? 0) + 0.8 * t;
+      if (sub.banner) sub.banner.rotation.z = (start.get(sub.banner)?.rz ?? 0) - 0.42 * t;
+      const fade = t <= 0.52 ? 1 : Math.max(0, 1 - (t - 0.52) / 0.48);
+      setTreeOpacity(mesh, fade);
+    },
+    onComplete: () => { mesh.visible = false; setTreeOpacity(mesh, 0); onDone(); }
+  });
+  tagTransitionTween(h);
+}
+
 /** 阶段①：棋子退场。全部落定后回调进入阶段②。 */
 export function playPieceExit(pieces: any[], isEndgame: boolean, onComplete: () => void): void {
   const list = pieces.filter(Boolean);
@@ -39,33 +80,23 @@ export function playPieceExit(pieces: any[], isEndgame: boolean, onComplete: () 
   let pending = list.length;
   const done = () => { if (--pending === 0) onComplete(); };
   for (const mesh of list) {
-    const cell = mesh.userData?.cell || {};
-    const rank = cell.rank ?? 0;
-    const file = cell.file ?? 0;
+    // 起飞 / 崩解顺序随机，避免整排齐刷刷同时动作
+    const delay = Math.random() * (isEndgame ? MODE_TRANSITION.collapseDelayMax : MODE_TRANSITION.launchDelayMax);
     if (isEndgame) {
-      // 终局残存破败棋子：不飞起，原地部件级崩解消散（knockDist=0 禁沿盘面滑出）
-      const h = animator.dissolvePiece(mesh, {
-        duration: MODE_TRANSITION.dissolveDuration,
-        delay: rank * MODE_TRANSITION.dissolveRowDelay + file * 0.004,
-        knockDist: 0,
-        lock: false,
-        onComplete: () => { mesh.visible = false; done(); }
-      });
-      tagTransitionTween(h);
+      collapseBatteredPiece(mesh, delay, done);
     } else {
-      // 普通态：原地飞起并消隐（淡出用克隆材质，绝不污染共享模板材质）
+      // 普通态：原地高飞（保持原尺寸，绝不缩小）+ 克隆材质淡出
       const baseY = mesh.position.y || 0;
-      const baseScale = mesh.scale.clone();
       cloneMaterialsForFade(mesh);
       const h = animator.add({
         duration: MODE_TRANSITION.launchDuration,
-        delay: rank * MODE_TRANSITION.launchRowDelay + file * 0.006,
+        delay,
         easing: Easing.easeInCubic,
         lock: false,
         onUpdate: (t: number) => {
           mesh.position.y = baseY + MODE_TRANSITION.launchHeight * t;
-          mesh.scale.copy(baseScale).multiplyScalar(Math.max(0.0001, 1 - t * 0.88));
-          setTreeOpacity(mesh, Math.max(0, 1 - t * 1.05));
+          const fade = t <= 0.45 ? 1 : Math.max(0, 1 - (t - 0.45) / 0.55);
+          setTreeOpacity(mesh, fade);
         },
         onComplete: () => { mesh.visible = false; setTreeOpacity(mesh, 0); done(); }
       });
@@ -74,27 +105,27 @@ export function playPieceExit(pieces: any[], isEndgame: boolean, onComplete: () 
   }
 }
 
-/** 阶段③：井盖逐排（rank 0..7）盖落到棋盘。全部落定后回调。 */
+/** 阶段③：空棋盘上井盖（含井口环）按 rank 排、file 列连续波浪盖落。全部落定后回调。 */
 export function playSiloRowsDrop(batch: FlipSiloBatch | null, onComplete: () => void): void {
   if (!batch) { onComplete(); return; }
+  // 折叠展开瞬间：全部 32 格隐藏 ⇒ 空棋盘
   batch.setDropAll(MODE_TRANSITION.siloDropHeight);
-  let pending = MODE_TRANSITION.siloRows;
+  let pending = MODE_TRANSITION.siloRows * MODE_TRANSITION.siloCols;
   const done = () => { if (--pending === 0) onComplete(); };
   for (let rank = 0; rank < MODE_TRANSITION.siloRows; rank++) {
-    const h = animator.add({
-      duration: MODE_TRANSITION.siloDropDuration,
-      delay: rank * MODE_TRANSITION.siloRowDelay,
-      easing: Easing.easeOutBounce,
-      lock: false,
-      onUpdate: (t: number) => {
-        const y = MODE_TRANSITION.siloDropHeight * (1 - t);
-        for (let file = 0; file < MODE_TRANSITION.siloCols; file++) batch.setDrop(file, rank, y);
-      },
-      onComplete: () => {
-        for (let file = 0; file < MODE_TRANSITION.siloCols; file++) batch.setDrop(file, rank, 0);
-        done();
-      }
-    });
-    tagTransitionTween(h);
+    for (let file = 0; file < MODE_TRANSITION.siloCols; file++) {
+      const h = animator.add({
+        duration: MODE_TRANSITION.siloDropDuration,
+        delay: rank * MODE_TRANSITION.siloRowDelay + file * MODE_TRANSITION.siloColDelay,
+        easing: Easing.easeOutCubic,
+        lock: false,
+        onUpdate: (t: number) => {
+          // 首次调用 setDrop 即显现该格整座井，从高处顺滑落位
+          batch.setDrop(file, rank, MODE_TRANSITION.siloDropHeight * (1 - t));
+        },
+        onComplete: () => { batch.setDrop(file, rank, 0); done(); }
+      });
+      tagTransitionTween(h);
+    }
   }
 }

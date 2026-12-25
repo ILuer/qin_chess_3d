@@ -290,6 +290,8 @@ export class RoutSequence {
   /** 败方将/帅不进 members，但 applyKingAndFlags 会写它的骨骼；单独存档保证 abort 能完整回滚 */
   kingPiece: any = null;
   savedKing: SavedState | null = null;
+  /** 已交还世界时间但保留当前破败姿态（终局态切玩法就地崩解用） */
+  released = false;
   events: { loseCmdAtMs: number; flagFallAtMs: number; winCmdAtMs: number; flagRaiseAtMs: number } = {
     loseCmdAtMs: 0, flagFallAtMs: 0, winCmdAtMs: ROUT_TIMING.b3StartMs, flagRaiseAtMs: ROUT_TIMING.b3StartMs
   };
@@ -302,7 +304,7 @@ export class RoutSequence {
   get charDt(): number { return this.active ? 0 : 1 / 60; }
   get envDt(): number { return 1 / 60; }
   /** 演出进行中或终态保持中：跳过 idle 覆写以保住终局姿态，但不冻结世界时间。 */
-  get hold(): boolean { return !!this.plan && (this.active || this.completed); }
+  get hold(): boolean { return !!this.plan && (this.active || this.completed || this.released); }
   isOwned(piece: any): boolean {
     return !!this.plan && (this.kingPiece === piece || this.plan.members.some((m) => m.piece === piece));
   }
@@ -340,6 +342,7 @@ export class RoutSequence {
     this.elapsedMs = 0;
     this.active = true;
     this.completed = false;
+    this.released = false;
     this.beats.clear();
     this.dustSpawned = false;
     this.events = {
@@ -401,8 +404,16 @@ export class RoutSequence {
     } catch (e) { /* 桩兼容 */ }
     this.active = false;
     this.completed = false;
+    this.released = false;
     this.plan = null;
     this.beats.clear();
+  }
+
+  /** 交还世界时间但完整保住当前破败姿态：不跳帧、不触发 onComplete、不复位骨骼 */
+  releaseWorldTime(): void {
+    if (!this.active) return;
+    this.active = false;
+    this.released = true;
   }
 
   private fireBeat(name: string): void {

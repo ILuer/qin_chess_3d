@@ -69,6 +69,7 @@ declare module 'three' {
   export const LatheGeometry: any;
   export const BufferGeometry: any;
   export const BufferAttribute: any;
+  export const Float32BufferAttribute: any;
   export const CanvasTexture: any;
 
   export const MeshBasicMaterial: any;
