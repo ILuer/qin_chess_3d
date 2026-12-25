@@ -1,35 +1,43 @@
 /**
- * boardFold.ts —— 棋盘「四周机械折叠收缩」转场（象棋 ↔ 陷棋）
+ * boardFold.ts —— 棋盘「四边两段 180° 覆盖折叠」转场（象棋 ↔ 陷棋）
  *
- * 不是沿楚河汉界对折，也不是整块 90° 翻转：
- *   把 9.70×10.70 的象棋棋盘按目标 4.70×8.70（陷棋台面尺寸）精确切成
- *   「中央核心 + 左/右/近/远四片外翼」，四片外翼绕各自铰链向上折起 90°
- *   （俯视投影立即收缩到陷棋尺寸），再向下内缩收入台体；换盘后阶段③井盖逐排盖落。
- *   逆向（陷棋→象棋）由同一套代理反向展开：外翼升起→向外摊平→换回完整象棋盘。
+ * 不是 90° 竖起收入地下，也不是对折，更不是突然换盘面：
+ *   象棋棋盘是双面实体——正面为 9×10 象棋盘，背面即 4×8 陷棋盘面。
+ *   沿陷棋台面 4.70×8.70 把象棋盘精确切成「中央 + 左/右长边 + 近/远短边」：
+ *     ① 长边（左/右，各 2.50×10.70）先绕各自铰链向内 180° 覆盖到中央，
+ *        其背面（陷棋盘面）翻到上方，完整呈现陷棋 4×8 格线与鎏金框；
+ *     ② 短边（近/远，各 4.70×1.00）再绕各自铰链向内 180° 覆盖到上下端，
+ *        背面同样呈现陷棋盘面，最终俯视投影恰为 4.70×8.70。
+ *   逆向（陷棋→象棋）：短边先向外摊开、长边再向外摊开，翻回象棋正面。
+ *
+ * 关键：铰链位于板厚中面（y=-TOP_TH/2），180° 折叠后原来 y=-TOP_TH 的背面
+ * 精确落到 y=0，与真陷棋台面齐平；背面几何由 createFlipBoard() 同一套几何
+ * 经逆折叠刚体变换生成，故折叠过程中显露的盘面与最终真盘逐线吻合。
  *
  * 折页是转场期临时代理，结束后销毁，真盘常驻不变；全程打 'board-fold' 标签，
  * 转场期 sharedStage 复位保留、主动切玩法强杀。
  */
 import * as THREE from 'three';
 import { animator, Easing } from './animator.ts';
-import { XIANGQI_TOP_W, XIANGQI_TOP_D } from './boardMesh.ts';
-import { FLIP_TOP_W, FLIP_TOP_D } from './flipBoardMesh.ts';
+import { XIANGQI_TOP_W, XIANGQI_TOP_D, XIANGQI_TOP_TH } from './boardMesh.ts';
+import { createFlipBoard, FLIP_TOP_W, FLIP_TOP_D } from './flipBoardMesh.ts';
 
 export const FOLD_TAG = 'board-fold';
 export const FOLD_TIMING = {
-  foldDuration: 0.52,       // 四周外翼向上折起 90°
-  retractDuration: 0.34,    // 竖起外翼机械下沉内缩，收入台体
-  liftDuration: 0.34,       // 逆向：外翼从台体升起
-  unfoldDuration: 0.52,     // 逆向：外翼向外摊平
-  stagger: 0.075,           // 近远 / 左右错峰，机械分段感
-  foldAngle: Math.PI / 2
+  longFoldDuration: 0.62,    // 长边向内 180° 覆盖
+  shortFoldDuration: 0.48,   // 短边向内 180° 覆盖
+  stagger: 0.085,            // 同组两侧轻微错峰，机械节奏细腻
+  foldAngle: Math.PI,        // 180° 平铺覆盖，非 90° 竖起
+  hingeY: -XIANGQI_TOP_TH / 2
 } as const;
 
-/** 机械化收缩的目标半尺寸 = 陷棋台面半尺寸（2.35 × 4.35） */
+/** 陷棋台面半尺寸（2.35 × 4.35），即折叠收缩目标 */
 export const CONTRACT_HALF_W = FLIP_TOP_W / 2;
 export const CONTRACT_HALF_D = FLIP_TOP_D / 2;
 export const XIANGQI_HALF_W = XIANGQI_TOP_W / 2;
 export const XIANGQI_HALF_D = XIANGQI_TOP_D / 2;
+/** 叠层微抬（mm 级）：模拟纸/板逐层覆盖，避免共面 z-fight */
+const LIFT = { left: 0.006, right: 0.010, near: 0.014, far: 0.018 } as const;
 
 type Vertex = Record<string, number[]>;
 
@@ -108,7 +116,7 @@ function sliceGeometryByRect(src: any, minX: number, maxX: number, minZ: number,
   return buildGeometry(attrs, tris);
 }
 
-/** 主动中断收缩/展开（新转场 / 强制重开前）：销毁残留折页代理，防旧折页滞留场景 */
+/** 主动中断折叠（新转场 / 强制重开前）：销毁残留折页代理 */
 let activeFolds: ContractBoard[] = [];
 let activeTweens = 0;
 export function abortBoardFold(): void {
@@ -123,35 +131,39 @@ export function abortBoardFold(): void {
 export function isBoardFoldAlive(): boolean { return activeTweens > 0; }
 
 export interface FoldPanel {
+  name: 'left' | 'right' | 'near' | 'far';
   group: any;
   axis: 'x' | 'z';
-  sign: number;       // 折起方向：向盘面上方
+  sign: number;       // 向内覆盖方向
   hingeX: number;
   hingeZ: number;
-  dirX: number;       // 内缩方向（向核心）
-  dirZ: number;
-  sink: number;       // 完全没入台体所需下沉量
-  delayGroup: 0 | 1;  // 错峰组：0=左右，1=近远
+  stage: 'long' | 'short';
+  order: 0 | 1;       // 同组错峰序
 }
 
 export interface ContractBoard {
   root: any;
   center: any;
   panels: FoldPanel[];
+  longPanels: FoldPanel[];
+  shortPanels: FoldPanel[];
   setPanelFold(p: FoldPanel, angle: number): void;
-  setPanelRetract(p: FoldPanel, t: number): void;
   setFold(angle: number): void;
-  setRetract(t: number): void;
   dispose(): void;
 }
 
 /**
- * 把任意棋盘 Group 沿目标矩形切成「中央 + 四片外翼」机械代理。
- * 外翼各自绕核心边缘铰链折起、下沉内缩；中央即目标尺寸棋盘。
+ * 把象棋盘切成「中央 + 四折页」双面代理：
+ * 正面（ Xiangqi 面）来自 source；背面（陷棋面）来自 createFlipBoard()
+ * 经逆折叠刚体变换精确映射，折起 180° 后与真陷棋盘面逐线吻合。
  */
 export function createContractBoard(source: any, innerHalfW = CONTRACT_HALF_W, innerHalfD = CONTRACT_HALF_D): ContractBoard {
   source.updateMatrixWorld(true);
   const invRoot = source.matrixWorld.clone().invert();
+  const flipSource = createFlipBoard();
+  flipSource.updateMatrixWorld(true);
+  const invFlip = flipSource.matrixWorld.clone().invert();
+
   const root = new THREE.Group();
   root.name = 'foldableBoard';
   const center = new THREE.Group();
@@ -159,102 +171,121 @@ export function createContractBoard(source: any, innerHalfW = CONTRACT_HALF_W, i
   root.add(center);
   const owned: any[] = [];
 
-  const specs: Array<{ name: string; minX: number; maxX: number; minZ: number; maxZ: number }> = [
-    { name: 'left',  minX: -Infinity,    maxX: -innerHalfW, minZ: -Infinity,    maxZ: Infinity },
-    { name: 'right', minX: innerHalfW,   maxX: Infinity,    minZ: -Infinity,    maxZ: Infinity },
-    { name: 'near',  minX: -innerHalfW,  maxX: innerHalfW,  minZ: innerHalfD,   maxZ: Infinity },
-    { name: 'far',   minX: -innerHalfW,  maxX: innerHalfW,  minZ: -Infinity,    maxZ: -innerHalfD }
+  const panelDefs: FoldPanel[] = [
+    { name: 'left',  group: null, axis: 'z', sign: -1, hingeX: -innerHalfW, hingeZ: 0,          stage: 'long',  order: 0 },
+    { name: 'right', group: null, axis: 'z', sign: 1,  hingeX: innerHalfW,  hingeZ: 0,          stage: 'long',  order: 1 },
+    { name: 'near',  group: null, axis: 'x', sign: -1, hingeX: 0,           hingeZ: innerHalfD, stage: 'short', order: 0 },
+    { name: 'far',   group: null, axis: 'x', sign: 1,  hingeX: 0,           hingeZ: -innerHalfD, stage: 'short', order: 1 }
   ];
-  const panelGroups = new Map<string, THREE.Group>();
-  for (const s of specs) {
+  for (const p of panelDefs) {
     const g = new THREE.Group();
-    g.name = 'foldPanel_' + s.name;
-    panelGroups.set(s.name, g);
+    g.name = 'foldPanel_' + p.name;
+    g.position.set(p.hingeX, FOLD_TIMING.hingeY, p.hingeZ);
+    p.group = g;
     root.add(g);
   }
+  const byName = new Map(panelDefs.map(p => [p.name, p]));
+
+  // 象棋盘正面分片（原始坐标）+ 陷棋盘背面逆折叠映射（刚体旋转 π）
+  const frontRects: Record<string, [number, number, number, number]> = {
+    left:  [-XIANGQI_HALF_W, -innerHalfW, -XIANGQI_HALF_D, XIANGQI_HALF_D],
+    right: [innerHalfW, XIANGQI_HALF_W, -XIANGQI_HALF_D, XIANGQI_HALF_D],
+    near:  [-innerHalfW, innerHalfW, innerHalfD, XIANGQI_HALF_D],
+    far:   [-innerHalfW, innerHalfW, -XIANGQI_HALF_D, -innerHalfD]
+  };
+  // 陷棋盘背面矩形（折叠后落点区域），完整覆盖 4.70×8.70 且长边两页在中央略重叠
+  const backRects: Record<string, [number, number, number, number]> = {
+    left:  [-innerHalfW, 0.15, -XIANGQI_HALF_D, XIANGQI_HALF_D],
+    right: [-0.15, innerHalfW, -XIANGQI_HALF_D, XIANGQI_HALF_D],
+    near:  [-innerHalfW, innerHalfW, innerHalfD - 1.0, innerHalfD],
+    far:   [-innerHalfW, innerHalfW, -innerHalfD, -innerHalfD + 1.0]
+  };
+  const backMatrices: Record<string, any> = {
+    left:  new THREE.Matrix4().makeRotationZ(Math.PI).setPosition(-2 * innerHalfW, -XIANGQI_TOP_TH - LIFT.left, 0),
+    right: new THREE.Matrix4().makeRotationZ(Math.PI).setPosition(2 * innerHalfW, -XIANGQI_TOP_TH - LIFT.right, 0),
+    near:  new THREE.Matrix4().makeRotationX(Math.PI).setPosition(0, -XIANGQI_TOP_TH - LIFT.near, 2 * innerHalfD),
+    far:   new THREE.Matrix4().makeRotationX(Math.PI).setPosition(0, -XIANGQI_TOP_TH - LIFT.far, -2 * innerHalfD)
+  };
+
+  const addMesh = (g: any, parent: any, mat: any, ref: any, suffix: string,
+    hingeX = 0, hingeZ = 0, hingeY = FOLD_TIMING.hingeY) => {
+    if (!g) return;
+    g.translate(-hingeX, -hingeY, -hingeZ);
+    const mesh = new THREE.Mesh(g, mat);
+    mesh.name = (ref.name || 'boardPart') + '_' + suffix;
+    mesh.receiveShadow = !!ref.receiveShadow;
+    mesh.castShadow = !!ref.castShadow;
+    mesh.renderOrder = ref.renderOrder || 0;
+    parent.add(mesh);
+    owned.push(g);
+  };
 
   source.traverse((o: any) => {
     if (!o || !o.isMesh || !o.geometry || !o.material) return;
     const m = invRoot.clone().multiply(o.matrixWorld);
     const geo = o.geometry.clone().applyMatrix4(m);
-    const addMesh = (g: any, parent: any, offsetX: number, offsetZ: number, suffix: string) => {
-      if (!g) return;
-      if (offsetX || offsetZ) g.translate(-offsetX, 0, -offsetZ);
-      const mesh = new THREE.Mesh(g, o.material);
-      mesh.name = (o.name || 'boardPart') + '_' + suffix;
-      mesh.receiveShadow = !!o.receiveShadow;
-      mesh.castShadow = !!o.castShadow;
-      mesh.renderOrder = o.renderOrder || 0;
-      parent.add(mesh);
-      owned.push(g);
-    };
-    addMesh(sliceGeometryByRect(geo, -innerHalfW, innerHalfW, -innerHalfD, innerHalfD), center, 0, 0, 'core');
-    for (const s of specs) {
-      const hingeX = s.name === 'left' ? -innerHalfW : s.name === 'right' ? innerHalfW : 0;
-      const hingeZ = s.name === 'near' ? innerHalfD : s.name === 'far' ? -innerHalfD : 0;
-      const g = sliceGeometryByRect(geo, s.minX, s.maxX, s.minZ, s.maxZ);
-      addMesh(g, panelGroups.get(s.name)!, hingeX, hingeZ, s.name);
+    // 中央核心不参与折叠，保持原位（y=0），不得套用折页铰链偏移
+    addMesh(sliceGeometryByRect(geo, -innerHalfW, innerHalfW, -innerHalfD, innerHalfD), center, o.material, o, 'core', 0, 0, 0);
+    for (const p of panelDefs) {
+      const r = frontRects[p.name]!;
+      addMesh(sliceGeometryByRect(geo, r[0], r[1], r[2], r[3]), p.group, o.material, o, p.name + '_front', p.hingeX, p.hingeZ);
     }
     geo.dispose();
   });
 
-  const panels: FoldPanel[] = [
-    { group: panelGroups.get('left')!,  axis: 'z', sign: -1, hingeX: -innerHalfW, hingeZ: 0, dirX: 1,  dirZ: 0,  sink: (XIANGQI_HALF_W - innerHalfW) + 0.45, delayGroup: 0 },
-    { group: panelGroups.get('right')!, axis: 'z', sign: 1,  hingeX: innerHalfW,  hingeZ: 0, dirX: -1, dirZ: 0,  sink: (XIANGQI_HALF_W - innerHalfW) + 0.45, delayGroup: 0 },
-    { group: panelGroups.get('near')!,  axis: 'x', sign: -1, hingeX: 0, hingeZ: innerHalfD,  dirX: 0, dirZ: -1, sink: (XIANGQI_HALF_D - innerHalfD) + 0.45, delayGroup: 1 },
-    { group: panelGroups.get('far')!,   axis: 'x', sign: 1,  hingeX: 0, hingeZ: -innerHalfD, dirX: 0, dirZ: 1,  sink: (XIANGQI_HALF_D - innerHalfD) + 0.45, delayGroup: 1 }
-  ];
+  flipSource.traverse((o: any) => {
+    if (!o || !o.isMesh || !o.geometry || !o.material) return;
+    const m = invFlip.clone().multiply(o.matrixWorld);
+    const geo = o.geometry.clone().applyMatrix4(m);
+    for (const p of panelDefs) {
+      const r = backRects[p.name]!;
+      const g = sliceGeometryByRect(geo, r[0], r[1], r[2], r[3]);
+      if (!g) continue;
+      g.applyMatrix4(backMatrices[p.name]!);
+      addMesh(g, p.group, o.material, o, p.name + '_flipback', p.hingeX, p.hingeZ);
+    }
+    geo.dispose();
+  });
 
   const setPanelFold = (p: FoldPanel, angle: number): void => {
     if (p.axis === 'x') p.group.rotation.x = p.sign * angle;
     else p.group.rotation.z = p.sign * angle;
   };
-  const setPanelRetract = (p: FoldPanel, t: number): void => {
-    p.group.position.set(p.hingeX + p.dirX * 0.35 * t, -p.sink * t, p.hingeZ + p.dirZ * 0.35 * t);
-  };
-  for (const p of panels) setPanelRetract(p, 0);
   return {
-    root, center, panels, setPanelFold, setPanelRetract,
-    setFold(angle: number): void { for (const p of panels) setPanelFold(p, angle); },
-    setRetract(t: number): void { for (const p of panels) setPanelRetract(p, t); },
+    root, center, panels: panelDefs,
+    longPanels: panelDefs.filter(p => p.stage === 'long'),
+    shortPanels: panelDefs.filter(p => p.stage === 'short'),
+    setPanelFold,
+    setFold(angle: number): void { for (const p of panelDefs) setPanelFold(p, angle); },
     dispose(): void { for (const g of owned) g.dispose(); }
   };
 }
 
-function addPanelTween(opts: {
+function foldPanels(opts: {
   proxy: ContractBoard;
   panels: FoldPanel[];
   duration: number;
   from: number;
   to: number;
-  mode: 'fold' | 'retract';
   onDone: () => void;
 }): void {
-  const { proxy, panels, duration, from, to, mode, onDone } = opts;
+  const { proxy, panels, duration, from, to, onDone } = opts;
   let pending = panels.length;
   const done = () => { if (--pending === 0) onDone(); };
   for (const p of panels) {
     const h = animator.add({
       duration,
-      delay: p.delayGroup * FOLD_TIMING.stagger,
+      delay: p.order * FOLD_TIMING.stagger,
       easing: Easing.easeInOutCubic,
       lock: false,
-      onUpdate: (t: number) => {
-        const v = from + (to - from) * t;
-        if (mode === 'fold') proxy.setPanelFold(p, v);
-        else proxy.setPanelRetract(p, v);
-      },
-      onComplete: () => {
-        if (mode === 'fold') proxy.setPanelFold(p, to);
-        else proxy.setPanelRetract(p, to);
-        done();
-      }
+      onUpdate: (t: number) => proxy.setPanelFold(p, from + (to - from) * t),
+      onComplete: () => { proxy.setPanelFold(p, to); done(); }
     });
     if (h) { h.tag = FOLD_TAG; activeTweens++; }
   }
 }
 
-/** 阶段②（象棋→陷棋）：四周折起 → 机械内缩 → 中点换盘 */
+/** 阶段②（象棋→陷棋）：先长边向内 180° 覆盖，再短边向内 180° 覆盖 → 换盘落盖 */
 export function playBoardContractTransition(opts: {
   holder: any;
   oldBoard: any;
@@ -275,21 +306,23 @@ export function playBoardContractTransition(opts: {
     holder.add(newBoard);
     onComplete();
   };
-  addPanelTween({
-    proxy, panels: proxy.panels, duration: FOLD_TIMING.foldDuration,
-    from: 0, to: FOLD_TIMING.foldAngle, mode: 'fold',
+  foldPanels({
+    proxy, panels: proxy.longPanels, duration: FOLD_TIMING.longFoldDuration,
+    from: 0, to: FOLD_TIMING.foldAngle,
     onDone: () => {
       activeTweens = 0;
-      addPanelTween({
-        proxy, panels: proxy.panels.slice().reverse(), duration: FOLD_TIMING.retractDuration,
-        from: 0, to: 1, mode: 'retract',
+      // 长边已完全覆盖中央：藏起静止象棋核心（其线/河字/外框高出板面 1~5cm，会穿出背面陷棋面）
+      proxy.center.visible = false;
+      foldPanels({
+        proxy, panels: proxy.shortPanels, duration: FOLD_TIMING.shortFoldDuration,
+        from: 0, to: FOLD_TIMING.foldAngle,
         onDone: () => { activeTweens = 0; finish(); }
       });
     }
   });
 }
 
-/** 逆向（陷棋→象棋）：外翼升起 → 向外摊平 → 换回完整象棋盘 */
+/** 逆向（陷棋→象棋）：短边先向外摊平，再长边向外摊平，翻回象棋正面 */
 export function playBoardExpandTransition(opts: {
   holder: any;
   sourceBoard: any;
@@ -301,7 +334,7 @@ export function playBoardExpandTransition(opts: {
   const proxy = createContractBoard(sourceBoard);
   while (holder.children.length) holder.remove(holder.children[0]);
   proxy.setFold(FOLD_TIMING.foldAngle);
-  proxy.setRetract(1);
+  proxy.center.visible = false;   // 折叠态由陷棋背面覆盖，长边摊开时再显露象棋核心
   holder.add(proxy.root);
   activeFolds.push(proxy);
   const finish = () => {
@@ -312,14 +345,15 @@ export function playBoardExpandTransition(opts: {
     holder.add(newBoard);
     onComplete();
   };
-  addPanelTween({
-    proxy, panels: proxy.panels.slice().reverse(), duration: FOLD_TIMING.liftDuration,
-    from: 1, to: 0, mode: 'retract',
+  foldPanels({
+    proxy, panels: proxy.shortPanels.slice().reverse(), duration: FOLD_TIMING.shortFoldDuration,
+    from: FOLD_TIMING.foldAngle, to: 0,
     onDone: () => {
       activeTweens = 0;
-      addPanelTween({
-        proxy, panels: proxy.panels, duration: FOLD_TIMING.unfoldDuration,
-        from: FOLD_TIMING.foldAngle, to: 0, mode: 'fold',
+      proxy.center.visible = true;   // 长边即将摊开，恢复象棋核心
+      foldPanels({
+        proxy, panels: proxy.longPanels.slice().reverse(), duration: FOLD_TIMING.longFoldDuration,
+        from: FOLD_TIMING.foldAngle, to: 0,
         onDone: () => { activeTweens = 0; finish(); }
       });
     }

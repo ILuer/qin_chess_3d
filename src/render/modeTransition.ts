@@ -24,8 +24,9 @@ export const MODE_TRANSITION = {
   collapseDuration: 0.86,
   collapseDelayMax: 0.28,
   siloDropDuration: 0.46,
-  siloRowDelay: 0.055,
-  siloColDelay: 0.012,
+  /** 32 枚井盖随机错峰总窗（细腻小步进，非整排齐落） */
+  siloDropSpread: 0.68,
+  siloDropJitter: 0.015,
   siloDropHeight: 1.9,
   siloRows: 8,
   siloCols: 4
@@ -105,27 +106,37 @@ export function playPieceExit(pieces: any[], isEndgame: boolean, onComplete: () 
   }
 }
 
-/** 阶段③：空棋盘上井盖（含井口环）按 rank 排、file 列连续波浪盖落。全部落定后回调。 */
+/** 阶段③：空棋盘上 32 枚井盖（含井口环）随机错峰、细腻顺滑盖落。全部落定后回调。 */
 export function playSiloRowsDrop(batch: FlipSiloBatch | null, onComplete: () => void): void {
   if (!batch) { onComplete(); return; }
-  // 折叠展开瞬间：全部 32 格隐藏 ⇒ 空棋盘
+  // 折叠完成瞬间：全部 32 格隐藏 ⇒ 空棋盘
   batch.setDropAll(MODE_TRANSITION.siloDropHeight);
-  let pending = MODE_TRANSITION.siloRows * MODE_TRANSITION.siloCols;
-  const done = () => { if (--pending === 0) onComplete(); };
-  for (let rank = 0; rank < MODE_TRANSITION.siloRows; rank++) {
-    for (let file = 0; file < MODE_TRANSITION.siloCols; file++) {
-      const h = animator.add({
-        duration: MODE_TRANSITION.siloDropDuration,
-        delay: rank * MODE_TRANSITION.siloRowDelay + file * MODE_TRANSITION.siloColDelay,
-        easing: Easing.easeOutCubic,
-        lock: false,
-        onUpdate: (t: number) => {
-          // 首次调用 setDrop 即显现该格整座井，从高处顺滑落位
-          batch.setDrop(file, rank, MODE_TRANSITION.siloDropHeight * (1 - t));
-        },
-        onComplete: () => { batch.setDrop(file, rank, 0); done(); }
-      });
-      tagTransitionTween(h);
-    }
+  const total = MODE_TRANSITION.siloRows * MODE_TRANSITION.siloCols;
+  const cells = Array.from({ length: total }, (_, i) => i);
+  // Fisher–Yates 洗牌：落盖顺序完全随机，但与棋子起飞一样保持均匀小步进
+  for (let i = total - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = cells[i]!; cells[i] = cells[j]!; cells[j] = tmp;
   }
+  let pending = total;
+  const done = () => { if (--pending === 0) onComplete(); };
+  cells.forEach((cell, order) => {
+    const file = cell % MODE_TRANSITION.siloCols;
+    const rank = Math.floor(cell / MODE_TRANSITION.siloCols);
+    const delay = Math.max(0, (order / Math.max(1, total - 1)) * MODE_TRANSITION.siloDropSpread
+      + (Math.random() - 0.5) * MODE_TRANSITION.siloDropJitter);
+    const duration = MODE_TRANSITION.siloDropDuration + (Math.random() - 0.5) * 0.06;
+    const h = animator.add({
+      duration,
+      delay,
+      easing: Easing.easeOutCubic,
+      lock: false,
+      onUpdate: (t: number) => {
+        // 首次调用 setDrop 即显现该格整座井，从高处顺滑落位
+        batch.setDrop(file, rank, MODE_TRANSITION.siloDropHeight * (1 - t));
+      },
+      onComplete: () => { batch.setDrop(file, rank, 0); done(); }
+    });
+    tagTransitionTween(h);
+  });
 }

@@ -27,6 +27,7 @@ const TOP_D = 10.70;         // 台面深
 export const XIANGQI_TOP_W = TOP_W;
 export const XIANGQI_TOP_D = TOP_D;
 const TOP_TH = 0.32;         // 台面厚
+export const XIANGQI_TOP_TH = TOP_TH;
 const LINE_Y = 0.005;        // 棋盘线中心高
 const LINE_H = 0.012;        // 棋盘线厚（露出 0.011）
 const LINE_W = 0.026;        // 普通线宽
