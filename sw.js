@@ -47,7 +47,7 @@
 //   除有意修复项外静态外观与 M-05 一致（pivot 修正静默、换装缺省路径不变）。
 // v2.1.0-20261224：修复「新 HTML + 旧 JS/CSS」版本错配（新部署后首次加载点了新按钮没反应）：
 //   /dist/main.js、/dist/worker.js、/styles/* 由 SWR 改为 network-first；并递增缓存版本清旧缓存。
-const __SHELL_VERSION__ = 'qin-chess-shell-v2.1.0-20261224';
+const __SHELL_VERSION__ = 'qin-chess-shell-v2.1.1-20261225';
 const CACHE_NAME = __SHELL_VERSION__;
 
 // 稳定文件名的应用外壳（不含构建哈希 chunk）
@@ -116,8 +116,9 @@ async function fetchAssetManifest() {
 function pickPrecacheFromManifest(files) {
   return files.filter((f) => {
     const base = f.split('/').pop() || '';
-    // three.webgpu-*.js 仅 WebGPU 设备加载，不预缓存（避免 WebGL 用户白付 1.7MB 带宽）
-    return !base.startsWith('three.webgpu-');
+    // three.webgpu-*.js 仅 WebGPU 设备加载；qrScan-*.js 仅点扫码按钮时按需 import，
+    // 两者都不在 install 阶段预缓存（扫码首次加载后由 /dist/ networkFirst 运行时缓存）
+    return !base.startsWith('three.webgpu-') && !base.startsWith('qrScan-');
   });
 }
 

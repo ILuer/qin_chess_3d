@@ -94,14 +94,16 @@ function qualityOverride(): string | null {
  * null 表示「用 _initial 初始值」；lowMesh 供 L4 LOD 落地后消费（当前仅标记）。
  */
 const QUALITY_LEVELS = [
-  { pixelRatio: 1,   shadows: false, deco: false, lowMesh: true  },  // 0 最低
-  { pixelRatio: 1,   shadows: false, deco: true,  lowMesh: false },  // 1
-  { pixelRatio: 1.5, shadows: true,  deco: true,  lowMesh: false },  // 2
-  { pixelRatio: null, shadows: null, deco: true,  lowMesh: false }   // 3 初始
+  { pixelRatio: 0.75, shadows: false, deco: false, lowMesh: true  },  // 0 最低
+  { pixelRatio: 0.75, shadows: false, deco: true,  lowMesh: false },  // 1
+  { pixelRatio: 0.85, shadows: false, deco: true,  lowMesh: false },  // 2 关阴影+降 PR（对档 3 有实质收益）
+  { pixelRatio: null, shadows: null,  deco: true,  lowMesh: false }   // 3 初始
 ];
-const FPS_DROP_THRESHOLD = 40;   // 90 帧窗口均值 <40 → 降一档
-const FPS_RISE_THRESHOLD = 55;   // ≥55 → 升一档（40~55 迟滞区间防抖）
-const QUALITY_COOLDOWN = 4;      // 档位切换后冷却秒数，防来回抖动
+// 🔴 降档看中位帧时（偶发尖峰不误伤），升档看 p75 帧时（连最慢 25% 都流畅才升）
+const FPS_DROP_THRESHOLD = 40;   // 中位帧时 > 1/40（一半以上帧 <40fps）→ 降档
+const FPS_RISE_THRESHOLD = 55;   // p75 帧时 < 1/55 → 升档
+const QUALITY_COOLDOWN = 4;      // 降档后冷却秒数
+const QUALITY_RISE_COOLDOWN = 15; // 升档后冷却秒数（加长，杜绝升/降抖动反复提示）
 
 // ---------------------------------------------------------------------------
 // L4a · 距离阴影节流（相机距离 → 棋子 castShadow；L4b 几何 LOD 联动读 farView）
@@ -1051,21 +1053,23 @@ export class SceneSystem {
     // 档位切换冷却期：不采样不判定（防来回抖动）
     if (this._qualityCooldown > 0) { this._qualityCooldown -= dt; return; }
     const w = this._fpsWindow;
-    w.push(1 / dt);
+    // 存帧时（秒）而非瞬时 fps：均值会被偶发长帧拖穿阈值；tab 切回的超长停顿单独截断
+    w.push(Math.min(dt, 0.5));
     if (w.length < 90) return;
-    let sum = 0;
-    for (let i = 0; i < w.length; i++) sum += w[i]!;
-    const avg = sum / w.length;
+    const sorted = w.slice().sort((a, b) => a - b);
+    const median = sorted[Math.floor(sorted.length * 0.5)]!;
+    const p75 = sorted[Math.floor(sorted.length * 0.75)]!;
     w.length = 0;
-    if (avg < FPS_DROP_THRESHOLD && this._qualityLevel > 0) {
-      this._setQualityLevel(this._qualityLevel - 1, avg);
-    } else if (avg >= FPS_RISE_THRESHOLD && this._qualityLevel < 3) {
-      this._setQualityLevel(this._qualityLevel + 1, avg);
+    // 降档看中位（一半以上帧确实低于 40fps），升档看 p75（连最慢 25% 都 >55fps 才升）
+    if (median > 1 / FPS_DROP_THRESHOLD && this._qualityLevel > 0) {
+      this._setQualityLevel(this._qualityLevel - 1, 1 / median);
+    } else if (p75 < 1 / FPS_RISE_THRESHOLD && this._qualityLevel < 3) {
+      this._setQualityLevel(this._qualityLevel + 1, 1 / p75);
     }
   }
 
   /**
-   * 切换质量档位（H5 分级状态机：3→2 降 PR / 2→1 关阴影 / 1→0 关灯+强制低模）。
+   * 切换质量档位（H5 分级状态机：3→2 关阴影+降 PR / 2→1 再降 PR / 1→0 关灯+强制低模）。
    * @param {number} level 0..3
    * @param {number} [avgFps]
    */
@@ -1075,7 +1079,8 @@ export class SceneSystem {
     if (clamped === this._qualityLevel) return;
     const dropping = clamped < this._qualityLevel;
     this._qualityLevel = clamped;
-    this._qualityCooldown = QUALITY_COOLDOWN;
+    // 升档后加长冷却：杜绝「升档→尖峰→降档→提示」反复抖动
+    this._qualityCooldown = dropping ? QUALITY_COOLDOWN : QUALITY_RISE_COOLDOWN;
     this._applyQualityLevel();
     if (dropping && typeof this.opts.onQualityDrop === 'function') {
       this.opts.onQualityDrop(Math.round(avgFps), clamped);

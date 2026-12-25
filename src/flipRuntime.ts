@@ -15,7 +15,7 @@ import { createPieceMesh } from './render/pieceFactory.ts';
 import { animator, Easing } from './render/animator.ts';
 import { createBoard } from './render/boardMesh.ts';
 import { createFlipBoard } from './render/flipBoardMesh.ts';
-import { createFlipSilo, type FlipSiloHandle } from './render/flipSilo.ts';
+import { createFlipSiloBatch, type FlipSiloBatch, type FlipSiloHandle } from './render/flipSiloBatch.ts';
 import { playBoardFlip, isBoardFlipping, isBoardFlippingAlive, abortBoardFlip } from './render/boardFlip.ts';
 import { decideFlipAction } from './ai/flipEngine.ts';
 import { createFlipChain, chainTipHex, hexToBytes, bytesToHex, ChainVerifier, type FlipChain } from './net/flipChain.ts';
@@ -88,6 +88,7 @@ export class FlipRuntime {
   private flipBoardCache: any = null;
 
   private siloGroup: any = null;
+  private siloBatch: FlipSiloBatch | null = null;
   private silos = new Map<number, FlipSiloHandle>();
   private pieceMeshes = new Map<number, any>();
   private snapshots: Snapshot[] = [];
@@ -180,6 +181,16 @@ export class FlipRuntime {
     }
   }
 
+  /** 32 枚井盖 InstancedMesh 合批：整批一次挂载，32 枚共享 10 个 draw call */
+  private ensureSiloBatch(): FlipSiloBatch {
+    if (this.siloBatch && this.siloBatch.root.parent) return this.siloBatch;
+    if (this.siloBatch) this.siloBatch.dispose();
+    this.siloBatch = createFlipSiloBatch();
+    this.siloGroup = this.siloBatch.root;
+    this.hooks.getBoardGroup()?.add(this.siloBatch.root);
+    return this.siloBatch;
+  }
+
   /** 全局菜单「玩法」按钮的唯一入口（本地直切 / 联机协商） */
   requestModeSwitch(): void {
     const next: FlipMode = this.active ? 'xiangqi' : 'flip';
@@ -270,12 +281,14 @@ export class FlipRuntime {
           if (!this.hooks.isXiangqiInitial()) this.hooks.resetXiangqiBoard();
           this.xiangqiCache = { boards: holder.children.slice(), pieces: pg.children.slice() };
         } else if (!wantFlip) {
-          this.flipBoardCache = holder.children.find((c: any) => c.name !== 'flip-silos') || null;
+          this.flipBoardCache = holder.children.find((c: any) => c.name !== 'flipSiloBatch' && c.name !== 'flip-silos') || null;
         }
         while (holder.children.length) holder.remove(holder.children[0]);
         while (pg.children.length) pg.remove(pg.children[0]);
         this.silos.clear();
         this.pieceMeshes.clear();
+        this.siloBatch?.dispose();
+        this.siloBatch = null;
         this.siloGroup = null;
         if (wantFlip) {
           holder.add(this.flipBoardCache || createFlipBoard());
@@ -346,23 +359,16 @@ export class FlipRuntime {
     this.silos.clear();
     this.pieceMeshes.clear();
 
-    if (!this.siloGroup) {
-      this.siloGroup = new (sceneSys.boardGroup.constructor as any)();
-      this.siloGroup.name = 'flip-silos';
-      sceneSys.boardGroup.add(this.siloGroup);
-    } else {
-      while (this.siloGroup.children.length) this.siloGroup.remove(this.siloGroup.children[0]);
-    }
+    const batch = this.ensureSiloBatch();
+    batch.reset();
 
     for (let i = 0; i < FLIP_CELLS; i++) {
       const c = flipFromIndex(i);
       const w = flipToWorld(c.file, c.rank);
       const cell = this.state.board.get(c.file, c.rank);
       if (cell.k === 'dark' || cell.k === 'stack') {
-        const silo = createFlipSilo(c.file, c.rank);
-        silo.root.position.set(w.x, 0, w.z);
+        const silo = batch.get(c.file, c.rank);
         if (cell.k === 'stack') silo.setPressed(true);
-        this.siloGroup.add(silo.root);
         this.silos.set(i, silo);
       }
       if (cell.k === 'open' || cell.k === 'stack') {
@@ -387,13 +393,11 @@ export class FlipRuntime {
     const w = flipToWorld(c.file, c.rank);
 
     if (oldMesh) { pg?.remove(oldMesh); this.pieceMeshes.delete(idx); }
-    if (oldSilo) { this.siloGroup?.remove(oldSilo.root); oldSilo.dispose(); this.silos.delete(idx); }
+    if (oldSilo) { oldSilo.dispose(); this.silos.delete(idx); }
 
     if (cell.k === 'dark' || cell.k === 'stack') {
-      const silo = createFlipSilo(c.file, c.rank);
-      silo.root.position.set(w.x, 0, w.z);
+      const silo = this.ensureSiloBatch().get(c.file, c.rank);
       if (cell.k === 'stack') silo.setPressed(true);
-      this.siloGroup?.add(silo.root);
       this.silos.set(idx, silo);
     }
     if (cell.k === 'open' || cell.k === 'stack') {
@@ -998,23 +1002,16 @@ export class FlipRuntime {
     const pg = this.hooks.getSceneSys()?.piecesGroup;
     if (!pg) return;
     while (pg.children.length) pg.remove(pg.children[0]);
-    if (!this.siloGroup) {
-      this.siloGroup = new (this.hooks.getBoardGroup().constructor as any)();
-      this.siloGroup.name = 'flip-silos';
-      this.hooks.getBoardGroup().add(this.siloGroup);
-    } else {
-      while (this.siloGroup.children.length) this.siloGroup.remove(this.siloGroup.children[0]);
-    }
+    const batch = this.ensureSiloBatch();
+    batch.reset();
     this.silos.clear(); this.pieceMeshes.clear();
     for (let i = 0; i < FLIP_CELLS; i++) {
       const c = flipFromIndex(i);
       const w = flipToWorld(c.file, c.rank);
       const cell = view.cells[i];
       if (cell?.k === 'dark' || cell?.k === 'open' && cell.pressed) {
-        const silo = createFlipSilo(c.file, c.rank);
-        silo.root.position.set(w.x, 0, w.z);
+        const silo = batch.get(c.file, c.rank);
         if (cell.k === 'open') silo.setPressed(true);
-        this.siloGroup.add(silo.root);
         this.silos.set(i, silo);
       }
       if (cell?.k === 'open') {
@@ -1125,12 +1122,12 @@ export class FlipRuntime {
     this.hooks.syncControls();
   }
 
-  /** 井盖文字随视角正向可读：每帧按相机方位旋盖，与联机/AI/终局态无关 */
+  /** 井盖文字随视角正向可读：每帧按相机方位批量旋盖（InstancedMesh），与联机/AI/终局态无关 */
   private orientSilos(): void {
     if (!this.silos.size) return;
     const cam = this.hooks.getSceneSys()?.camera;
     if (!cam) return;
-    for (const silo of this.silos.values()) silo.faceCamera(cam);
+    this.siloBatch?.faceAll(cam);
   }
 
   /** 主循环每帧调用（仅陷棋态执行） */

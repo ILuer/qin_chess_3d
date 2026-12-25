@@ -1,0 +1,234 @@
+/**
+ * src/render/flipSiloBatch.ts —— 陷棋 32 枚井盖 InstancedMesh 合批
+ *
+ * 背景：原每枚井盖 10 个独立 Mesh × 32 = 320 draw calls（实测陷棋态 346 dc），
+ *       成为陷棋主要渲染瓶颈。本模块把 10 类几何各自跨 32 枚实例化为 10 个
+ *       InstancedMesh ⇒ 井盖 320 → 10 dc（−97%），整盘约 346 → ~40 dc。
+ *
+ * 盲性红线（继承 flipSilo.ts）：实例矩阵/颜色只表达公开态（pressed/selected/open），
+ * 绝不携带暗棋身份；32 枚外观完全一致，所有动画状态存于闭包/状态数组。
+ */
+import * as THREE from 'three';
+import { animator, Easing } from './animator.ts';
+import { getMaterials, PALETTE } from './materials.ts';
+import { TIMING } from '../core/constants.ts';
+import { flipIndex, inFlipBoard } from '../core/flip/constants.ts';
+import { createFlipSiloTexture, siloGeos, SLIDE } from './flipSilo.ts';
+
+export interface FlipSiloHandle {
+  root: any;                              // 兼容字段：仅供锚点读取，不再单独 add 到场景
+  setPressed(pressed: boolean): void;
+  open(onReveal?: () => void): void;
+  setSelected(selected: boolean): void;
+  faceCamera(camera: any): void;
+  dispose(): void;
+}
+
+export interface FlipSiloBatch {
+  root: THREE.Group;                      // 一次性 add 到 boardGroup
+  get(file: number, rank: number): FlipSiloHandle;
+  faceAll(camera: any): void;
+  reset(): void;
+  dispose(): void;
+}
+
+interface Slot {
+  pressed: boolean;
+  selected: boolean;
+  opened: boolean;
+  yaw: number;
+  shift: number;
+  scale: number;
+  fade: number;
+}
+
+const DYNAMIC_KEYS = ['leftLeaf', 'leftSeam', 'glyphLeft', 'rightLeaf', 'rightSeam', 'glyphRight'] as const;
+const STATIC_KEYS = ['rim', 'pit', 'sel', 'pressed'] as const;
+const ALL_KEYS = [...STATIC_KEYS, ...DYNAMIC_KEYS] as const;
+
+export function createFlipSiloBatch(): FlipSiloBatch {
+  const G = siloGeos();
+  const M = getMaterials();
+  const tex = createFlipSiloTexture();
+
+  const mat: Record<string, any> = {
+    rim: M.common.bronze.clone(),
+    pit: M.common.ink.clone(),
+    sel: M.fx.selectRing.clone(),
+    pressed: M.board.frame.clone(),
+    leaf: M.common.bronzeDark.clone(),
+    seam: M.board.frameGold.clone(),
+    glyph: new THREE.MeshStandardMaterial({
+      map: tex, color: new THREE.Color(0xffffff), transparent: true,
+      roughness: 0.45, metalness: 0.35, depthWrite: false, side: THREE.FrontSide
+    })
+  };
+  mat.pressed.color.multiplyScalar(0.72);
+
+  const root = new THREE.Group();
+  root.name = 'flipSiloBatch';
+  const meshes: Record<string, THREE.InstancedMesh> = {};
+  const mapMat = (k: string): any => k === 'rim' ? mat.rim : k === 'pit' ? mat.pit
+    : k === 'sel' ? mat.sel : k === 'pressed' ? mat.pressed
+      : k === 'leaf' || k === 'leftLeaf' || k === 'rightLeaf' ? mat.leaf
+        : k === 'seam' || k === 'leftSeam' || k === 'rightSeam' ? mat.seam : mat.glyph;
+
+  for (const k of ALL_KEYS) {
+    const geoKey = k === 'leftLeaf' || k === 'rightLeaf' ? k : k;
+    const im = new THREE.InstancedMesh(G[geoKey], mapMat(k), 32);
+    im.name = 'siloBatch_' + k;
+    im.frustumCulled = false;
+    im.castShadow = (k === 'leftLeaf' || k === 'rightLeaf');
+    im.receiveShadow = (k === 'leftLeaf' || k === 'rightLeaf' || k === 'rim');
+    im.renderOrder = k.startsWith('glyph') ? 2 : 0;
+    const white = new THREE.Color(0xffffff);
+    for (let i = 0; i < 32; i++) im.setColorAt(i, white);
+    if (im.instanceColor) im.instanceColor.needsUpdate = true;
+    meshes[k] = im;
+    root.add(im);
+  }
+
+  const slots: Slot[] = Array.from({ length: 32 }, () => ({
+    pressed: false, selected: false, opened: false,
+    yaw: 0, shift: 0, scale: 1, fade: 1
+  }));
+  const pos: THREE.Vector3[] = Array.from({ length: 32 }, (_, i) => {
+    const file = i % 4, rank = Math.floor(i / 4);
+    return new THREE.Vector3((file - 1.5), 0, (rank - 3.5));
+  });
+
+  const _m = new THREE.Matrix4();
+  const _q = new THREE.Quaternion();
+  const _yAxis = new THREE.Vector3(0, 1, 0);
+  const _t = new THREE.Vector3();
+  const _s = new THREE.Vector3();
+  const _col = new THREE.Color();
+  const _mLocal = new THREE.Matrix4();
+  const _tLocal = new THREE.Vector3();
+
+  function updateInstance(i: number): void {
+    const st = slots[i]!;
+    const p = pos[i]!;
+    // 静态层：rim/pit 常驻；sel 仅选中可见；pressed 仅被压可见
+    for (const k of STATIC_KEYS) {
+      const show = k === 'sel' ? (st.selected && !st.opened)
+        : k === 'pressed' ? (st.pressed && !st.opened) : true;
+      const sc = show ? 1 : 0.00001;
+      _m.compose(p, _q.identity(), _s.set(sc, sc, sc));
+      meshes[k]!.setMatrixAt(i, _m);
+    }
+    // 动态层：绕盖心 yaw 旋转；左瓣 -shift、右瓣 +shift；open 时缩放到 0
+    _q.setFromAxisAngle(_yAxis, st.yaw);
+    const sc = Math.max(0.00001, st.scale);
+    for (const k of DYNAMIC_KEYS) {
+      const side = k.startsWith('left') ? -1 : 1;
+      _tLocal.set(side * st.shift, 0, 0);
+      _mLocal.compose(_tLocal, _q.identity(), _s.set(sc, sc, sc));
+      _t.copy(p);
+      _m.compose(_t, _q, _s.set(1, 1, 1)).multiply(_mLocal);
+      meshes[k]!.setMatrixAt(i, _m);
+      // 淡出以逐实例颜色渐暗近似（open 末尾 scale→0 彻底消隐）
+      const f = Math.max(0.001, st.fade);
+      if (st.pressed && !st.opened) _col.setRGB(0.54 * f, 0.49 * f, 0.39 * f);
+      else _col.setRGB(f, f, f);
+      meshes[k]!.setColorAt(i, _col);
+    }
+    for (const k of ALL_KEYS) meshes[k]!.instanceMatrix.needsUpdate = true;
+    for (const k of DYNAMIC_KEYS) if (meshes[k]!.instanceColor) meshes[k]!.instanceColor!.needsUpdate = true;
+    if (st.selected && !st.opened) {
+      _col.setHex(0x3a2a08).add(new THREE.Color(0xffffff));
+      meshes.rim!.setColorAt(i, _col.setRGB(1.23, 1.16, 1.0));
+    } else {
+      const d = st.pressed ? 0.70 : 1;
+      meshes.rim!.setColorAt(i, _col.setRGB(d, d, d));
+    }
+    if (meshes.rim!.instanceColor) meshes.rim!.instanceColor!.needsUpdate = true;
+  }
+
+  function reset(): void {
+    for (let i = 0; i < 32; i++) {
+      const st = slots[i]!;
+      st.pressed = false; st.selected = false; st.opened = false;
+      st.yaw = 0; st.shift = 0; st.scale = 1; st.fade = 1;
+      updateInstance(i);
+    }
+  }
+  reset();
+
+  function faceAll(camera: any): void {
+    if (!root.parent || !camera?.getWorldPosition) return;
+    const p = camera.getWorldPosition(new THREE.Vector3());
+    root.parent.updateWorldMatrix(true, false);
+    root.parent.worldToLocal(p);
+    let dirty = false;
+    for (let i = 0; i < 32; i++) {
+      const st = slots[i]!;
+      if (st.opened) continue;
+      const dx = p.x - pos[i]!.x;
+      const dz = p.z - pos[i]!.z;
+      if (dx * dx + dz * dz < 1e-8) continue;
+      const yaw = Math.atan2(dx, dz);
+      if (Math.abs(yaw - st.yaw) < 0.004) continue;
+      st.yaw = yaw;
+      updateInstance(i);
+      dirty = true;
+    }
+    void dirty;
+  }
+
+  function dispose(): void {
+    for (const k of ALL_KEYS) {
+      const im = meshes[k];
+      if (im.parent) im.parent.remove(im);
+      im.dispose();
+    }
+    for (const v of Object.values(mat)) v.dispose();
+    if (root.parent) root.parent.remove(root);
+  }
+
+  const handles = new Map<number, FlipSiloHandle>();
+  function get(file: number, rank: number): FlipSiloHandle {
+    if (!inFlipBoard(file, rank)) throw new RangeError(`createFlipSilo 越界：(${file},${rank})`);
+    const i = flipIndex(file, rank);
+    let h = handles.get(i);
+    if (h) return h;
+    const anchor = new THREE.Group();
+    anchor.position.copy(pos[i]!);
+    const st = slots[i]!;
+    h = {
+      root: anchor,
+      setPressed(v: boolean) { st.pressed = !!v; updateInstance(i); },
+      setSelected(v: boolean) { st.selected = !!v; updateInstance(i); },
+      open(onReveal?: () => void) {
+        if (st.opened) { if (onReveal) onReveal(); return; }
+        st.opened = true;
+        st.selected = false;
+        st.pressed = false;
+        updateInstance(i);
+        animator.add({
+          duration: TIMING.moveDuration,
+          lock: true,
+          easing: Easing.easeInOutCubic,
+          onUpdate: (t: number) => {
+            st.shift = SLIDE * t;
+            st.scale = Math.max(0.0001, 1 - t);
+            st.fade = Math.max(0.001, 1 - t);
+            updateInstance(i);
+          },
+          onComplete: () => {
+            st.scale = 0.00001;
+            st.fade = 0.001;
+            updateInstance(i);
+            if (onReveal) onReveal();
+          }
+        });
+      },
+      faceCamera(camera: any) { faceAll(camera); },
+      dispose() { handles.delete(i); st.pressed = false; st.selected = false; st.opened = false; st.yaw = 0; st.shift = 0; st.scale = 1; st.fade = 1; updateInstance(i); }
+    };
+    handles.set(i, h);
+    return h;
+  }
+
+  return { root, get, faceAll, reset, dispose };
+}

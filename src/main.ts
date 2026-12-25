@@ -283,6 +283,7 @@ function rebuildPieces() {
   if (routSequence && routSequence.active) routSequence.abort();
   const src = renderGs || gs;
   if (sceneSys) {
+    const disposed = new Set<any>();
     for (let f = 0; f < FILES; f++) {
       if (!pieceMeshes[f]) continue;
       for (let r = 0; r < RANKS; r++) {
@@ -291,7 +292,16 @@ function rebuildPieces() {
         // H3：引用计数释放（内部 remove + tpl.count--；模板几何收口到 disposePieceFactory）
         if (typeof m.userData.dispose === 'function') m.userData.dispose();
         else sceneSys.piecesGroup.remove(m);
+        disposed.add(m);
       }
+    }
+    // 🔴 兜底：pieceMeshes 与 piecesGroup 可能因终局演出/切玩法缓存复挂/异步回调脱节，
+    //    只按 pieceMeshes 释放会漏掉孤儿网格 ⇒ 房主每开一局多一重棋子。
+    //    重建前强制容器归零；已 dispose 的只摘除，绝不重复减模板引用计数。
+    while (sceneSys.piecesGroup.children.length) {
+      const orphan: any = sceneSys.piecesGroup.children[0];
+      sceneSys.piecesGroup.remove(orphan);
+      if (!disposed.has(orphan) && typeof orphan.userData?.dispose === 'function') orphan.userData.dispose();
     }
   }
   pieceMeshes = [];
@@ -555,6 +565,7 @@ function pumpAI(dt: number): void {
 /** 异步请求 AI 思考；完成后落子 */
 async function requestAI(): Promise<void> {
   if (flipRuntime?.active) return;  // 迷阵 AI 由 flipRuntime.tick 驱动，不吃 FEN
+  aiEngine?.ensureWorker();         // 首次 AI 回合才创建 Worker
   if (aiBusy) return;
   aiBusy = true;
   hud.setTurn(aiSide, { aiThinking: true, moveNumber: gs.moveNumber });
@@ -796,6 +807,7 @@ function registerModeSessions(): void {
 function toggleAI(): void {
   if (netMode()) { hud.showToast('联机对局中不能切换 AI', 'warn'); return; }
   aiEnabled = !aiEnabled;
+  if (aiEnabled) aiEngine?.ensureWorker();   // 首次启用 AI 才拉起 Worker
   hud.showToast(aiEnabled ? '已开启人机对战（你执红）' : '已切换为双人对战', 'info', 2.0);
   saveSettings({ aiEnabled });   // T-009：独立设置真源
   saveGame();       // 兼容：buildSave 仍带 aiEnabled（观战快照 / 存档 Schema v1 不变）
@@ -844,19 +856,13 @@ function toggleSound(): void {
 
 /** 环境音（战场氛围）独立开关 —— A+B+C 改造：与棋子音效解耦，不绑快捷键 */
 function toggleAmbient(): void {
-  // 首次手势前也可能点设置（或程序化触发）：惰性初始化音频，不因 ambience 未创建而静默无效。
-  if (!ambience) {
-    SFX.init();
-    ambience = new AmbienceSystem();
-    if (!ambience._active) ambience.start();
-  }
-  const on = !ambience.isEnabled();
-  // 注意：不要在此预调 ambience.start()。setEnabled(true) 内部已对「未激活」分支
-  // 惰性 start()（ambience.ts:157），若此处先 start() 再 setEnabled 会触发 _startTimers
-  // 二次排程（banner/drum 定时器重复）。交给 setEnabled 统一拉起即可。
-  ambience.setEnabled(on);
-  // 持久化真源在 SFX 的 audio 设置（qin-chess-audio.ambient）；旧实现只改内存态，刷新后开关丢失。
+  // 首次手势前也可能点设置：惰性初始化音频，但关闭态绝不 start()/建层/加载环境采样
+  SFX.init();
+  if (!ambience) ambience = new AmbienceSystem();
+  const on = !SFX.isAmbient();
+  // 先落持久化真源，再 setEnabled：setEnabled(true) 内部惰性 start() 会读 settings.ambient
   SFX.setAmbient(on);
+  ambience.setEnabled(on);
   syncControls();
   hud.showToast(on ? '环境音效已开启' : '环境音效已静音', 'info', 1.6);
 }
@@ -3632,11 +3638,11 @@ async function boot(): Promise<void> {
   // 音频：首个用户手势初始化（SFX 未 init 时 play 静默返回）
   const audioInit = () => {
     SFX.init();
-    // T1 · 点亮 8 层战场环境音（死代码复活）：手势后立即实例化并 start。
-    // 若 SFX 底层尚未 ready（AudioContext 恢复竞态），主循环每帧会重试 start()。
-    if (!ambience) ambience = new AmbienceSystem();
-    if (!ambience._active) ambience.start();
-    // 环境音开关真源来自持久化设置：初始化后立刻把按钮状态同步为实际值（旧实现按钮停在默认「环境 开」）。
+    // 🔴 仅当持久化环境音开关为真才实例化并 start；关闭态不加载任何 ambient 采样床
+    if (SFX.isAmbient()) {
+      if (!ambience) ambience = new AmbienceSystem();
+      if (!ambience._active) ambience.start();
+    }
     syncControls();
   };
   window.addEventListener('pointerdown', audioInit, { once: true });
@@ -3862,8 +3868,24 @@ async function boot(): Promise<void> {
       sendPeer: (text) => !!(net.peer && net.peer.send(text)),
       fanoutSpectators: (text) => { for (const sp of net.spectators) if (sp.ready) sp.peer.send(text); },
       resetXiangqiBoard: (cachedPieceNodes?: any[]) => {
-        gs = new GameState();
+        // 🔴 联机多轮对局切换玩法后，先手须从 matchSession.sideToMove() 派生（轮流执红），
+        //    不能恒建红先 GameState，否则执黑方点黑子必报「现在不是你的回合」；
+        //    同时 controller 必须 replaceGame 指向新 gs，否则后续走法校验仍读旧棋盘。
+        const ms = net.matchSession;
+        const firstSide = netMode() && ms ? ms.sideToMove() : RED;
+        gs = new GameState(undefined, firstSide);
         renderGs = gs;
+        if (net.controller) net.controller.replaceGame(gs);
+        if (netMode() && ms) {
+          net.mySeat = ms.mySeat(net.modeRole!);
+          net.historyBaseline = 0;
+          net.gameRecorded = false;
+          net.lastScoreDigest = null;
+          net.halted = false;
+          net.queue.length = 0;
+          netClearUndoPending();
+          syncChatSeats();
+        }
         pieceMeshes = [];
         gameOver = false;
         hud.hideGameOver();
@@ -4110,6 +4132,7 @@ function startLoop(): void {
   let last = performance.now();
   let loopErrCount = 0;
   let lastLoopErrAt = 0;
+  let idleFrame = 0;
   // T-IM 看门狗：每 ~1s 幂等重驱 chat 握手，兜住"首帧在通道 open 前被丢弃"的时序死锁。
   let chatHandshakeAt = 0;
   // T-011：悔棋按钮刷新的"busy 下降沿"影子状态。
@@ -4143,6 +4166,7 @@ function startLoop(): void {
     const tIdle = now / 1000;
     const sel = input ? input.getSelection() : null;
     const selMesh = sel ? sel.mesh : null;
+    idleFrame++;
     for (let f = 0; f < (flipRuntime?.active ? 0 : FILES); f++) {
       if (!pieceMeshes[f]) continue;
       for (let r = 0; r < RANKS; r++) {
@@ -4339,8 +4363,13 @@ function startLoop(): void {
             }
             // A 沿用原相位序列，其余兵种与 P 一致：同型多枚不同相观望。
             const phase = type === 'A' ? (f * 0.61 + r * 1.13) % 5 : (f * 0.73 + r * 1.37) % 5;
-            applyIdleForPiece(type, sub, tIdle, ready, { phase, hipsBaseY: opts.hipsBaseY });
-            if (ready) steerFacing(pm, gs.board, f, r, ud.pieceSide, effectiveDt);
+            // CPU 节流：非当前行棋方且非选中的棋子 idle 姿态隔帧更新（30Hz），
+            // 省约一半 applyIdleForPiece 调用；选中转向与演出中棋子仍逐帧。
+            const isTurnSide = ud.pieceSide === gs.sideToMove;
+            if (ready || isTurnSide || (idleFrame & 1) === 0) {
+              applyIdleForPiece(type, sub, tIdle, ready, { phase, hipsBaseY: opts.hipsBaseY });
+              if (ready) steerFacing(pm, gs.board, f, r, ud.pieceSide, effectiveDt);
+            }
           }
         }
         markOrder('stateBranches', f * RANKS + r);
@@ -4403,8 +4432,9 @@ function startLoop(): void {
     }
     // T1 · 战场环境音：每帧喂养张力五因子（首个手势后才存在）。
     // 若 start() 因 AudioContext 恢复竞态未成功，这里每帧重试直到 _active。
-    if (ambience) {
-      if (!ambience._active && SFX._internals && SFX._internals.ready) ambience.start();
+    if (SFX.isAmbient() && SFX._internals && SFX._internals.ready) {
+      if (!ambience) ambience = new AmbienceSystem();
+      if (!ambience._active) ambience.start();
       if (ambience._active) ambience.updateTension(computeTensionState(), dt);
     }
     if (sceneSys) sceneSys.render();

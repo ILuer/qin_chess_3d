@@ -20,7 +20,7 @@ import {
   THUD_PARAMS, VICTIM_WEIGHTS, VICTIM_COLLAPSE,
   PENTA, BEAT_RECIPES, SEQUENCES
 } from './recipes.ts';
-import { getSample, bindSampleContext, preloadSamples, sampleStats, SAMPLE_MANIFEST } from './sampleBank.ts';
+import { getSample, bindSampleContext, preloadSamples, preloadCoreSamples, sampleStats, SAMPLE_MANIFEST } from './sampleBank.ts';
 
 /* --------------------------------------------------------------------------
  * 0. 常量与模块级状态
@@ -1490,7 +1490,8 @@ export const SFX = {
       // 关键：不 await —— 采样未到位期间 Foley 走程序化 fallback、Vocal 静默，
       // 到位后自动接管（getSample 命中即用），全程不阻塞首次交互与首帧。
       bindSampleContext(ctx);
-      preloadSamples()
+      // 核心集后台分批预载；ambient 按开关加载、heavy MP3 空闲补载（守住 getSample 同步红线）
+      preloadCoreSamples()
         .then(() => {
           const s = sampleStats();
           console.info(`[AUDIO:sampleBank] 战场采样就位 ${s.loaded}/${s.total} · ${(s.bytes / 1048576).toFixed(2)}MB`);

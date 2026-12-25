@@ -158,8 +158,9 @@ export class AmbienceSystem {
     const i = _int();
     if (!i.ready) return false;
 
-    // 默认开启
+    // 默认开启；🔴 已关闭时直接不建层、不置 _active、不加载任何环境采样床
     this._enabled = i.settings.ambient;
+    if (!this._enabled) return false;
 
     this._buildLayers();
     this._active = true;
@@ -328,7 +329,7 @@ export class AmbienceSystem {
    */
   _mountSampleBed(name: string): void {
     const cfg = AMBIENT_BEDS[name];
-    if (!cfg) return;
+    if (!cfg || !this._enabled) return;
     const buf = getSample(cfg.key);
     if (buf) {
       this._beds[name] = this._buildSampleBed(name, cfg, buf, 0.6);

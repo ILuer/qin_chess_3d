@@ -8,14 +8,15 @@
  *   - SAMPLE_MANIFEST 采样清单（key → 资源 URL；现已登记 44 个战场采样：
  *     29 foley + 12 vox + 3 ambient loop。其中原始 29 条为离线物理建模合成干声，
  *     另 Sprint1 新增 9 条真实录音、Sprint2 新增 6 条真实录音，见下方清单注释）
- *   - 加载：init 时 `preloadSamples()` **全集后台预载且不 await**（不阻塞首帧/首次交互）；
- *     单条 `loadSample()` 供按需兜底；解码 PCM 累计上限 12MB，超限静默跳过 + 失败静默降级
+ *   - 加载：init 时 `preloadCoreSamples()` **核心集后台分批预载且不 await**（不阻塞首帧/首次交互）；
+ *     ambient 3 条仅环境音开启时由 `_mountSampleBed` 按需加载；
+ *     R/C 6 条大体积 MP3 空闲补载（受 12MB PCM 预算保护，失败静默降级）
  *   - Foley 采样未加载 → 由 executeInst 回退程序化积木；Vocal 采样未加载 →
  *     静默跳过（不降级为合成，避免电子音破功）
  *
  * ⚠️ 加载策略红线：触发点 `getSample()` 是**同步读缓存**（见 sfx.ts），首次触发若未
  *    就绪即静默丢失；且音频序列走 ctx 绝对时间锚定（ADR-4）等不及异步解码。
- *    故**不得**改为纯懒加载，必须保持全集后台预载。
+ *    故**不得**改为纯懒加载，必须保持核心集后台预载 + 扩展集空闲补载。
  *
  * 依赖: 无（仅持 AudioContext 引用，由 sfx.js init() 时 bind）
  * ========================================================================== */
@@ -212,6 +213,32 @@ export async function preloadSamples(keys?: string[]): Promise<void> {
     const batch = ks.slice(i, i + BATCH);
     await Promise.all(batch.map(k => loadSample(k).catch(() => null)));
   }
+}
+
+export type SampleGroup = 'core' | 'ambient' | 'heavy';
+
+/** 6 条 R/C 大体积 MP3（单条解码可达 18MB，超 12MB PCM 预算；仅空闲补载） */
+export const HEAVY_SAMPLE_KEYS: readonly string[] = [
+  'foley.rook.idle', 'foley.rook.move', 'foley.rook.capture',
+  'foley.cannon.idle', 'foley.cannon.move', 'foley.cannon.capture'
+];
+/** 核心集：除 ambient（开关门控）与 heavy（空闲补载）外的全部采样 */
+export const CORE_SAMPLE_KEYS: readonly string[] = Object.keys(SAMPLE_MANIFEST)
+  .filter(k => !k.startsWith('ambient.') && !HEAVY_SAMPLE_KEYS.includes(k));
+
+export function sampleKeysOf(group: SampleGroup): string[] {
+  if (group === 'ambient') return Object.keys(SAMPLE_MANIFEST).filter(k => k.startsWith('ambient.'));
+  if (group === 'heavy') return HEAVY_SAMPLE_KEYS.slice();
+  return CORE_SAMPLE_KEYS.slice();
+}
+
+/** 核心集后台分批预载；扩展集（heavy）空闲补载，ambient 由环境音开关按需加载 */
+export async function preloadCoreSamples(): Promise<void> {
+  await preloadSamples(CORE_SAMPLE_KEYS.slice());
+  const idle: (cb: () => void) => void = (globalThis as any).requestIdleCallback
+    ? (cb: () => void) => (globalThis as any).requestIdleCallback(cb, { timeout: 3000 })
+    : (cb: () => void) => setTimeout(cb, 1200);
+  idle(() => { void preloadSamples(HEAVY_SAMPLE_KEYS.slice()); });
 }
 
 /** 加载统计（诊断/日志用） */

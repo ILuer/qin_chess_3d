@@ -33,11 +33,11 @@ export interface FlipSiloHandle {
 }
 
 /* ---------------- 尺寸常量（32 枚完全一致） ---------------- */
-const WELL_R = 0.42;
-const LEAF_R = 0.365;
-const LEAF_TH = 0.045;
-const LEAF_Y = 0.034;
-const SLIDE = 0.48;
+export const WELL_R = 0.42;
+export const LEAF_R = 0.365;
+export const LEAF_TH = 0.045;
+export const LEAF_Y = 0.034;
+export const SLIDE = 0.48;
 const GLYPH_W = LEAF_R;
 const GLYPH_H = LEAF_R * 2;
 /** 盖面高宽比足以竖排两字时走「秦风 / 陷棋」左右竖排；否则同两词左右横排 */
@@ -133,7 +133,7 @@ function makeGlyphGeo(side: -1 | 1): any {
   return g;
 }
 
-function siloGeos(): any {
+export function siloGeos(): any {
   if (_geos) return _geos;
   const rim = new THREE.TorusGeometry(WELL_R, 0.042, 8, 28);
   rim.rotateX(Math.PI / 2); rim.translate(0, 0.045, 0);

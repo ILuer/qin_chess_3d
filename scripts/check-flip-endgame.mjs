@@ -16,6 +16,7 @@ const ROOT = [path.resolve(here, '..'), process.cwd()]
 const MAIN = fs.readFileSync(path.join(ROOT, 'src', 'main.ts'), 'utf8');
 const RT = fs.readFileSync(path.join(ROOT, 'src', 'flipRuntime.ts'), 'utf8');
 const SILO = fs.readFileSync(path.join(ROOT, 'src', 'render', 'flipSilo.ts'), 'utf8');
+const BATCH = fs.readFileSync(path.join(ROOT, 'src', 'render', 'flipSiloBatch.ts'), 'utf8');
 const FLIP_ANIM = fs.readFileSync(path.join(ROOT, 'src', 'render', 'boardFlip.ts'), 'utf8');
 const INPUT = fs.readFileSync(path.join(ROOT, 'src', 'ui', 'input.ts'), 'utf8');
 const CONSTANTS = fs.readFileSync(path.join(ROOT, 'src', 'core', 'constants.ts'), 'utf8');
@@ -145,14 +146,18 @@ function assertNextGame(main, rt) {
 }
 
 /** ⑦ 井盖「秦风陷棋」竖排 + 随视角正向可读 */
-function assertSiloText(silo, rt) {
+function assertSiloText(silo, rt, batch) {
   const tex = fnBody(silo, 'createFlipSiloTexture');
   for (const ch of ['秦', '风', '陷', '棋']) check(tex.includes("'" + ch + "'"), '井盖贴图必须刻「' + ch + '」');
   check(/VERTICAL_COLUMNS\s*=\s*GLYPH_H\s*>=\s*GLYPH_W/.test(silo), '竖排须按规格尺寸派生');
-  const face = fnBody(silo, 'faceCamera');
-  check(/Math\.atan2\(dx,\s*dz\)/.test(face), 'faceCamera 必须按相机水平方位 Math.atan2(dx,dz) 求 yaw');
-  check(face.includes('coverGroup.rotation.y = yaw'), 'faceCamera 必须旋转盖面');
-  check(/for \(const silo of this\.silos\.values\(\)\) silo\.faceCamera\(cam\)/.test(rt), 'tick 必须每帧刷新全部井盖朝向');
+  const face = fnBody(batch, 'faceAll');
+  check(/Math\.atan2\(dx,\s*dz\)/.test(face), 'faceAll 必须按相机水平方位 Math.atan2(dx,dz) 求 yaw');
+  check(batch.includes('setFromAxisAngle(_yAxis, st.yaw)'), 'faceAll 必须按 yaw 旋转盖面实例');
+  check(batch.includes('new THREE.InstancedMesh(G[geoKey], mapMat(k), 32)'),
+    '井盖须跨 32 枚 InstancedMesh 合批（10 类几何各 1 draw call）');
+  check(batch.includes("const ALL_KEYS = [...STATIC_KEYS, ...DYNAMIC_KEYS] as const;"),
+    '井盖合批类别须完整（4 静态 + 6 动态）');
+  check(rt.includes('this.siloBatch?.faceAll(cam)'), 'tick 必须每帧刷新全部井盖朝向');
 }
 
 /** ⑧ 切换玩法必须重新开局：同玩法点击也重置、下拉非联机即切盘、转场标志可强制解锁 */
@@ -329,6 +334,12 @@ function assertModeSessionDecoupling(main, rt) {
   const propose = wire.slice(wire.indexOf("case 'mode-propose'"), wire.indexOf("case 'mode-accept'"));
   check(!propose.includes('this.isGameOver()'),
     'mode-propose 不得以 isGameOver() 拒绝终局态切玩法（须仅由 isNetGameInProgress 判定）');
+  const xAt = main.indexOf('resetXiangqiBoard: (');
+  const xiangReset = main.slice(xAt, main.indexOf('\n        hud.syncAll(gs, {});\n      },', xAt));
+  check(xiangReset.includes('ms.sideToMove()') && xiangReset.includes('net.controller.replaceGame(gs)'),
+    '切回象棋须按联机轮红派生先手并 replaceGame（防多轮切玩法后现在不是你的回合）');
+  check(fnBody(main, 'rebuildPieces').includes('while (sceneSys.piecesGroup.children.length)'),
+    'rebuildPieces 必须兜底清空 piecesGroup 孤儿网格（防房主开下一局棋子重复）');
 }
 
 console.log('── T8/L1 · 迷阵终局 / 重开 / 井盖文字门禁 ──');
@@ -340,7 +351,7 @@ okPositive('AI 落定解锁：aiBusy 在终局分支外清零', () => assertAiUn
 okPositive('面板接线：onFlipGameOver + hooks 注入', () => assertPanelHook(MAIN));
 okPositive('重开清理：gameOver / 面板 / flipBusy / endReason 归零', () => assertResetClean(MAIN, RT));
 okPositive('第二回合：matchSession 局号递增 + flip-next 广播', () => assertNextGame(MAIN, RT));
-okPositive('井盖「秦风陷棋」竖排 + 视角正向可读', () => assertSiloText(SILO, RT));
+okPositive('井盖「秦风陷棋」竖排 + 视角正向可读', () => assertSiloText(SILO, RT, BATCH));
 okPositive('切换玩法即重新开局（含同玩法与转场中断自愈）', () => assertSwitchResets(RT, MAIN, FLIP_ANIM));
 okPositive('全面沿用象棋动作演出 + 4×8 坐标映射 + 井盖几何共享', () =>
   assertCombatReuse(RT, MAIN, SILO, INPUT, CONSTANTS, MOVE_ACTION, CAPTURE_ACTION));
@@ -386,14 +397,14 @@ okNegative('负样本：第二回合不广播 flip-next 必须被拒', () => {
   assert.throws(() => assertNextGame(MAIN, r), /flip-next/);
 });
 okNegative('负样本：井盖文字不随视角旋转必须被拒', () => {
-  const s = SILO.replace('Math.atan2(dx, dz)', '0');
-  assert.notEqual(s, SILO);
-  assert.throws(() => assertSiloText(s, RT), /atan2/);
+  const b = BATCH.replace('Math.atan2(dx, dz)', '0');
+  assert.notEqual(b, BATCH);
+  assert.throws(() => assertSiloText(SILO, RT, b), /atan2/);
 });
 okNegative('负样本：井盖只剩「陷棋」二字必须被拒', () => {
   const s = SILO.split("drawGlyph(ctx, '秦'").join("drawGlyph(ctx, '迷'");
   assert.notEqual(s, SILO);
-  assert.throws(() => assertSiloText(s, RT), /秦/);
+  assert.throws(() => assertSiloText(s, RT, BATCH), /秦/);
 });
 okNegative('负样本：切换玩法不解锁残留转场（永久无响应）必须被拒', () => {
   const sw = fnBody(RT, 'switchMode');

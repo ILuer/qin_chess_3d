@@ -88,7 +88,12 @@ export class AIEngine {
     this._pending = new Map();
     this._thinking = false;
     this._cancelled = false;
-    this._initWorker();
+    // 按需：构造不创建 Worker；首次启用 AI（toggleAI / requestAI）才 ensureWorker()
+  }
+
+  /** 首次真正需要 AI 时才创建 Worker（关闭 AI / 联机全程零 Worker 开销） */
+  ensureWorker(): void {
+    if (!this.worker && this.mode !== 'sliced') this._initWorker();
   }
 
   get isThinking(): boolean { return this._thinking; }

@@ -21,6 +21,9 @@
 declare module 'three' {
   export const Scene: any;
   export const Group: any;
+  export type Group = any;
+  export const InstancedMesh: any;
+  export type InstancedMesh = any;
   export const Mesh: any;
   export const Object3D: any;
   export const Camera: any;
@@ -33,6 +36,7 @@ declare module 'three' {
 
   export const Vector2: any;
   export const Vector3: any;
+  export type Vector3 = any;
   export const Quaternion: any;
   export const Euler: any;
   export const Matrix4: any;
