@@ -111,6 +111,7 @@ export function resetPiecePresentation(root: any, home?: { x: number; z: number 
     if (m.origMat?.color?.setHex && typeof m.color === 'number') m.origMat.color.setHex(m.color);
     else if (m.origMat?.color?.copy && typeof m.color === 'string') m.origMat.color.set(m.color);
   }
+  root.visible = true;
   root.userData._busy = false;
   root.userData.__homeY = 0;
 }

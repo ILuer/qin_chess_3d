@@ -109,9 +109,10 @@ ok('RoutSequence 完整存档并回滚败方将/帅，且不动态抓错棋子',
   assert.ok(MAIN.includes('const routHold = !!(routSequence && routSequence.hold)')
     && MAIN.includes('if (pm && routHold && routSequence!.isOwned(pm))'),
     '主循环须用 routHold 跳过 idle，用 routActive 拆 dt');
-  assert.ok(MAIN.includes("tw.tag === 'board-flip'") && read('src/render/boardFlip.ts').includes("_handle.tag = 'board-flip'")
-    && RT.includes("resetSharedStage('mode-switch', { forceKillBoardFlip: true })"),
-    '转场中复位须保留 board-flip 补间，主动发起新转场才强杀');
+  assert.ok(MAIN.includes("tw.tag === 'board-flip' || tw.tag === 'mode-transition'")
+    && read('src/render/boardFlip.ts').includes("_handle.tag = 'board-flip'")
+    && RT.includes("resetSharedStage('mode-switch', { forceKillBoardFlip: true"),
+    '转场中复位须保留 board-flip/mode-transition 补间，主动发起新转场才强杀');
 });
 
 ok('共享舞台单一复位契约覆盖演出/输入/AI/特效/终局标志', () => {

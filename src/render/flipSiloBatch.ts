@@ -28,6 +28,10 @@ export interface FlipSiloBatch {
   root: THREE.Group;                      // 一次性 add 到 boardGroup
   get(file: number, rank: number): FlipSiloHandle;
   faceAll(camera: any): void;
+  /** 转场盖落：设置单枚盖板离盘高度（0=落位） */
+  setDrop(file: number, rank: number, y: number): void;
+  /** 转场盖落：批量设置全部 32 枚盖板离盘高度 */
+  setDropAll(y: number): void;
   reset(): void;
   dispose(): void;
 }
@@ -40,6 +44,8 @@ interface Slot {
   shift: number;
   scale: number;
   fade: number;
+  /** 盖板离盘高度（逐排盖落转场用；0=落位，正值=悬空） */
+  dropY: number;
 }
 
 const DYNAMIC_KEYS = ['leftLeaf', 'leftSeam', 'glyphLeft', 'rightLeaf', 'rightSeam', 'glyphRight'] as const;
@@ -90,7 +96,7 @@ export function createFlipSiloBatch(): FlipSiloBatch {
 
   const slots: Slot[] = Array.from({ length: 32 }, () => ({
     pressed: false, selected: false, opened: false,
-    yaw: 0, shift: 0, scale: 1, fade: 1
+    yaw: 0, shift: 0, scale: 1, fade: 1, dropY: 0
   }));
   const pos: THREE.Vector3[] = Array.from({ length: 32 }, (_, i) => {
     const file = i % 4, rank = Math.floor(i / 4);
@@ -109,15 +115,17 @@ export function createFlipSiloBatch(): FlipSiloBatch {
   function updateInstance(i: number): void {
     const st = slots[i]!;
     const p = pos[i]!;
-    // 静态层：rim/pit 常驻；sel 仅选中可见；pressed 仅被压可见
+    // 静态层：rim/pit/sel 井口常驻；pressed 锁纹随盖板起落（盖落转场中不悬空显示）
     for (const k of STATIC_KEYS) {
       const show = k === 'sel' ? (st.selected && !st.opened)
         : k === 'pressed' ? (st.pressed && !st.opened) : true;
       const sc = show ? 1 : 0.00001;
-      _m.compose(p, _q.identity(), _s.set(sc, sc, sc));
+      _t.copy(p);
+      if (k === 'pressed') _t.y += st.dropY;
+      _m.compose(_t, _q.identity(), _s.set(sc, sc, sc));
       meshes[k]!.setMatrixAt(i, _m);
     }
-    // 动态层：绕盖心 yaw 旋转；左瓣 -shift、右瓣 +shift；open 时缩放到 0
+    // 动态层：绕盖心 yaw 旋转；左瓣 -shift、右瓣 +shift；open 时缩放到 0；dropY 驱动逐排盖落
     _q.setFromAxisAngle(_yAxis, st.yaw);
     const sc = Math.max(0.00001, st.scale);
     for (const k of DYNAMIC_KEYS) {
@@ -125,6 +133,7 @@ export function createFlipSiloBatch(): FlipSiloBatch {
       _tLocal.set(side * st.shift, 0, 0);
       _mLocal.compose(_tLocal, _q.identity(), _s.set(sc, sc, sc));
       _t.copy(p);
+      _t.y += st.dropY;
       _m.compose(_t, _q, _s.set(1, 1, 1)).multiply(_mLocal);
       meshes[k]!.setMatrixAt(i, _m);
       // 淡出以逐实例颜色渐暗近似（open 末尾 scale→0 彻底消隐）
@@ -145,11 +154,25 @@ export function createFlipSiloBatch(): FlipSiloBatch {
     if (meshes.rim!.instanceColor) meshes.rim!.instanceColor!.needsUpdate = true;
   }
 
+  function setDrop(file: number, rank: number, y: number): void {
+    if (!inFlipBoard(file, rank)) return;
+    const i = flipIndex(file, rank);
+    slots[i]!.dropY = y;
+    updateInstance(i);
+  }
+
+  function setDropAll(y: number): void {
+    for (let i = 0; i < 32; i++) {
+      slots[i]!.dropY = y;
+      updateInstance(i);
+    }
+  }
+
   function reset(): void {
     for (let i = 0; i < 32; i++) {
       const st = slots[i]!;
       st.pressed = false; st.selected = false; st.opened = false;
-      st.yaw = 0; st.shift = 0; st.scale = 1; st.fade = 1;
+      st.yaw = 0; st.shift = 0; st.scale = 1; st.fade = 1; st.dropY = 0;
       updateInstance(i);
     }
   }
@@ -224,11 +247,11 @@ export function createFlipSiloBatch(): FlipSiloBatch {
         });
       },
       faceCamera(camera: any) { faceAll(camera); },
-      dispose() { handles.delete(i); st.pressed = false; st.selected = false; st.opened = false; st.yaw = 0; st.shift = 0; st.scale = 1; st.fade = 1; updateInstance(i); }
+      dispose() { handles.delete(i); st.pressed = false; st.selected = false; st.opened = false; st.yaw = 0; st.shift = 0; st.scale = 1; st.fade = 1; st.dropY = 0; updateInstance(i); }
     };
     handles.set(i, h);
     return h;
   }
 
-  return { root, get, faceAll, reset, dispose };
+  return { root, get, faceAll, setDrop, setDropAll, reset, dispose };
 }
