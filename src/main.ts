@@ -4229,6 +4229,23 @@ function startLoop(): void {
           markOrder('mixerUpdate', idx); markOrder('stateBranches', idx);
           continue;
         }
+        const ud = pm?.userData;
+        const inMotion = !!(ud && (ud._busy || ud._gait || ud._advisorKill || ud._advisorGait
+          || ud._horseKill || ud._horseDissolve || ud._horseGait
+          || ud._elephantFlight || ud._elephantSummon || ud._kingSummon
+          || ud._cannonGait || ud._rookGait || ud._kingGait));
+        // CPU 节流：非当前行棋方、非选中、非演出中的棋子整组待机层隔帧更新（30Hz）。
+        // 🔴 必须「整组同进同退」：tickIdle 的 vignette 与 applyIdleForPiece 写同一根骨
+        //    （如 P.armL.rotation.x），若只隔帧跳过后者，奇数帧会露出 vignette 的 -2.38rad，
+        //    偶数帧又被 genericIdle 覆盖回 0 ⇒ 非行棋方待机疯狂抽动/加速。
+        const throttleIdle = !!pm && !inMotion && pm !== selMesh
+          && ud.pieceSide !== gs.sideToMove && (idleFrame & 1) === 1;
+        if (throttleIdle) {
+          const idx = f * RANKS + r;
+          markOrder('tickIdle', idx); markOrder('l25Write', idx);
+          markOrder('mixerUpdate', idx); markOrder('stateBranches', idx);
+          continue;
+        }
         // 🔴 阶段 A（#90）L2.5：updateTweens 已在 tickIdle 之前写入 idleGroup.rotation.x（隐式层），
         //   先保存其意图值；tickIdle 的 L0 会显式清零；随后在 L2.5 槽显式重写（N 恒 0）。
         const pLean = pm ? (() => {
@@ -4390,15 +4407,10 @@ function startLoop(): void {
          *   · 只有选中才消费 facingTarget；非选中保持各兵种自身观望朝向（P 语义）。
          *   · 转向用指数逼近（facing.advanceYaw），与帧率无关，卡帧不跳。
          */
-        if (pm) {
-          const ud = pm.userData;
+        if (pm && ud) {
           const type = ud.pieceType as string;
           const sub = ud.subGroups;
           const opts = {hipsBaseY: sub && sub.hipsBaseY != null ? sub.hipsBaseY as number : undefined};
-          const inMotion = !!(ud._busy || ud._gait || ud._advisorKill || ud._advisorGait
-            || ud._horseKill || ud._horseDissolve || ud._horseGait
-            || ud._elephantFlight || ud._elephantSummon || ud._kingSummon
-            || ud._cannonGait || ud._rookGait || ud._kingGait);
           if (inMotion) {
             if (ud._gidleActive) {
               resetIdleForPiece(type, sub, opts);
@@ -4414,13 +4426,8 @@ function startLoop(): void {
             }
             // A 沿用原相位序列，其余兵种与 P 一致：同型多枚不同相观望。
             const phase = type === 'A' ? (f * 0.61 + r * 1.13) % 5 : (f * 0.73 + r * 1.37) % 5;
-            // CPU 节流：非当前行棋方且非选中的棋子 idle 姿态隔帧更新（30Hz），
-            // 省约一半 applyIdleForPiece 调用；选中转向与演出中棋子仍逐帧。
-            const isTurnSide = ud.pieceSide === gs.sideToMove;
-            if (ready || isTurnSide || (idleFrame & 1) === 0) {
-              applyIdleForPiece(type, sub, tIdle, ready, { phase, hipsBaseY: opts.hipsBaseY });
-              if (ready) steerFacing(pm, gs.board, f, r, ud.pieceSide, effectiveDt);
-            }
+            applyIdleForPiece(type, sub, tIdle, ready, { phase, hipsBaseY: opts.hipsBaseY });
+            if (ready) steerFacing(pm, gs.board, f, r, ud.pieceSide, effectiveDt);
           }
         }
         markOrder('stateBranches', f * RANKS + r);

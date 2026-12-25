@@ -145,6 +145,18 @@ ok('切玩法摘引用 + 严格初始校验 + 缓存完整性与表现基线复�
   assert.ok(reset.includes('updateCheckRing()'), '切回象棋必须刷新将军环');
 });
 
+ok('待机节流整组同进同退（防非行棋方两层交错抽动）', () => {
+  const loop = MAIN.slice(MAIN.indexOf('function startLoop('), MAIN.indexOf('computeTensionState') < 0 ? MAIN.length : MAIN.length);
+  assert.ok(loop.includes('const throttleIdle = !!pm && !inMotion && pm !== selMesh'),
+    '须有整组待机节流判据');
+  assert.ok(loop.indexOf('const throttleIdle') < loop.indexOf('animator.tickIdle(pm, tIdle'),
+    '节流判据必须在 tickIdle 之前，跳过时连 vignette 层一起跳过');
+  assert.ok(loop.includes('if (throttleIdle)') && loop.includes('markOrder(\'tickIdle\', idx)'),
+    '跳过整组时仍须保留顺序标记');
+  assert.ok(!loop.includes('const isTurnSide ='),
+    '禁止只在状态分支隔帧跳过 applyIdleForPiece（与 tickIdle 写同一根骨会抽动）');
+});
+
 ok('ModeSession 转场忙守卫杜绝重入', () => {
   assert.ok(SESSION.includes('isBusy?(): boolean;'), 'ModeSession 契约须声明 isBusy');
   assert.ok(fnBody(MAIN, 'doReset').includes('active?.isBusy?.()'), 'doReset 须检查转场忙');
@@ -177,6 +189,14 @@ ok('负样本：resetSharedStage 漏清 AI 或 gameOver 必须被拒', () => {
   assert.throws(() => assertStageAiReset(m), /aiBusy/);
 });
 
+ok('负样本：仅隔帧跳过 applyIdleForPiece（非行棋方抽动）必须被拒', () => {
+  const m = MAIN.replace('const throttleIdle = !!pm && !inMotion && pm !== selMesh',
+    'const throttleIdle = false && !!pm && !inMotion && pm !== selMesh');
+  assert.notEqual(m, MAIN);
+  const loop = m.slice(m.indexOf('function startLoop('));
+  assert.ok(!loop.includes('const throttleIdle = !!pm'), '节流整组判据已失效应被门禁拒绝');
+});
+
 ok('负样本：RoutSequence.finish 不交还世界时间必须被拒', () => {
   const r = ROUT.replace('    this.active = false;\n    try { this.deps.onComplete?.(skipped); }', '    try { this.deps.onComplete?.(skipped); }');
   assert.notEqual(r, ROUT);
@@ -190,5 +210,5 @@ ok('负样本：缓存复挂不恢复出厂表现基线必须被拒', () => {
   assert.throws(() => assertCachePoseReset(m), /出厂表现基线/);
 });
 
-console.log(`── 共享舞台门禁：正 ${pos - 4} / 负 4 ──`);
+console.log(`── 共享舞台门禁：正 ${pos - 5} / 负 5 ──`);
 if (fail) process.exitCode = 1;
