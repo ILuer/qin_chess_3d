@@ -180,7 +180,7 @@ interface NetRuntime {
   session: SignalingSession | null;
   peer: NetPeer | null;
   controller: MatchController | null; // 注入共享 gs；不持第二份棋盘
-  mySeat: string | null;              // 由 MatchSession.mySeat(role) 派生，观战恒 null
+  readonly mySeat: string | null;     // 派生只读：由 MatchSession.mySeat(role) 实时计算，观战恒 null
   ready: boolean;                     // ICE + 数据通道就绪
   halted: boolean;                    // 分叉 / ICE 失败 → 停局
   queue: MovePayload[];               // 演出中到达的对端走法，按序补偿
@@ -242,7 +242,11 @@ function persistTrustedUids(): void {
 
 const net: NetRuntime = {
   modeRole: null, session: null, peer: null, controller: null,
-  mySeat: null, ready: false, halted: false, queue: [], prevAiEnabled: true,
+  // gameIndex 唯一真源在 matchSession；mySeat 必须是实时派生，不持有第二份缓存
+  get mySeat(): string | null {
+    return this.matchSession && this.modeRole ? this.matchSession.mySeat(this.modeRole) : null;
+  },
+  ready: false, halted: false, queue: [], prevAiEnabled: true,
   matchSession: null, spectators: [], roomId: null, roomHostUid: null,
   roomCapacity: DEFAULT_ROOM_CAPACITY, roomScope: 'open', roomSecret: null, signalUrl: null, preferredBroker: null, brokerProbes: null, probeAt: null, signalTransport: null, signalLiveBroker: null, publishedOfferCode: null, roomShareRole: 'guest', disconnected: false,
   pendingSnapshot: null, gameRecorded: false, lastScoreDigest: null, historyBaseline: 0,
@@ -346,7 +350,7 @@ function resetSharedStage(reason: string, opts?: any): void {
   //    keepRoutPose 用于终局态切玩法：skip() 交还世界时间但保住破败姿态供「原地消散」，
   //    真正 abort 延到换盘中点（退场棋子已摘下）。
   if (routSequence && (routSequence.active || routSequence.hold)) {
-    if (opts?.keepRoutPose && routSequence.active) routSequence.skip();
+    if (opts?.keepRoutPose && routSequence.active) routSequence.releaseWorldTime();
     else routSequence.abort();
   }
   if (combatDirector && combatDirector.isBusy) combatDirector.abort();
@@ -354,7 +358,7 @@ function resetSharedStage(reason: string, opts?: any): void {
   // 仅主动发起新转场（forceKillBoardFlip）时才强杀旧转场补间。
   const keepFlip = !opts?.forceKillBoardFlip && !!flipRuntime?.transitioning;
   animator.killAll(false, keepFlip
-    ? (tw: any) => tw.tag === 'board-flip' || tw.tag === 'mode-transition'
+    ? (tw: any) => tw.tag === 'board-flip' || tw.tag === 'board-fold' || tw.tag === 'mode-transition'
     : undefined);
   animator.timeScale = 1;
   if (sceneSys && sceneSys.clearCombatLight) sceneSys.clearCombatLight();
@@ -2121,8 +2125,10 @@ function refreshChatGate(): void {
 function syncChatSeats(): void {
   const ms = net.matchSession;
   if (!ms) return;
-  const h = ms.mySeat('host'), g = ms.mySeat('guest');
-  if (h && g) hud.setChatSeats({ host: h as 'red' | 'black', guest: g as 'red' | 'black' });
+  // ms.mySeat() 返回 'r'/'b'，而 CSS 语义类是 seat-red/seat-black；直接由 redSeat 映射到 CSS 值域，
+  // 避免把 'r'/'b' 强转成 'red'/'black' 导致 CSS 失配、红黑标签全灰。
+  const red = ms.redSeat();
+  hud.setChatSeats({ host: red === 'host' ? 'red' : 'black', guest: red === 'guest' ? 'red' : 'black' });
 }
 
 /** 收到走法信封：MatchController 权威预校验 → 唯一落子入口（不在这里落子）。 */
@@ -2151,8 +2157,7 @@ function applySnapshotWire(raw: unknown): boolean {
   gs = r.gs!;
   net.controller.replaceGame(gs);
   renderGs = gs;
-  net.mySeat = ms.mySeat(net.modeRole!);
-  syncChatSeats();   // 快照回放（重连）：同步绝对阵营色
+  // mySeat 与弹幕阵营色均由 matchSession 实时派生，不另存缓存
   net.gameRecorded = ms.records.some(rec => rec.gameIndex === ms.gameIndex);
   gameOver = gs.isGameOver();
   net.queue.length = 0;
@@ -2504,8 +2509,7 @@ function resetBoardForMatch(side: string, ms: MatchSession): void {
   net.lastScoreDigest = null;
   net.historyBaseline = 0;
   net.halted = false;
-  net.mySeat = ms.mySeat(net.modeRole!);
-  syncChatSeats();   // 下一局座位轮换：同步弹幕/记录的绝对阵营色
+  // mySeat 与弹幕阵营色均由 matchSession 实时派生，不另存缓存
   rebuildPieces();
   hud.hideGameOver();
   hud.syncAll(gs, {});
@@ -2737,7 +2741,6 @@ function netBegin(role: Role): void {
   net.matchSession = new MatchSession({ gameIndex: 1,
     hostName: role === 'host' ? nickname : '房主',
     guestName: role === 'guest' ? nickname : '客人' });
-  net.mySeat = net.matchSession.mySeat(role);
   net.historyBaseline = gs.history.length;
   net.prevAiEnabled = aiEnabled;
   net.session = new SignalingSession({ role, gameIndex: net.matchSession.gameIndex, nickname,
@@ -2776,7 +2779,6 @@ function netBegin(role: Role): void {
   if (!net.identity) hud.setImTab('id');   // 未设身份：进入联机直达「身份」页（一屏只露"创建我的身份"）
   hud.setQuickRoom({ visible: false }); // 新对局：旧房间二维码/链接失效
   hud.showDock(true);               // L1：仅联机态挂载停靠面板；单机态 DOM 不可见
-  syncChatSeats();
   refreshChatGate();
   netRefreshPhase(role === 'host' ? 'host-input' : role === 'spectator' ? 'spectator-await-invite' : 'guest-await-input', '');
   // 房主在浮层里可选「快速房间（一键连接）」或「离线房间链接」，降低换码操作复杂度。
@@ -3456,7 +3458,6 @@ function netLeave(): void {
   net.session = null;
   net.peer = null;
   net.controller = null;
-  net.mySeat = null;
   net.ready = false;
   net.halted = false;
   net.disconnected = false;
@@ -3916,13 +3917,11 @@ async function boot(): Promise<void> {
         renderGs = gs;
         if (net.controller) net.controller.replaceGame(gs);
         if (netMode() && ms) {
-          net.mySeat = ms.mySeat(net.modeRole!);
           net.historyBaseline = 0;
           net.gameRecorded = false;
           net.lastScoreDigest = null;
           net.halted = false;
           netClearUndoPending();
-          syncChatSeats();
         }
         pieceMeshes = [];
         hud.hideGameOver();
@@ -4198,10 +4197,18 @@ function startLoop(): void {
   // isBusy 仍为 true ⇒ canRequestUndo 因 busy 拒绝 ⇒ 按钮被刷灰；随后 _state 归 IDLE 但无人再刷新。
   // 这里在每帧检测 busy 由 true→false 的下降沿，补一次 syncControls()（同构 T-007 的墙钟兜底）。
   let prevUndoBusy = false;
+  // 弹幕/战绩阵营色由 gameIndex 唯一真源驱动：任何路径（象棋下一局 / flip-next / 重连 / 切玩法）
+  // 只要 gameIndex 变化即同步一次，杜绝再漏某条新局路径。
+  let prevChatSeatGi: number | null = null;
   function frame(now: number): void {
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
     try {
+    const chatSeatGi = net.matchSession?.gameIndex ?? null;
+    if (chatSeatGi !== prevChatSeatGi) {
+      prevChatSeatGi = chatSeatGi;
+      syncChatSeats();
+    }
     // T-IM 握手看门狗：联机态且尚未 ready 时每秒幂等重发缓存握手帧，直到会话就绪。
     // 会话一旦 ready，driveChatHandshake 内全部跳过，零开销。
     if (now - chatHandshakeAt > 1000) {
