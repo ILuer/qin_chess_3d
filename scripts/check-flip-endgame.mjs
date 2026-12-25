@@ -248,6 +248,8 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
     'chain-tip 须按发件座位存验证器，且双源非破坏性预检');
   check(rt.includes('savedTips[peer] && savedVerifiers[peer]'),
     'startNetChain 须保留转场途中已收到的对端链尖/验证器');
+  check(rt.includes('this.verifiers[seat] = new ChainVerifier(this.myChain.tip)'),
+    'startNetChain 须为自身座位建 ChainVerifier（双源校验要求 host/guest 均存在）');
   check(main.includes('if (flipRuntime && isFlipWireText(text)) {\n    flipRuntime.handleWire(text);')
     && !main.includes("fw.t === 'mode-propose' || fw.t === 'mode-accept'"),
     'onNetWire 不得按 active 过滤 chain-tip（转场途中到达须放行）');
@@ -259,6 +261,9 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
     '功能菜单玩法按钮在联机态须直接发起协商并显示浮层');
   check(main.includes('historyBaseline') && main.includes('net.historyBaseline = gs.history.length'),
     '对局进行中判定须排除恢复的本地存档（historyBaseline）');
+  const resign = fnBody(main, 'netResign');
+  check(resign.indexOf("t: 'resign'") < resign.indexOf('netExchangeScore()'),
+    'netResign 必须先发 resign 再发 score，防对端战绩分叉停局');
 }
 
 /** ⑪ L3 三项修复 + AI 品质（拾取回退 / 终局切玩法 / 规则准确 / AI 难度与反全知） */

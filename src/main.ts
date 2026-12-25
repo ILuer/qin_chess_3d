@@ -2322,14 +2322,16 @@ function netResign(): void {
   gameOver = true;
   hud.syncAll(gs, {});
   onGameOver();              // net.gameRecorded=true → 面板只展示，不重复记账
-  netExchangeScore();
   const text = encodeMatchWire({
     t: 'resign', side, gameIndex: net.matchSession.gameIndex, from: net.modeRole as Role
   });
+  // 🔴 必须先发 resign 再发 score：对端按帧序先 recordGame 再校验摘要，
+  //    否则 score 先到会因对端尚未记录认输战绩而误判「战绩分叉」停局断链。
   if (!net.peer?.send(text)) {
     hud.showToast('认输已本地生效，但可能未送达对方（请重连核对）', 'warn', 4);
   }
   netFanoutToSpectators(text);
+  netExchangeScore();
   syncControls();
 }
 

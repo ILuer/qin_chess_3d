@@ -704,6 +704,9 @@ export class FlipRuntime {
     const seat = this.mySeatOf();
     if (seat) {
       this.tips[seat] = chainTipHex(this.myChain);
+      // 🔴 本机也必须建自己的 ChainVerifier：tryResolveFlip 双源校验要求 host/guest 两个验证器齐备，
+      //    仅靠 chain-tip 只会填对端槽，己方槽恒 null ⇒ 双端必报「链节校验失败」。
+      this.verifiers[seat] = new ChainVerifier(this.myChain.tip);
       const peer = seat === 'host' ? 'guest' : 'host';
       if (savedTips[peer] && savedVerifiers[peer]) {
         this.tips[peer] = savedTips[peer];
