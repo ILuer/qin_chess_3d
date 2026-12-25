@@ -69,16 +69,25 @@ const assertTrueContract = (f, rt, main, bm, fm) => {
     && f.includes('SHRINK_SX = FLIP_TOP_W / XIANGQI_TOP_W')
     && f.includes('SHRINK_SZ = FLIP_TOP_D / XIANGQI_TOP_D'),
     '收缩比例须由两种台面尺寸同源推导（9.70×10.70 → 4.70×8.70）');
-  assert.ok(f.includes('shrinkDuration: 0.78') && f.includes('extendDuration: 0.78')
-    && f.includes('gridFadeDuration: 0.34')
-    && f.includes('oldBoard.scale.set(1 + (SHRINK_SX - 1) * t, 1, 1 + (SHRINK_SZ - 1) * t)')
-    && f.includes('newBoard.scale.set(SHRINK_SX + (1 - SHRINK_SX) * t, 1, SHRINK_SZ + (1 - SHRINK_SZ) * t)')
+  assert.ok(f.includes('shrinkDuration: 0.82') && f.includes('extendDuration: 0.82')
+    && f.includes('const sx = 1 + (SHRINK_SX - 1) * t, sz = 1 + (SHRINK_SZ - 1) * t;')
+    && f.includes('oldBoard.scale.set(sx, 1, sz)')
+    && f.includes('const sx = SHRINK_SX + (1 - SHRINK_SX) * t, sz = SHRINK_SZ + (1 - SHRINK_SZ) * t;')
+    && f.includes('newBoard.scale.set(sx, 1, sz)')
     && f.includes('newBoard.scale.set(1, 1, 1)'),
     '象棋→陷棋须整体收缩、陷棋→象棋须向外延伸，并复原全尺寸');
-  assert.ok(f.includes('surfaceMeshes(board: any)') && f.includes('prepareFade(meshes: any[])')
-    && f.includes('setFade(meshes: any[], v: number)') && f.includes('restoreMaterials(backup)')
+  assert.ok(f.includes('createFrameProxy') && f.includes('FRAME_XQ') && f.includes('FRAME_FLIP')
+    && f.includes('lerpFrame(t)') && f.includes('frame.set(...lerpFrame(t))')
+    && f.includes('hideFrame(oldBoard)') && f.includes('restoreVisible(hiddenFrame)')
     && !f.includes('frameRail') && !f.includes('makeRotationZ') && !f.includes('sliceGeometryByRect'),
-    '盘面格子/纹样须渐隐渐显，红边随整体缩放自然过渡，不再有折页/地下导轨');
+    '红边须由常驻不透明代理连续形变，绝不收缩消失或突现');
+  assert.ok(f.includes('function setFade(meshes: any[], v: number)')
+    && f.includes('createFlipGridOverlay') && f.includes('setFade(xqGrid, 1 - t)')
+    && f.includes('setFade(flipGrid.meshes, t)') && f.includes('setFade(newGrid, t)')
+    && f.includes('setFade(flipGrid.meshes, 1 - t)')
+    && f.includes('flipGrid.root.scale.set(sx / SHRINK_SX, 1, sz / SHRINK_SZ)')
+    && !f.includes('gridFadeDuration'),
+    '双盘格子须与收缩/延伸进度严格同步交叉渐变，不得另起淡入淡出阶段');
   assert.ok(rt.includes('playBoardContractTransition({') && rt.includes('playBoardExpandTransition({')
     && rt.includes('onMidpoint: () => swapAtMidpoint([oldBoard], true, true)')
     && !rt.includes('playBoardFlip({'),
@@ -167,18 +176,18 @@ okNegative('负样本：棋盘退回整块 90° 翻转必须被拒', () => {
 });
 
 okNegative('负样本：棋盘不做 XZ 收缩必须被拒', () => {
-  const s = all({ fold: SRC.fold.replace('oldBoard.scale.set(1 + (SHRINK_SX - 1) * t, 1, 1 + (SHRINK_SZ - 1) * t);', '') });
+  const s = all({ fold: SRC.fold.replace('const sx = 1 + (SHRINK_SX - 1) * t, sz = 1 + (SHRINK_SZ - 1) * t;', '') });
   assertTrueContract(s.fold, s.rt, s.main, s.boardMesh, s.flipMesh);
 });
 
 okNegative('负样本：逆向不做延伸或尺寸未复原必须被拒', () => {
-  const s = all({ fold: SRC.fold.replace('newBoard.scale.set(SHRINK_SX + (1 - SHRINK_SX) * t, 1, SHRINK_SZ + (1 - SHRINK_SZ) * t);', '') });
+  const s = all({ fold: SRC.fold.replace('const sx = SHRINK_SX + (1 - SHRINK_SX) * t, sz = SHRINK_SZ + (1 - SHRINK_SZ) * t;', '') });
   assertTrueContract(s.fold, s.rt, s.main, s.boardMesh, s.flipMesh);
 });
 
 okNegative('负样本：盘面格子无渐隐渐显（直接硬切）必须被拒', () => {
-  const s = all({ fold: SRC.fold.replace('function prepareFade(meshes: any[]): Array<{ mesh: any; orig: any }> {',
-    'function prepareFadeUnused(meshes: any[]): Array<{ mesh: any; orig: any }> {') });
+  const s = all({ fold: SRC.fold.replace('function setFade(meshes: any[], v: number): void {',
+    'function setFadeUnused(meshes: any[], v: number): void {') });
   assertTrueContract(s.fold, s.rt, s.main, s.boardMesh, s.flipMesh);
 });
 

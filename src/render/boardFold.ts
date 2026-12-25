@@ -1,49 +1,133 @@
 /**
- * boardFold.ts —— 棋盘「收缩 / 延伸」转场（象棋 ↔ 陷棋）
+ * boardFold.ts —— 棋盘「收缩 / 延伸」丝滑转场（象棋 ↔ 陷棋）
  *
- * 象棋 → 陷棋：9.70×10.70 象棋台面沿 XZ 机械收缩至 4.70×8.70（陷棋台面尺寸），
- *   盘面线/河字/朱漆外框等纹样随收缩渐隐；换盘后陷棋 4×8 格线渐显，再落井盖。
- *   红边随台面整体缩放并渐隐渐显，不再有折页/地下导轨突现问题。
- * 陷棋 → 象棋：陷棋盘面渐隐 → 换回象棋台面以收缩态起步 → 向外延伸至全尺寸，
- *   同时象棋线/河字/红框渐显。
+ * 全程无折页、无换盘突现、无红边消失：
+ *   - 朱漆红框 + 鎏金角由独立常驻不透明代理随进度从象棋外框连续形变到陷棋外框，
+ *     红边始终在场、粗细连续过渡，换盘瞬间与真盘 frame/corners 完全重合；
+ *   - 木质台面沿 XZ 按 9.70×10.70 ↔ 4.70×8.70 收缩 / 延伸；
+ *   - 盘面格子与纹样与收缩进度严格同步交叉渐变：
+ *     象棋线/河字 opacity = 1 - t，陷棋 4×8 格线/位标 opacity = t（随台面同比缩放），
+ *     整个收缩过程都在渐隐渐显，而非收缩完再单独淡入。
  *
  * 补间全程打 'board-fold' 标签，转场期 sharedStage 复位保留、主动切玩法强杀。
  */
+import * as THREE from 'three';
 import { animator, Easing, restoreMaterials } from './animator.ts';
 import { XIANGQI_TOP_W, XIANGQI_TOP_D } from './boardMesh.ts';
-import { FLIP_TOP_W, FLIP_TOP_D } from './flipBoardMesh.ts';
+import { createFlipBoard, FLIP_TOP_W, FLIP_TOP_D } from './flipBoardMesh.ts';
+import { getMaterials } from './materials.ts';
 
 export const FOLD_TAG = 'board-fold';
 export const FOLD_TIMING = {
-  shrinkDuration: 0.78,
-  extendDuration: 0.78,
-  gridFadeDuration: 0.34
+  shrinkDuration: 0.82,
+  extendDuration: 0.82
 } as const;
 
-/** 收缩目标比例：象棋台面 → 陷棋台面 */
+/** 收缩比例：象棋台面 → 陷棋台面 */
 export const SHRINK_SX = FLIP_TOP_W / XIANGQI_TOP_W;
 export const SHRINK_SZ = FLIP_TOP_D / XIANGQI_TOP_D;
 
-let activeTweens = 0;
-export function abortBoardFold(): void { activeTweens = 0; }
-/** 真转场进行中（补间仍存活） */
-export function isBoardFoldAlive(): boolean { return activeTweens > 0; }
+/** 朱漆红框外沿半尺寸与框宽（两端与 boardMesh / flipBoardMesh 严格同源） */
+const FRAME_XQ = { hx: XIANGQI_TOP_W / 2, hz: XIANGQI_TOP_D / 2, rail: 0.35 };
+const FRAME_FLIP = { hx: FLIP_TOP_W / 2 + 0.23, hz: FLIP_TOP_D / 2 + 0.23, rail: 0.28 };
+const FRAME_H = 0.055;
 
+let activeTweens = 0;
+let pendingPieces: any[] = [];
+function showPendingPieces(): void {
+  for (const p of pendingPieces) p.visible = true;
+  pendingPieces = [];
+}
+export function abortBoardFold(): void { activeTweens = 0; showPendingPieces(); }
+export function isBoardFoldAlive(): boolean { return activeTweens > 0; }
 function tag(t: any): any {
   if (t) { t.tag = FOLD_TAG; activeTweens++; }
   return t;
 }
 
-/** 盘面纹样（格线 / 河字 / 朱漆框 / 鎏金角），不含木质台面与侧壁 */
-function surfaceMeshes(board: any): any[] {
+/** 常驻不透明朱漆外框代理：随进度连续形变，红边绝不收缩消失或突现 */
+function createFrameProxy(): { root: any; set(hx: number, hz: number, rail: number): void; dispose(): void } {
+  const M = getMaterials().board;
+  const root = new THREE.Group();
+  root.name = 'frameProxy';
+  const box = new THREE.BoxGeometry(1, 1, 1);
+  const make = (name: string, mat: any) => {
+    const m = new THREE.Mesh(box, mat);
+    m.name = name; root.add(m); return m;
+  };
+  const near = make('frameProxy_near', M.frame);
+  const far = make('frameProxy_far', M.frame);
+  const left = make('frameProxy_left', M.frame);
+  const right = make('frameProxy_right', M.frame);
+  const corners = [
+    { m: make('frameProxy_cLT', M.frameGold), sx: -1, sz: -1 },
+    { m: make('frameProxy_cRT', M.frameGold), sx: 1, sz: -1 },
+    { m: make('frameProxy_cLN', M.frameGold), sx: -1, sz: 1 },
+    { m: make('frameProxy_cRN', M.frameGold), sx: 1, sz: 1 }
+  ];
+  return {
+    root,
+    set(hx: number, hz: number, rail: number): void {
+      const cx = hx - rail / 2, cz = hz - rail / 2;
+      near.scale.set(2 * hx, FRAME_H, rail); near.position.set(0, FRAME_H / 2, cz);
+      far.scale.set(2 * hx, FRAME_H, rail); far.position.set(0, FRAME_H / 2, -cz);
+      left.scale.set(rail, FRAME_H, 2 * (hz - rail)); left.position.set(-cx, FRAME_H / 2, 0);
+      right.scale.set(rail, FRAME_H, 2 * (hz - rail)); right.position.set(cx, FRAME_H / 2, 0);
+      const cw = rail + 0.06, ch = FRAME_H + 0.022;
+      for (const c of corners) {
+        c.m.scale.set(cw, ch, cw);
+        c.m.position.set(c.sx * cx, ch / 2, c.sz * cz);
+      }
+    },
+    dispose(): void { box.dispose(); if (root.parent) root.parent.remove(root); }
+  };
+}
+
+/** 陷棋 4×8 格线/位标渐变叠层（与台面同比缩放，透明度随收缩进度同步上升） */
+function createFlipGridOverlay(): { root: any; meshes: any[]; dispose(): void } {
+  const root = createFlipBoard();
+  root.name = 'flipGridOverlay';
+  const meshes: any[] = [];
+  root.traverse((o: any) => {
+    if (!o.isMesh) return;
+    if (/lines|gold/i.test(o.name || '')) {
+      const c = o.material.clone();
+      c.transparent = true; c.depthWrite = false; c.opacity = 0;
+      o.material = c;
+      meshes.push(o);
+    } else o.visible = false;
+  });
+  return {
+    root, meshes,
+    dispose(): void {
+      root.traverse((o: any) => {
+        if (!o.isMesh) return;
+        if (meshes.includes(o)) o.material.dispose();
+        o.geometry.dispose();
+      });
+      if (root.parent) root.parent.remove(root);
+    }
+  };
+}
+
+/** 盘面格线/河字（保留木台面与侧壁不透明） */
+function gridMeshes(board: any): any[] {
   const out: any[] = [];
   board?.traverse?.((o: any) => {
-    if (!o || !o.isMesh || !o.material) return;
-    if (/top|side/i.test(o.name || '')) return;   // 保留木质台面实体不透明
-    out.push(o);
+    if (o?.isMesh && /lines|gold|riverText/i.test(o.name || '')) out.push(o);
   });
   return out;
 }
+
+/** 转场期间隐藏真盘 frame/corners，由常驻红框代理统一绘制，避免双描边 */
+function hideFrame(board: any): any[] {
+  const hidden: any[] = [];
+  board?.traverse?.((o: any) => {
+    if (o?.isMesh && /frame|corner/i.test(o.name || '')) { o.visible = false; hidden.push(o); }
+  });
+  return hidden;
+}
+function restoreVisible(list: any[]): void { for (const o of list) o.visible = true; }
 
 function prepareFade(meshes: any[]): Array<{ mesh: any; orig: any }> {
   const backup: Array<{ mesh: any; orig: any }> = [];
@@ -56,7 +140,6 @@ function prepareFade(meshes: any[]): Array<{ mesh: any; orig: any }> {
   }
   return backup;
 }
-
 function setFade(meshes: any[], v: number): void {
   const op = Math.min(1, Math.max(0, v));
   for (const o of meshes) {
@@ -65,7 +148,15 @@ function setFade(meshes: any[], v: number): void {
   }
 }
 
-/** 阶段②（象棋→陷棋）：台面整体收缩 + 盘面纹样渐隐 → 换盘 → 陷棋格线渐显 */
+function lerpFrame(t: number): [number, number, number] {
+  return [
+    FRAME_XQ.hx + (FRAME_FLIP.hx - FRAME_XQ.hx) * t,
+    FRAME_XQ.hz + (FRAME_FLIP.hz - FRAME_XQ.hz) * t,
+    FRAME_XQ.rail + (FRAME_FLIP.rail - FRAME_XQ.rail) * t
+  ];
+}
+
+/** 阶段②（象棋→陷棋）：台面收缩 + 红框连续形变 + 双盘格子同步交叉渐变 */
 export function playBoardContractTransition(opts: {
   holder: any;
   oldBoard: any;
@@ -74,36 +165,40 @@ export function playBoardContractTransition(opts: {
 }): void {
   const { holder, oldBoard, onMidpoint, onComplete } = opts;
   abortBoardFold();
-  const surfaces = surfaceMeshes(oldBoard);
-  const backup = prepareFade(surfaces);
+  const frame = createFrameProxy();
+  const flipGrid = createFlipGridOverlay();
+  frame.set(...lerpFrame(0));
+  holder.add(frame.root, flipGrid.root);
+  const hiddenFrame = hideFrame(oldBoard);
+  const xqGrid = gridMeshes(oldBoard);
+  const backup = prepareFade(xqGrid);
   tag(animator.add({
     duration: FOLD_TIMING.shrinkDuration,
     easing: Easing.easeInOutCubic,
     lock: false,
     onUpdate: (t: number) => {
-      oldBoard.scale.set(1 + (SHRINK_SX - 1) * t, 1, 1 + (SHRINK_SZ - 1) * t);
-      setFade(surfaces, t <= 0.25 ? 1 : 1 - (t - 0.25) / 0.75);
+      const sx = 1 + (SHRINK_SX - 1) * t, sz = 1 + (SHRINK_SZ - 1) * t;
+      oldBoard.scale.set(sx, 1, sz);
+      frame.set(...lerpFrame(t));
+      setFade(xqGrid, 1 - t);
+      flipGrid.root.scale.set(sx / SHRINK_SX, 1, sz / SHRINK_SZ);
+      setFade(flipGrid.meshes, t);
     },
     onComplete: () => {
+      setFade(xqGrid, 1);
       restoreMaterials(backup);
+      restoreVisible(hiddenFrame);
+      activeTweens = 0;
+      frame.dispose();
+      flipGrid.dispose();
       const newBoard = onMidpoint();
       holder.add(newBoard);
-      const newSurfaces = surfaceMeshes(newBoard);
-      const nb = prepareFade(newSurfaces);
-      setFade(newSurfaces, 0);
-      activeTweens = 0;
-      tag(animator.add({
-        duration: FOLD_TIMING.gridFadeDuration,
-        easing: Easing.easeOutCubic,
-        lock: false,
-        onUpdate: (t: number) => setFade(newSurfaces, t),
-        onComplete: () => { restoreMaterials(nb); activeTweens = 0; onComplete(); }
-      }));
+      onComplete();
     }
   }));
 }
 
-/** 逆向（陷棋→象棋）：陷棋纹样渐隐 → 换回象棋台面 → 向外延伸 + 象棋纹样渐显 */
+/** 逆向（陷棋→象棋）：红框连续外扩 + 台面延伸 + 双盘格子同步交叉渐变 */
 export function playBoardExpandTransition(opts: {
   holder: any;
   sourceBoard: any;
@@ -113,37 +208,50 @@ export function playBoardExpandTransition(opts: {
   const { holder, onMidpoint, onComplete } = opts;
   abortBoardFold();
   const oldBoard = holder.children.find((c: any) => c.name === 'flipBoard') || holder.children[0];
-  const oldSurfaces = surfaceMeshes(oldBoard);
-  const ob = prepareFade(oldSurfaces);
+  const hiddenOldFrame = hideFrame(oldBoard);
+  const oldGrid = gridMeshes(oldBoard);
+  const ob = prepareFade(oldGrid);
+  // 换盘放在延伸起点：新象棋台面以收缩态起步，与红框形变同步向外延伸
+  const newBoard = onMidpoint();
+  holder.add(newBoard);
+  newBoard.scale.set(SHRINK_SX, 1, SHRINK_SZ);
+  // 棋子已在换盘时按全尺寸格位复挂：延伸前段先隐藏，待台面接近全尺寸再浮现，避免悬空
+  const piecesGroup = holder.parent?.getObjectByName?.('pieces');
+  pendingPieces = piecesGroup ? piecesGroup.children.slice() : [];
+  for (const p of pendingPieces) p.visible = false;
+  const frame = createFrameProxy();
+  const flipGrid = createFlipGridOverlay();
+  frame.set(...lerpFrame(1));
+  holder.add(frame.root, flipGrid.root);
+  const hiddenNewFrame = hideFrame(newBoard);
+  const newGrid = gridMeshes(newBoard);
+  const nb = prepareFade(newGrid);
+  setFade(newGrid, 0);
   tag(animator.add({
-    duration: FOLD_TIMING.gridFadeDuration,
-    easing: Easing.easeOutCubic,
+    duration: FOLD_TIMING.extendDuration,
+    easing: Easing.easeInOutCubic,
     lock: false,
-    onUpdate: (t: number) => setFade(oldSurfaces, 1 - t),
+    onUpdate: (t: number) => {
+      const sx = SHRINK_SX + (1 - SHRINK_SX) * t, sz = SHRINK_SZ + (1 - SHRINK_SZ) * t;
+      newBoard.scale.set(sx, 1, sz);
+      if (t >= 0.72) showPendingPieces();
+      frame.set(...lerpFrame(1 - t));
+      setFade(newGrid, t);
+      flipGrid.root.scale.set(sx / SHRINK_SX, 1, sz / SHRINK_SZ);
+      setFade(flipGrid.meshes, 1 - t);
+    },
     onComplete: () => {
       restoreMaterials(ob);
-      const newBoard = onMidpoint();
-      holder.add(newBoard);
-      newBoard.scale.set(SHRINK_SX, 1, SHRINK_SZ);
-      const newSurfaces = surfaceMeshes(newBoard);
-      const nb = prepareFade(newSurfaces);
-      setFade(newSurfaces, 0);
+      restoreVisible(hiddenOldFrame);
+      setFade(newGrid, 1);
+      restoreMaterials(nb);
+      restoreVisible(hiddenNewFrame);
+      newBoard.scale.set(1, 1, 1);
+      showPendingPieces();
       activeTweens = 0;
-      tag(animator.add({
-        duration: FOLD_TIMING.extendDuration,
-        easing: Easing.easeInOutCubic,
-        lock: false,
-        onUpdate: (t: number) => {
-          newBoard.scale.set(SHRINK_SX + (1 - SHRINK_SX) * t, 1, SHRINK_SZ + (1 - SHRINK_SZ) * t);
-          setFade(newSurfaces, Math.min(1, t / 0.75));
-        },
-        onComplete: () => {
-          restoreMaterials(nb);
-          newBoard.scale.set(1, 1, 1);
-          activeTweens = 0;
-          onComplete();
-        }
-      }));
+      frame.dispose();
+      flipGrid.dispose();
+      onComplete();
     }
   }));
 }
