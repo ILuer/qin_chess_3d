@@ -18,7 +18,7 @@ import { createFlipBoard } from './render/flipBoardMesh.ts';
 import { createFlipSiloBatch, type FlipSiloBatch, type FlipSiloHandle } from './render/flipSiloBatch.ts';
 import { playBoardFlip, isBoardFlipping, isBoardFlippingAlive, abortBoardFlip } from './render/boardFlip.ts';
 import { playBoardContractTransition, playBoardExpandTransition, abortBoardFold, isBoardFoldAlive } from './render/boardFold.ts';
-import { playPieceExit, playSiloRowsDrop, playSiloLift, playPieceEnter, MODE_TRANSITION } from './render/modeTransition.ts';
+import { playPieceExit, playSiloRowsDrop, playFlipExit, playPieceEnter, MODE_TRANSITION } from './render/modeTransition.ts';
 import { decideFlipAction } from './ai/flipEngine.ts';
 import { createFlipChain, chainTipHex, hexToBytes, bytesToHex, ChainVerifier, type FlipChain } from './net/flipChain.ts';
 import { encodeFlipWire, decodeFlipWire, isFlipWireText, type FlipWire, type FlipMode } from './net/flipWire.ts';
@@ -237,11 +237,18 @@ export class FlipRuntime {
 
   async switchMode(target: FlipMode): Promise<void> {
     const wantFlip = target === 'flip';
-    // 先捕获离场棋子与终局态：终局须保留破败姿态做「原地消散」，不能先 abort 回滚姿态
-    const exitPieces = wantFlip && !this.active ? (this.hooks.getSceneSys()?.piecesGroup?.children?.slice() || []) : [];
-    const isEndgame = wantFlip && !this.active ? !!this.hooks.isXiangqiEndgame?.() : false;
+    // 先捕获离场棋子、仍盖着的井盖格与终局态：终局须保留破败姿态做「原地崩解」，绝不先 abort 回滚
+    const leavingXiangqi = wantFlip && !this.active;
+    const leavingFlip = !wantFlip && this.active;
+    const exitPieces = leavingXiangqi
+      ? (this.hooks.getSceneSys()?.piecesGroup?.children?.slice() || [])
+      : leavingFlip ? this.openPieceMeshes : [];
+    const closedCells = leavingFlip
+      ? [...this.silos.keys()].map(idx => ({ file: idx % 4, rank: Math.floor(idx / 4) }))
+      : [];
+    const isEndgame = exitPieces.length > 0 ? !!this.hooks.isXiangqiEndgame?.() : false;
     // 终局离场前先摘主入口 pieceMeshes 引用：idle 层不得在崩解前覆写残破骨骼
-    if (isEndgame) this.hooks.clearXiangqiVisualCache();
+    if (isEndgame && leavingXiangqi) this.hooks.clearXiangqiVisualCache();
     // 🔴 终局溃散演出期间 worldDt=0 会冻结棋盘转场补间；先走共享舞台单一复位契约，
     //    keepRoutPose 让终局只交还世界时间但保住破败姿态（abort 延到换盘中点）。
     this.hooks.resetSharedStage('mode-switch', { forceKillBoardFlip: true, keepRoutPose: isEndgame });
@@ -362,9 +369,10 @@ export class FlipRuntime {
       });
     };
 
-    // 阶段①：象棋→陷棋播棋子退场；陷棋→象棋播井盖随机掀离；随后进入阶段②收缩/延伸
-    if (wantFlip && !this.active) playPieceExit(exitPieces, isEndgame, startFold);
-    else if (!wantFlip && this.active) playSiloLift(this.siloBatch, startFold);
+    // 阶段①：象棋→陷棋播棋子退场；陷棋→象棋按当下棋子/井盖状态退场
+    //（终局：破败明棋先原地崩解，再井盖飞离；非终局：明棋与井盖同步飞离消隐）
+    if (leavingXiangqi) playPieceExit(exitPieces, isEndgame, startFold);
+    else if (leavingFlip) playFlipExit(this.siloBatch, closedCells, exitPieces, isEndgame, startFold);
     else startFold();
   }
 

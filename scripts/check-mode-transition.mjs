@@ -133,21 +133,30 @@ const assertSequence = rt => {
     '阶段①棋子退场完成后才进入阶段②收缩');
   assert.ok(rt.includes('onComplete: () => playSiloRowsDrop(this.siloBatch, finishTransition)'),
     '阶段②收缩完成后才进入阶段③井盖盖落');
-  assert.ok(rt.includes('playSiloLift(this.siloBatch, startFold)')
+  assert.ok(rt.includes('playFlipExit(this.siloBatch, closedCells, exitPieces, isEndgame, startFold)')
     && rt.includes('onComplete: () => playPieceEnter(sceneSys.piecesGroup.children.slice(), finishTransition)'),
-    '陷棋→象棋须先井盖随机掀离、再延伸、最后棋子随机回落入场');
+    '陷棋→象棋须按当下棋子/井盖状态退场、再延伸、最后棋子随机回落入场');
   assert.ok(rt.indexOf('this.hooks.abortRout?.();') > rt.indexOf('const swapAtMidpoint'),
     '溃散演出回滚须延到换盘中点（退场棋子已摘下）');
 };
 const assertReverseAnim = (t, b) => {
-  assert.ok(t.includes('export function playSiloLift(') && t.includes('siloLiftDuration: 0.42')
-    && t.includes('siloLiftSpread: 0.55') && t.includes('siloLiftHeight: 3.2')
-    && t.includes('Easing.easeInCubic') && t.includes('batch.setDrop(file, rank, MODE_TRANSITION.siloLiftHeight * t)')
-    && t.includes('batch.hideSlot(file, rank)'),
-    '井盖掀离须随机错峰高飞并隐去（含井口环）');
+  assert.ok(t.includes('export function playFlipExit(') && t.includes('function playFlipCoversExit(')
+    && t.includes('siloLiftDuration: 0.42') && t.includes('siloLiftSpread: 0.55')
+    && t.includes('siloLiftHeight: 3.2') && t.includes('Easing.easeInCubic')
+    && t.includes('batch.setDrop(file, rank, MODE_TRANSITION.siloLiftHeight * t)')
+    && t.includes('batch.setWellFade(file, rank, 1 - t)')
+    && t.includes('batch.hideSlot(file, rank)')
+    && t.includes('const closed = new Set(closedCells.map(')
+    && t.includes('const hasCover = closed.has(cell)'),
+    '退场须按当下 silos 状态：未翻井盖高飞、已翻/空井口环渐隐，全格隐去（含翻转过的井盖）');
+  assert.ok(t.includes('if (isEndgame) {\n    playPieceExit(openPieces, true, covers);'),
+    '陷棋终局须先破败棋子在原地崩解，再井盖飞离消失');
   assert.ok(b.includes('hideSlot(file: number, rank: number): void')
-    && b.includes('function hideSlot(') && b.includes('return { root, get, faceAll, setDrop, setDropAll, hideSlot,'),
-    '井盖合批须提供单格隐去接口');
+    && b.includes('setWellFade(file: number, rank: number, fade: number): void')
+    && b.includes('wellScale: number;')
+    && b.includes('const sc = show ? Math.max(0.00001, st.wellScale) : 0.00001;')
+    && b.includes('return { root, get, faceAll, setDrop, setDropAll, hideSlot, isOpen, setWellFade,'),
+    '井盖合批须支持已翻井口环渐隐与单格彻底隐去');
   assert.ok(t.includes('export function playPieceEnter(') && t.includes('enterDuration: 0.62')
     && t.includes('enterHeight: 3.2') && t.includes('enterDelayMax: 0.52')
     && t.includes('mesh.position.y = baseY + MODE_TRANSITION.enterHeight * (1 - t)')
@@ -238,9 +247,19 @@ okNegative('负样本：局部矩阵复用 _q.identity() 清掉文字 yaw 必须
   assertGlyphYaw(s.batch);
 });
 
-okNegative('负样本：陷棋→象棋缺井盖掀离或棋子入场必须被拒', () => {
-  const s = all({ rt: SRC.rt.replace('playSiloLift(this.siloBatch, startFold)', 'startFold()') });
+okNegative('负样本：陷棋→象棋缺井盖/棋子状态退场必须被拒', () => {
+  const s = all({ rt: SRC.rt.replace('playFlipExit(this.siloBatch, closedCells, exitPieces, isEndgame, startFold)', 'startFold()') });
   assertSequence(s.rt);
+});
+
+okNegative('负样本：翻转过的井盖不渐隐（残留井口环）必须被拒', () => {
+  const s = all({ trans: SRC.trans.replace('batch.setWellFade(file, rank, 1 - t);', '') });
+  assertReverseAnim(s.trans, SRC.batch);
+});
+
+okNegative('负样本：终局未先崩解破败棋子就飞井盖必须被拒', () => {
+  const s = all({ trans: SRC.trans.replace('playPieceExit(openPieces, true, covers);', 'covers();') });
+  assertReverseAnim(s.trans, SRC.batch);
 });
 
 okNegative('负样本：棋子入场缩小或固定排队必须被拒', () => {

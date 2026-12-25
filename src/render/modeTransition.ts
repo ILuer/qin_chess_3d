@@ -148,10 +148,38 @@ export function playSiloRowsDrop(batch: FlipSiloBatch | null, onComplete: () => 
   });
 }
 
-/** 陷棋→象棋阶段①：32 枚井盖（含井口环）随机错峰高飞消隐，露出空棋盘 */
-export function playSiloLift(batch: FlipSiloBatch | null, onComplete: () => void): void {
+/**
+ * 陷棋→象棋阶段①：按当前盘面真实状态退场（silos = 仍在的盖板，openPieces = 在场明棋）。
+ * - 非终局：在场明棋高飞消隐，同时未翻井盖随机高飞掀离、已翻/空井口环渐隐收没；
+ * - 终局：在场破败明棋**先就地部件级崩解**，再播井盖飞离与井口环收没。
+ */
+export function playFlipExit(
+  batch: FlipSiloBatch | null,
+  closedCells: Array<{ file: number; rank: number }>,
+  openPieces: any[],
+  isEndgame: boolean,
+  onComplete: () => void
+): void {
+  const covers = () => playFlipCoversExit(batch, closedCells, onComplete);
+  if (isEndgame) {
+    playPieceExit(openPieces, true, covers);
+    return;
+  }
+  let pending = 2;
+  const done = () => { if (--pending === 0) onComplete(); };
+  playPieceExit(openPieces, false, done);
+  covers();
+}
+
+/** 井盖按当前 silos 状态飞离；已翻/空井口环一并渐隐，确保所有格彻底消失 */
+function playFlipCoversExit(
+  batch: FlipSiloBatch | null,
+  closedCells: Array<{ file: number; rank: number }>,
+  onComplete: () => void
+): void {
   if (!batch) { onComplete(); return; }
   const total = MODE_TRANSITION.siloRows * MODE_TRANSITION.siloCols;
+  const closed = new Set(closedCells.map(c => c.rank * MODE_TRANSITION.siloCols + c.file));
   const cells = Array.from({ length: total }, (_, i) => i);
   for (let i = total - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
@@ -162,15 +190,20 @@ export function playSiloLift(batch: FlipSiloBatch | null, onComplete: () => void
   cells.forEach((cell, order) => {
     const file = cell % MODE_TRANSITION.siloCols;
     const rank = Math.floor(cell / MODE_TRANSITION.siloCols);
+    const hasCover = closed.has(cell);
     const delay = Math.max(0, (order / Math.max(1, total - 1)) * MODE_TRANSITION.siloLiftSpread
       + (Math.random() - 0.5) * MODE_TRANSITION.siloDropJitter);
-    const duration = MODE_TRANSITION.siloLiftDuration + (Math.random() - 0.5) * 0.06;
+    const duration = (hasCover ? MODE_TRANSITION.siloLiftDuration : 0.34)
+      + (Math.random() - 0.5) * 0.06;
     const h = animator.add({
       duration,
       delay,
-      easing: Easing.easeInCubic,
+      easing: hasCover ? Easing.easeInCubic : Easing.easeOutCubic,
       lock: false,
-      onUpdate: (t: number) => batch.setDrop(file, rank, MODE_TRANSITION.siloLiftHeight * t),
+      onUpdate: (t: number) => {
+        if (hasCover) batch.setDrop(file, rank, MODE_TRANSITION.siloLiftHeight * t);
+        else batch.setWellFade(file, rank, 1 - t);   // 已翻井盖：井口环渐隐收没
+      },
       onComplete: () => { batch.hideSlot(file, rank); done(); }
     });
     tagTransitionTween(h);

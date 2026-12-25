@@ -34,6 +34,10 @@ export interface FlipSiloBatch {
   setDropAll(y: number): void;
   /** 转场掀盖：单格整座井（含井口环）隐去 */
   hideSlot(file: number, rank: number): void;
+  /** 该格是否已翻开（无盖板，仅有井口环与明棋） */
+  isOpen(file: number, rank: number): boolean;
+  /** 已翻开井口环的渐隐收缩（0=消失，1=原尺寸） */
+  setWellFade(file: number, rank: number, fade: number): void;
   reset(): void;
   dispose(): void;
 }
@@ -50,6 +54,8 @@ interface Slot {
   dropY: number;
   /** 待落位期间整座井（含井口环/井底）隐藏，保证折叠展开后是空棋盘 */
   dropHidden: boolean;
+  /** 已翻开井口环的渐隐比例（1=原尺寸，0=彻底消失） */
+  wellScale: number;
 }
 
 const DYNAMIC_KEYS = ['leftLeaf', 'leftSeam', 'glyphLeft', 'rightLeaf', 'rightSeam', 'glyphRight'] as const;
@@ -100,7 +106,7 @@ export function createFlipSiloBatch(): FlipSiloBatch {
 
   const slots: Slot[] = Array.from({ length: 32 }, () => ({
     pressed: false, selected: false, opened: false,
-    yaw: 0, shift: 0, scale: 1, fade: 1, dropY: 0, dropHidden: false
+    yaw: 0, shift: 0, scale: 1, fade: 1, dropY: 0, dropHidden: false, wellScale: 1
   }));
   const pos: THREE.Vector3[] = Array.from({ length: 32 }, (_, i) => {
     const file = i % 4, rank = Math.floor(i / 4);
@@ -126,7 +132,7 @@ export function createFlipSiloBatch(): FlipSiloBatch {
     for (const k of STATIC_KEYS) {
       const show = !st.dropHidden && (k === 'sel' ? (st.selected && !st.opened)
         : k === 'pressed' ? (st.pressed && !st.opened) : true);
-      const sc = show ? 1 : 0.00001;
+      const sc = show ? Math.max(0.00001, st.wellScale) : 0.00001;
       _t.copy(p);
       _t.y += st.dropY;
       _m.compose(_t, _q.identity(), _s.set(sc, sc, sc));
@@ -182,6 +188,18 @@ export function createFlipSiloBatch(): FlipSiloBatch {
     const i = flipIndex(file, rank);
     slots[i]!.dropHidden = true;
     slots[i]!.dropY = 0;
+    slots[i]!.wellScale = 1;
+    updateInstance(i);
+  }
+
+  function isOpen(file: number, rank: number): boolean {
+    return inFlipBoard(file, rank) && slots[flipIndex(file, rank)]!.opened;
+  }
+
+  function setWellFade(file: number, rank: number, fade: number): void {
+    if (!inFlipBoard(file, rank)) return;
+    const i = flipIndex(file, rank);
+    slots[i]!.wellScale = Math.max(0.00001, fade);
     updateInstance(i);
   }
 
@@ -189,7 +207,7 @@ export function createFlipSiloBatch(): FlipSiloBatch {
     for (let i = 0; i < 32; i++) {
       const st = slots[i]!;
       st.pressed = false; st.selected = false; st.opened = false;
-      st.yaw = 0; st.shift = 0; st.scale = 1; st.fade = 1; st.dropY = 0; st.dropHidden = false;
+      st.yaw = 0; st.shift = 0; st.scale = 1; st.fade = 1; st.dropY = 0; st.dropHidden = false; st.wellScale = 1;
       updateInstance(i);
     }
   }
@@ -264,11 +282,11 @@ export function createFlipSiloBatch(): FlipSiloBatch {
         });
       },
       faceCamera(camera: any) { faceAll(camera); },
-      dispose() { handles.delete(i); st.pressed = false; st.selected = false; st.opened = false; st.yaw = 0; st.shift = 0; st.scale = 1; st.fade = 1; st.dropY = 0; st.dropHidden = false; updateInstance(i); }
+      dispose() { handles.delete(i); st.pressed = false; st.selected = false; st.opened = false; st.yaw = 0; st.shift = 0; st.scale = 1; st.fade = 1; st.dropY = 0; st.dropHidden = false; st.wellScale = 1; updateInstance(i); }
     };
     handles.set(i, h);
     return h;
   }
 
-  return { root, get, faceAll, setDrop, setDropAll, hideSlot, reset, dispose };
+  return { root, get, faceAll, setDrop, setDropAll, hideSlot, isOpen, setWellFade, reset, dispose };
 }
