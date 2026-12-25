@@ -1,8 +1,9 @@
 /**
  * check-mode-transition.mjs —— 象棋→陷棋三段式转场门禁
  *
- * 时序：① 棋子退场（普通高飞随机错峰淡出，不缩小 / 终局破败就地部件级崩解）→
- *      ② 棋盘真·对折（沿 z=0 切半合拢，换盘再展开）→
+ * 时序：① 棋子退场（普通高飞随机错峰淡出，不缩小 / 终局破败就地部件级崩解，绝不先复位）→
+ *      ② 棋盘四周机械折叠收缩（9.70×10.70 按 4.70×8.70 切中央+四外翼，折起→内缩换盘；
+ *         逆向由同一套外翼升起→摊平）→
  *      ③ 空棋盘上井盖（含井口环）逐排逐列连续波浪盖落。
  * 正负样本复用同一判据函数，负样本必须触发对应拒绝。
  */
@@ -21,7 +22,9 @@ const SRC = {
   rt: read('src/flipRuntime.ts'),
   main: read('src/main.ts'),
   pose: read('src/render/piecePose.ts'),
-  rout: read('src/render/combat/routSequence.ts')
+  rout: read('src/render/combat/routSequence.ts'),
+  boardMesh: read('src/render/boardMesh.ts'),
+  flipMesh: read('src/render/flipBoardMesh.ts')
 };
 
 let pos = 0, neg = 0, fail = 0;
@@ -43,7 +46,7 @@ const assertLaunchExit = t => {
   const launch = t.slice(t.indexOf('// 普通态：原地高飞'), t.indexOf('export function playSiloRowsDrop'));
   assert.ok(!/mesh\.scale\b/.test(launch), '普通态起飞禁止缩小棋子');
 };
-const assertBatteredCollapse = (t, main, rout) => {
+const assertBatteredCollapse = (t, main, rout, rt) => {
   assert.ok(t.includes('function collapseBatteredPiece('), '终局须有就地崩解函数');
   assert.ok(!t.includes('dissolvePiece'), '终局不得复用整体缩小淡出的 dissolvePiece');
   assert.ok(t.includes('const start = new Map<any,'), '崩解须以当前破败姿态为起点，绝不复位');
@@ -51,19 +54,37 @@ const assertBatteredCollapse = (t, main, rout) => {
     && t.includes('sub.banner') && t.includes('sub.seat'), '崩解须逐骨部件级散架');
   assert.ok(main.includes('routSequence.releaseWorldTime()')
     && rout.includes('releaseWorldTime(): void'), '终局须交还世界时间但保留破败姿态');
+  assert.ok(main.includes('if (opts?.keepRoutPose) routSequence.releaseWorldTime();')
+    && !main.includes('if (opts?.keepRoutPose && routSequence.active)'),
+    '终局无论演出中还是已播完（completed/hold），都不许 abort 复位');
+  assert.ok(rout.includes('releaseWorldTime(): void {\n    if (!this.plan) return;'),
+    'releaseWorldTime 须在 completed=true 时也能保住 hold 姿态');
   assert.ok(rout.includes('this.active || this.completed || this.released'), 'released 须保住 hold');
+  assert.ok(rt.indexOf('if (isEndgame) this.hooks.clearXiangqiVisualCache();') < rt.indexOf("resetSharedStage('mode-switch'"),
+    '终局离场前须摘主入口 pieceMeshes，防 idle 在崩解前覆写残破骨骼');
 };
-const assertTrueFold = (f, rt, main) => {
-  assert.ok(f.includes('export function splitGeometryByZ') && f.includes('clipPolygon')
-    && f.includes('near.rotation.x = -angle') && f.includes('far.rotation.x = angle'),
-    '折叠须沿 z=0 几何切两半并相向合拢');
-  assert.ok(f.includes('playBoardFoldTransition') && f.includes('foldDuration')
-    && f.includes('unfoldDuration') && f.includes('onMidpoint()'),
-    '折叠须合拢→换盘→展开三段');
-  assert.ok(rt.includes('playBoardFoldTransition({') && rt.includes('swapAtMidpoint([oldBoard], false, true)')
-    && rt.includes('if (emptyBoard) this.ensureSiloBatch().setDropAll('),
-    '象棋→陷棋须走真折叠，展开全程空棋盘，且中点不得清空折页代理');
-  assert.ok(main.includes("tw.tag === 'board-fold'"), '折叠补间须在转场中复位保留');
+const assertTrueContract = (f, rt, main, bm, fm) => {
+  assert.ok(bm.includes('export const XIANGQI_TOP_W = TOP_W;') && fm.includes('export const FLIP_TOP_W = TOP_W;')
+    && f.includes('CONTRACT_HALF_W = FLIP_TOP_W / 2') && f.includes('CONTRACT_HALF_D = FLIP_TOP_D / 2'),
+    '收缩目标尺寸须与陷棋台面尺寸同源（4.70×8.70）');
+  assert.ok(f.includes('function sliceGeometryByRect') && f.includes('function clipRect')
+    && f.includes("name: 'left',") && f.includes("name: 'right',")
+    && f.includes("name: 'near',") && f.includes("name: 'far',")
+    && f.includes("center.name = 'foldCenter'"),
+    '棋盘须精确切成中央 + 四周四片外翼，而非沿 z=0 两半对折');
+  assert.ok(f.includes('p.group.rotation.x = p.sign * angle') && f.includes('p.group.rotation.z = p.sign * angle')
+    && f.includes('p.group.position.set(p.hingeX + p.dirX * 0.35 * t, -p.sink * t,')
+    && f.includes('setPanelRetract'),
+    '四片外翼须绕各自铰链折起并向内下沉收缩');
+  assert.ok(f.includes('export function playBoardContractTransition') && f.includes('export function playBoardExpandTransition')
+    && f.includes('FOLD_TIMING.foldDuration') && f.includes('FOLD_TIMING.retractDuration')
+    && f.includes('FOLD_TIMING.stagger'),
+    '须含四周机械收缩与逆向机械展开两阶段');
+  assert.ok(rt.includes('playBoardContractTransition({') && rt.includes('playBoardExpandTransition({')
+    && rt.includes('onMidpoint: () => swapAtMidpoint([oldBoard], true, true)')
+    && !rt.includes('playBoardFlip({'),
+    '象棋→陷棋须走四周收缩，逆向须走机械展开，禁用整块 90° 翻转');
+  assert.ok(main.includes("tw.tag === 'board-fold'"), '收缩补间须在转场中复位保留');
 };
 const assertEmptyBoardSilo = (t, b) => {
   assert.ok(b.includes('dropHidden: boolean;') && b.includes('setDropAll(y: number)')
@@ -79,14 +100,26 @@ const assertEmptyBoardSilo = (t, b) => {
     && t.includes('siloRows * MODE_TRANSITION.siloCols'),
     '井盖须逐排逐列连续波浪顺滑盖落');
 };
+const assertGlyphYaw = b => {
+  const dynStart = b.indexOf('for (const k of DYNAMIC_KEYS)');
+  const dyn = b.slice(dynStart, b.indexOf('for (const k of ALL_KEYS)', dynStart));
+  assert.ok(b.includes('const _qId = new THREE.Quaternion()')
+    && !dyn.includes('_q.identity()')
+    && dyn.includes('_mLocal.compose(_tLocal, _qId,')
+    && dyn.includes('_m.compose(_t, _q, _s.set(1, 1, 1))'),
+    '井盖（含「秦风陷棋」文字）须绕 Y 随视角旋转，局部矩阵不得清掉 yaw 四元数');
+  assert.ok(b.includes('_q.setFromAxisAngle(_yAxis, st.yaw)')
+    && b.includes('const yaw = Math.atan2(dx, dz)')
+    && b.includes('st.yaw = yaw;'), '井盖 yaw 须按相机方位逐格更新');
+};
 const assertSequence = rt => {
   assert.ok(rt.indexOf('const exitPieces =') < rt.indexOf("resetSharedStage('mode-switch'"),
     '离场棋子须在共享舞台复位前捕获');
   assert.ok(rt.includes('keepRoutPose: isEndgame'));
   assert.ok(rt.includes('playPieceExit(exitPieces, isEndgame, startFold)'),
-    '阶段①棋子退场完成后才进入阶段②折叠');
+    '阶段①棋子退场完成后才进入阶段②收缩');
   assert.ok(rt.includes('onComplete: () => playSiloRowsDrop(this.siloBatch, finishTransition)'),
-    '阶段②折叠完成后才进入阶段③井盖盖落');
+    '阶段②收缩完成后才进入阶段③井盖盖落');
   assert.ok(rt.indexOf('this.hooks.abortRout?.();') > rt.indexOf('const swapAtMidpoint'),
     '溃散演出回滚须延到换盘中点（退场棋子已摘下）');
 };
@@ -95,12 +128,13 @@ const all = (o = {}) => ({ ...SRC, ...o });
 console.log('── 象棋→陷棋三段式转场门禁 ──');
 
 ok('普通态原地高飞 + 随机错峰 + 材质淡出（不缩小）', () => assertLaunchExit(SRC.trans));
-ok('终局残存破败棋子就地部件级崩解（不复位/不缩小/不滑出）', () =>
-  assertBatteredCollapse(SRC.trans, SRC.main, SRC.rout));
-ok('棋盘 z=0 真·对折（切半合拢→换盘→展开），非整块翻转', () =>
-  assertTrueFold(SRC.fold, SRC.rt, SRC.main));
+ok('终局残存破败棋子直接就地崩解（不复位/不缩小/不滑出）', () =>
+  assertBatteredCollapse(SRC.trans, SRC.main, SRC.rout, SRC.rt));
+ok('棋盘四周机械折叠收缩到陷棋尺寸（中央+四外翼，非对折/翻转）', () =>
+  assertTrueContract(SRC.fold, SRC.rt, SRC.main, SRC.boardMesh, SRC.flipMesh));
 ok('空棋盘上井盖（含井口环）逐排逐列顺滑波浪盖落', () =>
   assertEmptyBoardSilo(SRC.trans, SRC.batch));
+ok('井盖整盖（含文字）随视角旋转，yaw 不被局部矩阵清掉', () => assertGlyphYaw(SRC.batch));
 ok('三段严格串行且终局回滚延后', () => assertSequence(SRC.rt));
 
 okNegative('负样本：普通态起飞缩小棋子必须被拒', () => {
@@ -112,12 +146,23 @@ okNegative('负样本：普通态起飞缩小棋子必须被拒', () => {
 okNegative('负样本：终局退回 dissolvePiece 整体缩小消失必须被拒', () => {
   const s = all({ trans: SRC.trans.replace('function collapseBatteredPiece(', 'function collapseUnused(')
     .replace('collapseBatteredPiece(mesh, delay, done);', 'animator.dissolvePiece(mesh, { knockDist: 0 });') });
-  assertBatteredCollapse(s.trans, s.main, s.rout);
+  assertBatteredCollapse(s.trans, s.main, s.rout, s.rt);
+});
+
+okNegative('负样本：终局演出已播完时 abort 复位必须被拒', () => {
+  const s = all({ main: SRC.main.replace('if (opts?.keepRoutPose) routSequence.releaseWorldTime();',
+    'if (opts?.keepRoutPose && routSequence.active) routSequence.releaseWorldTime();') });
+  assertBatteredCollapse(s.trans, s.main, s.rout, s.rt);
 });
 
 okNegative('负样本：棋盘退回整块 90° 翻转必须被拒', () => {
-  const s = all({ rt: SRC.rt.replace('playBoardFoldTransition({', 'playBoardFlip({') });
-  assertTrueFold(s.fold, s.rt, s.main);
+  const s = all({ rt: SRC.rt.replace('playBoardContractTransition({', 'playBoardFlip({') });
+  assertTrueContract(s.fold, s.rt, s.main, s.boardMesh, s.flipMesh);
+});
+
+okNegative('负样本：四周外翼缺少任一边（退回两半对折）必须被拒', () => {
+  const s = all({ fold: SRC.fold.replace("    { name: 'left',", "    { name: 'leftRemoved',") });
+  assertTrueContract(s.fold, s.rt, s.main, s.boardMesh, s.flipMesh);
 });
 
 okNegative('负样本：井盖环预先出现（空棋盘失效）必须被拒', () => {
@@ -133,6 +178,11 @@ okNegative('负样本：井口环先于盖板贴盘必须被拒', () => {
 okNegative('负样本：井盖无逐列错峰（整排齐落不顺滑）必须被拒', () => {
   const s = all({ trans: SRC.trans.replace('siloColDelay: 0.012', 'siloColDelay: 0') });
   assertEmptyBoardSilo(s.trans, s.batch);
+});
+
+okNegative('负样本：局部矩阵复用 _q.identity() 清掉文字 yaw 必须被拒', () => {
+  const s = all({ batch: SRC.batch.replace('_mLocal.compose(_tLocal, _qId,', '_mLocal.compose(_tLocal, _q.identity(),') });
+  assertGlyphYaw(s.batch);
 });
 
 console.log(`── 三段转场门禁：正 ${pos} / 负 ${neg} ──`);

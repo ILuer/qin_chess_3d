@@ -19,6 +19,9 @@ const HALF_W = (FLIP_FILES * GRID) / 2;          // 2.0：4 列外沿
 const HALF_D = (FLIP_RANKS * GRID) / 2;          // 4.0：8 行外沿
 const TOP_W = HALF_W * 2 + 0.70;                 // 4.70
 const TOP_D = HALF_D * 2 + 0.70;                 // 8.70
+/** 供机械收缩转场复用的陷棋台面尺寸（单一真源） */
+export const FLIP_TOP_W = TOP_W;
+export const FLIP_TOP_D = TOP_D;
 const TOP_TH = 0.32;
 const LINE_Y = 0.005;
 const LINE_H = 0.012;

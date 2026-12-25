@@ -23,6 +23,9 @@ const HALF_W = 4.0;          // 落子区半宽（file）
 const HALF_D = 4.5;          // 落子区半深（rank）
 const TOP_W = 9.70;          // 台面宽
 const TOP_D = 10.70;         // 台面深
+/** 供机械收缩转场复用的象棋台面尺寸（单一真源） */
+export const XIANGQI_TOP_W = TOP_W;
+export const XIANGQI_TOP_D = TOP_D;
 const TOP_TH = 0.32;         // 台面厚
 const LINE_Y = 0.005;        // 棋盘线中心高
 const LINE_H = 0.012;        // 棋盘线厚（露出 0.011）

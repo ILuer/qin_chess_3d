@@ -17,7 +17,7 @@ import { createBoard } from './render/boardMesh.ts';
 import { createFlipBoard } from './render/flipBoardMesh.ts';
 import { createFlipSiloBatch, type FlipSiloBatch, type FlipSiloHandle } from './render/flipSiloBatch.ts';
 import { playBoardFlip, isBoardFlipping, isBoardFlippingAlive, abortBoardFlip } from './render/boardFlip.ts';
-import { playBoardFoldTransition, abortBoardFold } from './render/boardFold.ts';
+import { playBoardContractTransition, playBoardExpandTransition, abortBoardFold, isBoardFoldAlive } from './render/boardFold.ts';
 import { playPieceExit, playSiloRowsDrop, MODE_TRANSITION } from './render/modeTransition.ts';
 import { decideFlipAction } from './ai/flipEngine.ts';
 import { createFlipChain, chainTipHex, hexToBytes, bytesToHex, ChainVerifier, type FlipChain } from './net/flipChain.ts';
@@ -184,7 +184,7 @@ export class FlipRuntime {
   /** 补间被 killAll / 终局 worldDt=0 冻结后，_flipping / transitioning 残留 ⇒ 自愈 */
   private recoverStuckTransition(): void {
     if (isBoardFlipping() && !isBoardFlippingAlive()) abortBoardFlip();
-    if (this.transitioning && !isBoardFlipping()) {
+    if (this.transitioning && !isBoardFlipping() && !isBoardFoldAlive()) {
       this.transitioning = false;
       this.hooks.getInput()?.setEnabled?.(true);
     }
@@ -240,8 +240,10 @@ export class FlipRuntime {
     // 先捕获离场棋子与终局态：终局须保留破败姿态做「原地消散」，不能先 abort 回滚姿态
     const exitPieces = wantFlip && !this.active ? (this.hooks.getSceneSys()?.piecesGroup?.children?.slice() || []) : [];
     const isEndgame = wantFlip && !this.active ? !!this.hooks.isXiangqiEndgame?.() : false;
-    // 🔴 终局溃散演出期间 worldDt=0 会冻结棋盘翻转补间；先走共享舞台单一复位契约，
-    //    keepRoutPose 让终局用 skip() 交还世界时间但保住破败姿态（abort 延到换盘中点）。
+    // 终局离场前先摘主入口 pieceMeshes 引用：idle 层不得在崩解前覆写残破骨骼
+    if (isEndgame) this.hooks.clearXiangqiVisualCache();
+    // 🔴 终局溃散演出期间 worldDt=0 会冻结棋盘转场补间；先走共享舞台单一复位契约，
+    //    keepRoutPose 让终局只交还世界时间但保住破败姿态（abort 延到换盘中点）。
     this.hooks.resetSharedStage('mode-switch', { forceKillBoardFlip: true, keepRoutPose: isEndgame });
     this.recoverStuckTransition();
     if (this.transitioning) return;   // 真转场进行中，防重入
@@ -332,22 +334,25 @@ export class FlipRuntime {
       return this.xiangqiCache?.boards?.[0] || createBoard();
     };
 
-    // 阶段②：象棋→陷棋 = 真·对折棋盘（沿 z=0 合拢换盘再展开）；逆向保持原翻转
+    // 阶段②：象棋→陷棋 = 四周机械折叠收缩到陷棋台面尺寸；逆向 = 外翼机械展开回象棋台面
     const startFold = () => {
       if (wantFlip && !this.active) {
         let oldBoard = holder.children.find((c: any) => c.name === 'board') || holder.children[0];
         if (!oldBoard) { oldBoard = createBoard(); holder.add(oldBoard); }
-        playBoardFoldTransition({
+        playBoardContractTransition({
           holder,
           oldBoard,
-          onMidpoint: () => swapAtMidpoint([oldBoard], false, true),
+          onMidpoint: () => swapAtMidpoint([oldBoard], true, true),
           onComplete: () => playSiloRowsDrop(this.siloBatch, finishTransition)
         });
         return;
       }
-      playBoardFlip({
+      const oldBoards = holder.children.slice();
+      const sourceBoard = this.xiangqiCache?.boards?.[0] || createBoard();
+      playBoardExpandTransition({
         holder,
-        onMidpoint: () => swapAtMidpoint(holder.children.slice(), true, false),
+        sourceBoard,
+        onMidpoint: () => swapAtMidpoint(oldBoards, true, false),
         onComplete: () => finishTransition()
       });
     };

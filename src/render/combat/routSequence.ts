@@ -409,9 +409,11 @@ export class RoutSequence {
     this.beats.clear();
   }
 
-  /** 交还世界时间但完整保住当前破败姿态：不跳帧、不触发 onComplete、不复位骨骼 */
+  /** 交还世界时间但完整保住当前破败姿态：不跳帧、不触发 onComplete、不复位骨骼。
+   *  终局演出已播完（completed=true, active=false）时也必须保留 hold 姿态，
+   *  否则 resetSharedStage 会走 abort 把残破棋子复位后再崩解。 */
   releaseWorldTime(): void {
-    if (!this.active) return;
+    if (!this.plan) return;
     this.active = false;
     this.released = true;
   }

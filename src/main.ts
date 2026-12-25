@@ -350,7 +350,9 @@ function resetSharedStage(reason: string, opts?: any): void {
   //    keepRoutPose 用于终局态切玩法：skip() 交还世界时间但保住破败姿态供「原地消散」，
   //    真正 abort 延到换盘中点（退场棋子已摘下）。
   if (routSequence && (routSequence.active || routSequence.hold)) {
-    if (opts?.keepRoutPose && routSequence.active) routSequence.releaseWorldTime();
+    // keepRoutPose：无论终局演出仍在播（active）还是已播完保持破败态（completed/hold），
+    // 都只交还世界时间、绝不 abort 复位；残破棋子须以终局原姿直接崩解。
+    if (opts?.keepRoutPose) routSequence.releaseWorldTime();
     else routSequence.abort();
   }
   if (combatDirector && combatDirector.isBusy) combatDirector.abort();

@@ -107,6 +107,7 @@ export function createFlipSiloBatch(): FlipSiloBatch {
 
   const _m = new THREE.Matrix4();
   const _q = new THREE.Quaternion();
+  const _qId = new THREE.Quaternion();    // 局部平移/缩放用单位四元数，绝不复用 _q（会把 yaw 清成 identity）
   const _yAxis = new THREE.Vector3(0, 1, 0);
   const _t = new THREE.Vector3();
   const _s = new THREE.Vector3();
@@ -135,7 +136,7 @@ export function createFlipSiloBatch(): FlipSiloBatch {
     for (const k of DYNAMIC_KEYS) {
       const side = k.startsWith('left') ? -1 : 1;
       _tLocal.set(side * st.shift, 0, 0);
-      _mLocal.compose(_tLocal, _q.identity(), _s.set(sc, sc, sc));
+      _mLocal.compose(_tLocal, _qId, _s.set(sc, sc, sc));
       _t.copy(p);
       _t.y += st.dropY;
       _m.compose(_t, _q, _s.set(1, 1, 1)).multiply(_mLocal);
