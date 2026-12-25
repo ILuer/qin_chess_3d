@@ -15,6 +15,7 @@ import {
   RED, BLACK, PT, FILES, RANKS, GRID, BOARD_HALF_W, PALETTE, TIMING, toWorld, fromWorld, INITIAL_FEN
 } from './core/constants.ts';
 import { GameState } from './core/gameState.ts';
+import { modeRegistry, type ModeSession } from './core/modeSession.ts';
 import { ReviewController } from './core/reviewController.ts';   // L2：复盘状态机（纯逻辑）
 import { loadSave, writeSave, clearSave, buildSave } from './core/save.ts';   // M4 对局存档/恢复
 // T-009：非音频设置的单一真源；与对局存档解耦（存档字段仅保留兼容，不再作为回填真源）
@@ -675,15 +676,22 @@ function restoreToMove(idx: number): void {
   if (rec) effects.showLastMoveMarker(rec.from, rec.to);
 }
 
+/** 全局菜单「重新开局」：只把动作交给当前 ModeSession，绝不感知玩法实现 */
 function doReset(): void {
   exitReviewIfActive();   // L2：E9/E10 —— 破坏性操作优先退出复盘再执行
   abortBoardFlip();       // killAll 会跳过 onComplete；先解锁转场标志，否则之后切玩法永久无响应
-  if (netMode()) { hud.showToast('联机对局中不可重开（请先离开对局）', 'warn'); return; }
-  if (flipRuntime?.active) {
-    animator.killAll(false);
-    hud.hideGameOver();
-    gameOver = false;
-    flipRuntime.resetLocalGame();
+  modeRegistry.active()?.restart();
+}
+
+/** 单机象棋本地重开（联机态由 ModeSession 按对局/终局状态决定） */
+function doResetLocalXiangqi(): void {
+  if (netMode()) {
+    if (gameOver) {
+      if (net.modeRole === 'host') netNextGame();
+      else hud.showToast('等待房主开下一局', 'info', 2.4);
+    } else {
+      hud.showToast('联机对局中不可重开（请先离开对局）', 'warn');
+    }
     return;
   }
   if (animator.isBusy) return;          // 动画中忽略；AI 思考中也会先 cancel
@@ -712,12 +720,14 @@ function doReset(): void {
   trackEvent('game_start', { aiEnabled, difficulty });   // H1 事件
 }
 
+/** 全局菜单「认输」：委托当前 ModeSession */
 function doResign(): void {
   exitReviewIfActive();   // L2：E9/E10 —— 破坏性操作优先退出复盘再执行
-  if (flipRuntime?.active) {
-    flipRuntime.requestResign();   // 迷阵独立终局语义（含联机 flip-resign）
-    return;
-  }
+  modeRegistry.active()?.resign();
+}
+
+/** 单机象棋认输 / 联机象棋认输 */
+function doResignXiangqi(): void {
   if (netMode()) { netResign(); return; }   // T-003：联机认输经 net 同步双方终局
   if (gameOver) return;
   const side = aiEnabled ? humanSide : gs.sideToMove;
@@ -725,6 +735,62 @@ function doResign(): void {
   gameOver = true;
   onGameOver();
   syncControls();
+}
+
+/**
+ * 玩法会话注册（全局菜单 ↔ 玩法解耦的唯一装配点）。
+ * 新增玩法只需 register 一份 ModeSession，不必改 doReset / doResign / netNextGame /
+ * isNetGameInProgress / onGameOver 等全局菜单函数。
+ */
+function registerModeSessions(): void {
+  /** 联机终局态由全局菜单触发下一局；对局中仍禁止重开（防局面分叉） */
+  const restartWithNetGate = (localRestart: () => void): void => {
+    if (!netMode()) { localRestart(); return; }
+    if (gameOver) {
+      if (net.modeRole === 'host') netNextGame();
+      else hud.showToast('等待房主开下一局', 'info', 2.4);
+    } else {
+      hud.showToast('联机对局中不可重开（请先离开对局）', 'warn');
+    }
+  };
+  const netCanNext = (): boolean => !!(netMode() && net.modeRole === 'host' && !net.halted);
+  const switchMode = (): void => flipRuntime?.requestModeSwitch();
+
+  modeRegistry.register({
+    id: 'flip', label: '陷棋',
+    isActive: () => !!flipRuntime?.active,
+    restart: () => restartWithNetGate(() => {
+      if (!flipRuntime) return;
+      animator.killAll(false);
+      hud.hideGameOver();
+      gameOver = false;
+      flipRuntime.resetLocalGame();
+    }),
+    isNetGameInProgress: () => !!flipRuntime?.state?.actions.length && !flipRuntime.isGameOver(),
+    canNextGame: netCanNext,
+    nextGame: () => {
+      if (flipRuntime?.requestNextGame()) hud.showToast('陷棋下一局开始', 'success', 2.4);
+      else hud.showToast('无法开始陷棋下一局', 'warn');
+    },
+    resign: () => flipRuntime?.requestResign(),
+    requestModeSwitch: switchMode
+  });
+
+  modeRegistry.register({
+    id: 'xiangqi', label: '象棋',
+    isActive: () => !flipRuntime?.active,
+    restart: () => restartWithNetGate(doResetLocalXiangqi),
+    isNetGameInProgress: () => gs.history.length > net.historyBaseline && !gameOver,
+    canNextGame: netCanNext,
+    nextGame: doNetNextGameXiangqi,
+    resign: doResignXiangqi,
+    requestModeSwitch: switchMode
+  });
+
+  // 功能菜单「玩法」按钮：全局接线一次，玩法只暴露 requestModeSwitch()
+  document.getElementById('btn-mode')?.addEventListener('click', () => {
+    modeRegistry.active()?.requestModeSwitch();
+  });
 }
 
 function toggleAI(): void {
@@ -1106,7 +1172,8 @@ function onFlipGameOver(info: any): void {
       ...(sb ? [['累计战绩', `房主 ${sb.host.win}胜/${sb.host.loss}负/${sb.host.draw}和 · 客人 ${sb.guest.win}胜/${sb.guest.loss}负/${sb.guest.draw}和`] as [string, string]] : [])
     ],
     nextText: nextRedSeat ? `下一局由${seatOwnerName(nextRedSeat)}执红先走` : '',
-    canNext: !!(netMode() && net.modeRole === 'host' && !net.halted)
+    // 由玩法会话声明终局能否开下一局（不再由 endgame 面板写死覆盖）
+    canNext: !!(info.canNext && modeRegistry.active()?.canNextGame())
   };
   hud.showGameOver(lastGameOverInfo);
   refreshChatGate();
@@ -2335,7 +2402,7 @@ function netResign(): void {
   syncControls();
 }
 
-/** 房主开下一局：唯一真源 nextGame() → 正确 sideToMove 重开 → 广播新快照。 */
+/** 房主开下一局：公共门禁后委托当前 ModeSession，不再按玩法硬编码 */
 function netNextGame(): void {
   const ms = net.matchSession;
   if (!ms || !net.controller) return;
@@ -2344,11 +2411,15 @@ function netNextGame(): void {
   if (gameOver && net.lastScoreDigest && net.lastScoreDigest !== ms.digest()) {
     hud.showToast('战绩摘要尚未对齐，暂不能开下一局', 'warn'); return;
   }
-  if (flipRuntime?.active) {
-    if (flipRuntime.requestNextGame()) hud.showToast('陷棋下一局开始', 'success', 2.4);
-    else hud.showToast('无法开始陷棋下一局', 'warn');
-    return;
-  }
+  const mode = modeRegistry.active();
+  if (mode && mode.canNextGame()) { mode.nextGame(); return; }
+  hud.showToast('当前无法开下一局', 'warn');
+}
+
+/** 象棋联机下一局：唯一真源 nextGame() → 正确 sideToMove 重开 → 广播新快照 */
+function doNetNextGameXiangqi(): void {
+  const ms = net.matchSession;
+  if (!ms) return;
   ms.nextGame();             // 🔴 唯一递增点
   startNextGameLocal();      // sideToMove 从 ms.sideToMove() 派生
   const text = encodeMatchWire({ t: 'next', s: ms.buildSnapshot(gs), from: 'host' });
@@ -3874,12 +3945,7 @@ async function boot(): Promise<void> {
         for (let f = 0; f < FILES; f++) for (let r = 0; r < RANKS; r++) if (pieceMeshes[f]?.[r]) n++;
         return gs.history.length === 0 && n === FILES * RANKS;
       },
-      isNetGameInProgress: () => {
-        if (!net.ready) return false;
-        return flipRuntime?.active
-          ? !!flipRuntime.state?.actions.length && flipRuntime.state.status() === 'playing'
-          : gs.history.length > net.historyBaseline && !gameOver;
-      },
+      isNetGameInProgress: () => net.ready && !!(modeRegistry.active()?.isNetGameInProgress()),
       onModeSwitchNetReset: () => {
         netClearUndoPending();
         net.queue.length = 0;
@@ -3887,6 +3953,9 @@ async function boot(): Promise<void> {
         net.lastScoreDigest = null;
       }
     });
+
+    // 注册玩法会话并接好功能菜单（全局菜单从此只依赖 ModeSession 契约）
+    registerModeSessions();
 
     // 初始 HUD 同步
     hud.syncAll(gs, {});

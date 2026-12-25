@@ -133,7 +133,8 @@ export class FlipRuntime {
     this.modeNegotiateTitle = document.getElementById('mode-negotiate-title');
     this.modeNegotiateStatus = document.getElementById('mode-negotiate-status');
     this.modeNegotiateActions = document.getElementById('mode-negotiate-actions');
-    if (this.btnMode) this.btnMode.addEventListener('click', () => this.onModeButton());
+    // 🔴 玩法按钮由全局菜单统一接线（modeRegistry.active().requestModeSwitch()），
+    //    本模块只提供 requestModeSwitch()，不再自行抢绑 DOM 事件。
     const negAccept = document.getElementById('btn-mode-negotiate-accept');
     const negReject = document.getElementById('btn-mode-negotiate-reject');
     if (negAccept) negAccept.addEventListener('click', () => this.respondModeProposal(true));
@@ -179,7 +180,8 @@ export class FlipRuntime {
     }
   }
 
-  private onModeButton(): void {
+  /** 全局菜单「玩法」按钮的唯一入口（本地直切 / 联机协商） */
+  requestModeSwitch(): void {
     const next: FlipMode = this.active ? 'xiangqi' : 'flip';
     if (this.isNet()) {
       // 联机态：功能菜单的「玩法」按钮直接发起协商，浮层显示目标玩法 + 正在协商
@@ -552,7 +554,12 @@ export class FlipRuntime {
   }
 
   commitMove(move: FlipMove, fromRemote: boolean): boolean {
-    if (!this.state || !this.state.applyMove(move)) return false;
+    if (!this.state) return false;
+    // 🔴 联机走法哈希取「落子前」公开视图：接收端在 commitMove 前用同一视图校验。
+    //    此前在 applyMove 之后算 hash，导致接收端每次走子/吃子必报「局面哈希分叉」。
+    const preHash = !fromRemote && this.isNet()
+      ? publicViewHash(projectPublicView(this.state)) : null;
+    if (!this.state.applyMove(move)) return false;
     this.clearSelection();
     this.checkpoint();
     this.flipBusy = true;
@@ -575,7 +582,7 @@ export class FlipRuntime {
     };
     // 全面沿用象棋 CombatDirector：步态接地 / 接近 / 击打 / 吃子消散 / 冲击等级
     this.hooks.playCombatMove(move, mesh, victim, finish);
-    if (!fromRemote && this.isNet()) this.sendFlipMove(move);
+    if (!fromRemote && this.isNet() && preHash) this.sendFlipMove(move, preHash);
     return true;
   }
 
@@ -649,9 +656,11 @@ export class FlipRuntime {
     const ms = this.hooks.getNet()?.matchSession;
     if (!ms || this.hooks.getNet()?.halted) return false;
     const gi = ms.nextGame();
+    // 🔴 先广播 flip-next 让客端同步局号，再建链广播 chain-tip(gi)。
+    //    否则客端 gi 仍为上一局时会丢弃 chain-tip，导致「开下一局，房客翻棋即报错」。
+    this.send({ t: 'flip-next', gameIndex: gi, from: 'host' });
     this.resetLocalGame();
     this.startNetChain();
-    this.send({ t: 'flip-next', gameIndex: gi, from: 'host' });
     return true;
   }
 
@@ -773,10 +782,10 @@ export class FlipRuntime {
     this.commitFlip(cell, piece);
   }
 
-  private sendFlipMove(move: FlipMove): void {
+  /** @param preHash 走子前公开视图哈希（与接收端校验口径一致） */
+  private sendFlipMove(move: FlipMove, preHash: string): void {
     if (!this.state) return;
-    const view = projectPublicView(this.state);
-    const h = publicViewHash(view);
+    const h = preHash;
     const gi = this.hooks.getNet()?.matchSession?.gameIndex ?? 1;
     const seat = this.mySeatOf();
     if (!seat) return;
@@ -817,8 +826,9 @@ export class FlipRuntime {
     const gi = this.hooks.getNet()?.matchSession?.gameIndex ?? 1;
     switch (w.t) {
       case 'mode-propose': {
-        // 已联机但未开局 / 局间允许协商切玩法；仅「对局进行中」拒绝（冻结红线）
-        if (this.isGameOver() || this.hooks.isNetGameInProgress?.()) {
+        // 仅「对局进行中」拒绝；终局 / 局间 / 未开局都允许协商切玩法
+        // （此前额外判 isGameOver() 会把终局态误拒，导致陷棋分出胜负后无法切回象棋）
+        if (this.hooks.isNetGameInProgress?.()) {
           this.send({ t: 'mode-reject', mode: w.mode, from: this.mySeatOf() || 'guest', reason: '对局进行中不能切换玩法' });
           this.toast('对局中不可切换玩法', 'warn');
           return;
@@ -852,6 +862,12 @@ export class FlipRuntime {
         if (!tipBytes) return;
         this.tips[seat] = w.tip;
         this.verifiers[seat] = new ChainVerifier(tipBytes);
+        // 🔴 回发本机 chain-tip 促成双向补齐：抵御 flip-next / chain-tip 乱序或丢帧。
+        //    对端收到相同 tip 时会在开头 return，不构成消息风暴。
+        const self = this.mySeatOf();
+        if (self && self !== seat && this.tips[self]) {
+          this.send({ t: 'chain-tip', gameIndex: gi, tip: this.tips[self]!, from: self });
+        }
         return;
       }
       case 'flip-intent': {
@@ -1041,7 +1057,8 @@ export class FlipRuntime {
   // 终局面板 / 回合推进 / AI / HUD
   // -------------------------------------------------------------------------
 
-  private isGameOver(): boolean {
+  /** 是否已终局（含认输 endReason）；全局菜单契约据此区分对局进行中与局间 */
+  isGameOver(): boolean {
     return !!this.endReason || (!!this.state && this.state.status() !== 'playing');
   }
 
@@ -1086,7 +1103,8 @@ export class FlipRuntime {
         ['红方明棋', String(visible.r)],
         ['黑方明棋', String(visible.b)]
       ],
-      canNext: false,
+      // 联机房主且未停局时开放「开下一局」；客端显示局间提示但不显示按钮
+      canNext: this.isNet() && this.hooks.getNetModeRole() === 'host' && !this.hooks.getNet()?.halted,
       nextText: ''
     };
   }
