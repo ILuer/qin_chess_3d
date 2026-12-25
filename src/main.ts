@@ -3996,12 +3996,16 @@ async function boot(): Promise<void> {
       playRoutEnd: (winner: any, onComplete: () => void) => {
         const pieces = flipRuntime?.openPieceMeshes ?? [];
         if (!routSequence || !pieces.length) { onComplete(); return; }
+        // 🔴 B2 拍与演出收尾都会回调，必须只触发一次终局浮层，
+        //    否则「快关浮层」会在演出收尾时被二次弹回。
+        let settled = false;
+        const once = () => { if (settled) return; settled = true; onComplete(); };
         routSequence.play({
           status: 'rout',
           winner: winner === 'r' ? RED : BLACK,
           pieces,
-          onBeat: (beat: string) => { if (beat === 'B2') onComplete(); },
-          onComplete: () => onComplete()
+          onBeat: (beat: string) => { if (beat === 'B2') once(); },
+          onComplete: () => once()
         });
       },
       abortRout: () => {

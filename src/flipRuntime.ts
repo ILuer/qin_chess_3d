@@ -108,6 +108,8 @@ export class FlipRuntime {
   private flipBusy = false;
   /** 认输终局原因（FlipState.status() 只判溃散，不含认输语义） */
   private endReason: FlipEndReason | null = null;
+  /** 本局终局浮层已上报标记（防 B2/演出收尾或竞态重复弹回） */
+  private gameOverReported = false;
 
   // —— 联机哈希链状态 ——
   private myChain: FlipChain | null = null;
@@ -278,6 +280,7 @@ export class FlipRuntime {
         this.state = null;
         this.snapshots = [];
         this.endReason = null;
+        this.gameOverReported = false;
         this.hooks.onGameReset();
         this.hooks.resetXiangqiBoard();
       }
@@ -336,6 +339,7 @@ export class FlipRuntime {
       this.state = null;
       this.snapshots = [];
       this.endReason = null;
+      this.gameOverReported = false;
       this.hooks.onGameReset();
       this.hooks.resetXiangqiBoard(this.xiangqiCache?.pieces);
       return this.xiangqiCache?.boards?.[0] || createBoard();
@@ -386,6 +390,7 @@ export class FlipRuntime {
     this.state = new FlipState({ gameIndex: this.hooks.getNet()?.matchSession?.gameIndex ?? 0 });
     this.snapshots = [];
     this.endReason = null;
+    this.gameOverReported = false;
     this.hooks.onGameReset();
     this.checkpoint();
     this.rebuildScene();
@@ -1099,6 +1104,7 @@ export class FlipRuntime {
     this.aiBusy = false;
     this.aiCooldown = 0.45;
     this.endReason = null;
+    this.gameOverReported = false;
     this.flipUndoPending = null;
     this.pendingIntents.clear();
     this.reveals.clear();
@@ -1169,8 +1175,12 @@ export class FlipRuntime {
   }
 
   private reportGameOver(): void {
+    if (this.gameOverReported) return;
     const info = this.buildGameOverInfo();
-    if (info) this.hooks.onGameOver(info);
+    if (info) {
+      this.gameOverReported = true;
+      this.hooks.onGameOver(info);
+    }
   }
 
   private afterAction(): void {
