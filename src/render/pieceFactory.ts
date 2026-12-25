@@ -57,6 +57,7 @@ import { applySlotOverrides } from './pieceVariants.ts';
 import { SUBGROUP_JOINTS, SUBGROUP_PARENTS, PIECE_TOP_Y } from './pieceJoints.ts';
 import { createGlbPieceMesh, glbAssemblyEnabled, preloadGlbPieces } from './glbAssembly.ts';
 import { createProcRigPieceMesh, procRigEnabled } from './procRig.ts';
+import { capturePiecePoseBaseline } from './piecePose.ts';
 
 /**
  * GLB 装配开关（P4-WIRE-02）：**模块加载时求值一次**，避免每次建棋都解析 URL。
@@ -1970,6 +1971,8 @@ export function createPieceMesh(type: string, side: string, opts?: any): any {
       o.receiveShadow = false;
     }
   });
+  // clone 后 userData 为 JSON 深拷贝，骨骼/材质引用必须在实例上重新捕获
+  capturePiecePoseBaseline(group);
   // 无底座：baseMesh 恒为 null（兼容旧读取方，V1 验收点）
   group.userData.baseMesh = null;
 

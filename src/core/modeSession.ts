@@ -24,6 +24,8 @@ export interface ModeSession {
   readonly label: string;
   /** 当前画面是否属于本玩法（active() 依赖它，默认玩法应返回 !其它玩法激活） */
   isActive(): boolean;
+  /** 玩法转场/演出忙；全局菜单在忙时必须拒绝重入，防止状态写串 */
+  isBusy?(): boolean;
   /** 全局菜单「重新开局」：由本玩法按单机/联机/终局状态自行决定 */
   restart(): void;
   /** 联机对局进行中（终局、局间、未开局一律 false） */

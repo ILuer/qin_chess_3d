@@ -92,4 +92,6 @@ export function playBoardFlip(opts: BoardFlipOpts): void {
       if (opts.onComplete) opts.onComplete();
     }
   });
+  // 打标：共享舞台复位时保留转场补间，防后半段被 killAll 截断
+  if (_handle) _handle.tag = 'board-flip';
 }

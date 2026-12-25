@@ -32,6 +32,7 @@
  */
 
 import * as THREE from 'three';
+import { capturePiecePoseBaseline } from './piecePose.ts';
 
 export function procRigEnabled(): boolean {
   try {
@@ -2733,6 +2734,8 @@ export function createProcRigPieceMesh(type: string, side: string, opts: ProcRig
     } else if (type === 'B') {
       applyMeteorVisibility(root.userData.subGroups, 0);
     }
+    // 出厂表现基线：切玩法缓存复挂 / 重开时由 resetPiecePresentation 一次性归零
+    capturePiecePoseBaseline(root);
 
     let released = false;
     root.userData.dispose = function () {

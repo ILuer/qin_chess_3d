@@ -46,6 +46,7 @@ import { createHUD, HOST_AFTER_OFFER_PHASE, type NetPhase } from './ui/hud.ts';
 import { createControls } from './ui/controls.ts';
 import { createAIEngine } from './ai/engine.ts';
 import { createPieceMesh, disposePieceFactory, setPieceLod } from './render/pieceFactory.ts';
+import { resetPiecePresentation } from './render/piecePose.ts';
 import { preloadGlbPieces, glbAssemblyEnabled } from './render/glbAssembly.ts';
 import { createBoard, createEnvironment } from './render/boardMesh.ts';
 import { getMaterials, disposeMaterials } from './render/materials.ts';
@@ -280,7 +281,7 @@ let lastGameOverInfo: any = null;  // 结束面板内容缓存（复盘退出后
 /** 依据当前显示局面（renderGs）重建全部棋子网格（悔棋 / 重开 / 复盘游标变化时使用） */
 function rebuildPieces() {
   // 终局演完的棋子仍在场；棋盘重建前必须归还被 GroupBeat 写过的 TRS/材质。
-  if (routSequence && routSequence.active) routSequence.abort();
+  if (routSequence && (routSequence.active || routSequence.hold)) routSequence.abort();
   const src = renderGs || gs;
   if (sceneSys) {
     const disposed = new Set<any>();
@@ -330,6 +331,42 @@ function rebuildPieces() {
   hardHideSummons();
   // L6 · T7：全量换网格 ⇒ caster 集合 + 世界变换全变（覆盖 T9 悔棋 / T10 重开 / T11 复盘 seek / T12 进出复盘）
   if (sceneSys) sceneSys.invalidateShadow('rebuild');
+}
+
+/**
+ * 共享舞台单一复位契约 —— 所有「换局 / 换玩法 / 重开」的唯一入口。
+ *
+ * 根因治理：过去终局演出、AI 思考、输入、特效、战旗、全局 gameOver 由各玩法
+ * 各自清零，极端连续操作（对局中切玩法 / 走一步认输再切玩法）必然残留某一位，
+ * 表现为「执红先手无法走棋」「棋子没有复位」「将/帅歪倒」。
+ * 现在由本函数按固定顺序一次性归零，玩法只描述自己的棋盘/状态，不碰共享舞台。
+ */
+function resetSharedStage(reason: string, opts?: any): void {
+  // 1) 演出层：RoutSequence.abort 已含败方将/帅骨骼与战旗角度的完整回滚
+  if (routSequence && (routSequence.active || routSequence.hold)) routSequence.abort();
+  if (combatDirector && combatDirector.isBusy) combatDirector.abort();
+  // 转场中（含过 90° 中点复位）保留棋盘翻转补间，否则 onComplete 跳过 → transitioning 永久卡住；
+  // 仅主动发起新转场（forceKillBoardFlip）时才强杀旧转场补间。
+  const keepFlip = !opts?.forceKillBoardFlip && !!flipRuntime?.transitioning;
+  animator.killAll(false, keepFlip ? (tw: any) => tw.tag === 'board-flip' : undefined);
+  animator.timeScale = 1;
+  if (sceneSys && sceneSys.clearCombatLight) sceneSys.clearCombatLight();
+  hardHideSummons();
+  effects?.clearAll();
+  // 2) 输入 / AI / 相机层
+  aiEngine?.cancel();
+  aiBusy = false;
+  aiCooldown = 0;
+  input?.reset();
+  if (hoverMesh) { animator.unhover(hoverMesh); hoverMesh = null; }
+  if (followCam) followCam.clearTarget();
+  // 3) 对局状态层（身份由 MatchSession 派生，不在此处写死）
+  gameOver = false;
+  lastGameOverInfo = null;
+  renderGs = gs;
+  netClearUndoPending();
+  net.queue.length = 0;
+  if (sceneSys) sceneSys.invalidateShadow(reason);
 }
 
 // ---------------------------------------------------------------------------
@@ -691,7 +728,9 @@ function restoreToMove(idx: number): void {
 function doReset(): void {
   exitReviewIfActive();   // L2：E9/E10 —— 破坏性操作优先退出复盘再执行
   abortBoardFlip();       // killAll 会跳过 onComplete；先解锁转场标志，否则之后切玩法永久无响应
-  modeRegistry.active()?.restart();
+  const active = modeRegistry.active();
+  if (active?.isBusy?.()) { hud.showToast('棋盘翻转中，请稍候', 'warn'); return; }
+  active?.restart();
 }
 
 /** 单机象棋本地重开（联机态由 ModeSession 按对局/终局状态决定） */
@@ -706,17 +745,8 @@ function doResetLocalXiangqi(): void {
     return;
   }
   if (animator.isBusy) return;          // 动画中忽略；AI 思考中也会先 cancel
-  aiEngine.cancel();
-  aiBusy = false;
-  animator.killAll(false);
-  hardHideSummons();  // 🔴 #153 C4：killAll 后立刻硬收（不等下一帧）
-  if (combatDirector) combatDirector.abort(); // 清理战场演出残留
-  if (sceneSys && sceneSys.clearCombatLight) sceneSys.clearCombatLight(); // 清理战斗灯光脉冲残留（bug-light-blinding 方案 B）
+  resetSharedStage('local-restart');
   gs.reset();
-  gameOver = false;
-  effects.clearAll();
-  input.reset();
-  if (hoverMesh) { animator.unhover(hoverMesh); hoverMesh = null; }
   sceneSys.resetView(false);
   saveSettings({ topView: false });   // T-009：复位会关俯视，同步设置避免刷新后回弹
   rebuildPieces();
@@ -734,7 +764,9 @@ function doResetLocalXiangqi(): void {
 /** 全局菜单「认输」：委托当前 ModeSession */
 function doResign(): void {
   exitReviewIfActive();   // L2：E9/E10 —— 破坏性操作优先退出复盘再执行
-  modeRegistry.active()?.resign();
+  const active = modeRegistry.active();
+  if (active?.isBusy?.()) { hud.showToast('棋盘翻转中，请稍候', 'warn'); return; }
+  active?.resign();
 }
 
 /** 单机象棋认输 / 联机象棋认输 */
@@ -767,9 +799,12 @@ function registerModeSessions(): void {
   const netCanNext = (): boolean => !!(netMode() && net.modeRole === 'host' && !net.halted);
   const switchMode = (): void => flipRuntime?.requestModeSwitch();
 
+  const isTransitioning = (): boolean => !!flipRuntime?.transitioning;
+
   modeRegistry.register({
     id: 'flip', label: '陷棋',
     isActive: () => !!flipRuntime?.active,
+    isBusy: isTransitioning,
     restart: () => restartWithNetGate(() => {
       if (!flipRuntime) return;
       animator.killAll(false);
@@ -790,6 +825,7 @@ function registerModeSessions(): void {
   modeRegistry.register({
     id: 'xiangqi', label: '象棋',
     isActive: () => !flipRuntime?.active,
+    isBusy: isTransitioning,
     restart: () => restartWithNetGate(doResetLocalXiangqi),
     isNetGameInProgress: () => gs.history.length > net.historyBaseline && !gameOver,
     canNextGame: netCanNext,
@@ -2113,7 +2149,7 @@ function applySnapshotWire(raw: unknown): boolean {
   net.gameRecorded = ms.records.some(rec => rec.gameIndex === ms.gameIndex);
   gameOver = gs.isGameOver();
   net.queue.length = 0;
-  if (routSequence && routSequence.active) routSequence.abort();
+  if (routSequence && (routSequence.active || routSequence.hold)) routSequence.abort();
   effects.clearAll();
   input.reset();
   rebuildPieces();
@@ -2442,12 +2478,10 @@ function doNetNextGameXiangqi(): void {
  * ④ 演出中断后若队列非空，由帧级 pumpNetQueueFrame 自动接手消费。
  */
 function resetBoardForMatch(side: string, ms: MatchSession): void {
+  resetSharedStage('net-match-reset');
   if (flipRuntime?.active) {
     // 迷阵联机：棋盘与牌池由 flipRuntime 独占，不重建 9×10 GameState
     exitReviewIfActive();
-    netClearUndoPending();
-    hud.hideGameOver();
-    gameOver = false;
     net.gameRecorded = false;
     net.lastScoreDigest = null;
     net.historyBaseline = 0;
@@ -2456,24 +2490,15 @@ function resetBoardForMatch(side: string, ms: MatchSession): void {
     return;
   }
   exitReviewIfActive();
-  netClearUndoPending();   // 新局基准归零；不把上一局的挂起态带进新棋局
   gs = new GameState(undefined, side);
   if (net.controller) net.controller.replaceGame(gs);
   renderGs = gs;
-  gameOver = false;
   net.gameRecorded = false;
   net.lastScoreDigest = null;
   net.historyBaseline = 0;
   net.halted = false;
-  net.queue.length = 0;
   net.mySeat = ms.mySeat(net.modeRole!);
   syncChatSeats();   // 下一局座位轮换：同步弹幕/记录的绝对阵营色
-  if (routSequence && routSequence.active) routSequence.abort();
-  if (combatDirector && combatDirector.isBusy) combatDirector.abort();
-  if (sceneSys && sceneSys.clearCombatLight) sceneSys.clearCombatLight();
-  effects.clearAll();
-  input.reset();
-  if (hoverMesh) { animator.unhover(hoverMesh); hoverMesh = null; }
   rebuildPieces();
   hud.hideGameOver();
   hud.syncAll(gs, {});
@@ -3867,7 +3892,14 @@ async function boot(): Promise<void> {
       getHumanSide: () => humanSide,
       sendPeer: (text) => !!(net.peer && net.peer.send(text)),
       fanoutSpectators: (text) => { for (const sp of net.spectators) if (sp.ready) sp.peer.send(text); },
+      resetSharedStage,
+      clearXiangqiVisualCache: () => {
+        // 只摘主入口引用，网格仍由 flipRuntime.xiangqiCache 持有；
+        // 否则陷棋终局演出 / LOD / 将军环会写已摘下的象棋缓存棋子。
+        pieceMeshes = [];
+      },
       resetXiangqiBoard: (cachedPieceNodes?: any[]) => {
+        resetSharedStage('xiangqi-reset');
         // 🔴 联机多轮对局切换玩法后，先手须从 matchSession.sideToMove() 派生（轮流执红），
         //    不能恒建红先 GameState，否则执黑方点黑子必报「现在不是你的回合」；
         //    同时 controller 必须 replaceGame 指向新 gs，否则后续走法校验仍读旧棋盘。
@@ -3882,26 +3914,32 @@ async function boot(): Promise<void> {
           net.gameRecorded = false;
           net.lastScoreDigest = null;
           net.halted = false;
-          net.queue.length = 0;
           netClearUndoPending();
           syncChatSeats();
         }
         pieceMeshes = [];
-        gameOver = false;
         hud.hideGameOver();
         // 🔴 引用计数 dispose 可能不从父容器摘净（存档恢复残局时实测 31+32=63），显式清空
         if (sceneSys) while (sceneSys.piecesGroup.children.length) sceneSys.piecesGroup.remove(sceneSys.piecesGroup.children[0]);
-        if (cachedPieceNodes && cachedPieceNodes.length) {
-          // 复挂缓存棋子（零 createPieceMesh / 零模板重建），只复位瞬态变换与选中/演出状态
-          for (const m of cachedPieceNodes) {
-            const c = m.userData?.cell;
-            if (!c || c.file < 0 || c.file >= FILES || c.rank < 0 || c.rank >= RANKS) continue;
+        // 缓存完整性校验：必须恰好 32 枚且格位唯一，任何脱节/重复一律回退全量重建
+        const seen = new Set<string>();
+        let valid = !!(cachedPieceNodes && cachedPieceNodes.length === FILES * RANKS);
+        if (valid) {
+          for (const m of cachedPieceNodes!) {
+            const c = m?.userData?.cell;
+            const key = c ? `${c.file},${c.rank}` : '';
+            if (!c || c.file < 0 || c.file >= FILES || c.rank < 0 || c.rank >= RANKS
+              || seen.has(key) || !m.userData?.__poseBaseline) { valid = false; break; }
+            seen.add(key);
+          }
+        }
+        if (valid) {
+          // 复挂缓存棋子（零 createPieceMesh / 零模板重建），并恢复出厂表现基线
+          // （骨骼/材质/战旗降饱和/瞬态标记全部归零，杜绝歪倒的将/帅带进新局）
+          for (const m of cachedPieceNodes!) {
+            const c = m.userData.cell;
             const w = toWorld(c.file, c.rank);
-            m.position.set(w.x, 0, w.z);
-            m.rotation.set(0, 0, 0);
-            m.scale.set(1, 1, 1);
-            m.userData._busy = false;
-            m.userData.__homeY = 0;
+            resetPiecePresentation(m, w);
             sceneSys?.piecesGroup?.add(m);
             if (!pieceMeshes[c.file]) pieceMeshes[c.file] = new Array(RANKS).fill(null);
             pieceMeshes[c.file]![c.rank] = m;
@@ -3913,13 +3951,12 @@ async function boot(): Promise<void> {
           rebuildPieces();
         }
         hud.syncAll(gs, {});
+        updateCheckRing();
       },
       syncControls: () => syncControls(),
       onGameOver: (info: any) => onFlipGameOver(info),
       onGameReset: () => {
-        gameOver = false;
-        if (routSequence && routSequence.active) routSequence.abort();
-        hud.hideGameOver();
+        resetSharedStage('mode-reset');
         net.gameRecorded = false;
         net.lastScoreDigest = null;
         syncControls();
@@ -3960,12 +3997,25 @@ async function boot(): Promise<void> {
         });
       },
       abortRout: () => {
-        if (routSequence && routSequence.active) routSequence.abort();
+        if (routSequence && (routSequence.active || routSequence.hold)) routSequence.abort();
       },
       isXiangqiInitial: () => {
+        if (gs.history.length !== 0) return false;
+        // 必须核对实际容器内子节点数与格位唯一性：仅数 pieceMeshes 数组会漏掉孤儿/重复网格，
+        // 导致 xiangqiCache 缓存到 64 枚棋子或终局变形的将/帅。
+        const pg = sceneSys?.piecesGroup;
+        if (!pg || pg.children.length !== FILES * RANKS) return false;
         let n = 0;
-        for (let f = 0; f < FILES; f++) for (let r = 0; r < RANKS; r++) if (pieceMeshes[f]?.[r]) n++;
-        return gs.history.length === 0 && n === FILES * RANKS;
+        const seen = new Set<string>();
+        for (let f = 0; f < FILES; f++) for (let r = 0; r < RANKS; r++) {
+          const m = pieceMeshes[f]?.[r];
+          if (!m) continue;
+          const c = m.userData?.cell;
+          if (!c || c.file !== f || c.rank !== r || m.parent !== pg) return false;
+          seen.add(`${f},${r}`);
+          n++;
+        }
+        return n === FILES * RANKS && seen.size === FILES * RANKS;
       },
       isNetGameInProgress: () => net.ready && !!(modeRegistry.active()?.isNetGameInProgress()),
       onModeSwitchNetReset: () => {
@@ -4156,6 +4206,7 @@ function startLoop(): void {
     // ★ timeScale 集成：hitstop 期间 worldDt=0 ⇒ 世界冻（补间/粒子/相机）；屏震走墙钟 rawDt
     // 🔴 59 §7.2：终局 GroupBeat 直接驱动棋子，角色世界时间归零；粒子/旗/光尘另走 envDt。
     const routActive = !!(routSequence && routSequence.active);
+    const routHold = !!(routSequence && routSequence.hold);
     if (routActive) routSequence!.update(dt);
     const effectiveDt = dt * animator.timeScale * (routActive ? 0 : 1);
     const worldDt = effectiveDt;         // 角色世界时间；保持 X12 双乘防守的字面接线
@@ -4171,7 +4222,7 @@ function startLoop(): void {
       if (!pieceMeshes[f]) continue;
       for (let r = 0; r < RANKS; r++) {
         const pm = pieceMeshes[f]![r];
-        if (pm && routActive && routSequence!.isOwned(pm)) {
+        if (pm && routHold && routSequence!.isOwned(pm)) {
           // 终局棋子由 GroupBeat 直接驱动；保留顺序标记，避免 anim-arch 顺序守卫误报。
           const idx = f * RANKS + r;
           markOrder('tickIdle', idx); markOrder('l25Write', idx);

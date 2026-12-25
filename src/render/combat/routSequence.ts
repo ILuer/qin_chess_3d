@@ -287,6 +287,9 @@ export class RoutSequence {
   elapsedMs = 0;
   plan: RoutPlan | null = null;
   saved: SavedState[] = [];
+  /** 败方将/帅不进 members，但 applyKingAndFlags 会写它的骨骼；单独存档保证 abort 能完整回滚 */
+  kingPiece: any = null;
+  savedKing: SavedState | null = null;
   events: { loseCmdAtMs: number; flagFallAtMs: number; winCmdAtMs: number; flagRaiseAtMs: number } = {
     loseCmdAtMs: 0, flagFallAtMs: 0, winCmdAtMs: ROUT_TIMING.b3StartMs, flagRaiseAtMs: ROUT_TIMING.b3StartMs
   };
@@ -298,7 +301,11 @@ export class RoutSequence {
   /** 主循环按此拆 dt：终局演出期间所有棋子由本模块直接驱动，角色层冻结，环境层继续。 */
   get charDt(): number { return this.active ? 0 : 1 / 60; }
   get envDt(): number { return 1 / 60; }
-  isOwned(piece: any): boolean { return !!this.plan && this.plan.members.some((m) => m.piece === piece); }
+  /** 演出进行中或终态保持中：跳过 idle 覆写以保住终局姿态，但不冻结世界时间。 */
+  get hold(): boolean { return !!this.plan && (this.active || this.completed); }
+  isOwned(piece: any): boolean {
+    return !!this.plan && (this.kingPiece === piece || this.plan.members.some((m) => m.piece === piece));
+  }
 
   play(opts: {
     status: string;
@@ -326,6 +333,10 @@ export class RoutSequence {
     }));
     this.plan = buildRoutPlan({ kind: this.kind, loseSide, winSide: opts.winner, kCell, members: inputs });
     this.saved = inputs.map((m) => this.saveState(m.piece));
+    // 🔴 败方 king 被 inputs 排除（不参与成员溃散），但 applyKingAndFlags 会写其 seat/crown/banner/hips；
+    //    若只存 members，abort() 后「人物歪倒的将/帅」会随缓存棋子带进下一局。
+    this.kingPiece = king || null;
+    this.savedKing = this.kingPiece ? this.saveState(this.kingPiece) : null;
     this.elapsedMs = 0;
     this.active = true;
     this.completed = false;
@@ -376,11 +387,18 @@ export class RoutSequence {
     this.finish(true);
   }
 
-  /** 重开 / 复盘重建前恢复被写过的节点与材质；旗与尘一并清掉。 */
+  /** 重开 / 复盘重建前恢复被写过的节点与材质（含败方将/帅）；旗与尘一并清掉。 */
   abort(): void {
     for (const s of this.saved) this.restoreState(s);
+    if (this.savedKing) this.restoreState(this.savedKing);
     this.saved.length = 0;
-    try { this.deps.effects?.clearBattleBanners?.(); } catch (e) { /* 桩兼容 */ }
+    this.savedKing = null;
+    this.kingPiece = null;
+    try {
+      this.deps.effects?.clearBattleBanners?.();
+      this.deps.effects?.setBattleBannerAngle?.('r', 0);
+      this.deps.effects?.setBattleBannerAngle?.('b', 0);
+    } catch (e) { /* 桩兼容 */ }
     this.active = false;
     this.completed = false;
     this.plan = null;
@@ -396,6 +414,9 @@ export class RoutSequence {
   private finish(skipped: boolean): void {
     if (this.completed) return;
     this.completed = true;
+    // 🔴 演出结束必须立刻交还世界时间：否则主循环 routActive 永真、worldDt 恒 0，
+    //    后续棋盘翻转/切玩法补间全部冻结（「认输后切玩法棋子没有复位」的直接根因）。
+    this.active = false;
     try { this.deps.onComplete?.(skipped); } catch (e) { /* 演出不阻断主循环 */ }
   }
 
@@ -466,8 +487,10 @@ export class RoutSequence {
     const plan = this.plan!;
     const bp = clamp(p / (ROUT_TIMING.b0EndMs / ROUT_TIMING.totalMs), 0, 1);
     const rp = clamp((p * ROUT_TIMING.totalMs - ROUT_TIMING.b3StartMs) / (ROUT_TIMING.totalMs - ROUT_TIMING.b3StartMs), 0, 1);
-    const king = (this.deps.getPieces?.() || []).find((x) => x.userData?.pieceSide === plan.loseSide && x.userData?.pieceType === 'K');
-    if (king && plan.kind !== 'draw') {
+    // 🔴 不再从 deps.getPieces() 动态抓 king：切玩法后该数组可能仍指向已摘下的缓存棋子，
+    //    会把终局歪倒姿态写进非当前玩法的将/帅。只写 play() 时锁定的本场 king。
+    const king = this.kingPiece;
+    if (king && king.parent && plan.kind !== 'draw') {
       const sub = king.userData?.subGroups || {};
       const seatK = plan.kind === 'stalemate' ? 0.2 : 0.55;
       for (const key of ['seat', 'seatBase']) {

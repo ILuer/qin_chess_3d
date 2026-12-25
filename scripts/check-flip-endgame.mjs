@@ -59,7 +59,8 @@ function fnBody(src, name) {
 /** ① 认输分流：全局菜单委托 ModeSession，陷棋会话走 requestResign */
 function assertResignDispatch(main) {
   const body = fnBody(main, 'doResign');
-  check(body.includes('modeRegistry.active()?.resign()'), 'doResign 必须委托 ModeSession，禁止玩法硬编码');
+  check(body.includes('modeRegistry.active()') && body.includes('active?.resign()'),
+    'doResign 必须委托 ModeSession，禁止玩法硬编码');
   check(!body.includes('flipRuntime?.active'), 'doResign 不得出现 flipRuntime?.active 分流');
   const reg = fnBody(main, 'registerModeSessions');
   const flipAt = reg.indexOf("id: 'flip'");
@@ -111,7 +112,8 @@ function assertPanelHook(main) {
 /** ⑤ 重开清理：全局菜单委托 ModeSession；联机终局态允许开下一局 */
 function assertResetClean(main, rt) {
   const body = fnBody(main, 'doReset');
-  check(body.includes('modeRegistry.active()?.restart()'), 'doReset 必须委托 ModeSession');
+  check(body.includes('modeRegistry.active()') && body.includes('active?.restart()'),
+    'doReset 必须委托 ModeSession');
   check(!body.includes('flipRuntime?.active'), 'doReset 不得出现玩法硬编码');
   const reg = fnBody(main, 'registerModeSessions');
   const gateAt = main.indexOf('const restartWithNetGate =');
@@ -169,7 +171,9 @@ function assertSwitchResets(rt, main, anim) {
   const rec = fnBody(rt, 'recoverStuckTransition');
   check(rec.includes('abortBoardFlip()') && rec.includes('this.transitioning = false'),
     'recoverStuckTransition 必须自愈 _flipping 与 transitioning 残留标志');
-  check(sw.includes('animator.killAll(false)'), 'switchMode 必须清理旧补间');
+  check(sw.includes("this.hooks.resetSharedStage('mode-switch'")
+    && fnBody(main, 'resetSharedStage').includes('animator.killAll(false'),
+    'switchMode 必须走共享舞台单一复位契约清理旧补间');
   check(sw.includes('this.flipBusy = false') && sw.includes('this.aiBusy = false'),
     'switchMode 必须显式清 flipBusy / aiBusy（killAll 跳过 onComplete）');
   check(sw.includes('if (wantFlip === this.active)'), 'switchMode 必须含 if (wantFlip === this.active) 同玩法点击＝重新开局');
@@ -259,8 +263,8 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
     && MAIN.includes('isXiangqiInitial: () =>'),
     '首次离开残局象棋必须先归位初始 32 子再缓存，防切回缺子');
   const resetHook = main.slice(main.indexOf('resetXiangqiBoard: ('), main.indexOf('syncControls: () => syncControls()'));
-  check(resetHook.includes('if (cachedPieceNodes && cachedPieceNodes.length)'),
-    'resetXiangqiBoard 必须支持缓存复挂分支');
+  check(resetHook.includes('if (valid)') && resetHook.includes('resetPiecePresentation(m, w)'),
+    'resetXiangqiBoard 必须校验缓存并恢复出厂表现基线');
   const flipRules = hudSrc.slice(hudSrc.indexOf('FLIP_RULE_CHEATSHEET = ['), hudSrc.indexOf('];', hudSrc.indexOf('FLIP_RULE_CHEATSHEET = [')));
   check((flipRules.match(/\['/g) || []).length <= 6, '陷棋规则须精简为 ≤6 条');
   check(html.includes('id="btn-mode-negotiate-accept"') && html.includes('id="btn-mode-negotiate-reject"')
@@ -368,7 +372,7 @@ okNegative('负样本：陷棋走法哈希取落子后视图（必报局面分�
   assert.throws(() => assertModeSessionDecoupling(MAIN, r), /落子前公开视图|preHash/);
 });
 okNegative('负样本：认输退回玩法硬编码分流必须被拒', () => {
-  const m = MAIN.replace('modeRegistry.active()?.resign();',
+  const m = MAIN.replace('active?.resign();',
     "if (flipRuntime?.active) flipRuntime.requestResign(); else doResignXiangqi();");
   assert.notEqual(m, MAIN);
   assert.throws(() => assertResignDispatch(m), /ModeSession|硬编码/);

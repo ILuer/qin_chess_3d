@@ -1004,12 +1004,20 @@ export class Animator {
   }
 
   /** 清空全部补间（重开局） */
-  killAll(runComplete = false): void {
+  /**
+   * 清空全部补间；keep 可用于保留正在进行的棋盘翻转转场补间
+   * （切玩法过 90° 中点复位共享舞台时，绝不能杀掉后半段翻转补间，否则
+   *  onComplete 跳过、transitioning 永久为真、棋盘停在 90° 边缘）。
+   */
+  killAll(runComplete = false, keep?: (tw: any) => boolean): void {
     const list = this.tweens.slice();
-    this.tweens.length = 0;
+    this.tweens = keep ? list.filter(tw => keep(tw)) : [];
     this._lockCount = 0;
     if (runComplete) {
-      for (const tw of list) { if (!tw.dead && tw.onComplete) { tw.dead = true; tw.onComplete(); } }
+      for (const tw of list) {
+        if (keep && keep(tw)) continue;
+        if (!tw.dead && tw.onComplete) { tw.dead = true; tw.onComplete(); }
+      }
     }
   }
 }

@@ -52,6 +52,10 @@ export interface FlipRuntimeHooks {
   resetXiangqiBoard(cachedPieceNodes?: any[]): void;
   /** 象棋是否处于初始 32 子（否则首次缓存前需归位，避免缓存到残局） */
   isXiangqiInitial(): boolean;
+  /** 共享舞台单一复位契约：演出/输入/AI/特效/终局标志/棋子表现一次性归零 */
+  resetSharedStage(reason: string, opts?: { forceKillBoardFlip?: boolean }): void;
+  /** 离开象棋时只摘 pieceMeshes 引用，不 dispose（网格由 xiangqiCache 持有） */
+  clearXiangqiVisualCache(): void;
   syncControls(): void;
   onGameOver(info: any): void;
   onGameReset(): void;
@@ -93,7 +97,8 @@ export class FlipRuntime {
   private pieceMeshes = new Map<number, any>();
   private snapshots: Snapshot[] = [];
   private selected: { file: number; rank: number; side: FlipSide; mesh: any; moves: any[] } | null = null;
-  private transitioning = false;
+  /** 棋盘翻转转场中；ModeSession.isBusy() 依赖它做全局菜单重入守卫 */
+  transitioning = false;
   private aiCooldown = 0;
   private aiBusy = false;
   private flipBusy = false;
@@ -228,8 +233,10 @@ export class FlipRuntime {
 
   async switchMode(target: FlipMode): Promise<void> {
     const wantFlip = target === 'flip';
-    // 🔴 终局溃散演出期间 worldDt=0 会冻结棋盘翻转补间；先中止演出恢复世界时间
+    // 🔴 终局溃散演出期间 worldDt=0 会冻结棋盘翻转补间；先走共享舞台单一复位契约，
+    //    把演出/输入/AI/特效/终局标志/棋子表现一次性归零（含败方将/帅骨骼回滚）。
     this.hooks.abortRout?.();
+    this.hooks.resetSharedStage('mode-switch', { forceKillBoardFlip: true });
     this.recoverStuckTransition();
     if (this.transitioning) return;   // 真转场进行中，防重入
     const holder = this.hooks.getBoardGroup();
@@ -237,8 +244,7 @@ export class FlipRuntime {
     if (!holder || !sceneSys) return;
     if (isBoardFlipping()) abortBoardFlip();
     holder.rotation.x = 0;
-    animator.killAll(false);
-    // killAll(false) 跳过在途动画的 onComplete，必须显式清 flipBusy/aiBusy 防新局锁盘
+    // killAll 后显式清本玩法瞬态，防新局锁盘
     this.flipBusy = false;
     this.aiBusy = false;
     this.hooks.getHud()?.hideGameOver?.();
@@ -246,6 +252,7 @@ export class FlipRuntime {
     // 同玩法再点「玩法」＝重新开局（不静默无响应）
     if (wantFlip === this.active) {
       this.requestedMode = target;
+      this.hooks.onModeSwitchNetReset?.();
       if (wantFlip) this.resetLocalGame();
       else {
         setCoordMapper();
@@ -259,7 +266,7 @@ export class FlipRuntime {
         this.hooks.resetXiangqiBoard();
       }
       this.toast(wantFlip ? '陷棋已重新开局' : '象棋已重新开局', 'info', 2.2);
-        return;
+      return;
     }
 
     this.transitioning = true;
@@ -277,7 +284,8 @@ export class FlipRuntime {
         // 过 90° 边缘瞬间替换棋盘尺寸与设计：离开的玩法节点摘下缓存，不销毁
         const pg = sceneSys.piecesGroup;
         if (wantFlip && !this.xiangqiCache) {
-          // 首次离开象棋：先归位到初始 32 子再缓存（避免缓存到残局导致切回缺子）
+          // 首次离开象棋：严格核对初始 32 子（含实际子节点数与唯一性），否则先归位再缓存，
+          // 杜绝把终局变形 / 孤儿重复网格缓存进 xiangqiCache。
           if (!this.hooks.isXiangqiInitial()) this.hooks.resetXiangqiBoard();
           this.xiangqiCache = { boards: holder.children.slice(), pieces: pg.children.slice() };
         } else if (!wantFlip) {
@@ -290,7 +298,12 @@ export class FlipRuntime {
         this.siloBatch?.dispose();
         this.siloBatch = null;
         this.siloGroup = null;
+        // 转场中点即清联机瞬态：翻转动画期间到达的帧不得沿用上一玩法的挂起态
+        this.hooks.onModeSwitchNetReset?.();
         if (wantFlip) {
+          // 只摘主入口 pieceMeshes 引用（网格由 xiangqiCache 持有，绝不 dispose），
+          // 防止终局演出 / LOD / 将军环在陷棋态继续写已摘下的象棋缓存棋子。
+          this.hooks.clearXiangqiVisualCache();
           holder.add(this.flipBoardCache || createFlipBoard());
           this.enterFlipState();
         } else {
@@ -311,9 +324,8 @@ export class FlipRuntime {
         this.transitioning = false;
         this.hideModeNegotiate();
         this.hooks.getInput()?.setEnabled?.(true);
-        this.hooks.onModeSwitchNetReset?.();
         this.hooks.syncControls();
-          }
+      }
     });
   }
 
