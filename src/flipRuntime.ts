@@ -573,7 +573,7 @@ export class FlipRuntime {
     return this.commitFlip(cell, piece);
   }
 
-  /** 执行翻牌并播放井盖对开 → 棋子升起 */
+  /** 执行翻牌：井盖自中缝分开与棋子升起同步，棋子升起过程中整座井（含井口环）完全消失 */
   commitFlip(cell: FlipCoord, piece: FlipPiece): boolean {
     if (!this.state || !this.state.applyFlip(cell, piece)) return false;
     this.clearSelection();
@@ -581,27 +581,30 @@ export class FlipRuntime {
     const idx = cell.rank * 4 + cell.file;
     const silo = this.silos.get(idx);
     this.flipBusy = true;
-    const finish = () => {
-      this.refreshCell(cell);
-      this.flipBusy = false;
-      this.updateHud();
-      this.afterAction();
+    let pending = 2;
+    const done = () => {
+      if (--pending === 0) {
+        this.refreshCell(cell);
+        this.flipBusy = false;
+        this.updateHud();
+        this.afterAction();
+      }
     };
-    if (silo) {
-      silo.open(() => {
-        const w = flipToWorld(cell.file, cell.rank);
-        const mesh = createPieceMesh(piece.type, piece.side);
-        mesh.position.set(w.x, -0.55, w.z);
-        mesh.userData.cell = cell;
-        this.hooks.getSceneSys()?.piecesGroup?.add(mesh);
-        this.pieceMeshes.set(idx, mesh);
-        animator.add({
-          duration: 0.34, lock: true, easing: Easing.easeOutCubic,
-          onUpdate: (t: number) => { mesh.position.y = -0.55 * (1 - t); },
-          onComplete: finish
-        });
-      });
-    } else finish();
+    const w = flipToWorld(cell.file, cell.rank);
+    const mesh = createPieceMesh(piece.type, piece.side);
+    mesh.position.set(w.x, -0.55, w.z);
+    mesh.userData.cell = cell;
+    this.hooks.getSceneSys()?.piecesGroup?.add(mesh);
+    this.pieceMeshes.set(idx, mesh);
+    // 棋子升起与井盖对开同帧起步（0.42s 略长于 0.38s 掀盖）：
+    // 升起过程中井盖完整掀开，井口环随盖瓣一并收没。
+    animator.add({
+      duration: 0.42, lock: true, easing: Easing.easeOutCubic,
+      onUpdate: (t: number) => { mesh.position.y = -0.55 * (1 - t); },
+      onComplete: done
+    });
+    if (silo) silo.open(done);
+    else done();
     return true;
   }
 

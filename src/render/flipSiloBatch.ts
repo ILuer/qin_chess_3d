@@ -279,11 +279,14 @@ export function createFlipSiloBatch(): FlipSiloBatch {
             st.shift = SLIDE * t;
             st.scale = Math.max(0.0001, 1 - t);
             st.fade = Math.max(0.001, 1 - t);
+            // 井盖自中缝分开的同时，井口环/井底一并收没，整座井随棋子升起彻底消失
+            st.wellScale = Math.max(0.00001, 1 - t);
             updateInstance(i);
           },
           onComplete: () => {
             st.scale = 0.00001;
             st.fade = 0.001;
+            st.wellScale = 0.00001;
             updateInstance(i);
             if (onReveal) onReveal();
           }

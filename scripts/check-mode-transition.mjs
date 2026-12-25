@@ -125,6 +125,16 @@ const assertEmptyBoardSilo = b => {
     && b.includes('setDrop(file: number, rank: number, y: number)')
     && b.includes('slots[i]!.dropHidden = false;'), '落位须整座井（含井口环）从高处一同显现并下落');
 };
+const assertFlipReveal = (rt, b) => {
+  assert.ok(b.includes('st.wellScale = Math.max(0.00001, 1 - t);')
+    && b.includes('st.wellScale = 0.00001;'),
+    '翻盖过程中井口环/井底须与盖瓣同步收没，整座井（含井盖环）彻底消失');
+  assert.ok(rt.includes('let pending = 2;') && rt.includes('duration: 0.42, lock: true, easing: Easing.easeOutCubic')
+    && rt.includes('mesh.position.y = -0.55 * (1 - t);')
+    && rt.includes('if (silo) silo.open(done);')
+    && rt.indexOf('animator.add({\n      duration: 0.42') < rt.indexOf('if (silo) silo.open(done);'),
+    '井盖自中缝分开与棋子升起须同帧并行，棋子升起过程中井盖完整掀开');
+};
 const assertSequence = rt => {
   assert.ok(rt.indexOf('const exitPieces =') < rt.indexOf("resetSharedStage('mode-switch'"),
     '离场棋子须在共享舞台复位前捕获');
@@ -184,6 +194,8 @@ ok('空棋盘上 32 枚井盖随机错峰细腻落盖（含井口环同落）', 
 ok('井盖整盖（含文字）随视角旋转，yaw 不被局部矩阵清掉', () => assertGlyphYaw(SRC.batch));
 ok('陷棋→象棋井盖随机掀离 + 棋子随机回落入场', () =>
   assertReverseAnim(SRC.trans, SRC.batch));
+ok('翻牌：井盖中缝分开与棋子升起同步，整座井（含井口环）消失', () =>
+  assertFlipReveal(SRC.rt, SRC.batch));
 ok('三段严格串行且终局回滚延后', () => assertSequence(SRC.rt));
 
 okNegative('负样本：普通态起飞缩小棋子必须被拒', () => {
@@ -265,6 +277,17 @@ okNegative('负样本：dispose 释放已翻句柄时复位成可见盖板必须
   const s = all({ batch: SRC.batch.replace('if (st.opened) {\n          // 🔴 已翻开格：refreshCell 释放句柄时绝不能复位成可见盖板',
     'if (false) {\n          // 🔴 已翻开格：refreshCell 释放句柄时绝不能复位成可见盖板') });
   assertReverseAnim(s.trans, s.batch);
+});
+
+okNegative('负样本：井盖开完才升起棋子（串行）必须被拒', () => {
+  const s = all({ rt: SRC.rt.replace('if (silo) silo.open(done);\n    else done();',
+    'if (silo) silo.open(() => { animator.add({ duration: 0.34, onUpdate: () => {}, onComplete: done }); });\n    else done();') });
+  assertFlipReveal(s.rt, SRC.batch);
+});
+
+okNegative('负样本：翻盖后井口环不消失必须被拒', () => {
+  const s = all({ batch: SRC.batch.replace('st.wellScale = Math.max(0.00001, 1 - t);', '') });
+  assertFlipReveal(SRC.rt, s.batch);
 });
 
 okNegative('负样本：终局未先崩解破败棋子就飞井盖必须被拒', () => {
