@@ -4413,7 +4413,7 @@ function startLoop(): void {
       // WebGPU 阴影目标失效（depthTexture=null）会让每帧 render 被跳过 ⇒ 棋盘假卡死；
       // 首次命中即关闭阴影投影并自愈，DOM 与棋盘交互立即恢复。
       const msg = `${err && typeof err === 'object' && 'message' in err ? (err as any).message : ''} ${String(err)}`;
-      if (msg.includes('depthTexture') && sceneSys) {
+      if ((msg.includes('depthTexture') || msg.includes('updateShadow')) && sceneSys) {
         sceneSys.recoverFromShadowError?.();
         try { sceneSys.render(); } catch (e) { console.warn('[MAIN:loop] 阴影自愈后首帧仍异常', e); }
       }

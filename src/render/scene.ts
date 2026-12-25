@@ -509,14 +509,17 @@ export class SceneSystem {
     if (!this._shadowOnDemand) return;   // 回滚模式：保留 three 默认 autoUpdate=true
     try {
       if (this.backend === 'webgpu') {
-        // 🔴 WebGPU r185 阴影目标在切档/切玩法后可能出现 depthTexture=null，
-        //    每帧 needsUpdate 会持续触发 updateShadow 异常 ⇒ 棋盘假卡死。
-        //    WebGPU 后端先关闭主光投影（casters=0 ⇒ shadow pass 整体跳过），
+        // 🔴 WebGPU r185 阴影目标在切档/切玩法/下一局后可能出现 depthTexture=null，
+        //    每帧 updateShadow 抛异常 ⇒ 主循环跳过 render，DOM 正常而棋盘永久冻结。
+        //    WebGPU 后端彻底禁用阴影（casters=0 ⇒ shadow pass 整体跳过），
         //    WebGL 仍保持完整阴影；保留 per-light 分支供策略与门禁校验。
-        if (this.keyLight) this.keyLight.castShadow = false;
+        if (this.renderer && this.renderer.shadowMap) this.renderer.shadowMap.enabled = false;
         for (const k of ['keyLight', 'fillLight', 'headLight', 'rimLight', 'underLight', 'bottomLightR', 'bottomLightB']) {
           const l = (this as any)[k];
-          if (l && l.shadow) { l.shadow.autoUpdate = false; l.shadow.needsUpdate = true; }
+          if (l) {
+            l.castShadow = false;
+            if (l.shadow) { l.shadow.autoUpdate = false; l.shadow.needsUpdate = false; }
+          }
         }
       } else {
         this.renderer.shadowMap.autoUpdate = false;
@@ -535,17 +538,20 @@ export class SceneSystem {
    * 避免「DOM 正常但棋盘画面每帧被跳过」的假卡死。
    */
   recoverFromShadowError(): void {
-    if (this._shadowRecoveryDone) return;
+    // 🔴 必须幂等：一次早退会导致「自愈后切档/下一局又打开阴影」时再也无法自愈，
+    //    房主端从此每帧 depthTexture 异常、画面冻结（DOM 与功能菜单仍正常）。
+    const first = !this._shadowRecoveryDone;
     this._shadowRecoveryDone = true;
     this._shadowOnDemand = false;
-    if (this.keyLight) {
-      this.keyLight.castShadow = false;
-      if (this.keyLight.shadow) {
-        this.keyLight.shadow.needsUpdate = false;
-        this.keyLight.shadow.autoUpdate = false;
+    if (this.renderer && this.renderer.shadowMap) this.renderer.shadowMap.enabled = false;
+    for (const k of ['keyLight', 'fillLight', 'headLight', 'rimLight', 'underLight', 'bottomLightR', 'bottomLightB']) {
+      const l = (this as any)[k];
+      if (l) {
+        l.castShadow = false;
+        if (l.shadow) { l.shadow.needsUpdate = false; l.shadow.autoUpdate = false; }
       }
     }
-    console.warn('[RENDER:scene] 阴影渲染目标失效，已关闭阴影投影以保住画面渲染');
+    if (first) console.warn('[RENDER:scene] 阴影渲染目标失效，已关闭阴影投影以保住画面渲染');
   }
 
   /** 标记阴影需在下一帧重算。reason 仅用于可观测统计（ADR §4）。 */
@@ -1102,8 +1108,12 @@ export class SceneSystem {
   }
 
   setShadowsEnabled(on: boolean): void {
-    this.renderer.shadowMap.enabled = !!on;
-    this.keyLight.castShadow = !!on;
+    // 🔴 WebGPU 后端与已自愈会话永不重开投影：切档 / 重开 / 下一局 / 切玩法
+    //    都会走这里，任何一次把 keyLight.castShadow 翻回 true 都会让 depthTexture
+    //    异常复现并冻结房主端画面。
+    const allow = !!on && this.backend !== 'webgpu' && !this._shadowRecoveryDone;
+    this.renderer.shadowMap.enabled = allow;
+    this.keyLight.castShadow = allow;
     this.scene.traverse((o: any) => { if (o.isMesh && o.material) o.material.needsUpdate = true; });
     // L4a：阴影恢复（H5 升档 / 初始开）时立即按当前距离同步棋子 castShadow，
     // 防止「阴影关闭期间 _pieceShadowsOn 已更新但未落到 mesh」造成的状态漂移。

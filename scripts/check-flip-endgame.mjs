@@ -212,10 +212,16 @@ function assertCombatReuse(rt, main, silo, input, constants, moveAction, capture
 /** ⑩ WebGPU 阴影失效自愈 + 提示层（暗棋上/明棋下）+ 三类棋子状态展示 */
 function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
   const rec = fnBody(scene, 'recoverFromShadowError');
-  check(rec.includes('this._shadowOnDemand = false') && rec.includes('this.keyLight.castShadow = false'),
-    'recoverFromShadowError 必须关闭阴影按需更新与主光投影');
-  const loopCatch = main.slice(main.indexOf('if (msg.includes('), main.indexOf('主循环单帧异常'));
-  check(loopCatch.includes('depthTexture') && loopCatch.includes('recoverFromShadowError'),
+  check(rec.includes('this._shadowOnDemand = false') && rec.includes('l.castShadow = false')
+    && rec.includes('this.renderer.shadowMap.enabled = false'),
+    'recoverFromShadowError 必须关闭阴影按需更新、全灯投影与 shadowMap');
+  check(!rec.includes('if (this._shadowRecoveryDone) return;'),
+    'recoverFromShadowError 必须幂等（禁止一次早退导致二次失效无法自愈）');
+  const enable = fnBody(scene, 'setShadowsEnabled');
+  check(enable.includes("this.backend !== 'webgpu'") && enable.includes('!this._shadowRecoveryDone'),
+    'setShadowsEnabled 必须禁止 WebGPU 与已自愈会话重开投影（防切档/下一局复现 depthTexture）');
+  const loopCatch = main.slice(main.indexOf('// WebGPU 阴影目标失效'), main.indexOf('主循环单帧异常'));
+  check(loopCatch.includes("msg.includes('depthTexture')") && loopCatch.includes('recoverFromShadowError'),
     '主循环捕获 depthTexture 异常必须调用阴影自愈');
   check(effects.includes('setHintLayer(') && effects.includes('_applyHintLayer('),
     'Effects 必须支持落点/击杀提示层级覆写');
@@ -230,8 +236,9 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
   const hud = fnBody(rt, 'updateHud');
   check(hud.includes('renderFlipStates'), 'updateHud 必须通过 hud.renderFlipStates 刷新三类状态');
   // WebGPU 侧根治：初始化即关主光投影，杜绝 updateShadow 读 null.depthTexture
-  check(fnBody(scene, '_initShadowAutoUpdate').includes('this.keyLight.castShadow = false'),
-    'WebGPU 后端初始化必须关闭主光投影（防 depthTexture=null 崩溃）');
+  const initShadow = fnBody(scene, '_initShadowAutoUpdate');
+  check(initShadow.includes('l.castShadow = false') && initShadow.includes('this.renderer.shadowMap.enabled = false'),
+    'WebGPU 后端初始化必须关闭全部灯投影与 shadowMap（防 depthTexture=null 崩溃）');
   // 玩法规则随切换：应用名「列棋」/ 玩法名「象棋」「陷棋」/ 帮助规则双套
   check(html.includes('<title>秦风 · 3D 列棋</title>') && html.includes('>玩法：象棋</button>')
     && html.includes('陷棋（暗棋）'), '页面标题用列棋、玩法按钮用当前玩法名象棋/陷棋');
@@ -413,9 +420,20 @@ okNegative('负样本：迷阵走子退回简易位移（不沿用 CombatDirecto
 });
 
 okNegative('负样本：主循环不处理 depthTexture 阴影异常必须被拒', () => {
-  const m = MAIN.replace("msg.includes('depthTexture')", 'false');
+  const m = MAIN.replace("(msg.includes('depthTexture') || msg.includes('updateShadow'))", 'false');
   assert.notEqual(m, MAIN);
   assert.throws(() => assertLivePlayFixes(RT, m, SCENE, EFFECTS, HTML, HUD), /depthTexture/);
+});
+okNegative('负样本：setShadowsEnabled 允许 WebGPU 重开投影必须被拒', () => {
+  const s = SCENE.replace("this.backend !== 'webgpu' && !this._shadowRecoveryDone", 'true');
+  assert.notEqual(s, SCENE);
+  assert.throws(() => assertLivePlayFixes(RT, MAIN, s, EFFECTS, HTML, HUD), /setShadowsEnabled/);
+});
+okNegative('负样本：阴影自愈一次早退（二次失效无法恢复）必须被拒', () => {
+  const s = SCENE.replace('    const first = !this._shadowRecoveryDone;',
+    '    if (this._shadowRecoveryDone) return;\n    const first = true;');
+  assert.notEqual(s, SCENE);
+  assert.throws(() => assertLivePlayFixes(RT, MAIN, s, EFFECTS, HTML, HUD), /幂等/);
 });
 okNegative('负样本：剩余牌池改用纯文字面板必须被拒', () => {
   const h = HTML.replace('id="flip-remain-row"', 'id="flip-piece-states"');
