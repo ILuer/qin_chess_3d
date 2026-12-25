@@ -696,11 +696,21 @@ export class FlipRuntime {
     try { sessionStorage.setItem(key, bytesToHex(this.myChain.nodeAt(this.myChain.length))); } catch { /* 忽略 */ }
     this.reveals.clear();
     this.pendingIntents.clear();
+    // 🔴 转场途中可能已先收到对端 chain-tip：保留对端链尖/验证器，不随本次 startNetChain 清空
+    const savedTips = this.tips;
+    const savedVerifiers = this.verifiers;
     this.verifiers = { host: null, guest: null };
     this.tips = { host: null, guest: null };
     const seat = this.mySeatOf();
-    if (seat) this.tips[seat] = chainTipHex(this.myChain);
-    if (seat) this.send({ t: 'chain-tip', gameIndex: gi, tip: chainTipHex(this.myChain), from: seat });
+    if (seat) {
+      this.tips[seat] = chainTipHex(this.myChain);
+      const peer = seat === 'host' ? 'guest' : 'host';
+      if (savedTips[peer] && savedVerifiers[peer]) {
+        this.tips[peer] = savedTips[peer];
+        this.verifiers[peer] = savedVerifiers[peer];
+      }
+      this.send({ t: 'chain-tip', gameIndex: gi, tip: chainTipHex(this.myChain), from: seat });
+    }
   }
 
   private send(w: FlipWire): void {

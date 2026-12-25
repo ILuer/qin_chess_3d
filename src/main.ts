@@ -2416,13 +2416,12 @@ function startNextGameLocal(): void {
 /** 收到线协议文本：按 t 分派；观众上行一律拒绝（只读）。 */
 function onNetWire(text: string): void {
   if (!netMode() || net.halted || !net.controller || !net.matchSession) return;
-  // 迷阵协议（封闭联合）：mode-* 可在象棋态提前到达；active 时全部迷阵帧由 flipRuntime 处理
+  // 迷阵协议（封闭联合白名单）：全部合法 FlipWire 均交 flipRuntime；
+  // 🔴 chain-tip 会在棋盘翻转转场途中（active 尚未置真）到达，若按 active 过滤会丢链尖 ⇒ 双端「链节校验失败」。
+  //    handleWire 内部对需要 state 的帧自有 state 判空，不会误处理。
   if (flipRuntime && isFlipWireText(text)) {
-    const fw = decodeFlipWire(text);
-    if (fw && (fw.t === 'mode-propose' || fw.t === 'mode-accept' || fw.t === 'mode-reject' || flipRuntime.active)) {
-      flipRuntime.handleWire(text);
-      return;
-    }
+    flipRuntime.handleWire(text);
+    return;
   }
   if (flipRuntime?.active) return;   // 迷阵态拒绝象棋帧，避免串线
   const wire = decodeMatchWire(text);

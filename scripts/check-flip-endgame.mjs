@@ -246,6 +246,11 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
   check(rt.includes('const seat = w.from;') && rt.includes('this.verifiers[seat] = new ChainVerifier(tipBytes);')
     && rt.includes('vA.canVerify(flipNo, nodeA)'),
     'chain-tip 须按发件座位存验证器，且双源非破坏性预检');
+  check(rt.includes('savedTips[peer] && savedVerifiers[peer]'),
+    'startNetChain 须保留转场途中已收到的对端链尖/验证器');
+  check(main.includes('if (flipRuntime && isFlipWireText(text)) {\n    flipRuntime.handleWire(text);')
+    && !main.includes("fw.t === 'mode-propose' || fw.t === 'mode-accept'"),
+    'onNetWire 不得按 active 过滤 chain-tip（转场途中到达须放行）');
   check(html.includes('id="mode-negotiate"') && html.includes('id="mode-negotiate-title"')
     && html.includes('id="mode-negotiate-status"') && html.includes('正在协商……'),
     '联机玩法协商浮层须含「切换玩法：玩法名称」与「正在协商……」');
