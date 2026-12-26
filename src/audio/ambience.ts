@@ -17,6 +17,7 @@
 import { SFX } from './sfx.ts';
 import { AMBIENT_LAYERS, TENSION_WEIGHTS, TENSION_MAP, AMBIENT_BEDS } from './recipes.ts';
 import { getSample, loadSample } from './sampleBank.ts';
+import { decideAmbientStart } from './ambientPolicy.ts';
 
 /* --------------------------------------------------------------------------
  * 0. 常量
@@ -156,11 +157,13 @@ export class AmbienceSystem {
   start(): boolean | void {
     if (this._active) return;
     const i = _int();
-    if (!i.ready) return false;
+    const _st = (i && i.settings && typeof i.settings === 'object') ? i.settings : {};
+    const _dec = decideAmbientStart({ active: this._active, ready: !!i.ready, enabled: !!_st.ambient });
+    if (_dec === 'not-ready') return false;
 
     // 默认开启；🔴 已关闭时直接不建层、不置 _active、不加载任何环境采样床
-    this._enabled = i.settings.ambient;
-    if (!this._enabled) return false;
+    this._enabled = !!_st.ambient;
+    if (_dec === 'disabled') return false;
 
     this._buildLayers();
     this._active = true;

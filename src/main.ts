@@ -52,6 +52,7 @@ import { createBoard, createEnvironment } from './render/boardMesh.ts';
 import { getMaterials, disposeMaterials } from './render/materials.ts';
 import { SFX } from './audio/sfx.ts';
 import { AmbienceSystem } from './audio/ambience.ts';
+import { shouldStartAmbientOnGesture, nextAmbientEnabled } from './audio/ambientPolicy.ts';
 import * as recipes from './audio/recipes.ts';
 // T-002：P2P 纯逻辑层（不 import Three.js；WebRTC 只做薄适配）
 import {
@@ -924,7 +925,7 @@ function toggleAmbient(): void {
   // 首次手势前也可能点设置：惰性初始化音频，但关闭态绝不 start()/建层/加载环境采样
   SFX.init();
   if (!ambience) ambience = new AmbienceSystem();
-  const on = !SFX.isAmbient();
+  const on = nextAmbientEnabled(SFX.isAmbient());
   // 先落持久化真源，再 setEnabled：setEnabled(true) 内部惰性 start() 会读 settings.ambient
   SFX.setAmbient(on);
   ambience.setEnabled(on);
@@ -3763,7 +3764,7 @@ async function boot(): Promise<void> {
   const audioInit = () => {
     SFX.init();
     // 🔴 仅当持久化环境音开关为真才实例化并 start；关闭态不加载任何 ambient 采样床
-    if (SFX.isAmbient()) {
+    if (shouldStartAmbientOnGesture(SFX.isAmbient())) {
       if (!ambience) ambience = new AmbienceSystem();
       if (!ambience._active) ambience.start();
     }
