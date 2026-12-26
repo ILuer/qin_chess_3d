@@ -686,7 +686,7 @@ export class SignalingSession {
 // ---------------------------------------------------------------------------
 
 import { netDiag } from './diagnostics.ts';
-import { filterSdpToGlobalIpv6 } from './ipv6.ts';
+import { buildLocalSdp, localSdpIpv6Stats } from './localSdp.ts';
 
 /** 惰性构造原生 RTCPeerConnection；无 WebRTC 时抛 NO_WEBRTC，绝不用 TURN 兜底。 */
 export function createPeerConnection(stunUrls: ReadonlyArray<string> = STUN_SERVERS): RTCPeerConnection {
@@ -767,9 +767,8 @@ function waitIceGathering(pc: RTCPeerConnection, onDone?: (elapsedMs: number, ti
  * filterSdpToGlobalIpv6 仅用于统计全局 IPv6 候选数供 netDiag 观测，不改写 SDP。
  */
 function observeLocalSdp(sdp: string): string {
-  const r = filterSdpToGlobalIpv6(sdp);
-  netDiag.setIpv6Filter(r.stats);
-  return sdp;
+  netDiag.setIpv6Filter(localSdpIpv6Stats(sdp));
+  return buildLocalSdp(sdp);
 }
 
 /** 独立 IM 通道标签：与主通道 qin-move 共用同一 PC / 同一次 SDP 握手 / 同一份连接码。 */
