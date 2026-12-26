@@ -15,6 +15,10 @@ import {
   VOICE_SAMPLE_RATE, VOICE_MAX_MS
 } from '../voiceClip.ts';
 import { announce, trapFocus, type FocusTrapHandle } from './a11y.ts';
+import {
+  micErrorCopy, shouldCaptureVoicePointer, negotiateVoiceRecorder,
+  markVoiceCancel, consumeVoiceDiscard, type VoiceCancelState
+} from './voiceUiPolicy.ts';
 
 const $ = (sel: string, root: Document = document): any => root.querySelector(sel);
 const $$ = (sel: string, root: Document = document): any[] => Array.from(root.querySelectorAll(sel));
@@ -416,7 +420,7 @@ export class HUD {
   _voiceChunks: Blob[] = [];
   _voiceStartAt = 0;
   _voiceRecording = false;
-  _voiceDiscard = false;    // pointercancel 取消本次录音：不发送
+  _voiceCancelState: VoiceCancelState = { discard: false };    // pointercancel 取消本次录音：不发送
   _voiceTimer: ReturnType<typeof setTimeout> | null = null;
   _voiceCtx: AudioContext | null = null;
   _voiceSource: AudioBufferSourceNode | null = null;
@@ -2026,7 +2030,9 @@ export class HUD {
       if (!btn) return;
       btn.addEventListener('pointerdown', (ev: PointerEvent) => {
         ev.preventDefault();
-        try { btn.setPointerCapture?.(ev.pointerId); } catch (e) { /* 老浏览器降级 */ }
+        if (shouldCaptureVoicePointer(ev)) {
+          try { btn.setPointerCapture?.(ev.pointerId); } catch (e) { /* 老浏览器降级 */ }
+        }
         void this.startVoiceRecord();
       });
       btn.addEventListener('pointerup', (ev: Event) => { ev.preventDefault(); this.stopVoiceRecord(); });
@@ -2702,14 +2708,7 @@ export class HUD {
       stream = await md.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
     } catch (e) {
       const name = String((e as { name?: string })?.name || '');
-      const msg = (name === 'NotAllowedError' || name === 'SecurityError')
-        ? '麦克风权限被拒绝：请在地址栏站点权限里允许麦克风后重试'
-        : (name === 'NotFoundError' || name === 'OverconstrainedError')
-          ? '未检测到可用的麦克风设备'
-          : name === 'NotReadableError'
-            ? '麦克风被其它应用占用，请关闭后重试'
-            : '无法使用麦克风：请检查浏览器麦克风权限';
-      this.showToast(msg, 'warn', 3.2);
+      this.showToast(micErrorCopy(name), 'warn', 3.2);
       return;
     }
     // 在用户手势内解锁音频上下文
@@ -2717,17 +2716,13 @@ export class HUD {
     try { await ctx?.resume(); } catch (e) { /* 忽略 */ }
     // 编码协商：桌面 Chrome/Android 多为 webm/opus；iOS Safari 仅 mp4(AAC/Opus)；旧 Firefox 走 ogg。
     // 逐个 isTypeSupported + 实际构造兜底（探测通过但构造抛错的环境也存在）。
-    const mimes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/ogg;codecs=opus'];
-    let rec: MediaRecorder | null = null;
-    for (const t of mimes) {
-      try {
-        if (typeof (MediaRecorder as any).isTypeSupported === 'function' && !(MediaRecorder as any).isTypeSupported(t)) continue;
-      } catch (e) { /* 无法探测则直接尝试构造 */ }
-      try { rec = new MediaRecorder(stream, { mimeType: t }); break; } catch (e) { rec = null; }
-    }
-    if (!rec) {
-      try { rec = new MediaRecorder(stream); } catch (e) { rec = null; }
-    }
+    const rec = negotiateVoiceRecorder<MediaRecorder>({
+      isSupported: (t) => {
+        if (typeof (MediaRecorder as any).isTypeSupported === 'function') return (MediaRecorder as any).isTypeSupported(t);
+        return true;
+      },
+      create: (t) => (t ? new MediaRecorder(stream, { mimeType: t }) : new MediaRecorder(stream))
+    });
     if (!rec) {
       try { stream.getTracks().forEach(t => t.stop()); } catch (e2) { /* 忽略 */ }
       this.showToast('无法启动录音：当前浏览器不支持可用的录音格式，请改用文字/快捷发言', 'warn', 3.2);
@@ -2765,7 +2760,7 @@ export class HUD {
   private cancelVoiceRecord(): void {
     if (this._voiceTimer) { clearTimeout(this._voiceTimer); this._voiceTimer = null; }
     if (!this._voiceRecording) return;
-    this._voiceDiscard = true;
+    markVoiceCancel(this._voiceCancelState);
     this._voiceRecording = false;
     this.setVoiceRecordingUI(false);
     try {
@@ -2775,7 +2770,7 @@ export class HUD {
   }
 
   private async finishVoiceRecord(): Promise<void> {
-    const discard = this._voiceDiscard; this._voiceDiscard = false;
+    const discard = consumeVoiceDiscard(this._voiceCancelState);
     const chunks = this._voiceChunks; this._voiceChunks = [];
     const stream = this._voiceStream; this._voiceStream = null;
     const rec = this._voiceRecorder; this._voiceRecorder = null;
@@ -2856,7 +2851,7 @@ export class HUD {
       try { this._voiceRecorder?.stop?.(); } catch (e) { /* 忽略 */ }
       try { this._voiceStream?.getTracks?.().forEach((t: MediaStreamTrack) => t.stop()); } catch (e) { /* 忽略 */ }
     }
-    this._voiceRecorder = null; this._voiceStream = null; this._voiceChunks = []; this._voiceDiscard = false;
+    this._voiceRecorder = null; this._voiceStream = null; this._voiceChunks = []; this._voiceCancelState.discard = false;
     this.setVoiceRecordingUI(false);
     this._voiceMsgs.clear();
     this.setImTab('chat');

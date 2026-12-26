@@ -1,8 +1,13 @@
 /**
- * check-voice.mjs —— 语音消息门禁（编解码 / 密文往返 / 身份绑定 / 容量上限 / 落盘剥离）
+ * check-voice.mjs —— 语音消息门禁（编解码 / 密文往返 / 身份绑定 / 容量上限 / 落盘剥离 / UI 策略）
+ *
+ * 判据口径变更（G-14 / T-16，2026-12-27）：hud.ts 源码文本断言 → src/ui/voiceUiPolicy.ts 行为断言
+ * + 极窄 DOM 事件接线锚点；负样本注入坏策略到同一断言函数。
  * 纯逻辑（不触网、不碰 DOM），node 可直接导入。
  */
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES,
   encodeMuLawPcm, muLawToFloat32, downmixResampleToInt16, linearToMuLaw, muLawToLinear
@@ -10,11 +15,19 @@ import {
 import { ChatSession } from '../src/chatSession.ts';
 import { ChatStore, decodeChatWire, encodeChatWire } from '../src/net/chat.ts';
 import { deriveIdentity } from '../src/identity.ts';
+import {
+  VOICE_RECORDER_MIMES, micErrorCopy, shouldCaptureVoicePointer,
+  negotiateVoiceRecorder, markVoiceCancel, consumeVoiceDiscard
+} from '../src/ui/voiceUiPolicy.ts';
 
-let pass = 0;
+let pass = 0, neg = 0;
 function ok(name, fn) {
-  try { fn(); pass++; console.log('  ✅ ' + name); }
-  catch (e) { console.error('  ❌ ' + name + '\n     ' + (e.stack || e.message)); process.exitCode = 1; }
+  try { fn(); pass++; console.log('  ✅ [pos] ' + name); }
+  catch (e) { console.error('  ❌ [pos] ' + name + '\n     ' + (e.stack || e.message)); process.exitCode = 1; }
+}
+function okNeg(name, fn) {
+  try { fn(); neg++; console.log('  ✅ [neg] ' + name); }
+  catch (e) { console.error('  ❌ [neg] ' + name + '\n     ' + (e.stack || e.message)); process.exitCode = 1; }
 }
 class MemStore {
   constructor() { this.m = new Map(); }
@@ -37,7 +50,6 @@ ok('μ-law 编解码：正弦波往返失真在可接受范围（相关系数 > 
   assert.equal(enc.length, n);
   assert.equal(enc.every(b => b >= 0 && b <= 255), true);
   const dec = muLawToFloat32(enc);
-  // 相关系数
   let sx = 0, sy = 0, sxy = 0, sxx = 0, syy = 0;
   for (let i = 0; i < n; i++) {
     const x = pcm[i] / 32768, y = dec[i];
@@ -51,7 +63,7 @@ ok('μ-law 编解码：正弦波往返失真在可接受范围（相关系数 > 
 
 ok('重采样：立体声 48k → 8k 单声道，长度受 VOICE_MAX_MS 封顶且不超 VOICE_MAX_BYTES', () => {
   const srcRate = 48000;
-  const chL = new Float32Array(srcRate * 16);  // 16 秒 > 15 秒上限
+  const chL = new Float32Array(srcRate * 16);
   const chR = new Float32Array(srcRate * 16);
   for (let i = 0; i < chL.length; i++) { chL[i] = 0.2 * Math.sin(i / 10); chR[i] = chL[i]; }
   const pcm = downmixResampleToInt16([chL, chR], srcRate, VOICE_MAX_MS);
@@ -84,7 +96,6 @@ function makePair(storage) {
   const storeB = new ChatStore(storage, idGuest.storageKey, idGuest.uid);
   const host = new ChatSession({ role: 'host', identity: idHost, nick: '甲', gameIndex: 1, initiator: true, trustedUids: new Set(), store: storeA });
   const guest = new ChatSession({ role: 'guest', identity: idGuest, nick: '乙', gameIndex: 1, initiator: false, trustedUids: new Set(), store: storeB });
-  // 握手：host hello → guest 回 hello+kem → host 收
   const h = host.kick();
   const g = guest.onWire(h.wires[0]);
   for (const w of g.wires) host.onWire(w);
@@ -114,7 +125,6 @@ ok('语音发送/接收：E2EE 往返、弹幕消息带 voiceMs/voiceData、seq 
   assert.equal(vm.text, '[语音]');
   assert.deepEqual(Array.from(Buffer.from(vm.voiceData, 'base64url')), Array.from(mulaw), '音频字节往返一致');
   assert.equal(storeB.list().length, 1, 'guest 落库');
-  // 文字与语音共用 seq：文字随后的 seq 继续递增，重投被去重
   const txt = host.send('文字后', gate);
   assert.equal(decodeChatWire(txt.wires[0]).seq, 1, 'seq 与语音共用递增');
   const dup = guest.onWire(sent.wires[0]);
@@ -127,7 +137,6 @@ ok('语音落盘剥离音频：刷新后仅保留 voiceMs 记录、无 voiceData
   const mulaw = encodeMuLawPcm(new Int16Array(1600).fill(1000));
   const sent = guest.sendVoice(mulaw, 200, gate);
   host.onWire(sent.wires[0]);
-  // host 的 store 持久化后重载
   const hostStore = new ChatStore(storage, idHost.storageKey, idHost.uid);
   const list = hostStore.list();
   assert.equal(list.length, 1);
@@ -167,33 +176,99 @@ ok('容量/角色边界：超上限拒绝、空内容拒绝、观战席拒绝；
   assert.equal(relay, null, '语音不转成文字 relay 给观战');
 });
 
-// —— 按住说话的跨端健壮性（静态源码断言：HUD 触屏/浏览器兼容路径）——
-import { readFileSync } from 'node:fs';
-import path from 'node:path';
+// —— 按住说话 / 录音协商 / 麦克风错误：行为断言取代 hud.ts 文本扫描 ——
+function assertVoicePointerPolicy(policy = { shouldCaptureVoicePointer, markVoiceCancel, consumeVoiceDiscard }) {
+  const capture = policy.shouldCaptureVoicePointer;
+  assert.equal(capture({ pointerId: 7 }), true, '有效 pointerId 必须捕获指针');
+  assert.equal(capture({}), false, '无 pointerId 不得调用 setPointerCapture');
+  assert.equal(capture({ pointerId: NaN }), false);
+  const state = { discard: false };
+  policy.markVoiceCancel(state);
+  assert.equal(state.discard, true, 'pointercancel 必须置取消标志');
+  assert.equal(policy.consumeVoiceDiscard(state), true, 'finishVoiceRecord 必须读到取消');
+  assert.equal(state.discard, false, '取消标志必须一次性消费，不泄漏到下次录音');
+  assert.equal(policy.consumeVoiceDiscard(state), false);
+}
+
+function assertRecorderMimePolicy(policy = { VOICE_RECORDER_MIMES, micErrorCopy, negotiateVoiceRecorder }) {
+  const mimes = policy.VOICE_RECORDER_MIMES;
+  assert.ok(mimes.includes('audio/mp4;codecs=mp4a.40.2'), 'mime 列表应包含 iOS 的 mp4/AAC');
+  assert.ok(mimes.includes('audio/webm;codecs=opus') && mimes.includes('audio/ogg;codecs=opus'), '应覆盖 webm/ogg');
+  const copy = policy.micErrorCopy;
+  assert.match(copy('NotAllowedError'), /权限被拒绝/);
+  assert.match(copy('SecurityError'), /权限被拒绝/);
+  assert.match(copy('NotFoundError'), /未检测到/);
+  assert.match(copy('NotReadableError'), /占用/);
+  assert.match(copy('SomeUnknownError'), /无法使用麦克风/);
+  // isTypeSupported 通过但构造抛错 → 继续下一候选；全部失败 → 默认构造兜底
+  const calls = [];
+  const okRec = policy.negotiateVoiceRecorder({
+    isSupported: t => t !== 'audio/webm;codecs=opus',
+    create: t => { calls.push(t); if (t === 'audio/webm') throw new Error('ctor failed'); return t ? { mime: t } : { mime: 'default' }; }
+  });
+  assert.equal(okRec.mime, 'audio/mp4;codecs=mp4a.40.2', '探测通过后仍要实际构造兜底');
+  const fallback = policy.negotiateVoiceRecorder({
+    isSupported: () => false,
+    create: t => { calls.push(t); return t ? null : { mime: 'default' }; }
+  });
+  assert.equal(fallback.mime, 'default', '全部 mime 失败后应回退默认构造');
+  const none = policy.negotiateVoiceRecorder({ isSupported: () => true, create: () => null });
+  assert.equal(none, null, '无可用格式应返回 null');
+}
+
+ok('按住说话：pointerdown 捕获指针 + pointercancel 取消标志一次性消费', () => assertVoicePointerPolicy());
+ok('录音格式协商：覆盖 iOS mp4 / webm / ogg，构造兜底与默认回退', () => assertRecorderMimePolicy());
+ok('麦克风错误按 name 区分文案（拒绝权限/无设备/被占用）', () => assertRecorderMimePolicy());
+
 function loadHud() {
   for (const p of [path.resolve(process.cwd(), 'src/ui/hud.ts'), path.resolve(process.cwd(), 'qin-chess-3d/src/ui/hud.ts')]) {
-    try { return readFileSync(p, 'utf8'); } catch (e) { /* 试下一个 */ }
+    try { return fs.readFileSync(p, 'utf8'); } catch (e) { /* 试下一个 */ }
   }
   throw new Error('找不到 src/ui/hud.ts');
 }
-const hudSrc = loadHud();
 
-ok('按住说话：pointerdown 捕获指针（手指滑出按钮也能正确松开发送），pointercancel 取消不误发', () => {
-  assert.match(hudSrc, /setPointerCapture\?\.\(ev\.pointerId\)/, '必须 setPointerCapture，避免滑出按钮后录到 15s 上限');
-  assert.match(hudSrc, /pointercancel[\s\S]{0,80}cancelVoiceRecord\(\)/, 'pointercancel 应走取消而非发送');
-  assert.match(hudSrc, /const discard = this\._voiceDiscard;/, '取消标志必须在 finishVoiceRecord 生效');
+ok('接线锚点：hud.ts 的 pointerup / pointercancel 分别走停止与取消', () => {
+  const src = loadHud();
+  assert.match(src, /setPointerCapture\?\.\(ev\.pointerId\)/, 'pointerdown 须捕获指针');
+  assert.match(src, /pointercancel[\s\S]{0,80}cancelVoiceRecord\(\)/, 'pointercancel 应走取消而非发送');
+  assert.match(src, /markVoiceCancel\(this\._voiceCancelState\)/, '取消须走策略');
+  assert.match(src, /consumeVoiceDiscard\(this\._voiceCancelState\)/, '发送前须消费取消标志');
+  assert.match(src, /negotiateVoiceRecorder<MediaRecorder>/, '录音格式须走策略');
+  assert.match(src, /micErrorCopy\(name\)/, '错误文案须走策略');
 });
 
-ok('录音格式协商：覆盖 iOS audio/mp4 与 webm/ogg，并逐个实际构造兜底', () => {
-  assert.ok(hudSrc.includes("'audio/mp4;codecs=mp4a.40.2'"), 'mime 列表应包含 iOS 的 mp4/AAC');
-  assert.match(hudSrc, /try \{ rec = new MediaRecorder\(stream, \{ mimeType: t \}\); break; \}/, 'isTypeSupported 通过后仍要 try 构造兜底');
-  assert.match(hudSrc, /if \(!rec\) \{[\s\S]{0,120}new MediaRecorder\(stream\)/, '全部 mime 失败后应回退默认构造');
+// —— 负样本：坏策略注入同一断言函数必须被拒 ——
+okNeg('neg: 无 pointerId 仍放行指针捕获必须被拒', () => {
+  const leaky = { ...{ shouldCaptureVoicePointer, markVoiceCancel, consumeVoiceDiscard }, shouldCaptureVoicePointer: () => true };
+  assert.throws(() => assertVoicePointerPolicy(leaky), /无 pointerId/);
+});
+okNeg('neg: 取消标志未一次性消费必须被拒', () => {
+  const leaky = { shouldCaptureVoicePointer, markVoiceCancel, consumeVoiceDiscard: () => true };
+  assert.throws(() => assertVoicePointerPolicy(leaky), /一次性消费/);
+});
+okNeg('neg: mime 列表漏 iOS mp4/AAC 必须被拒', () => {
+  const leaky = { ...{ VOICE_RECORDER_MIMES, micErrorCopy, negotiateVoiceRecorder },
+    VOICE_RECORDER_MIMES: VOICE_RECORDER_MIMES.filter(m => !m.includes('mp4')) };
+  assert.throws(() => assertRecorderMimePolicy(leaky), /iOS/);
+});
+okNeg('neg: 麦克风权限拒绝文案丢失必须被拒', () => {
+  const leaky = { VOICE_RECORDER_MIMES, micErrorCopy: () => '无法使用麦克风', negotiateVoiceRecorder };
+  assert.throws(() => assertRecorderMimePolicy(leaky), /权限被拒绝/);
+});
+okNeg('neg: 探测通过即构造、不做构造兜底必须被拒', () => {
+  const leaky = { VOICE_RECORDER_MIMES, micErrorCopy,
+    negotiateVoiceRecorder: p => { for (const t of VOICE_RECORDER_MIMES) if (!p.isSupported || p.isSupported(t)) { try { return p.create(t); } catch { return null; } } return null; } };
+  assert.throws(() => assertRecorderMimePolicy(leaky));
+});
+okNeg('neg: 全部 mime 失败后无默认回退必须被拒', () => {
+  const leaky = { VOICE_RECORDER_MIMES, micErrorCopy, negotiateVoiceRecorder: p => {
+    for (const t of VOICE_RECORDER_MIMES) {
+      try { if (p.isSupported && !p.isSupported(t)) continue; } catch {}
+      try { const r = p.create(t); if (r) return r; } catch {}
+    }
+    return null;
+  } };
+  assert.throws(() => assertRecorderMimePolicy(leaky));
 });
 
-ok('麦克风错误按 name 区分文案（拒绝权限/无设备/被占用）', () => {
-  assert.ok(hudSrc.includes('NotAllowedError'), '应识别权限拒绝');
-  assert.ok(hudSrc.includes('NotFoundError'), '应识别无麦克风设备');
-  assert.ok(hudSrc.includes('NotReadableError'), '应识别设备被占用');
-});
-
-console.log(`\nVOICE: ${pass} passed`);
+console.log(`\nVOICE: ${pass} passed / ${neg} neg passed`);
