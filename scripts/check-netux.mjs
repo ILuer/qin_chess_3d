@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
- * check-netux.mjs —— 联机面板交互契约门禁（根治二维码消失/重开按钮消失的 UX 事故）。
+ * check-netux.mjs —— 联机面板交互契约门禁（G-09 / T-15 迁移，2026-12-27）
  *
+ * 判据口径变更：main.ts 源码正则 → src/net/roomFlow.ts 行为断言 + DOM/导入边界锚点。
  * 背景：net-quick（二维码/链接）曾嵌在 net-code-modal 浮层内部，
  * signal-connecting 阶段 modalVisible=false 会强制关浮层，二维码与「重新打开」一起消失；
  * 重开按钮又错误绑定到 modalVisible，导致用户只剩「重连」一条路找回二维码。
- *
  * 本门禁锁两条契约：
  *  1) 阶段语义：reopenVisible 是独立真源，浮层无码内容的阶段不得显示重开按钮；
  *  2) DOM 结构：net-quick 必须位于 net-panel 内、net-code-modal 之外。
@@ -14,11 +14,20 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { computeNetPhaseView } from '../src/ui/hud.ts';
+import { SIG_CTRL_HELLO } from '../src/net/signalTransport.ts';
+import {
+  reconnectViaSignal, inheritRoomId, isHostBroken, planHostOnHello,
+  shouldSpectatorAutoJoin, shouldAutoAcceptSpectatorJoin, planAttachRoomLink
+} from '../src/net/roomFlow.ts';
 
-let pass = 0;
+let pos = 0, neg = 0;
 function ok(name, fn) {
-  try { fn(); console.log(`  ✓ ${name}`); pass++; }
-  catch (e) { console.error(`  ✗ ${name}\n    ${e.message}`); process.exitCode = 1; }
+  try { fn(); pos++; console.log(`  ✓ [pos] ${name}`); }
+  catch (e) { console.error(`  ✗ [pos] ${name}\n    ${e.message}`); process.exitCode = 1; }
+}
+function okNeg(name, fn) {
+  try { fn(); neg++; console.log(`  ✓ [neg] ${name}`); }
+  catch (e) { console.error(`  ✗ [neg] ${name}\n    ${e.message}`); process.exitCode = 1; }
 }
 console.log('[netux] 联机面板交互契约');
 
@@ -56,25 +65,24 @@ ok('signal-connecting 关浮层不再连带决定重开按钮（两真源解耦�
   const v = computeNetPhaseView('signal-connecting');
   assert.equal(v.modalVisible, false, '信令阶段不自动弹浮层');
   assert.equal(v.reopenVisible, false, '重开按钮由独立真源决定，与 modalVisible 解耦');
-  // 关键回归断言：二者不再是同一个字段的镜像（历史 bug 把它们写死成同一个值）
   const ready = computeNetPhaseView('host-code-ready');
   assert.equal(ready.modalVisible, ready.reopenVisible, '发码阶段二者恰同为 true，但语义独立');
 });
 
 // —— 2) DOM 结构：二维码区必须在常驻面板内、浮层之外 ——
-function loadHtml() {
+function loadFile(rel) {
   const candidates = [
-    path.resolve(process.cwd(), 'index.html'),
-    path.resolve(process.cwd(), 'qin-chess-3d', 'index.html')
+    path.resolve(process.cwd(), rel),
+    path.resolve(process.cwd(), 'qin-chess-3d', rel)
   ];
   for (const p of candidates) {
     try { return fs.readFileSync(p, 'utf8'); } catch (e) { /* 试下一个 */ }
   }
-  throw new Error(`找不到 index.html（尝试：${candidates.join(', ')}）`);
+  throw new Error(`找不到 ${rel}（尝试：${candidates.join(', ')}）`);
 }
 
 ok('DOM：net-quick 位于 net-panel 内、net-code-modal 之外', () => {
-  const html = loadHtml();
+  const html = loadFile('index.html');
   const panel = html.indexOf('id="net-panel"');
   const quick = html.indexOf('id="net-quick"');
   const modal = html.indexOf('id="net-code-modal"');
@@ -86,15 +94,14 @@ ok('DOM：net-quick 位于 net-panel 内、net-code-modal 之外', () => {
 });
 
 ok('DOM：浮层内只保留对局码/发码区，不再含 net-quick', () => {
-  const html = loadHtml();
-  const modal = html.indexOf('id="net-code-modal"');
-  const after = html.slice(modal);
+  const html = loadFile('index.html');
+  const after = html.slice(html.indexOf('id="net-code-modal"'));
   assert.equal(after.includes('id="net-quick"'), false, '浮层内不得再嵌二维码区');
   assert.ok(after.includes('id="net-code-field"'), '浮层仍应保留贴码区用于手动换码');
 });
 
 ok('DOM：邀请类型切换（对战 / 观战）在 net-quick 内、二维码之前', () => {
-  const html = loadHtml();
+  const html = loadFile('index.html');
   const quick = html.indexOf('id="net-quick"');
   const tabs = html.indexOf('id="net-room-role"');
   const qr = html.indexOf('id="net-qr-box"');
@@ -104,48 +111,8 @@ ok('DOM：邀请类型切换（对战 / 观战）在 net-quick 内、二维码�
     '必须同时提供对战/观战两种邀请角色');
 });
 
-function loadSrc(rel) {
-  const candidates = [
-    path.resolve(process.cwd(), rel),
-    path.resolve(process.cwd(), 'qin-chess-3d', rel)
-  ];
-  for (const p of candidates) {
-    try { return fs.readFileSync(p, 'utf8'); } catch (e) { /* 试下一个 */ }
-  }
-  throw new Error(`找不到 ${rel}`);
-}
-
-ok('源码：观战链接自动加入 + 重连复用公共信令（无信令才回退手动码）', () => {
-  const main = loadSrc('src/main.ts');
-  assert.match(main, /async function netSpectatorJoinRequest\(/, '缺少观战加入请求入口（链接自动加入/重连共用）');
-  assert.match(main, /const viaSignal = !!net\.signalTransport/, '重连必须区分公共信令与离线手动两条路径');
-  // 房主重连：新 offer 经现有 transport 发布
-  assert.match(main, /if \(viaSignal\) \{\s*net\.publishedOfferCode = code;\s*net\.signalTransport\?\.publish\(code\);/, '房主重连应自动发布新 offer');
-  // 客人重连：发 HELLO 让房主重发/重连
-  assert.match(main, /else if \(role === 'guest'\) \{\s*if \(viaSignal\) \{[\s\S]{0,200}SIG_CTRL_HELLO/, '客人重连应发 HELLO 请求新房主 offer');
-  // 房主收到 HELLO 时若自身已断线/停局，自动重走握手而不是只重发旧 offer
-  assert.match(main, /const hostBroken = [\s\S]{0,200}if \(hostBroken\) \{\s*if \(!netReconnecting\) void netReconnect\(\);/, '房主断线时收到 HELLO 应自动重连');
-  // 观众在信令连上后自动发加入请求，无需手动贴码
-  assert.match(main, /role === 'spectator' && !net\.publishedOfferCode[\s\S]{0,200}netSpectatorJoinRequest\(\)/, '观战链接订阅成功后应自动发加入请求');
-  // 新会话必须带 roomId，否则 answer/join-answer 的自动帧门禁会被整类丢弃
-  assert.match(main, /const fresh = new SignalingSession\(\{[\s\S]{0,220}roomId: net\.roomId \?\? undefined/, '重连新会话必须继承 roomId');
-});
-
-ok('源码：房主自动接入观众与手动接入同语义，且不污染 controller 总线', () => {
-  const main = loadSrc('src/main.ts');
-  const start = main.indexOf('async function netAutoAcceptSpectator');
-  assert.ok(start >= 0, '缺少 netAutoAcceptSpectator');
-  const rest = main.slice(start);
-  const end = rest.search(/\r?\n}\r?\n/);   // CRLF/LF 兼容：merge(main) 后 main.ts 行尾为 CRLF
-  const fn = end > 0 ? rest.slice(0, end) : rest;
-  assert.equal(/wireNetSession\(/.test(fn), false, '自动接入观众不得 wireNetSession（会给共享 controller.bus 叠加 net:move 监听导致重复发包）');
-  assert.ok(fn.includes('wireSpectatorSession(link)'), '自动接入观众应只订阅本席位错误');
-  assert.ok(fn.includes('link.ready = true'), '自动接入观众连通后必须置 ready');
-  assert.ok(fn.includes("t: 'session'"), '自动接入观众连通后必须推送权威快照');
-});
-
-ok('源码：扫码加入按钮位于「加入对局」右侧，扫码浮层含视频与回退入口', () => {
-  const html = loadHtml();
+ok('DOM：扫码加入按钮位于「加入对局」右侧，扫码浮层含视频与回退入口', () => {
+  const html = loadFile('index.html');
   const roles = html.indexOf('id="net-roles"');
   const guest = html.indexOf('data-role="guest"');
   const scan = html.indexOf('id="btn-net-scan"');
@@ -157,15 +124,119 @@ ok('源码：扫码加入按钮位于「加入对局」右侧，扫码浮层含�
   assert.ok(html.includes('id="ic-scan"'), '缺少扫码图标 symbol');
 });
 
-ok('源码：扫码走动态 import（不增首屏体积），识别文本交 main 解析房间协议', () => {
-  const hud = loadSrc('src/ui/hud.ts');
-  const main = loadSrc('src/main.ts');
-  assert.match(hud, /await import\('\.\.\/qrScan\.ts'\)/, 'hud 必须动态 import qrScan（懒加载 chunk）');
-  assert.equal(/^import[^\n]*qrScan/m.test(hud), false, 'hud 不得静态 import qrScan');
-  assert.equal(/jsqr|qrScan/.test(main.split('\n').filter(l => /^import\s/.test(l)).join('\n')), false, 'main 不得静态 import qrScan/jsqr');
-  assert.match(main, /onNetScanText: \(text: string\) => netHandleScannedText\(text\)/, 'main 必须接线扫码文本回调');
-  assert.match(main, /function netHandleScannedText[\s\S]{0,240}parseRoomQrText\(text\)/, '扫码文本必须先经 parseRoomQrText 协议解析');
-  assert.match(main, /function attachRoomLinkToCurrent[\s\S]{0,900}startSignalTransport\(target\)/, '已选角未连接时扫码应接入当前会话并自动走信令');
+// —— 3) 行为断言：入房/重连/HELLO/观战自动加入/扫码接入 ——
+function assertReconnectFlow(flow = { reconnectViaSignal, inheritRoomId }) {
+  const via = flow.reconnectViaSignal;
+  const inherit = flow.inheritRoomId;
+  assert.equal(via({ signalTransport: {}, roomId: 'r1', roomSecret: 's1' }), true, '信令三要素齐备应走公共信令');
+  assert.equal(via({ signalTransport: null, roomId: 'r1', roomSecret: 's1' }), false, '无 transport 必须回退手动码');
+  assert.equal(via({ signalTransport: {}, roomId: null, roomSecret: 's1' }), false, '无 roomId 必须回退手动码');
+  assert.equal(via({ signalTransport: {}, roomId: 'r1', roomSecret: '' }), false, '无 roomSecret 必须回退手动码');
+  assert.equal(inherit('room-42'), 'room-42', '重连新会话必须继承 roomId');
+  assert.equal(inherit(null), undefined, '无 roomId 时不传 roomId');
+  assert.equal(inherit(undefined), undefined);
+}
+
+function assertHostHelloFlow(flow = { isHostBroken, planHostOnHello }) {
+  const broken = flow.isHostBroken;
+  const plan = flow.planHostOnHello;
+  assert.equal(broken({ halted: true, disconnected: false, sessionState: 'connected', ready: true }), true);
+  assert.equal(broken({ halted: false, disconnected: true, sessionState: 'connected', ready: true }), true);
+  assert.equal(broken({ halted: false, disconnected: false, sessionState: 'disconnected', ready: true }), true);
+  assert.equal(broken({ halted: false, disconnected: false, sessionState: 'failed', ready: true }), true);
+  assert.equal(broken({ halted: false, disconnected: false, sessionState: 'connected', ready: false }), true, 'connected 未 ready 也算断线');
+  assert.equal(broken({ halted: false, disconnected: false, sessionState: 'connected', ready: true }), false);
+  const base = { kind: SIG_CTRL_HELLO, helloKind: SIG_CTRL_HELLO, role: 'host', netReconnecting: false, publishedOfferCode: 'OFFER' };
+  assert.equal(plan({ ...base, hostBroken: true }), 'reconnect', '房主断线收到 HELLO 应自动重连而非重发旧 offer');
+  assert.equal(plan({ ...base, hostBroken: true, netReconnecting: true }), 'ignore', '重连在途不得重入');
+  assert.equal(plan({ ...base, hostBroken: false }), 'republish', '房主正常应重发已发布 offer');
+  assert.equal(plan({ ...base, hostBroken: false, publishedOfferCode: null }), 'ignore', '未发布 offer 无帧可重发');
+  assert.equal(plan({ ...base, kind: 'other', hostBroken: true }), 'ignore', '非 HELLO 控制帧忽略');
+  assert.equal(plan({ ...base, role: 'guest', hostBroken: true }), 'ignore', '仅 host 处理 HELLO');
+}
+
+function assertSpectatorFlow(flow = { shouldSpectatorAutoJoin, shouldAutoAcceptSpectatorJoin }) {
+  const autoJoin = flow.shouldSpectatorAutoJoin;
+  const accept = flow.shouldAutoAcceptSpectatorJoin;
+  const base = { role: 'spectator', publishedOfferCode: null, hasPeer: true, sessionState: 'idle', roomId: 'r1' };
+  assert.equal(autoJoin(base), true, '观战链接订阅成功后应自动发加入请求');
+  assert.equal(autoJoin({ ...base, role: 'guest' }), false);
+  assert.equal(autoJoin({ ...base, publishedOfferCode: 'JOIN' }), false, '已发布请求码不得重复发');
+  assert.equal(autoJoin({ ...base, hasPeer: false }), false);
+  assert.equal(autoJoin({ ...base, sessionState: 'connected' }), false);
+  assert.equal(autoJoin({ ...base, roomId: null }), false);
+  const msg = { kind: 'join', role: 'spectator', roomId: 'r1' };
+  assert.equal(accept(msg, 'r1', false), true, '房主应按房间号自动接入观众');
+  assert.equal(accept(msg, 'r1', true), false, '停局不接入');
+  assert.equal(accept(msg, 'r2', false), false, '异房间帧不得接入');
+  assert.equal(accept({ ...msg, kind: 'answer' }, 'r1', false), false);
+  assert.equal(accept({ ...msg, role: 'guest' }, 'r1', false), false);
+}
+
+function assertScanAttachFlow(planAttach = planAttachRoomLink) {
+  const base = { modeRole: 'guest', target: 'guest', ready: false, hasSignalTransport: false, halted: false, linkSig: 'wss://sig' };
+  assert.equal(planAttach(base), 'attach', '已选角未连接且带 sig 应接入当前会话并自动走信令');
+  assert.equal(planAttach({ ...base, linkSig: null }), 'manual-code-hint', '离线二维码须提示手动换码');
+  assert.equal(planAttach({ ...base, modeRole: null }), 'reject', '未选角应走房间链接入口');
+  assert.equal(planAttach({ ...base, modeRole: 'spectator' }), 'reject', '角色不符不得接入');
+  assert.equal(planAttach({ ...base, ready: true }), 'reject', '已连接不得接入');
+  assert.equal(planAttach({ ...base, hasSignalTransport: true }), 'reject', '信令在途不得接入');
+  assert.equal(planAttach({ ...base, halted: true }), 'reject', '停局不得接入');
+}
+
+ok('重连路径：公共信令三要素 + 新会话继承 roomId', () => assertReconnectFlow());
+ok('房主 HELLO：断线判据 + 自动重连/重发 offer/防重入', () => assertHostHelloFlow());
+ok('观战自动加入 + 房主自动接入观众房间号校验', () => assertSpectatorFlow());
+ok('扫码接入当前会话：角色/状态/sig 判定', () => assertScanAttachFlow());
+
+// —— 4) 导入边界与接线锚点：懒加载 chunk 与扫码回调不得退回静态打包 ——
+function assertScanWiring(hudSrc, mainSrc) {
+  assert.match(hudSrc, /await import\('\.\.\/qrScan\.ts'\)/, 'hud 必须动态 import qrScan（懒加载 chunk）');
+  assert.equal(/^import[^\n]*qrScan/m.test(hudSrc), false, 'hud 不得静态 import qrScan');
+  assert.equal(/jsqr|qrScan/.test(mainSrc.split('\n').filter(l => /^import\s/.test(l)).join('\n')), false, 'main 不得静态 import qrScan/jsqr');
+  assert.match(mainSrc, /onNetScanText: \(text: string\) => netHandleScannedText\(text\)/, 'main 必须接线扫码文本回调');
+  assert.match(mainSrc, /function netHandleScannedText[\s\S]{0,240}parseRoomQrText\(text\)/, '扫码文本必须先经 parseRoomQrText 协议解析');
+}
+ok('扫码动态 import 边界 + parseRoomQrText 协议接线', () =>
+  assertScanWiring(loadFile('src/ui/hud.ts'), loadFile('src/main.ts')));
+
+ok('接线锚点：autoAcceptSpectator 只订阅本席位，不叠加主对局 controller 总线', () => {
+  const main = loadFile('src/main.ts');
+  const start = main.indexOf('async function netAutoAcceptSpectator');
+  assert.ok(start >= 0, '缺少 netAutoAcceptSpectator');
+  const rest = main.slice(start);
+  const end = rest.search(/\r?\n}\r?\n/);
+  const fn = end > 0 ? rest.slice(0, end) : rest;
+  assert.equal(/wireNetSession\(/.test(fn), false, '自动接入观众不得 wireNetSession（会给共享 controller.bus 叠加 net:move 监听导致重复发包）');
+  assert.ok(fn.includes('wireSpectatorSession(link)'), '自动接入观众应只订阅本席位错误');
+  assert.ok(fn.includes('link.ready = true'), '自动接入观众连通后必须置 ready');
+  assert.ok(fn.includes("t: 'session'"), '自动接入观众连通后必须推送权威快照');
 });
 
-console.log(`[netux] 通过 ${pass} 项`);
+// —— 5) 负样本：坏实现注入同一断言函数必须被拒 ——
+okNeg('neg: 重连漏 roomSecret 仍放行信令必须被拒', () => {
+  const leaky = { reconnectViaSignal: n => !!n.signalTransport && !!n.roomId, inheritRoomId };
+  assert.throws(() => assertReconnectFlow(leaky), /roomSecret/);
+});
+okNeg('neg: 新会话丢 roomId 必须被拒', () => {
+  const leaky = { reconnectViaSignal, inheritRoomId: () => undefined };
+  assert.throws(() => assertReconnectFlow(leaky), /继承/);
+});
+okNeg('neg: 房主断线只重发旧 offer 必须被拒', () => {
+  const leaky = { isHostBroken, planHostOnHello: i => (i.publishedOfferCode ? 'republish' : 'ignore') };
+  assert.throws(() => assertHostHelloFlow(leaky), /自动重连/);
+});
+okNeg('neg: 观战已发加入请求仍自动重发必须被拒', () => {
+  const leaky = { shouldSpectatorAutoJoin: i => i.role === 'spectator' && !!i.roomId, shouldAutoAcceptSpectatorJoin };
+  assert.throws(() => assertSpectatorFlow(leaky), /不得重复发/);
+});
+okNeg('neg: 房主自动接入异房间观众必须被拒', () => {
+  const leaky = { shouldSpectatorAutoJoin, shouldAutoAcceptSpectatorJoin: (m, _rid, halted) => !halted && m.kind === 'join' && m.role === 'spectator' };
+  assert.throws(() => assertSpectatorFlow(leaky), /异房间/);
+});
+okNeg('neg: 扫码离线链接误判为可接入必须被拒', () => {
+  const leaky = () => 'attach';
+  assert.throws(() => assertScanAttachFlow(leaky), /手动换码/);
+});
+
+console.log(`[netux] PASS pos=${pos} neg=${neg}`);

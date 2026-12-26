@@ -82,6 +82,11 @@ import { encodeQr, qrToSvg } from './qr.ts';
 import {
   MqttSignalTransport, wsSocketFactory, SIG_CTRL_HELLO, DEFAULT_BROKERS
 } from './net/signalTransport.ts';
+// 入房/重连/自动接观众的路径决策（G-09 行为契约）
+import {
+  reconnectViaSignal, inheritRoomId, isHostBroken, planHostOnHello,
+  shouldSpectatorAutoJoin, shouldAutoAcceptSpectatorJoin, planAttachRoomLink
+} from './net/roomFlow.ts';
 // 公共信令网络质量择优：建房时并行 CONNECT→CONNACK 测速，最快节点写进房间链接
 import {
   probeAll, rankBrokers, brokerMenuItems, brokerLabel, type BrokerProbe
@@ -1928,15 +1933,19 @@ function netHandleScannedText(text: string): void {
 
 /** 把扫到的房间坐标接到「已选角但未连接」的当前会话；不可接入返回 false。 */
 function attachRoomLinkToCurrent(link: RoomLink, target: 'guest' | 'spectator'): boolean {
-  if (net.modeRole !== target || net.ready || net.signalTransport || net.halted) return false;
-  if (!link.sig) {
+  const plan = planAttachRoomLink({
+    modeRole: net.modeRole, target, ready: net.ready,
+    hasSignalTransport: !!net.signalTransport, halted: net.halted, linkSig: link.sig
+  });
+  if (plan === 'reject') return false;
+  if (plan === 'manual-code-hint') {
     hud.showToast('该二维码是离线房间链接（无公共信令），仍需对方发对局码手动加入', 'warn', 4);
     return true;
   }
   net.roomId = link.rid;
   if (net.session) { net.session.roomId = link.rid; net.session.gameIndex = link.g; }
   net.roomSecret = link.sec;
-  net.signalUrl = link.sig;
+  net.signalUrl = link.sig ?? null;
   netRefreshPhase('signal-connecting', '', '');
   startSignalTransport(target);
   hud.showToast('已扫码识别房间，正在自动连接…', 'info', 3);
@@ -1962,14 +1971,16 @@ function startSignalTransport(role: RoomLinkRole): void {
         // （客先点「重连」、房后到的场景：只重发旧 offer 会让房主无法 acceptAnswer）。
         // 🔴 不用 retain：retained 旧帧会在重连/重订阅瞬间回放，把 idle 状态机打崩。
         // 可靠性由 hello 请求-应答保证（客人每次订阅都会发 hello）。
-        if (kind !== SIG_CTRL_HELLO || role !== 'host') return;
-        const st = net.session?.state;
-        const hostBroken = net.halted || net.disconnected || st === 'disconnected' || st === 'failed'
-          || (st === 'connected' && !net.ready);
-        if (hostBroken) {
-          if (!netReconnecting) void netReconnect();
-          return;
-        }
+        const hostBroken = isHostBroken({
+          halted: net.halted, disconnected: net.disconnected,
+          sessionState: net.session?.state, ready: net.ready
+        });
+        const action = planHostOnHello({
+          kind, helloKind: SIG_CTRL_HELLO, role, hostBroken, netReconnecting,
+          publishedOfferCode: net.publishedOfferCode
+        });
+        if (action === 'ignore') return;
+        if (action === 'reconnect') { void netReconnect(); return; }
         if (net.publishedOfferCode && net.signalTransport) net.signalTransport.publish(net.publishedOfferCode);
       },
       onStatus: (status) => {
@@ -1993,8 +2004,10 @@ function startSignalTransport(role: RoomLinkRole): void {
           // 不依赖 broker retained（实测公共 EMQX 的 QoS0 retained 不回放给晚订阅者）。
           if (role === 'guest') net.signalTransport?.publish(SIG_CTRL_HELLO);
           // 观战链接：订阅成功后自动发「加入请求」，房主自动回执，无需任何手动换码。
-          if (role === 'spectator' && !net.publishedOfferCode && net.peer
-            && net.session?.state === 'idle' && net.roomId) {
+          if (shouldSpectatorAutoJoin({
+            role, publishedOfferCode: net.publishedOfferCode, hasPeer: !!net.peer,
+            sessionState: net.session?.state, roomId: net.roomId
+          })) {
             void netSpectatorJoinRequest();
           }
           // 房主晚上线（客人可能已先发 hello 但当时无人订阅）：连上即主动重发一次 offer。
@@ -2077,7 +2090,7 @@ async function netAutoAcceptSpectator(code: string): Promise<void> {
   const ms = net.matchSession;
   if (!ms || !net.controller || !net.roomId || net.halted) return;
   const msg = decodeSignalMessage(code);
-  if (msg.kind !== 'join' || msg.role !== 'spectator' || msg.roomId !== net.roomId) return;
+  if (!shouldAutoAcceptSpectatorJoin(msg, net.roomId, net.halted)) return;
   const old = net.spectators.find(s => s.id === msg.sessionId);
   if (old) dropSpectatorLink(old);
   const session = new SignalingSession({
@@ -3322,7 +3335,7 @@ async function netReconnect(): Promise<void> {
   try {
     // 公共信令模式：每次新建 PC 都会重新并行取全池候选，无需再逐次轮换 STUN；
     // 仅离线手动模式保留「换下一个 STUN」的旧重试语义。
-    const viaSignal = !!net.signalTransport && !!net.roomId && !!net.roomSecret;
+    const viaSignal = reconnectViaSignal(net);
     if (!viaSignal) {
       const url = net.peer.retryStun();
       if (!url) {
@@ -3340,7 +3353,7 @@ async function netReconnect(): Promise<void> {
     // roomId 必须带进新会话：guest/spectator 的自动帧配对（answer/join-answer）都按房间号校验。
     const fresh = new SignalingSession({
       role, gameIndex: ms.gameIndex, nickname, sessionId,
-      roomId: net.roomId ?? undefined, uid: net.identity?.uid
+      roomId: inheritRoomId(net.roomId), uid: net.identity?.uid
     });
     // T-IM：重连重建 E2EE 会话（双方重新握手，SAS 沿用信任表 TOFU）。
     net.chatSession = new ChatSession({
