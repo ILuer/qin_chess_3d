@@ -2891,7 +2891,7 @@ async function shareRoomLink(link: string): Promise<void> {
   const nav = navigator as Navigator & { share?: (data: { title?: string; text?: string; url?: string }) => Promise<void> };
   if (typeof nav.share === 'function') {
     try {
-      await nav.share({ title: '秦风 · 3D 列棋', text: '点开链接直接加入我的对局：', url: link });
+      await nav.share({ title: '秦风·列棋 3D', text: '点开链接直接加入我的对局：', url: link });
       return;
     } catch (e) {
       if ((e as { name?: string })?.name === 'AbortError') return;   // 用户主动取消，不兜底

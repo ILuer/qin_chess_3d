@@ -251,7 +251,7 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
   check(initShadow.includes('l.castShadow = false') && initShadow.includes('this.renderer.shadowMap.enabled = false'),
     'WebGPU 后端初始化必须关闭全部灯投影与 shadowMap（防 depthTexture=null 崩溃）');
   // 玩法规则随切换：应用名「列棋」/ 玩法名「象棋」「陷棋」/ 帮助规则双套
-  check(html.includes('<title>秦风 · 3D 列棋</title>') && html.includes('>玩法：象棋</button>')
+  check(html.includes('<title>秦风·列棋 3D</title>') && html.includes('>玩法：象棋</button>')
     && html.includes('陷棋（暗棋）'), '页面标题用列棋、玩法按钮用当前玩法名象棋/陷棋');
   check(hudSrc.includes('FLIP_RULE_CHEATSHEET') && hudSrc.includes('setRuleMode(')
     && hudSrc.includes('isFlip ? FLIP_RULE_CHEATSHEET : RULE_CHEATSHEET'),

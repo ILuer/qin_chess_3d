@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = [path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), process.cwd()]
   .find(d => fs.existsSync(path.join(d, 'src', 'main.ts'))) ?? process.cwd();
-const read = p => fs.readFileSync(path.join(ROOT, p), 'utf8');
+const read = p => fs.readFileSync(path.join(ROOT, p), 'utf8').replace(/\r\n/g, '\n');
 const SRC = {
   trans: read('src/render/modeTransition.ts'),
   fold: read('src/render/boardFold.ts'),
