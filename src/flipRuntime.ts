@@ -31,6 +31,7 @@ import { FlipBoard } from './core/flip/board.ts';
 import { derivePool } from './core/flip/pool.ts';
 import { drawIndexChain, drawIndexLocal } from './core/flip/draw.ts';
 import { projectPublicView, publicViewHash, assertPublicView, serializePublicView, type FlipPublicView } from './core/flip/publicView.ts';
+import { computePreMoveHash, matchesPreMoveHash } from './core/flip/moveHash.ts';
 import { canFlipDarkCell, explainIllegalFlip, generateFlipMoves, type FlipMove } from './core/flip/rules.ts';
 import { FlipState, type FlipAction } from './core/flip/state.ts';
 import { checkUndoFloor, maxUndoSteps } from './core/flip/undo.ts';
@@ -674,7 +675,7 @@ export class FlipRuntime {
     // 🔴 联机走法哈希取「落子前」公开视图：接收端在 commitMove 前用同一视图校验。
     //    此前在 applyMove 之后算 hash，导致接收端每次走子/吃子必报「局面哈希分叉」。
     const preHash = !fromRemote && this.isNet()
-      ? publicViewHash(projectPublicView(this.state)) : null;
+      ? computePreMoveHash(this.state) : null;
     if (!this.state.applyMove(move)) return false;
     this.clearSelection();
     this.checkpoint();
@@ -1043,8 +1044,7 @@ export class FlipRuntime {
         const move = generateFlipMoves(this.state.board, w.from, cell.p.side)
           .find(m => m.to.file === w.to.file && m.to.rank === w.to.rank);
         if (!move) { this.toast('收到非法陷棋走法', 'warn'); return; }
-        const expectedHash = publicViewHash(projectPublicView(this.state));
-        if (w.h !== expectedHash) {
+        if (!matchesPreMoveHash(this.state, w.h)) {
           this.toast('陷棋局面哈希分叉，已拒绝该步', 'error', 5);
           return;
         }

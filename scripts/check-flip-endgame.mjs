@@ -330,7 +330,9 @@ function assertModeSessionDecoupling(main, rt) {
   check(reg.includes('!flipRuntime.isGameOver()'),
     '陷棋对局进行中判定须排除认输/溃散终局（允许终局切玩法）');
   const commit = fnBody(rt, 'commitMove');
-  check(commit.includes('publicViewHash(projectPublicView(this.state))')
+  // 2026-12-27 G-04 迁移：落子前哈希计算已抽到 core/flip/moveHash.ts（computePreMoveHash），
+  // 行为断言见 check-flip-move-hash.mjs；此处仍守「commitMove 走导出函数 + 把 preHash 发出」的接线。
+  check(commit.includes('computePreMoveHash(this.state)')
     && commit.includes('preHash') && commit.includes('this.sendFlipMove(move, preHash)'),
     '陷棋联机走法哈希须取落子前公开视图（防接收端必报局面分叉）');
   const info = fnBody(rt, 'buildGameOverInfo');
@@ -369,7 +371,7 @@ okPositive('全局菜单 ↔ ModeSession 解耦 + 联机走子哈希 / 终局下
   assertModeSessionDecoupling(MAIN, RT));
 
 okNegative('负样本：陷棋走法哈希取落子后视图（必报局面分叉）必须被拒', () => {
-  const r = RT.replace('    const preHash = !fromRemote && this.isNet()\n      ? publicViewHash(projectPublicView(this.state)) : null;', '    const preHash = null;');
+  const r = RT.replace('      ? computePreMoveHash(this.state) : null;', '      ? null : null;');
   assert.notEqual(r, RT);
   assert.throws(() => assertModeSessionDecoupling(MAIN, r), /落子前公开视图|preHash/);
 });
