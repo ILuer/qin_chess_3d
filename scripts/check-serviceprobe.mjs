@@ -7,6 +7,7 @@
  *       候选目录国内优先且全 WSS / SIGNAL_CODES 旧短码兼容 / CSP 放行。
  * 🔴 语义纪律：快检 null = 「未响应」而非「不可用」，实测连接为唯一真源；主流程无缓存。
  * 不触网（注入假 socket），node 可直接断言。
+ * 判据口径变更（G-11 / T-17，2026-12-27）：main.ts 文本断言 → src/net/brokerMenuPolicy.ts 行为断言。
  */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -22,15 +23,23 @@ import {
   SIGNAL_CODES, encodeRoomCode, decodeRoomCode, ROOM_LINK_VERSION
 } from '../src/net/roomLink.ts';
 import { STUN_SERVERS } from '../src/net/signaling.ts';
+import {
+  initialBrokerProbes, mergeBrokerProgress, resolveLiveBroker,
+  canRefreshBrokerMenu, withLiveTag
+} from '../src/net/brokerMenuPolicy.ts';
 
-let pass = 0;
+let pass = 0, neg = 0;
 function ok(name, fn) {
-  try { fn(); pass++; console.log('  ✅ ' + name); }
-  catch (e) { console.error('  ❌ ' + name + '\n     ' + (e.stack || e.message)); process.exitCode = 1; }
+  try { fn(); pass++; console.log('  ✅ [pos] ' + name); }
+  catch (e) { console.error('  ❌ [pos] ' + name + '\n     ' + (e.stack || e.message)); process.exitCode = 1; }
 }
 async function okAsync(name, fn) {
-  try { await fn(); pass++; console.log('  ✅ ' + name); }
-  catch (e) { console.error('  ❌ ' + name + '\n     ' + (e.stack || e.message)); process.exitCode = 1; }
+  try { await fn(); pass++; console.log('  ✅ [pos] ' + name); }
+  catch (e) { console.error('  ❌ [pos] ' + name + '\n     ' + (e.stack || e.message)); process.exitCode = 1; }
+}
+function okNeg(name, fn) {
+  try { fn(); neg++; console.log('  ✅ [neg] ' + name); }
+  catch (e) { console.error('  ❌ [neg] ' + name + '\n     ' + (e.stack || e.message)); process.exitCode = 1; }
 }
 
 console.log('── 公共信令服务快检择优门禁 ──');
@@ -315,23 +324,61 @@ ok('DOM 契约：快速建房区含信令下拉 + 重新测速按钮 + 提示，
   assert.ok(hud.includes('onNetBrokerSelect') && hud.includes('onNetSignalProbe'), 'HUD 需派发选择/测速回调');
 });
 
-ok('main 契约：先罗列后检测 + 逐节点回填 + 实测覆盖 + 无缓存 + 建房锁定', () => {
+// —— main 契约：行为断言（brokerMenuPolicy）+ 无缓存窄锚点 ——
+function assertBrokerMenuFlow(flow = {
+  initialBrokerProbes, mergeBrokerProgress, resolveLiveBroker, canRefreshBrokerMenu, withLiveTag
+}) {
+  const initial = flow.initialBrokerProbes(['u1', 'u2', 'u3']);
+  assert.deepEqual(initial, [
+    { url: 'u1', rttMs: undefined }, { url: 'u2', rttMs: undefined }, { url: 'u3', rttMs: undefined }
+  ], '先把候选罗列为检测中（undefined），不得写成未响应 null');
+  const merged = flow.mergeBrokerProgress(initial, { url: 'u2', rttMs: 53 });
+  assert.equal(merged.length, 3, '回填不得丢候选');
+  assert.deepEqual(merged[0], { url: 'u1', rttMs: undefined }, '回填不得改动其它节点');
+  assert.deepEqual(merged[1], { url: 'u2', rttMs: 53 }, '逐节点实时回填');
+  assert.equal(flow.resolveLiveBroker('wss://live', 'wss://planned'), 'wss://live', '实测连上节点优先于手选/预估');
+  assert.equal(flow.resolveLiveBroker(null, 'wss://planned'), 'wss://planned', '无 activeBroker 回退 signalUrl');
+  assert.equal(flow.resolveLiveBroker(undefined, undefined), null, '均无实测值返回 null');
+  assert.equal(flow.canRefreshBrokerMenu(null), true, '建房前允许测速/改选');
+  assert.equal(flow.canRefreshBrokerMenu({ activeBroker: 'wss://live' }), false, '建房后锁定下拉与测速');
+  assert.ok(flow.withLiveTag('快检节点', 'u1', 'u1').includes('实测在线'), '实测节点菜单标注实测在线');
+  assert.equal(flow.withLiveTag('快检节点', 'u2', 'u1'), '快检节点', '非实测节点不得标实测在线');
+}
+
+ok('main 契约：先罗列后检测 + 逐节点回填 + 实测真源 + 建房锁定 + 实测在线标注', () => assertBrokerMenuFlow());
+
+ok('main 窄锚点：探测无缓存（无 PROBE_CACHE_KEY / isCacheFresh）', () => {
   const main = readFileSync(process.cwd() + '/src/main.ts', 'utf8');
-  assert.ok(main.includes('preferredBroker'), '需记录用户手选节点');
-  assert.ok(main.includes('refreshBrokerMenu'), '需有刷新菜单入口');
-  assert.ok(main.includes('paintBrokerMenu()'), '建房后需刷新菜单以锁定');
-  assert.ok(main.includes('if (net.signalTransport)'), '回调里需再 gate 一次防绕过');
-  // 先罗列：DEFAULT_BROKERS.map 造 undefined=检测中 探针
-  assert.ok(/DEFAULT_BROKERS\.map\(url => \(\{ url, rttMs: undefined \}\)\)/.test(main), '先把候选罗列为检测中');
-  // 逐节点回填：onProgress 回调
-  assert.ok(main.includes('onProgress:'), '逐节点实时回填');
-  // 实测覆盖：signalLiveBroker 回写并置顶
-  assert.ok(main.includes('signalLiveBroker'), '需实测真源字段');
-  assert.ok(main.includes('activeBroker'), '从 transport 读实测节点');
-  assert.ok(main.includes('实测在线'), '实测节点菜单标注实测在线');
-  // 无缓存：不再读写探测缓存
   assert.ok(!main.includes('PROBE_CACHE_KEY'), '不得再读写探测缓存');
   assert.ok(!main.includes('isCacheFresh'), '不得再用 30min 缓存新鲜度');
+  assert.ok(main.includes('initialBrokerProbes(') && main.includes('mergeBrokerProgress('), '菜单刷新须走策略');
+  assert.ok(main.includes('canRefreshBrokerMenu(') && main.includes('withLiveTag('), '锁定与实测标注须走策略');
 });
 
-console.log(`\n✓ check-serviceprobe 通过：${pass} passed`);
+okNeg('neg: 初始探针写成未响应 null 必须被拒', () => {
+  const leaky = { ...{ initialBrokerProbes, mergeBrokerProgress, resolveLiveBroker, canRefreshBrokerMenu, withLiveTag },
+    initialBrokerProbes: brokers => brokers.map(url => ({ url, rttMs: null })) };
+  assert.throws(() => assertBrokerMenuFlow(leaky), /检测中/);
+});
+okNeg('neg: 逐节点回填覆盖其它节点必须被拒', () => {
+  const leaky = { ...{ initialBrokerProbes, mergeBrokerProgress, resolveLiveBroker, canRefreshBrokerMenu, withLiveTag },
+    mergeBrokerProgress: (_probes, done) => [done] };
+  assert.throws(() => assertBrokerMenuFlow(leaky), /不得丢候选/);
+});
+okNeg('neg: 实测真源被预估覆盖必须被拒', () => {
+  const leaky = { ...{ initialBrokerProbes, mergeBrokerProgress, resolveLiveBroker, canRefreshBrokerMenu, withLiveTag },
+    resolveLiveBroker: (_active, planned) => planned };
+  assert.throws(() => assertBrokerMenuFlow(leaky), /优先于/);
+});
+okNeg('neg: 建房后仍允许改选/重测必须被拒', () => {
+  const leaky = { ...{ initialBrokerProbes, mergeBrokerProgress, resolveLiveBroker, canRefreshBrokerMenu, withLiveTag },
+    canRefreshBrokerMenu: () => true };
+  assert.throws(() => assertBrokerMenuFlow(leaky), /建房后锁定/);
+});
+okNeg('neg: 非实测节点也标「实测在线」必须被拒', () => {
+  const leaky = { ...{ initialBrokerProbes, mergeBrokerProgress, resolveLiveBroker, canRefreshBrokerMenu, withLiveTag },
+    withLiveTag: (label) => `● ${label} · 实测在线` };
+  assert.throws(() => assertBrokerMenuFlow(leaky), /非实测节点/);
+});
+
+console.log(`\n✓ check-serviceprobe 通过：${pass} passed / ${neg} neg passed`);

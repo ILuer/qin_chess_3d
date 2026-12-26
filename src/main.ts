@@ -91,6 +91,11 @@ import {
 import {
   probeAll, rankBrokers, brokerMenuItems, brokerLabel, type BrokerProbe
 } from './net/serviceProbe.ts';
+// 信令节点快检菜单状态策略（G-11 行为契约）
+import {
+  initialBrokerProbes, mergeBrokerProgress, resolveLiveBroker,
+  canRefreshBrokerMenu, withLiveTag
+} from './net/brokerMenuPolicy.ts';
 // 联机前置网络检测：后台隐性检测网络/STUN/信令，浮层展示进度与简洁结论
 import {
   runPreflight, analyzeIceCandidates, parseCloudflareTrace, type IceObservation
@@ -1987,7 +1992,7 @@ function startSignalTransport(role: RoomLinkRole): void {
         if (status === 'connected' || status === 'fallback') {
           // 🔴 实测真源：把真正连上的 broker 回写菜单，覆盖「快检未响应」预估，
           // 让下拉显示与下面的「已连接」toast 以同一事实说话，杜绝相悖提示。
-          const live = net.signalTransport?.activeBroker ?? net.signalUrl;
+          const live = resolveLiveBroker(net.signalTransport?.activeBroker, net.signalUrl);
           net.signalLiveBroker = live;
           // 🔴 根治「选 A 连 B」：房主把实测连上的节点写回 signalUrl，并重生成二维码/链接。
           // 二维码在建房瞬间就可能已按手选/探测节点生成；一旦 transport 回退到别的节点，
@@ -3122,13 +3127,13 @@ function startPreflight(includeSignal: boolean): void {
 async function loadProbeResults(): Promise<BrokerProbe[]> {
   const round = ++probeRound;
   // 先罗列：三态 rttMs=undefined 让每个候选立即显示「检测中…」，用户不必等测速完才看到列表。
-  net.brokerProbes = DEFAULT_BROKERS.map(url => ({ url, rttMs: undefined }));
+  net.brokerProbes = initialBrokerProbes(DEFAULT_BROKERS);
   net.probeAt = null;
   paintBrokerMenu();
   const probes = await probeAll(DEFAULT_BROKERS, wsSocketFactory, {
     onProgress: (done) => {
       if (round !== probeRound) return;   // 过期轮次的回调一律丢弃，防止旧结果污染新列表
-      net.brokerProbes = (net.brokerProbes || []).map(p => p.url === done.url ? done : p);
+      net.brokerProbes = mergeBrokerProgress(net.brokerProbes || [], done);
       net.probeAt = Date.now();
       paintBrokerMenu();                  // 每完成一个节点就刷新，实时显示网络质量
     }
@@ -3164,9 +3169,7 @@ function paintBrokerMenu(): void {
 
   if (live) {
     // 实测口径：连上的节点置顶并标「● 实测在线」，其它节点保留快检信息但仅作参考。
-    items = items.map(it => it.url === live
-      ? { ...it, label: `● ${brokerLabel(it.url)} · 实测在线` }
-      : it);
+    items = items.map(it => ({ ...it, label: withLiveTag(brokerLabel(it.url), it.url, live) }));
     hint = `实测已连接：${brokerLabel(live)} · 以实测为准（快检仅供建房前参考）`;
   } else if (probing) {
     hint = `正在快检网络质量：已完成 ${completed}/${probes.length}，结果实时刷新…`;
@@ -3184,7 +3187,7 @@ function paintBrokerMenu(): void {
  * 再逐节点回填实时质量。进入建房态（force=false 静默预填）、点「重新测速」（force=true 报结果）。
  */
 async function refreshBrokerMenu(force: boolean): Promise<void> {
-  if (net.signalTransport) return;        // 建房后节点已锁定，不再重测
+  if (!canRefreshBrokerMenu(net.signalTransport)) return;        // 建房后节点已锁定，不再重测
   const probes = await loadProbeResults();
   if (force) {
     const measured = probes.filter(p => p.rttMs !== null && p.rttMs !== undefined).length;
@@ -3737,11 +3740,11 @@ async function boot(): Promise<void> {
     },
     // 信令服务下拉：手选节点 / 重新测速（建房后 UI 已锁定，回调里再 gate 一次防绕过）
     onNetBrokerSelect: (url: string) => {
-      if (net.signalTransport) { hud.showToast('房间已开启，信令节点已锁定；如需更换请离开对局重建', 'warn', 3); paintBrokerMenu(); return; }
+      if (!canRefreshBrokerMenu(net.signalTransport)) { hud.showToast('房间已开启，信令节点已锁定；如需更换请离开对局重建', 'warn', 3); paintBrokerMenu(); return; }
       net.preferredBroker = url;
       paintBrokerMenu();
     },
-    onNetSignalProbe: () => { if (!net.signalTransport) void refreshBrokerMenu(true); },
+    onNetSignalProbe: () => { if (canRefreshBrokerMenu(net.signalTransport)) void refreshBrokerMenu(true); },
     onNetOfflineCode: () => {
       const link = netOfflineRoomLink();
       if (!link) { hud.showToast('请先创建对局再生成房间链接', 'warn'); return; }
