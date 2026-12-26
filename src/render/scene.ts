@@ -8,6 +8,10 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { PALETTE, RED, BLACK, TIMING } from '../core/constants.ts';
 import { FIXED_VIEW_FIT, computeFixedViewFitRadius } from './followCamera.ts';
+import {
+  QUALITY_LEVELS, FPS_WINDOW_MIN, FPS_FRAME_CLAMP,
+  decideQualityWindow, cooldownForQualityChange
+} from './quality.ts';
 
 // 窄屏 fixed 视图自适应（QIN-UI-FIX-MOBILE-CAM）：
 // 方案与常量定义在 followCamera.js（相机 fit 逻辑同源、Node 可测），此处再导出以保持 API。
@@ -88,22 +92,8 @@ function qualityOverride(): string | null {
   } catch (e) { return null; }
 }
 
-/**
- * 质量档位（H5 分级状态机）：
- *   3（初始）→ 2（降 PR 至 1.5）→ 1（关阴影，PR=1）→ 0（关装饰灯 + 强制低模）。
- * null 表示「用 _initial 初始值」；lowMesh 供 L4 LOD 落地后消费（当前仅标记）。
- */
-const QUALITY_LEVELS = [
-  { pixelRatio: 0.75, shadows: false, deco: false, lowMesh: true  },  // 0 最低
-  { pixelRatio: 0.75, shadows: false, deco: true,  lowMesh: false },  // 1
-  { pixelRatio: 0.85, shadows: false, deco: true,  lowMesh: false },  // 2 关阴影+降 PR（对档 3 有实质收益）
-  { pixelRatio: null, shadows: null,  deco: true,  lowMesh: false }   // 3 初始
-];
-// 🔴 降档看中位帧时（偶发尖峰不误伤），升档看 p75 帧时（连最慢 25% 都流畅才升）
-const FPS_DROP_THRESHOLD = 40;   // 中位帧时 > 1/40（一半以上帧 <40fps）→ 降档
-const FPS_RISE_THRESHOLD = 55;   // p75 帧时 < 1/55 → 升档
-const QUALITY_COOLDOWN = 4;      // 降档后冷却秒数
-const QUALITY_RISE_COOLDOWN = 15; // 升档后冷却秒数（加长，杜绝升/降抖动反复提示）
+// 质量档位与降/升判据见 ./quality.ts（G-15 迁移：纯函数导出，门禁行为断言）。
+
 
 // ---------------------------------------------------------------------------
 // L4a · 距离阴影节流（相机距离 → 棋子 castShadow；L4b 几何 LOD 联动读 farView）
@@ -1053,19 +1043,11 @@ export class SceneSystem {
     // 档位切换冷却期：不采样不判定（防来回抖动）
     if (this._qualityCooldown > 0) { this._qualityCooldown -= dt; return; }
     const w = this._fpsWindow;
-    // 存帧时（秒）而非瞬时 fps：均值会被偶发长帧拖穿阈值；tab 切回的超长停顿单独截断
-    w.push(Math.min(dt, 0.5));
-    if (w.length < 90) return;
-    const sorted = w.slice().sort((a, b) => a - b);
-    const median = sorted[Math.floor(sorted.length * 0.5)]!;
-    const p75 = sorted[Math.floor(sorted.length * 0.75)]!;
+    w.push(Math.min(dt, FPS_FRAME_CLAMP));
+    if (w.length < FPS_WINDOW_MIN) return;
+    const d = decideQualityWindow(w, this._qualityLevel);
     w.length = 0;
-    // 降档看中位（一半以上帧确实低于 40fps），升档看 p75（连最慢 25% 都 >55fps 才升）
-    if (median > 1 / FPS_DROP_THRESHOLD && this._qualityLevel > 0) {
-      this._setQualityLevel(this._qualityLevel - 1, 1 / median);
-    } else if (p75 < 1 / FPS_RISE_THRESHOLD && this._qualityLevel < 3) {
-      this._setQualityLevel(this._qualityLevel + 1, 1 / p75);
-    }
+    if (d.action !== 'hold') this._setQualityLevel(d.level, d.avgFps);
   }
 
   /**
@@ -1079,8 +1061,8 @@ export class SceneSystem {
     if (clamped === this._qualityLevel) return;
     const dropping = clamped < this._qualityLevel;
     this._qualityLevel = clamped;
-    // 升档后加长冷却：杜绝「升档→尖峰→降档→提示」反复抖动
-    this._qualityCooldown = dropping ? QUALITY_COOLDOWN : QUALITY_RISE_COOLDOWN;
+    // 升档后加长冷却：杜绝抖动（判据在 quality.ts，G-15）
+    this._qualityCooldown = cooldownForQualityChange(dropping ? 1 : 0, dropping ? 0 : 1);
     this._applyQualityLevel();
     if (dropping && typeof this.opts.onQualityDrop === 'function') {
       this.opts.onQualityDrop(Math.round(avgFps), clamped);
