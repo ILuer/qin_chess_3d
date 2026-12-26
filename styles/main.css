@@ -786,10 +786,10 @@ canvas.game-canvas {
   .control-field label { font-size: 10px; }
   .vol-slider { width: 56px; }
   .btn, #btn-restart, #btn-undo, #btn-follow-cam, #btn-flip,
-  #btn-top, #btn-sound, #btn-ai, #btn-resign { height: 28px; padding: 0 7px; font-size: 11px; }
+  #btn-top, #btn-sound, #btn-ai, #btn-resign { height: 40px; padding: 0 7px; font-size: 11px; }
   .help-panel { width: min(320px, 94vw); padding-top: 48px; }
   /* 规则按钮上移到控制栏之上，旧位置与单行控制栏重叠 */
-  .help-toggle { bottom: calc(58px + var(--safe-b)); right: 8px; }
+  .help-toggle { bottom: calc(70px + var(--safe-b)); right: 8px; }
 }
 
 @media (max-width: 639px), (max-height: 479px) {
@@ -798,7 +798,7 @@ canvas.game-canvas {
   #move-log { top: 8px; right: 8px; width: 150px; }
   #controls { bottom: 8px; gap: 0; padding: 4px 5px; }
   .btn, #btn-restart, #btn-undo, #btn-follow-cam, #btn-flip,
-  #btn-top, #btn-sound, #btn-ai, #btn-resign { height: 28px; padding: 0 7px; font-size: 11px; }
+  #btn-top, #btn-sound, #btn-ai, #btn-resign { height: 40px; padding: 0 7px; font-size: 11px; }
   .size-warning { display: block; }
 }
 
@@ -1327,7 +1327,7 @@ canvas.game-canvas {
   .btn-mini { padding: 0 7px; font-size: 11px; height: 24px; }
   /* 手机端：联机会话收成底部抽屉（占据控制栏上方，不再压在控制栏/面板上）；默认收起由气泡唤起 */
   .im-dock {
-    left: 8px !important; right: 8px !important; top: auto !important; bottom: calc(58px + var(--safe-b)) !important;
+    left: 8px !important; right: 8px !important; top: auto !important; bottom: calc(70px + var(--safe-b)) !important;
     width: auto !important; max-width: none; max-height: 52vh; z-index: 45;
   }
   .im-mnemonic-text.is-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1339,13 +1339,13 @@ canvas.game-canvas {
   /* 气泡默认位置抬高到快捷发言条之上 */
   .im-bubble { bottom: calc(104px + var(--safe-b)); }
   /* 快捷发言条：贴控制栏上方通栏（语音键 + 短语芯片） */
-  .quick-say { left: 8px; right: 8px; bottom: calc(58px + var(--safe-b)); transform: none; max-width: none; }
+  .quick-say { left: 8px; right: 8px; bottom: calc(70px + var(--safe-b)); transform: none; max-width: none; }
   .quick-say-mic { height: 38px; padding: 0 10px; }
   .quick-say-chips { max-width: 100%; }
   /* 预检浮层移动端降噪：只留标题+结论，不占屏、不压 HUD */
   .net-preflight {
     left: 8px; right: auto; transform: none;
-    top: auto; bottom: calc(58px + var(--safe-b)); width: min(272px, calc(100vw - 96px));
+    top: auto; bottom: calc(70px + var(--safe-b)); width: min(272px, calc(100vw - 96px));
     padding: 6px 10px; border-radius: 10px;
   }
   .net-preflight.is-open { transform: none; }
@@ -1354,7 +1354,7 @@ canvas.game-canvas {
   .net-preflight .pf-summary { margin-top: 4px; padding-top: 4px; font-size: 11px; }
   /* 设置抽屉：移动端底部面板（不遮挡顶部棋盘） */
   .settings-panel {
-    top: auto; left: 8px; right: 8px; bottom: calc(58px + var(--safe-b));
+    top: auto; left: 8px; right: 8px; bottom: calc(70px + var(--safe-b));
     width: auto; max-height: 68vh;
     transform: translateY(10px);
     border-radius: 14px;
