@@ -35,7 +35,7 @@ export const GATES = [
   { file: 'check-preflight.mjs', how: 'esbuild', groups: ['im', 'net'] },
   { file: 'check-netux.mjs', how: 'esbuild', groups: ['im', 'net', 'ui'] },
   { file: 'check-sw-cache.mjs', how: 'direct', groups: ['meta', 'ui'] },
-  { file: 'check-firstload.mjs', how: 'direct', groups: ['ui', 'render'] },
+  { file: 'check-firstload.mjs', how: 'esbuild', groups: ['ui', 'render'] },
   { file: 'check-flip-rules.mjs', how: 'esbuild', groups: ['flip'] },
   { file: 'check-flip-pool.mjs', how: 'esbuild', groups: ['flip'] },
   { file: 'check-flip-chain.mjs', how: 'esbuild', groups: ['flip', 'net'] },

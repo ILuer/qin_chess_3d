@@ -12,6 +12,7 @@ import {
   QUALITY_LEVELS, FPS_WINDOW_MIN, FPS_FRAME_CLAMP,
   decideQualityWindow, cooldownForQualityChange
 } from './quality.ts';
+import { allowWebgpuByDevice, allowWebgpuForRenderer } from './gpuPolicy.ts';
 
 // 窄屏 fixed 视图自适应（QIN-UI-FIX-MOBILE-CAM）：
 // 方案与常量定义在 followCamera.js（相机 fit 逻辑同源、Node 可测），此处再导出以保持 API。
@@ -238,14 +239,12 @@ export async function probeGraphics(): Promise<{
  */
 function webgpuAllowedByDevice(): boolean {
   try {
-    const q = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('webgpu') : null;
-    if (q === '1') return true;
-    if (q === '0') return false;
+    const search = typeof location !== 'undefined' ? location.search : '';
     const nav = navigator as any;
-    if (nav.connection && nav.connection.saveData) return false;
-    if (typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches) return false;
-    if (typeof window !== 'undefined' && window.innerWidth > 0 && window.innerWidth < 768) return false;
-    return true;
+    const saveData = !!(nav && nav.connection && nav.connection.saveData);
+    const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+    const width = typeof window !== 'undefined' ? window.innerWidth : 0;
+    return allowWebgpuByDevice({ search, saveData, coarsePointer: coarse, viewportWidth: width });
   } catch (e) { return true; }
 }
 
@@ -256,7 +255,7 @@ function webgpuAllowedByDevice(): boolean {
  * 例外：设备完全没有 WebGL（极少数仅 WebGPU 环境）时仍放行 WebGPU，避免两端都不可用。
  */
 async function createRenderer(): Promise<{ renderer: any, backend: string }> {
-  const allowWebgpu = webgpuAllowedByDevice() || !probeWebGL().any;
+  const allowWebgpu = allowWebgpuForRenderer(webgpuAllowedByDevice(), probeWebGL().any);
   if (allowWebgpu && await webgpuAvailable()) {
     try {
       const mod = await import('three/webgpu');

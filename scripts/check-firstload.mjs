@@ -1,58 +1,80 @@
 /**
- * check-firstload.mjs —— 首屏加载门禁（纯静态断言）
- *
- * 锁两件事：
- *  1) index.html 对入口模块加 modulepreload（避免 HTML→main.js→chunk 串行发现）；
- *  2) 移动端/省流档默认跳过 three.webgpu 667KB 懒加载 chunk（WebGL 优先），
- *     同时保留「设备完全没有 WebGL 时仍放行 WebGPU」的兜底与 ?webgpu=1/0 覆盖。
+ * check-firstload.mjs - first-screen load gate (G-01 migration, 2026-12-27).
+ * GPU device gating imports render/gpuPolicy.ts behavior instead of reading scene.ts text.
  */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import {
+  allowWebgpuByDevice, allowWebgpuForRenderer, webgpuQueryOverride
+} from '../src/render/gpuPolicy.ts';
 
 let pass = 0;
 function ok(name, fn) {
-  try { fn(); pass++; console.log('  ✅ ' + name); }
-  catch (e) { console.error('  ❌ ' + name + '\n     ' + (e.message || e)); process.exitCode = 1; }
+  try { fn(); pass++; console.log('  OK ' + name); }
+  catch (e) { console.error('  FAIL ' + name + '\n     ' + (e.message || e)); process.exitCode = 1; }
+}
+function okNeg(name, fn) {
+  try { fn(); console.error('  FAIL [neg] ' + name + ' (should be rejected)'); process.exitCode = 1; }
+  catch { pass++; console.log('  OK [neg] ' + name); }
 }
 function load(rel) {
   for (const p of [path.resolve(process.cwd(), rel), path.resolve(process.cwd(), 'qin-chess-3d', rel)]) {
-    try { return readFileSync(p, 'utf8'); } catch (e) { /* 试下一个 */ }
+    try { return readFileSync(p, 'utf8'); } catch (e) { /* next */ }
   }
-  throw new Error('找不到 ' + rel);
+  throw new Error('missing ' + rel);
 }
+function assertModulePreload(html) {
+  assert.match(html, /<link\s+rel="modulepreload"\s+href="dist\/main\.js"/, 'missing modulepreload for dist/main.js');
+}
+console.log('-- firstload gate --');
+ok('index.html modulepreloads entry module', () => assertModulePreload(load('index.html')));
 
-console.log('── 首屏加载门禁 ──');
-
-ok('index.html 用 modulepreload 提前发现入口模块', () => {
-  const html = load('index.html');
-  assert.match(html, /<link\s+rel="modulepreload"\s+href="dist\/main\.js"/, '缺少 dist/main.js 的 modulepreload');
+ok('device gate: desktop allows WebGPU; save-data / coarse / narrow skips', () => {
+  assert.equal(allowWebgpuByDevice({ search: '', saveData: false, coarsePointer: false, viewportWidth: 1280 }), true);
+  assert.equal(allowWebgpuByDevice({ search: '', saveData: true, coarsePointer: false, viewportWidth: 1280 }), false);
+  assert.equal(allowWebgpuByDevice({ search: '', saveData: false, coarsePointer: true, viewportWidth: 1280 }), false);
+  assert.equal(allowWebgpuByDevice({ search: '', saveData: false, coarsePointer: false, viewportWidth: 390 }), false);
+  assert.equal(allowWebgpuByDevice({ search: '', saveData: false, coarsePointer: false, viewportWidth: 0 }), true);
 });
 
-ok('移动端/省流档默认不下载 three.webgpu 大 chunk（WebGL 优先）', () => {
-  const scene = load('src/render/scene.ts');
-  assert.match(scene, /function webgpuAllowedByDevice\(\)/);
-  assert.match(scene, /saveData/, '省流模式应跳过 WebGPU');
-  assert.match(scene, /\(pointer: coarse\)/, '触屏设备应跳过 WebGPU');
-  assert.match(scene, /innerWidth < 768/, '窄屏手机应跳过 WebGPU');
-  assert.match(scene, /const allowWebgpu = webgpuAllowedByDevice\(\) \|\| !probeWebGL\(\)\.any/, '无 WebGL 设备仍应放行 WebGPU 兜底');
-  assert.match(scene, /if \(allowWebgpu && await webgpuAvailable\(\)\)/, 'createRenderer 必须经过设备档位门控');
+ok('renderer gate: no-WebGL device still allows WebGPU fallback', () => {
+  assert.equal(allowWebgpuForRenderer(false, false), true);
+  assert.equal(allowWebgpuForRenderer(false, true), false);
+  assert.equal(allowWebgpuForRenderer(true, true), true);
 });
 
-ok('保留 ?webgpu=1 / ?webgpu=0 强制覆盖（便于对拍排查）', () => {
-  const scene = load('src/render/scene.ts');
-  assert.match(scene, /get\('webgpu'\)/);
-  assert.match(scene, /q === '1'/);
-  assert.match(scene, /q === '0'/);
+ok('force override ?webgpu=1 / ?webgpu=0 beats device policy', () => {
+  assert.equal(webgpuQueryOverride('?webgpu=1'), true);
+  assert.equal(webgpuQueryOverride('?webgpu=0'), false);
+  assert.equal(webgpuQueryOverride('?webgpu=2'), null);
+  assert.equal(allowWebgpuByDevice({ search: '?webgpu=1&x=1', saveData: true, coarsePointer: true, viewportWidth: 390 }), true);
+  assert.equal(allowWebgpuByDevice({ search: '?webgpu=0', saveData: false, coarsePointer: false, viewportWidth: 1920 }), false);
 });
 
-ok('扫码解码器（jsQR）不进首屏：仅动态 import 懒加载', () => {
+ok('jsQR/qrScan not in first screen: dynamic import only (import-boundary structure)', () => {
   const main = load('src/main.ts');
   const hud = load('src/ui/hud.ts');
-  assert.match(hud, /await import\('\.\.\/qrScan\.ts'\)/, 'hud 需动态 import qrScan');
+  assert.match(hud, /await import\('\.\.\/qrScan\.ts'\)/, 'hud must dynamically import qrScan');
   const staticImports = (src) => src.split('\n').filter(l => /^import\s/.test(l)).join('\n');
-  assert.equal(/qrScan|jsqr/.test(staticImports(main)), false, 'main 不得静态引入扫码/解码器');
-  assert.equal(/qrScan|jsqr/.test(staticImports(hud)), false, 'hud 不得静态引入扫码/解码器');
+  assert.equal(/qrScan|jsqr/.test(staticImports(main)), false, 'main must not statically import qrScan/jsqr');
+  assert.equal(/qrScan|jsqr/.test(staticImports(hud)), false, 'hud must not statically import qrScan/jsqr');
 });
 
-console.log(`\nFIRSTLOAD: ${pass} passed`);
+okNeg('neg: missing modulepreload must be rejected', () => {
+  assertModulePreload(load('index.html').replace(/<link\s+rel="modulepreload"[^>]*>/, ''));
+});
+
+okNeg('neg: no-WebGL device rejected from WebGPU fallback must be rejected', () => {
+  assert.equal(allowWebgpuForRenderer(false, false), false);
+});
+
+okNeg('neg: ?webgpu=1 blocked by mobile/save-data policy must be rejected', () => {
+  assert.equal(allowWebgpuByDevice({ search: '?webgpu=1', saveData: true, coarsePointer: true, viewportWidth: 390 }), false);
+});
+
+okNeg('neg: desktop default blocked from WebGPU must be rejected', () => {
+  assert.equal(allowWebgpuByDevice({ search: '', saveData: false, coarsePointer: false, viewportWidth: 1920 }), false);
+});
+
+console.log('\nFIRSTLOAD: ' + pass + ' passed');
