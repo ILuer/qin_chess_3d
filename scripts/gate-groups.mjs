@@ -1,0 +1,57 @@
+/**
+ * gate-groups.mjs —— 门禁清单单一登记（T-06）
+ *
+ * 每项：{ file, how: 'direct' | 'esbuild', groups: [...] }
+ *   - direct : node scripts/<file>
+ *   - esbuild: node scripts/run-esbuild.mjs scripts/<file>（脚本直接 import src/**\/*.ts，跨 Node 版本可用）
+ * 顺序 = 原 check:contract 的 39 步顺序（一字不动） + 2026-12-27 T-02/T-03/T-04/T-05 新增 4 个门禁追加在末尾。
+ * 分组用于按域回归：`node scripts/run-gates.mjs <group...>`（无参数 = 全量）。
+ * 约定：`im` 分组必须与旧 `check:im` 的 16 个脚本集合一致；`check:contract` = 全量。
+ */
+export const GATES = [
+  // ── 原 check:contract 39 步（顺序保留）─────────────────────────────────
+  { file: 'check-vendor-version.mjs', how: 'direct', groups: ['meta'] },
+  { file: 'check-procrig.mjs', how: 'direct', groups: ['render', 'anim'] },
+  { file: 'check-gait.mjs', how: 'direct', groups: ['render', 'anim'] },
+  { file: 'check-pawnidle.mjs', how: 'direct', groups: ['render', 'anim'] },
+  { file: 'check-followcam.mjs', how: 'direct', groups: ['render', 'ui'] },
+  { file: 'check-shadow-distance.mjs', how: 'direct', groups: ['render'] },
+  { file: 'check-piece-contract.mjs', how: 'esbuild', groups: ['render', 'anim'] },
+  { file: 'check-identity.mjs', how: 'esbuild', groups: ['im'] },
+  { file: 'check-identityvault.mjs', how: 'esbuild', groups: ['im'] },
+  { file: 'check-chat.mjs', how: 'esbuild', groups: ['im'] },
+  { file: 'check-chatsession.mjs', how: 'esbuild', groups: ['im'] },
+  { file: 'check-voice.mjs', how: 'esbuild', groups: ['im', 'ui'] },
+  { file: 'check-dualchannel.mjs', how: 'esbuild', groups: ['im', 'net'] },
+  { file: 'check-room.mjs', how: 'esbuild', groups: ['im', 'net'] },
+  { file: 'check-roomlink.mjs', how: 'esbuild', groups: ['im', 'net'] },
+  { file: 'check-qr.mjs', how: 'esbuild', groups: ['im', 'ui'] },
+  { file: 'check-qrscan.mjs', how: 'esbuild', groups: ['ui'] },
+  { file: 'check-transport.mjs', how: 'esbuild', groups: ['im', 'net'] },
+  { file: 'check-spectator-sync.mjs', how: 'direct', groups: ['im', 'net'] },
+  { file: 'check-netdiag.mjs', how: 'esbuild', groups: ['im', 'net'] },
+  { file: 'check-ipv6.mjs', how: 'esbuild', groups: ['im', 'net'] },
+  { file: 'check-serviceprobe.mjs', how: 'esbuild', groups: ['im', 'net'] },
+  { file: 'check-preflight.mjs', how: 'esbuild', groups: ['im', 'net'] },
+  { file: 'check-netux.mjs', how: 'esbuild', groups: ['im', 'net', 'ui'] },
+  { file: 'check-sw-cache.mjs', how: 'direct', groups: ['meta', 'ui'] },
+  { file: 'check-firstload.mjs', how: 'direct', groups: ['ui', 'render'] },
+  { file: 'check-flip-rules.mjs', how: 'esbuild', groups: ['flip'] },
+  { file: 'check-flip-pool.mjs', how: 'esbuild', groups: ['flip'] },
+  { file: 'check-flip-chain.mjs', how: 'esbuild', groups: ['flip', 'net'] },
+  { file: 'check-flip-move-hash.mjs', how: 'esbuild', groups: ['flip', 'net'] },
+  { file: 'check-flip-undo.mjs', how: 'esbuild', groups: ['flip'] },
+  { file: 'check-flip-publicview.mjs', how: 'esbuild', groups: ['flip'] },
+  { file: 'check-flip-ai-blind.mjs', how: 'esbuild', groups: ['flip'] },
+  { file: 'check-flip-defaultscene.mjs', how: 'esbuild', groups: ['flip'] },
+  { file: 'check-flip-endgame.mjs', how: 'esbuild', groups: ['flip', 'ui'] },
+  { file: 'check-perf-quality.mjs', how: 'esbuild', groups: ['render'] },
+  { file: 'check-lazy-resources.mjs', how: 'esbuild', groups: ['render', 'ui'] },
+  { file: 'check-mode-stage.mjs', how: 'esbuild', groups: ['flip', 'render'] },
+  { file: 'check-mode-transition.mjs', how: 'esbuild', groups: ['flip', 'render'] },
+  // ── 2026-12-27 新增（T-02 / T-03 / T-04 / T-05）────────────────────────
+  { file: 'check-anim-sot.mjs', how: 'direct', groups: ['anim', 'meta'] },
+  { file: 'check-layering.mjs', how: 'direct', groups: ['meta'] },
+  { file: 'check-a11y.mjs', how: 'direct', groups: ['ui', 'meta'] },
+  { file: 'check-neterror.mjs', how: 'esbuild', groups: ['net', 'meta'] }
+];
