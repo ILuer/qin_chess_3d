@@ -11,11 +11,25 @@
  * 关闭/无法读取（无 window/无 matchMedia）一律按「不减弱」处理。
  */
 let _cached: boolean | null = null;
+let _mq: MediaQueryList | null = null;
+
+/** 首次读取时建 MediaQueryList 并订阅 change：运行中切换系统「减弱动效」也能即时生效 */
+function ensureMq(): MediaQueryList | null {
+  if (_mq) return _mq;
+  if (typeof matchMedia !== 'function') return null;
+  _mq = matchMedia('(prefers-reduced-motion: reduce)');
+  const onChange = (e: MediaQueryListEvent): void => { _cached = !!(e && e.matches); };
+  try { _mq.addEventListener('change', onChange); } catch (e) {
+    try { (_mq as unknown as { addListener?: (f: (e: MediaQueryListEvent) => void) => void }).addListener?.(onChange); } catch (e2) { /* 忽略 */ }
+  }
+  return _mq;
+}
 
 export function prefersReducedMotion(): boolean {
   try {
     if (_cached !== null) return _cached;
-    _cached = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const mq = ensureMq();
+    _cached = !!mq && mq.matches === true;
     return _cached;
   } catch (e) {
     return false;

@@ -1569,7 +1569,9 @@ export class HUD {
     this.netModal.classList.add('is-visible');
     this.netModal.setAttribute('aria-hidden', 'false');
     if (this.netModalBackdrop) this.netModalBackdrop.classList.add('is-visible');
-    if (!this._a11yNetModal) this._a11yNetModal = trapFocus(this.netModal, { autoFocus: false });
+    // L2 修正（2026-12-27）：默认 autoFocus —— 目标按钮均隐藏时也能把焦点先放入浮层（关闭按钮），
+    // 避免焦点留在浮层外导致 Tab 圈定失效；随后仍优先把焦点移到输入/复制目标。
+    if (!this._a11yNetModal) this._a11yNetModal = trapFocus(this.netModal);
     const canPaste = !!(this.netCode && !(this.netCode as HTMLTextAreaElement).readOnly
       && !(this.netCodeField && (this.netCodeField as HTMLElement).hidden));
     const target: any = canPaste ? this.netCode

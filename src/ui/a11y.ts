@@ -126,7 +126,9 @@ export function trapFocus(container: HTMLElement | null, opts: TrapOptions = {})
     if (ev.shiftKey && active === first) { ev.preventDefault(); last.focus(); }
     else if (!ev.shiftKey && active === last) { ev.preventDefault(); first.focus(); }
   };
-  container.addEventListener('keydown', onKeyDown);
+  // L2 修正（2026-12-27）：监听挂 document（捕获）而非容器 —— 即使焦点在打开瞬间仍在容器外，
+  // Tab 也会被拉回容器内（原挂容器：焦点未入内时 keydown 不经过容器，圈定失效）。
+  try { doc.addEventListener('keydown', onKeyDown, true); } catch (e) { /* 忽略 */ }
 
   if (opts.autoFocus !== false) {
     const active = doc.activeElement as HTMLElement | null;
@@ -146,7 +148,7 @@ export function trapFocus(container: HTMLElement | null, opts: TrapOptions = {})
     release(): void {
       if (released) return;
       released = true;
-      try { container.removeEventListener('keydown', onKeyDown); } catch (e) { /* 忽略 */ }
+      try { doc.removeEventListener('keydown', onKeyDown, true); } catch (e) { /* 忽略 */ }
       try {
         if (opener && opener.isConnected && typeof opener.focus === 'function') {
           opener.focus({ preventScroll: true });
