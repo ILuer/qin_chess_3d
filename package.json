@@ -13,10 +13,11 @@
     "check:shadow": "node scripts/check-shadow-distance.mjs",
     "check:cam": "node scripts/check-followcam.mjs",
     "check:gait": "node scripts/check-gait.mjs",
-    "check:idle": "node scripts/check-pawnidle.mjs",
-    "calib:rig": "node scripts/calibrate-rig.mjs"
+    "check:idle": "node scripts/check-pawnidle.mjs"
   },
   "devDependencies": {
+    "@noble/ciphers": "^2.4.0",
+    "@noble/hashes": "^2.4.0",
     "@noble/post-quantum": "^0.7.1",
     "@scure/bip39": "^2.5.0",
     "esbuild": "^0.28.2",
