@@ -59,6 +59,10 @@ import {
   STUN_SERVERS, type Role, type SignalErrorCode
 } from './net/signaling.ts';
 import { netDiag } from './net/diagnostics.ts';
+import { toUserError } from './net/errorCopy.ts';
+import {
+  attachLiveness, nextBackoffMs, shouldAutoReconnect, MAX_AUTO_RECONNECT_ATTEMPTS
+} from './net/liveness.ts';
 // T-IM/room：房间邀请码（可群发）+ 观众加入请求/房主回执（一对一）
 import {
   createRoomId, createRoomInvite, decodeRoomInvite, DEFAULT_ROOM_CAPACITY,
@@ -1878,6 +1882,10 @@ function enterFromRoomLink(link: RoomLink): void {
 
 /** 断线重连中的防重入闸：重复 HELLO / 多次点击只发起一轮重握手。 */
 let netReconnecting = false;
+/** T-05：自动重连计数（连通成功 / 离开联机清零；耗尽只提示一次） */
+let autoReconnectAttempts = 0;
+let autoReconnectExhaustedNotified = false;
+let netLivenessDetach: (() => void) | null = null;
 
 /**
  * 观众加入请求（有信令 → 自动发布给房主；无信令 → 生成手动加入请求码并落 spectator-join-ready）。
@@ -2658,6 +2666,9 @@ function onNetIce(kind: 'connected' | 'failed', detail: string): void {
     const wasReady = net.ready;
     net.ready = true;
     net.disconnected = false;
+    // T-05：自动重连成功（或首次连通）→ 计数清零，下次断线重新给自救机会
+    autoReconnectAttempts = 0;
+    autoReconnectExhaustedNotified = false;
     if (net.modeRole === 'host' && net.pendingSnapshot && net.peer?.isOpen) {
       net.peer.send(encodeMatchWire({ t: 'session', s: net.pendingSnapshot, from: 'host' }));
       net.pendingSnapshot = null;
@@ -2750,6 +2761,8 @@ function netBegin(role: Role): void {
   const nickname = typedNickname || getSettings().nickname || '玩家';
   saveSettings({ nickname });
   net.modeRole = role;
+  autoReconnectAttempts = 0;
+  autoReconnectExhaustedNotified = false;
   netDiag.reset(role);
   net.halted = false;
   net.ready = false;
@@ -2834,13 +2847,62 @@ function netBegin(role: Role): void {
 
 function onNetError(e: unknown, prefix: string): void {
   const err = e as { message?: string, code?: string };
-  const detail = `${prefix}：${err?.message || '未知错误'}${err?.code ? `（${err.code}）` : ''}`;
-  if (err?.code === 'NO_IPV6') {
-    hud.showToast('当前网络没有可用的 IPv6 地址；本版本仅支持 IPv6 直连，请开启 IPv6 或换网络', 'error', 8);
-  } else {
-    hud.showToast(detail, 'error', 5);
+  // T-05：原始异常只进日志/tech，不再直出上屏；统一翻译为「发生了什么 → 为什么 → 下一步」
+  const ue = toUserError({ code: err?.code, raw: err?.message ?? e, ctx: 'connect' });
+  const human = `${ue.title}${ue.detail ? `：${ue.detail}` : ''}。${ue.next}`;
+  console.warn(`[NET:error] ${prefix}：${ue.tech || '(no tech)'}`);
+  if (net.halted) {
+    hud.showToast(`联机已停局：${human}`, 'error', 6);
+    return;
   }
-  netHalt(detail, err?.code === 'NO_IPV6' ? 'NO_IPV6' : 'ICE_FAILED');
+  netHalt(human, err?.code === 'NO_IPV6' ? 'NO_IPV6' : 'ICE_FAILED');
+}
+
+/** T-05：统一用户错误 toast（原始 message 经 errorCopy 清洗 + 附下一步） */
+function userErrorToast(label: string, e: unknown, life = 6): void {
+  const err = e as { message?: string, code?: string };
+  const ue = toUserError({ code: err?.code, raw: err?.message ?? e, ctx: 'connect' });
+  console.warn(`[NET:userError] ${label}：${ue.tech || '(no tech)'}`);
+  hud.showToast(`${label}${ue.detail ? `：${ue.detail}` : ''}。${ue.next}`, 'error', life);
+}
+
+/**
+ * T-05：online / 回到前台触发自动重连（最多 MAX_AUTO_RECONNECT_ATTEMPTS 次，退避后调用既有 netReconnect）。
+ * 仅由 attachLiveness 的事件回调进入；不改协议、不新建连接路径。
+ */
+function tryAutoReconnect(trigger: 'online' | 'visible'): void {
+  const snap = {
+    modeRole: net.modeRole, disconnected: net.disconnected, halted: net.halted,
+    ready: net.ready, reconnecting: netReconnecting, autoAttempt: autoReconnectAttempts
+  };
+  if (!shouldAutoReconnect(snap)) {
+    const exhausted = net.modeRole != null && !net.ready && (net.disconnected || net.halted)
+      && !netReconnecting && autoReconnectAttempts >= MAX_AUTO_RECONNECT_ATTEMPTS;
+    if (exhausted && !autoReconnectExhaustedNotified) {
+      autoReconnectExhaustedNotified = true;
+      hud.showToast(`自动重连未成功。${toUserError({ code: 'ICE_FAILED', ctx: 'reconnect' }).next}`, 'warn', 6);
+    }
+    return;
+  }
+  autoReconnectAttempts += 1;
+  const n = autoReconnectAttempts;
+  const waitMs = nextBackoffMs(n);
+  console.info(`[NET:liveness] ${trigger} → 自动重连 第 ${n}/${MAX_AUTO_RECONNECT_ATTEMPTS} 次（退避 ${waitMs}ms）`);
+  hud.showToast(`自动重连中（第 ${n}/${MAX_AUTO_RECONNECT_ATTEMPTS} 次）…`, 'info', 2.6);
+  setTimeout(() => {
+    if (netReconnecting || !net.modeRole || net.ready) return;
+    if (!(net.disconnected || net.halted)) return;
+    void netReconnect();
+  }, waitMs);
+}
+
+/** T-05：挂 online / 可见性监听（仅「由隐藏变可见」触发，首挂不触发） */
+function startNetLiveness(): void {
+  if (netLivenessDetach) return;
+  netLivenessDetach = attachLiveness({
+    onOnline: () => tryAutoReconnect('online'),
+    onVisible: () => tryAutoReconnect('visible')
+  });
 }
 
 async function netOffer(): Promise<void> {
@@ -3160,8 +3222,7 @@ async function netJoinByInvite(code: string): Promise<void> {
   let invite;
   try { invite = decodeRoomInvite(code); }
   catch (e) {
-    const err = e as { message?: string };
-    hud.showToast(`房间邀请码无效：${err?.message || '未知错误'}`, 'error', 5);
+    userErrorToast('房间邀请码无效', e);
     return;
   }
   net.roomId = invite.roomId;
@@ -3178,8 +3239,7 @@ async function netJoinByInvite(code: string): Promise<void> {
     netRefreshPhase('spectator-join-ready', '', join);
     hud.showToast('加入请求已生成，发回房主；收到回执后贴回浮层', 'info', 4);
   } catch (e) {
-    const err = e as { message?: string };
-    hud.showToast(`生成加入请求失败：${err?.message || '未知错误'}`, 'error', 5);
+    userErrorToast('生成加入请求失败', e);
   } finally { hud.setNetBusy(false); }
 }
 
@@ -3192,8 +3252,7 @@ async function netAcceptJoinAnswer(code: string): Promise<void> {
     netRefreshPhase('spectator-answer-accepted', '');
     hud.showToast('房主回执已确认，等待连接', 'info', 3);
   } catch (e) {
-    const err = e as { message?: string };
-    hud.showToast(`观战回执无效：${err?.message || '未知错误'}`, 'error', 5);
+    userErrorToast('观战回执无效', e);
   } finally { hud.setNetBusy(false); }
 }
 
@@ -3392,8 +3451,7 @@ async function netAcceptJoin(): Promise<void> {
   let msg;
   try { msg = decodeSignalMessage(code); }
   catch (e) {
-    const err = e as { message?: string };
-    hud.showToast(`加入请求无效：${err?.message || '未知错误'}`, 'error', 5); return;
+    userErrorToast('加入请求无效', e); return;
   }
   if (msg.kind !== 'join' || msg.role !== 'spectator' || msg.roomId !== net.roomId) {
     hud.showToast('这不是本房间的观众加入请求，已忽略', 'warn', 4); return;
@@ -3450,8 +3508,7 @@ async function netAcceptJoin(): Promise<void> {
     hud.showToast(`回执已生成，发回该观众（第 ${net.spectators.length} 位）`, 'info', 4);
   } catch (e) {
     dropSpectatorLink(link);
-    const err = e as { message?: string };
-    hud.showToast(`生成观战回执失败：${err?.message || '未知错误'}`, 'error', 5);
+    userErrorToast('生成观战回执失败', e);
   } finally { hud.setNetBusy(false); }
 }
 
@@ -3479,6 +3536,8 @@ function netLeave(): void {
   net.roomScope = 'open';
   net.roomShareRole = 'guest';
   netReconnecting = false;
+  autoReconnectAttempts = 0;
+  autoReconnectExhaustedNotified = false;
   net.chatSession = null;           // T-IM：会话密钥仅内存，离开即弃
   hud.resetChat();
   hud.setChatEnabled(false, '请先进入联机对局并设置身份');
@@ -4077,6 +4136,9 @@ async function boot(): Promise<void> {
     hud.startTimer();
     SFX.play('start');
     openingAnimation();
+
+    // T-05：联机自救监听（online / 回到前台 → 自动重连）
+    startNetLiveness();
 
     // 主循环
     startLoop();
