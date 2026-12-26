@@ -1,74 +1,82 @@
 /**
- * check-flip-defaultscene.mjs —— L1 默认场景回归断言（含正 / 负样本）
- *
- * 判据与被判对象不同源：判据为「boot 默认 9×10 象棋路径」的独立字符串契约，
- * 被判对象为 src/main.ts 当前源码；负样本用原位替换后的伪源码验证判据确实会报警。
- * T4 接线后仍须保持 boot 默认 9×10 象棋路径逐项不变（迷阵只在 flipRuntime / 分流中）。
+ * check-flip-defaultscene.mjs —— 默认场景契约门禁（G-02 迁移，2026-12-27）
+ * 行为断言取代 main.ts 源码文本扫描：判据为默认玩法契约 + 默认象棋初始态。
  */
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-// 直接运行与 run-esbuild 打包运行（临时文件在 os.tmpdir）都要能定位仓库根
-const here = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = [path.resolve(here, '..'), process.cwd()]
-  .find(d => fs.existsSync(path.join(d, 'src', 'main.ts'))) ?? process.cwd();
-const MAIN = path.join(ROOT, 'src', 'main.ts');
-const source = fs.readFileSync(MAIN, 'utf8');
+import { DEFAULT_MODE_ID, SUPPORTED_MODES, normalizeMode, isDefaultMode, isFlipMode } from '../src/core/defaultMode.ts';
+import { GameState } from '../src/core/gameState.ts';
+import { FILES, RANKS, RED, INITIAL_FEN } from '../src/core/constants.ts';
 
 let pos = 0, neg = 0;
 function okPositive(name, fn) {
-  try { fn(); pos++; console.log('  ✅ [正] ' + name); }
-  catch (e) { console.error('  ❌ [正] ' + name + '\n     ' + (e.stack || e.message)); process.exitCode = 1; }
+  try { fn(); pos++; console.log('  OK [pos] ' + name); }
+  catch (e) { console.error('  FAIL [pos] ' + name + ' :: ' + (e.stack || e.message)); process.exitCode = 1; }
 }
 function okNegative(name, fn) {
-  try { fn(); neg++; console.log('  ✅ [负] ' + name); }
-  catch (e) { console.error('  ❌ [负] ' + name + '\n     ' + (e.stack || e.message)); process.exitCode = 1; }
+  try { fn(); neg++; console.log('  OK [neg] ' + name); }
+  catch (e) { console.error('  FAIL [neg] ' + name + ' :: ' + (e.stack || e.message)); process.exitCode = 1; }
 }
 
-/** 独立判据：检查 boot 的 9×10 默认路径仍在，且没有把默认玩法改成 flip */
-function assertDefaultXiangqiBoot(text) {
-  const check = (cond, msg) => { if (!cond) throw new Error(msg); };
-  const bootAt = text.indexOf('async function boot(');
-  check(bootAt >= 0, '找不到 boot()');
-  const boot = text.slice(bootAt);
-  check(/boardGroup\s*=\s*createBoard\(\s*\);/.test(boot), 'boot 默认 createBoard() 路径缺失');
-  // 锚定 boot 的「3) 初始局面 + 棋子」段，避免把迷阵退出钩子的 GameState 误当默认路径
-  check(/\/\/ 3\)\s*初始局面[\s\S]{0,80}?gs\s*=\s*new GameState\(\s*\);/.test(boot), 'boot 默认 new GameState() 路径缺失');
-  check(/openingAnimation\(\s*\);/.test(boot), 'boot 开场演出 openingAnimation() 缺失');
-  check(!/(?:const|let|var)\s+gameMode\s*=\s*'flip'/.test(text), 'gameMode 默认被设为 flip');
-  check(!/gameMode\s*[:=]\s*'flip'/.test(boot), 'boot 中出现默认 flip 分流');
+/** 独立判据：默认玩法必须是象棋，未知值不得落入陷棋 */
+function assertDefaultModeXiangqi(normalize) {
+  assert.equal(DEFAULT_MODE_ID, 'xiangqi', '默认玩法必须是象棋');
+  assert.ok(SUPPORTED_MODES.includes('xiangqi') && SUPPORTED_MODES.includes('flip'), '支持玩法应含象棋/陷棋');
+  assert.equal(normalize(undefined), 'xiangqi', '缺省 mode 必须回象棋');
+  assert.equal(normalize(null), 'xiangqi', 'null mode 必须回象棋');
+  assert.equal(normalize(''), 'xiangqi', '空串 mode 必须回象棋');
+  assert.equal(normalize('xiangqi'), 'xiangqi', '显式象棋保持不变');
+  assert.equal(normalize('not-a-mode'), 'xiangqi', '未知 mode 必须回象棋');
+  assert.notEqual(normalize('not-a-mode'), 'flip', '未知 mode 绝不能落入陷棋');
 }
 
-console.log('── T2/L1 · 默认场景回归门禁 ──');
+/** 独立判据：默认局面必须是 9x10 象棋初始态（32 子 / 红先 / 初始 FEN） */
+function assertDefaultXiangqiState(gs) {
+  assert.equal(FILES, 9, '象棋棋盘 9 列');
+  assert.equal(RANKS, 10, '象棋棋盘 10 行');
+  assert.equal(gs.sideToMove, RED, '默认红先');
+  let count = 0;
+  for (let i = 0; i < gs.board.cells.length; i++) if (gs.board.cells[i]) count++;
+  assert.equal(count, 32, '默认局面 32 枚棋子');
+  assert.equal(gs.board.toFen(), INITIAL_FEN.split(' ')[0], '默认局面布局 FEN 必须等于象棋初始布局');
+  assert.equal(gs.startFen, INITIAL_FEN, '默认 startFen 必须等于象棋初始 FEN');
+}
 
-okPositive('src/main.ts boot 默认 9×10 象棋路径未改动', () => {
-  assertDefaultXiangqiBoot(source);
-  assert.equal(source.includes('createFlipBoard('), false, '尚未接线 4×8 棋盘');
-  assert.equal(source.includes('new FlipState('), false, '尚未接线暗棋状态');
+console.log('G-02 default scene contract gate');
+
+okPositive('default mode is xiangqi; default/null/empty/unknown normalize to xiangqi', () => {
+  assertDefaultModeXiangqi(normalizeMode);
 });
 
-okNegative('负样本：把 boot 默认 createBoard() 换成 createFlipBoard() 必须被拒', () => {
-  const mutated = source.replace('boardGroup = createBoard();', 'boardGroup = createFlipBoard();');
-  assert.notEqual(mutated, source);
-  assert.throws(() => assertDefaultXiangqiBoot(mutated), /createBoard\(\)/);
+okPositive('only explicit flip enters flip mode; predicates agree', () => {
+  assert.equal(normalizeMode('flip'), 'flip', 'explicit flip enters flip');
+  assert.equal(isFlipMode('flip'), true, 'isFlipMode(flip) true');
+  assert.equal(isFlipMode('xiangqi'), false, 'isFlipMode(xiangqi) false');
+  assert.equal(isDefaultMode(undefined), true, 'undefined is default mode');
+  assert.equal(isDefaultMode('flip'), false, 'flip is not default mode');
+  assert.equal(normalizeMode('FLIP'), 'xiangqi', 'case mismatch falls back to xiangqi');
 });
 
-okNegative('负样本：把 boot 默认 new GameState() 换成 new FlipState() 必须被拒', () => {
-  const bootAt = source.indexOf('async function boot(');
-  const boot = source.slice(bootAt);
-  const mutated = source.slice(0, bootAt) + boot.replace(
-    /(\/\/ 3\)\s*初始局面[\s\S]{0,80}?)gs = new GameState\(\);/, '$1gs = new FlipState();'
-  );
-  assert.notEqual(mutated, source);
-  assert.throws(() => assertDefaultXiangqiBoot(mutated), /new GameState\(\)/);
+okPositive('default state is xiangqi initial position (9x10 / 32 pieces / red first)', () => {
+  assertDefaultXiangqiState(new GameState());
 });
 
-okNegative('负样本：默认 gameMode 改成 flip 必须被拒', () => {
-  const mutated = source.replace('async function boot(', "const gameMode = 'flip';\nasync function boot(");
-  assert.notEqual(mutated, source);
-  assert.throws(() => assertDefaultXiangqiBoot(mutated), /gameMode/);
+okNegative('neg: default mode wrongly set to flip must be rejected', () => {
+  const broken = (m) => (m === 'xiangqi' ? 'xiangqi' : 'flip');
+  assert.throws(() => assertDefaultModeXiangqi(broken), /缺省|默认/);
 });
 
-console.log(`── 默认场景门禁：正样本 ${pos} / 负样本 ${neg} ──`);
+okNegative('neg: unknown mode leaking into flip must be rejected', () => {
+  const leaky = (m) => (m === 'flip' || m === 'not-a-mode' ? 'flip' : 'xiangqi');
+  assert.throws(() => assertDefaultModeXiangqi(leaky), /未知|绝不/);
+});
+
+okNegative('neg: default state with black-to-move or empty board must be rejected', () => {
+  const bad = new GameState();
+  bad.sideToMove = 'b';
+  assert.throws(() => assertDefaultXiangqiState(bad), /红先/);
+  const empty = new GameState();
+  empty.board.cells.fill(null);
+  assert.throws(() => assertDefaultXiangqiState(empty), /32/);
+});
+
+console.log('G-02 gate PASS pos=' + pos + ' neg=' + neg);

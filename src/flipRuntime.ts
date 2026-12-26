@@ -35,6 +35,7 @@ import { computePreMoveHash, matchesPreMoveHash } from './core/flip/moveHash.ts'
 import { canFlipDarkCell, explainIllegalFlip, generateFlipMoves, type FlipMove } from './core/flip/rules.ts';
 import { FlipState, type FlipAction } from './core/flip/state.ts';
 import { checkUndoFloor, maxUndoSteps } from './core/flip/undo.ts';
+import { DEFAULT_MODE_ID, normalizeMode } from './core/defaultMode.ts';
 
 export interface FlipRuntimeHooks {
   getSceneSys(): any;
@@ -88,8 +89,8 @@ export class FlipRuntime {
   readonly hooks: FlipRuntimeHooks;
   /** 当前画面是否为陷棋（boot 默认 false） */
   active = false;
-  /** 房间级玩法契约（默认象棋） */
-  requestedMode: FlipMode = 'xiangqi';
+  /** 房间级玩法契约（默认象棋；来源契约见 core/defaultMode.ts） */
+  requestedMode: FlipMode = DEFAULT_MODE_ID;
   state: FlipState | null = null;
 
   /** 玩法资源池常驻缓存：切换只摘挂节点，不销毁/不重建（消除切回象棋卡顿） */
@@ -255,7 +256,7 @@ export class FlipRuntime {
 
   /** 房间链接入房时带回的玩法；不静默降级，不一致则握手期拒绝开局 */
   applyRoomMode(mode: FlipMode | undefined): void {
-    const target: FlipMode = mode === 'flip' ? 'flip' : 'xiangqi';
+    const target: FlipMode = normalizeMode(mode);
     this.setRequestedMode(target, false);
     if (this.requestedMode === 'flip' && !this.active) void this.switchMode('flip');
   }
