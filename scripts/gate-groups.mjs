@@ -28,7 +28,7 @@ export const GATES = [
   { file: 'check-qr.mjs', how: 'esbuild', groups: ['im', 'ui'] },
   { file: 'check-qrscan.mjs', how: 'esbuild', groups: ['ui'] },
   { file: 'check-transport.mjs', how: 'esbuild', groups: ['im', 'net'] },
-  { file: 'check-spectator-sync.mjs', how: 'direct', groups: ['im', 'net'] },
+  { file: 'check-spectator-sync.mjs', how: 'esbuild', groups: ['im', 'net'] },
   { file: 'check-netdiag.mjs', how: 'esbuild', groups: ['im', 'net'] },
   { file: 'check-ipv6.mjs', how: 'esbuild', groups: ['im', 'net'] },
   { file: 'check-serviceprobe.mjs', how: 'esbuild', groups: ['im', 'net'] },

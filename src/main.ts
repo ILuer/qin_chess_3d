@@ -59,6 +59,7 @@ import {
   STUN_SERVERS, type Role, type SignalErrorCode
 } from './net/signaling.ts';
 import { netDiag } from './net/diagnostics.ts';
+import { planSpectatorFanout, shouldFanoutGuestWire, shouldFanoutLocalMove } from './net/spectatorSync.ts';
 import { toUserError } from './net/errorCopy.ts';
 import {
   attachLiveness, nextBackoffMs, shouldAutoReconnect, MAX_AUTO_RECONNECT_ATTEMPTS
@@ -1582,9 +1583,11 @@ function pumpNetQueueFrame(): void {
 
 /** 把一条线协议转发给全部观战席（观众只读：只有 host 侧调用）。 */
 function netFanoutToSpectators(text: string): void {
-  if (net.modeRole !== 'host') return;
+  // G-17：扇出通道判据由 net/spectatorSync.ts 提供（host 限定 + 迷阵白名单），门禁行为断言。
+  const plan = planSpectatorFanout(net.modeRole, !!flipRuntime?.active);
+  if (plan === 'drop') return;
   // 🔴 迷阵态白名单化：禁止原样转发象棋帧（含 startFen / moves / fen）
-  if (flipRuntime?.active) { flipRuntime.fanoutToSpectators(text); return; }
+  if (plan === 'flip') { flipRuntime!.fanoutToSpectators(text); return; }
   for (const sp of net.spectators) if (sp.ready) sp.peer.send(text);
 }
 
@@ -2592,7 +2595,7 @@ function onNetWire(text: string): void {
       // 🔴 观战同步根因：客人走棋经房主落地（走的是 onNetWire，不是本地 net:move 事件），
       // 此前只有房主本地走棋那条事件扇出给观众，客人走棋从未扇出 → 观众从第一步起就漏棋，
       // 到房主下一手才因棋序错位被判非法、悔棋基准不符而停局。原样扇出，观众走同一状态机。
-      if (!net.halted) netFanoutToSpectators(text);
+      if (shouldFanoutGuestWire(wire.t, net.halted)) netFanoutToSpectators(text);
       return;
     }
     case 'session': {
@@ -2638,7 +2641,7 @@ function onNetWire(text: string): void {
       onGameOver();
       // 客人认输经房主落地，同样要扇出给观众；否则观众状态不含认输，
       // 紧随其后的 score 摘要会比对失败而误判「战绩分叉」停局。
-      if (!net.halted) netFanoutToSpectators(text);
+      if (shouldFanoutGuestWire(wire.t, net.halted)) netFanoutToSpectators(text);
       netExchangeScore();
       return;
     }
@@ -2711,7 +2714,7 @@ function wireNetSession(session: SignalingSession, controller: MatchController):
 
   controller.bus.on('net:move', (p: any) => {
     if (!p || p.origin !== 'local') return; // 远端来步由 onAcceptedMove 落子，不回传
-    if (net.modeRole === 'spectator') return; // 只读兜底：观众绝不发走法
+    if (!shouldFanoutLocalMove(net.modeRole)) return; // 只读兜底：观众绝不发走法
     const text = encodeMatchWire({
       t: 'move', m: p.payload, h: p.hash,
       from: net.modeRole as Role, gameIndex: net.matchSession!.gameIndex
