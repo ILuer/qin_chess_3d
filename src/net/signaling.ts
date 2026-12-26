@@ -1016,7 +1016,8 @@ export class NetPeer {
 
   private sendOn(ch: RTCDataChannel | null, text: string): boolean {
     if (!ch || ch.readyState !== 'open') return false;
-    ch.send(text);
+    // DataChannel 单帧超上限（如部分移动端 64KB 限制）时抛异常，转为发送失败而非冒泡崩溃。
+    try { ch.send(text); } catch (e) { return false; }
     return true;
   }
 

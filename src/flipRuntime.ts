@@ -179,6 +179,29 @@ export class FlipRuntime {
     this.modeNegotiate.setAttribute('aria-hidden', 'true');
   }
 
+  /** 联机链路是否仍在线：所有协商发起/应答均以此为准，不靠浮层或缓存状态猜。 */
+  private isLinkAlive(): boolean {
+    const net = this.hooks.getNet();
+    return !!(net?.ready && !net.halted && !net.disconnected && net.peer?.isOpen);
+  }
+
+  /** 断线 / 停局 / 离场：撤销全部挂起协商，杜绝浮层卡死与状态残留。 */
+  cancelNegotiations(): void {
+    this.modeProposal = null;
+    this.flipUndoPending = null;
+    this.hideModeNegotiate();
+  }
+
+  /** 是否存在真正挂起的协商（用于两类协商互斥；拒绝/提示浮层不算挂起）。 */
+  hasPendingNegotiation(): boolean {
+    return !!(this.modeProposal || this.flipUndoPending);
+  }
+
+  /** 协商浮层是否可见（断线看门狗用于兜底收起提示/转场中的残留浮层）。 */
+  hasVisibleNegotiateUI(): boolean {
+    return !!this.modeNegotiate?.classList.contains('is-visible');
+  }
+
   private toast(msg: string, type = 'info', life = 2.6): void {
     this.hooks.getHud()?.showToast?.(msg, type, life);
   }
@@ -209,6 +232,8 @@ export class FlipRuntime {
     const next: FlipMode = this.active ? 'xiangqi' : 'flip';
     if (this.isNet()) {
       // 联机态：功能菜单的「玩法」按钮直接发起协商，浮层显示目标玩法 + 正在协商
+      if (!this.isLinkAlive()) { this.toast('连接已断开，无法发起玩法协商', 'warn'); return; }
+      if (this.hooks.getNet()?.undoPending) { this.toast('悔棋协商中，请先完成或撤销', 'warn'); return; }
       if (this.hooks.getMySeat() === null) { this.toast('观战席不可发起玩法切换', 'warn'); return; }
       this.showModeNegotiate(next, '正在协商……', false);
       this.proposeMode(next);
@@ -758,6 +783,11 @@ export class FlipRuntime {
   /** 联机悔棋请求：双方各自从公开历史独立计算 floor，超出即 nack（§1.4） */
   requestNetUndo(): boolean {
     if (!this.state || !this.isNet() || this.flipUndoPending) return false;
+    if (!this.isLinkAlive()) { this.toast('连接已断开，无法发起悔棋协商', 'warn'); return false; }
+    if (this.hooks.getNet()?.undoPending || this.modeProposal) {
+      this.toast('玩法协商中，请先完成或撤销', 'warn');
+      return false;
+    }
     const seat = this.mySeatOf();
     if (!seat) return false;
     const floor = checkUndoFloor(this.state.actions, 1);
@@ -1124,8 +1154,7 @@ export class FlipRuntime {
   /** 提议切换玩法（§7 先联机后选玩法） */
   proposeMode(target: FlipMode): void {
     if (!this.isNet() || this.hooks.getMySeat() === null) return;
-    // 两个入口（玩法按钮 / 联机面板提议）统一展示协商浮层
-    this.showModeNegotiate(target, '正在协商……', false);
+    if (!this.isLinkAlive()) { this.toast('连接已断开，无法发起玩法协商', 'warn'); return; }
     const decline = (reason: string) => {
       this.showModeNegotiate(target, reason, false, 2400);
       this.toast(reason, 'warn', 2.6);
@@ -1135,6 +1164,8 @@ export class FlipRuntime {
     const seat = this.mySeatOf();
     if (!seat) { decline('未就绪，无法发起协商'); return; }
     this.modeProposal = { mode: target, from: seat };   // 供收到 mode-accept 时核对提议存在
+    // 两个入口（玩法按钮 / 联机面板提议）统一展示协商浮层；校验通过后才挂起，避免失败也卡"正在协商"
+    this.showModeNegotiate(target, '正在协商……', false);
     this.send({ t: 'mode-propose', mode: target, from: seat });
     this.toast(`已提议切换玩法为「${target === 'flip' ? '陷棋' : '象棋'}」，等待对方确认`, 'info', 3);
   }
@@ -1142,6 +1173,11 @@ export class FlipRuntime {
   /** 响应对方玩法提议（由 UI 确认按钮/快捷键调用） */
   respondModeProposal(accept: boolean): void {
     if (!this.modeProposal) return;
+    if (!this.isLinkAlive()) {
+      this.cancelNegotiations();
+      this.toast('连接已断开，协商已撤销', 'warn');
+      return;
+    }
     const target = this.modeProposal.mode;
     const seat = this.mySeatOf();
     this.modeProposal = null;

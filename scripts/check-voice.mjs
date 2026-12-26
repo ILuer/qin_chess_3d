@@ -51,11 +51,11 @@ ok('μ-law 编解码：正弦波往返失真在可接受范围（相关系数 > 
 
 ok('重采样：立体声 48k → 8k 单声道，长度受 VOICE_MAX_MS 封顶且不超 VOICE_MAX_BYTES', () => {
   const srcRate = 48000;
-  const chL = new Float32Array(srcRate * 6);   // 6 秒 > 4 秒上限
-  const chR = new Float32Array(srcRate * 6);
+  const chL = new Float32Array(srcRate * 16);  // 16 秒 > 15 秒上限
+  const chR = new Float32Array(srcRate * 16);
   for (let i = 0; i < chL.length; i++) { chL[i] = 0.2 * Math.sin(i / 10); chR[i] = chL[i]; }
   const pcm = downmixResampleToInt16([chL, chR], srcRate, VOICE_MAX_MS);
-  assert.equal(pcm.length, (VOICE_SAMPLE_RATE * VOICE_MAX_MS) / 1000, '长度封顶 4s');
+  assert.equal(pcm.length, (VOICE_SAMPLE_RATE * VOICE_MAX_MS) / 1000, '长度封顶 15s');
   const enc = encodeMuLawPcm(pcm);
   assert.ok(enc.length <= VOICE_MAX_BYTES, '不得超过单条字节上限');
 });
@@ -66,8 +66,17 @@ ok('ChatWire voice 帧校验：合法往返；非法 durMs/超长 ct 拒绝', ()
   assert.deepEqual(decodeChatWire(encodeChatWire(w)), w);
   assert.equal(decodeChatWire(JSON.stringify({ ...w, durMs: 0 })), null, 'durMs<=0');
   assert.equal(decodeChatWire(JSON.stringify({ ...w, durMs: VOICE_MAX_MS + 1 })), null, 'durMs 超上限');
-  assert.equal(decodeChatWire(JSON.stringify({ ...w, ct: 'A'.repeat(70000) })), null, 'ct 超长');
+  assert.equal(decodeChatWire(JSON.stringify({ ...w, ct: 'A'.repeat(200000) })), null, 'ct 超长');
   assert.equal(decodeChatWire(JSON.stringify({ ...w, t: 'voice', ct: 'bad+ct' })), null, '非法 base64url');
+});
+
+ok('语音上限放宽至 15 秒：15s 合法帧通过、15s+1ms 拒绝，容量与 DataChannel 单帧口径一致', () => {
+  assert.equal(VOICE_MAX_MS, 15000, '语音上限应为 15 秒');
+  assert.equal(VOICE_MAX_BYTES, 120000, '15s μ-law 应为 120000 字节');
+  const w = { v: 1, t: 'voice', from: 'guest', uid: 'a'.repeat(32), nick: '棋友',
+    seq: 3, gameIndex: 1, ts: 123, durMs: 15000, ct: 'A'.repeat(Math.ceil((VOICE_MAX_BYTES + 28) * 4 / 3)) };
+  assert.equal(decodeChatWire(JSON.stringify(w))?.durMs, 15000, '15s 合法帧应通过');
+  assert.equal(decodeChatWire(JSON.stringify({ ...w, durMs: 15001 })), null, '超 15s 拒绝');
 });
 
 function makePair(storage) {
@@ -170,7 +179,7 @@ function loadHud() {
 const hudSrc = loadHud();
 
 ok('按住说话：pointerdown 捕获指针（手指滑出按钮也能正确松开发送），pointercancel 取消不误发', () => {
-  assert.match(hudSrc, /setPointerCapture\?\.\(ev\.pointerId\)/, '必须 setPointerCapture，避免滑出按钮后录到 4s 上限');
+  assert.match(hudSrc, /setPointerCapture\?\.\(ev\.pointerId\)/, '必须 setPointerCapture，避免滑出按钮后录到 15s 上限');
   assert.match(hudSrc, /pointercancel[\s\S]{0,80}cancelVoiceRecord\(\)/, 'pointercancel 应走取消而非发送');
   assert.match(hudSrc, /const discard = this\._voiceDiscard;/, '取消标志必须在 finishVoiceRecord 生效');
 });

@@ -136,7 +136,7 @@ ok('源码：房主自动接入观众与手动接入同语义，且不污染 con
   const start = main.indexOf('async function netAutoAcceptSpectator');
   assert.ok(start >= 0, '缺少 netAutoAcceptSpectator');
   const rest = main.slice(start);
-  const end = rest.indexOf('\n}\n');
+  const end = rest.search(/\r?\n}\r?\n/);   // CRLF/LF 兼容：merge(main) 后 main.ts 行尾为 CRLF
   const fn = end > 0 ? rest.slice(0, end) : rest;
   assert.equal(/wireNetSession\(/.test(fn), false, '自动接入观众不得 wireNetSession（会给共享 controller.bus 叠加 net:move 监听导致重复发包）');
   assert.ok(fn.includes('wireSpectatorSession(link)'), '自动接入观众应只订阅本席位错误');

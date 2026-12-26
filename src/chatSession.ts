@@ -187,7 +187,7 @@ export class ChatSession {
       return out;
     }
     if (mulawBytes.length > VOICE_MAX_BYTES) {
-      out.events.push({ kind: 'notice', text: '语音过长（上限约 4 秒）' });
+      out.events.push({ kind: 'notice', text: `语音过长（上限约 ${VOICE_MAX_MS / 1000} 秒）` });
       return out;
     }
     const reason = chatDisabledReason(this.opt.role, gate);

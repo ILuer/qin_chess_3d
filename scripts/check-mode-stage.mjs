@@ -14,7 +14,7 @@ import { capturePiecePoseBaseline, resetPiecePresentation } from '../src/render/
 
 const ROOT = [path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), process.cwd()]
   .find(d => fs.existsSync(path.join(d, 'src', 'main.ts'))) ?? process.cwd();
-const read = p => fs.readFileSync(path.join(ROOT, p), 'utf8');
+const read = p => fs.readFileSync(path.join(ROOT, p), 'utf8').replace(/\r\n/g, '\n');
 const MAIN = read('src/main.ts');
 const RT = read('src/flipRuntime.ts');
 const ROUT = read('src/render/combat/routSequence.ts');

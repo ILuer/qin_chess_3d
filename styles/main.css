@@ -1288,14 +1288,14 @@ canvas.game-canvas {
 
 /* —— T-008：悔棋确认浮层（复用对联机浮层的遮罩 / 面板语言，信息在前按钮在后） —— */
 .undo-backdrop {
-  position: fixed; inset: 0; z-index: 81;
+  position: fixed; inset: 0; z-index: 88;
   background: rgba(0, 0, 0, .55);
   opacity: 0; pointer-events: none;
   transition: opacity .18s var(--ease);
 }
 .undo-backdrop.is-visible { opacity: 1; pointer-events: auto; }
 .undo-modal {
-  position: fixed; top: 50%; left: 50%; z-index: 82;
+  position: fixed; top: 50%; left: 50%; z-index: 89;
   transform: translate(-50%, -46%) scale(.96);
   width: min(420px, 90vw);
   padding: 20px 22px 18px;

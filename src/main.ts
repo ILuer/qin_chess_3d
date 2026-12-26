@@ -1520,6 +1520,7 @@ function seatName(seat: string | null): string {
 function netHalt(reason: string, code: SignalErrorCode = 'ICE_FAILED'): void {
   if (net.halted) return;
   netClearUndoPending();   // 停局 / 分叉时也必须解锁，杜绝挂起态残留
+  flipRuntime?.cancelNegotiations();
   net.halted = true;
   net.ready = false;
   net.disconnected = false;
@@ -2242,15 +2243,17 @@ function selfIsRequester(p: UndoPending): boolean {
   return p.requester === net.modeRole;
 }
 
-/** 断连即撤回自己发出的请求，防止“对方永远不答”导致锁盘。 */
+/** 断连即撤回全部挂起协商（悔棋 + 玩法切换），防止“对方永远不答”导致浮层卡死与锁盘。 */
 function netUndoAbortOnDisconnect(): void {
   const p = net.undoPending;
-  if (!p) return;
-  if (selfIsRequester(p) && net.peer?.isOpen && !net.halted) {
+  const hadFlipNeg = !!(flipRuntime?.hasPendingNegotiation?.() || flipRuntime?.hasVisibleNegotiateUI?.());
+  if (!p && !hadFlipNeg) return;
+  if (p && selfIsRequester(p) && net.peer?.isOpen && !net.halted) {
     undoSend('undo-cancel', p.baseLen, p.steps, '连接已断开');
   }
   netClearUndoPending();
-  hud.showToast('连接中断，悔棋请求已自动撤回', 'info', 3);
+  flipRuntime?.cancelNegotiations();
+  hud.showToast('连接中断，联机协商已自动撤销', 'info', 3);
 }
 
 /** 终局兜底：能发就补发撤回，随后一律清 pending 解锁。 */
@@ -2277,6 +2280,14 @@ function netRequestUndo(): void {
     const steps = net.undoPending.steps;
     netClearUndoPending();
     if (undoSend('undo-cancel', base, steps)) hud.showToast('已撤回悔棋请求', 'info', 2.4);
+    return;
+  }
+  if (!net.peer?.isOpen || !net.ready || net.halted || net.disconnected) {
+    hud.showToast('连接已断开，无法发起悔棋协商', 'warn', 2.6);
+    return;
+  }
+  if (flipRuntime?.hasPendingNegotiation()) {
+    hud.showToast('玩法切换协商中，请先完成或撤销', 'warn', 2.6);
     return;
   }
   const gate = canRequestUndo(gs, undoRequestCtx());
@@ -3447,6 +3458,7 @@ async function netAcceptJoin(): Promise<void> {
 function netLeave(): void {
   if (flipRuntime?.active) void flipRuntime.switchMode('xiangqi'); // 离场回到默认场景
   netClearUndoPending();
+  flipRuntime?.cancelNegotiations();
   preflightRound++;  // 作废在途预检回调，避免离场后浮层又冒出来
   hud.hidePreflight();
   hud.closeQrScan?.();   // 离场同时关摄像头扫码，避免相机长开耗电/隐私误解
@@ -4492,6 +4504,11 @@ function startLoop(): void {
     }
     pumpAI(dt);                       // 回合泵：rawDt（不冻回合泵）
     pumpNetQueueFrame();              // T-006 兜底：无 done() 也能按帧消费对端来步队列
+    // 协商看门狗：链路一旦不在线，立即撤销所有挂起的悔棋 / 玩法切换协商，不依赖断线事件必达
+    if (netMode() && (net.undoPending || flipRuntime?.hasPendingNegotiation() || flipRuntime?.hasVisibleNegotiateUI())) {
+      const linkAlive = !!(net.peer?.isOpen && net.ready && !net.halted && !net.disconnected);
+      if (!linkAlive) netUndoAbortOnDisconnect();
+    }
     // T-011 兜底：演出 busy 的下降沿补刷按钮，治"走完子按钮永久灰"。
     // 与 undoRequestCtx().busy 同源，确保判定和刷新引用同一个信号，避免两处口径漂移。
     const undoBusyNow = !!animator?.isBusy || !!(combatDirector && combatDirector.isBusy) || aiBusy;

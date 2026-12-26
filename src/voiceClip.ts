@@ -5,15 +5,15 @@
  *  - 浏览器录音容器不互通（Chrome/Android 出 webm/opus，iOS Safari 出 mp4/AAC），
  *    且 CDN/CSP 零成本场景没有服务端转码；接收端直接播放原始容器跨端会失败。
  *  - μ-law 8kHz 8bit 是固定码率（1 字节/采样），任意浏览器都能用 WebAudio 直接
- *    按 Float32 样本播放（无需 WAV 容器/无 media-src 依赖），4s 仅 32KB，
- *    加密后 base64url 约 43KB，低于常见 DataChannel 单帧上限。
+ *    按 Float32 样本播放（无需 WAV 容器/无 media-src 依赖），15s 为 120KB，
+ *    加密后 base64url 约 160KB，仍在 Chromium DataChannel 单帧上限内。
  *
  * 纪律：纯函数、不碰 DOM/AudioContext；采样率与上限在此唯一真源。
  */
 
 export const VOICE_SAMPLE_RATE = 8000;
-export const VOICE_MAX_MS = 4000;
-export const VOICE_MAX_BYTES = (VOICE_SAMPLE_RATE * VOICE_MAX_MS) / 1000; // 32000
+export const VOICE_MAX_MS = 15000;
+export const VOICE_MAX_BYTES = (VOICE_SAMPLE_RATE * VOICE_MAX_MS) / 1000; // 120000
 
 /** 16-bit 线性 PCM 单样本 → μ-law 字节（G.711 标准算法）。 */
 export function linearToMuLaw(sample: number): number {

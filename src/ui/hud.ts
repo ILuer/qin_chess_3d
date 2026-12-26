@@ -2007,7 +2007,7 @@ export class HUD {
     });
     // 语音：按住说话（快捷发言条 + 聊天输入区各一个按钮，语义一致）。
     // 触屏要点：pointerdown 立刻 setPointerCapture —— 否则手指滑出按钮再松开时 pointerup
-    // 不落在按钮上，录音会一直录到 4s 上限才自动停止（误发长语音）。pointercancel 视为取消，不发送。
+    // 不落在按钮上，录音会一直录到 15s 上限才自动停止（误发长语音）。pointercancel 视为取消，不发送。
     const bindMic = (btn: any): void => {
       if (!btn) return;
       btn.addEventListener('pointerdown', (ev: PointerEvent) => {
@@ -2671,7 +2671,7 @@ export class HUD {
     }
   }
 
-  /** 按住说话：录音 → 8kHz μ-law → onVoiceSend(bytes, durMs)。上限 4s，松手自动停止并发送。 */
+  /** 按住说话：录音 → 8kHz μ-law → onVoiceSend(bytes, durMs)。上限 15s，松手自动停止并发送。 */
   private async startVoiceRecord(): Promise<void> {
     if (this._voiceRecording) return;
     if (!this._chatEnabled || !this._voiceAllowed) {

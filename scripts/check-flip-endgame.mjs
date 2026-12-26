@@ -13,20 +13,22 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = [path.resolve(here, '..'), process.cwd()]
   .find(d => fs.existsSync(path.join(d, 'src', 'main.ts'))) ?? process.cwd();
-const MAIN = fs.readFileSync(path.join(ROOT, 'src', 'main.ts'), 'utf8');
-const RT = fs.readFileSync(path.join(ROOT, 'src', 'flipRuntime.ts'), 'utf8');
-const SILO = fs.readFileSync(path.join(ROOT, 'src', 'render', 'flipSilo.ts'), 'utf8');
-const BATCH = fs.readFileSync(path.join(ROOT, 'src', 'render', 'flipSiloBatch.ts'), 'utf8');
-const FLIP_ANIM = fs.readFileSync(path.join(ROOT, 'src', 'render', 'boardFlip.ts'), 'utf8');
-const INPUT = fs.readFileSync(path.join(ROOT, 'src', 'ui', 'input.ts'), 'utf8');
-const CONSTANTS = fs.readFileSync(path.join(ROOT, 'src', 'core', 'constants.ts'), 'utf8');
-const MOVE_ACTION = fs.readFileSync(path.join(ROOT, 'src', 'render', 'combat', 'MoveAction.ts'), 'utf8');
-const CAPTURE_ACTION = fs.readFileSync(path.join(ROOT, 'src', 'render', 'combat', 'CaptureAction.ts'), 'utf8');
-const SCENE = fs.readFileSync(path.join(ROOT, 'src', 'render', 'scene.ts'), 'utf8');
-const EFFECTS = fs.readFileSync(path.join(ROOT, 'src', 'render', 'effects.ts'), 'utf8');
-const HTML = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
-const HUD = fs.readFileSync(path.join(ROOT, 'src', 'ui', 'hud.ts'), 'utf8');
-const AI = fs.readFileSync(path.join(ROOT, 'src', 'ai', 'flipEngine.ts'), 'utf8');
+// 归一 CRLF→LF：merge(main) 后部分源码为 CRLF，否则 LF 字面量断言会静默失配（恒假/空判负样本）
+const read = (...parts) => fs.readFileSync(path.join(ROOT, ...parts), 'utf8').replace(/\r\n/g, '\n');
+const MAIN = read('src', 'main.ts');
+const RT = read('src', 'flipRuntime.ts');
+const SILO = read('src', 'render', 'flipSilo.ts');
+const BATCH = read('src', 'render', 'flipSiloBatch.ts');
+const FLIP_ANIM = read('src', 'render', 'boardFlip.ts');
+const INPUT = read('src', 'ui', 'input.ts');
+const CONSTANTS = read('src', 'core', 'constants.ts');
+const MOVE_ACTION = read('src', 'render', 'combat', 'MoveAction.ts');
+const CAPTURE_ACTION = read('src', 'render', 'combat', 'CaptureAction.ts');
+const SCENE = read('src', 'render', 'scene.ts');
+const EFFECTS = read('src', 'render', 'effects.ts');
+const HTML = read('index.html');
+const HUD = read('src', 'ui', 'hud.ts');
+const AI = read('src', 'ai', 'flipEngine.ts');
 
 let pos = 0, neg = 0;
 function okPositive(name, fn) {

@@ -129,9 +129,10 @@
       pointer-events: auto;
       background: rgba(16,17,21,.96); border: 1px solid rgba(201,162,39,.5); border-radius: 16px;
       text-align: center; box-shadow: 0 20px 60px rgba(0,0,0,.6); }
-    .mode-negotiate { position: fixed; inset: 0; z-index: 82; display: none; align-items: center;
-      justify-content: center; background: rgba(5,6,8,.5); backdrop-filter: blur(2px); pointer-events: none; }
-    .mode-negotiate.is-visible { display: flex; }
+    .mode-negotiate { position: fixed; inset: 0; z-index: 88; display: none; align-items: center;
+      justify-content: center; background: rgba(5,6,8,.6); backdrop-filter: blur(2px); pointer-events: none; }
+    /* 协商态全屏模态：必须真遮挡功能菜单与聊天面板，避免误触造成协商状态错乱 */
+    .mode-negotiate.is-visible { display: flex; pointer-events: auto; }
     .mode-negotiate-panel { pointer-events: auto; width: min(360px, 86vw); padding: 22px 26px;
       background: rgba(16,17,21,.96); border: 1px solid rgba(201,162,39,.55); border-radius: 14px;
       text-align: center; box-shadow: 0 18px 50px rgba(0,0,0,.55); }
