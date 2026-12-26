@@ -5,7 +5,7 @@
  *   1. 接收 main.js 的 playMove/playCapture 调用
  *   2. 委托 MoveAction / CaptureAction 执行六拍序列
  *   3. 管理 HitstopManager + BeatSequencer
- *   4. 提供 setTension / isBusy / 调试接口
+ *   4. 提供 isBusy / 调试接口（张力系统已按 D3=A 删除；全局 timeScale 只由 HitstopManager 写）
  *
  * 架构文档 §2 参照实现。
  */
@@ -17,7 +17,7 @@ import { execute as moveExecute } from './MoveAction.ts';
 import { execute as captureExecute } from './CaptureAction.ts';
 // 🔴 #153 C4：中断硬收——visibility API 是召唤骨 scale 唯一所有者
 import { applyGuardVisibility, applyMeteorVisibility } from '../procRig.ts';
-import { TENSION_TIMESCALE, TENSION_HITSTOP_MUL, getImpactLevel } from './CombatConstants.ts';
+import { getImpactLevel } from './CombatConstants.ts';
 
 /** CombatDirector 依赖注入形态（结构类型，避免与具体模块强耦合） */
 export interface CombatDirectorDeps {
@@ -56,7 +56,6 @@ export class CombatDirector {
   /** 镜头仲裁回调（见 CombatDirectorDeps.isFollowActive）；缺省 fixed 态。 */
   isFollowActive: () => boolean;
   _state: string;
-  _tension: { level: string, timeScale: number, hitstopMul: number };
 
   /**
    * @param {Object} deps
@@ -92,12 +91,7 @@ export class CombatDirector {
     /** @type {string} 当前 FSM 状态 */
     this._state = 'IDLE';
 
-    /** @type {{level: string, timeScale: number, hitstopMul: number}} */
-    this._tension = {
-      level: 'opening',
-      timeScale: TENSION_TIMESCALE.opening,
-      hitstopMul: TENSION_HITSTOP_MUL.opening
-    };
+    // 张力系统（D3=A）：曾在此初始化 _tension；setTension 全仓 0 调用 → 2026-12-27 删除（见拍板 D3）。
   }
 
   // ═══════════════════════════════════════════════════════
@@ -184,21 +178,6 @@ export class CombatDirector {
     this.sequencer.fire('T_ZERO', impactTime);
   }
 
-  /**
-   * 设置战场张力
-   * @param {'opening'|'midgame'|'endgame-balanced'|'endgame-one-sided'} level
-   */
-  setTension(level: string): void {
-    this._tension.level = level;
-    this._tension.timeScale = (TENSION_TIMESCALE as Record<string, number>)[level] || 1.0;
-    this._tension.hitstopMul = (TENSION_HITSTOP_MUL as Record<string, number>)[level] || 1.0;
-
-    // 基调写入 animator（不影响 hitstop 当前状态）
-    if (!this.hitstop.isActive) {
-      this.animator.timeScale = this._tension.timeScale;
-    }
-  }
-
   // ═══════════════════════════════════════════════════════
   // 查询
   // ═══════════════════════════════════════════════════════
@@ -217,7 +196,6 @@ export class CombatDirector {
   get debugSnapshot(): Record<string, unknown> {
     return {
       state: this._state,
-      tension: { ...this._tension },
       hitstopActive: this.hitstop.isActive,
       timeScale: this.animator.timeScale,
       animatorBusy: this.animator.isBusy,
@@ -258,10 +236,7 @@ export class CombatDirector {
   /** 收尾清理（供 MoveAction/CaptureAction onComplete 调用） */
   _cleanupAction(): void {
     this.sequencer.clear();
-    // 恢复 tension 基调 timeScale
-    if (!this.hitstop.isActive) {
-      this.animator.timeScale = this._tension.timeScale;
-    }
+    // 张力基调删除（D3=A）：timeScale 唯一写口是 HitstopManager；此处不再直写 animator.timeScale。
   }
 
   /** 紧急中止（重开局调用） */

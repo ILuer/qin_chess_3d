@@ -221,7 +221,7 @@ export function execute(cd: any, attacker: any, victim: any, fromCell: { file: n
           victim: { type: vType, side: victim.userData.pieceSide },
           impactAt: impactCtxTime,
           panFrom: cellPan(fromCell), panTo: cellPan(toCell),
-          hitstop: A3, density: 'full', tension: cd._tension || 0
+          hitstop: A3, density: 'full', tension: 0
         });
       }
     } catch (e) { console.warn('[AUDIO:combat] CaptureAction sfx 调用异常', aTypeKey, e); }

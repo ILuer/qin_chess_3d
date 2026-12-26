@@ -20,11 +20,10 @@ export class HitstopManager {
 
   /**
    * @param {import('../animator.ts').Animator} animator
-   * @param {() => number} getBaseTimeScale 当前张力基调 timeScale（X12 默认 1）
+   * @param {() => number} getBaseTimeScale 基线 timeScale（默认 1；现无调用方传参）
    *
-   * ⚠ X13 接线注意：CombatDirector.ts:183(setTension) / :248(_cleanupAction) 也直接写
-   * animator.timeScale（当前 0 调用）。接线时须改为写 _tension 并由本 getter 统一读取，
-   * 不得再直接写 animator，否则 ramp 末仍会被覆盖回 1（见 78 §1.4 / 影响面 N1）。
+   * 2026-12-27 D3=A：张力系统（setTension/_tension/TENSION_*）已删除；CombatDirector 不再直写
+   * animator.timeScale —— 本类是全局 timeScale 的唯一写口（ramp 末回 getBase()）。
    */
   constructor(animator: { timeScale: number }, getBaseTimeScale: () => number = () => 1) {
     /** @type {import('../animator.ts').Animator} */

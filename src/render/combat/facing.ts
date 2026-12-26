@@ -15,7 +15,7 @@
  * 距离用**曼哈顿格距**（象棋全为正交走子，格距 = 实际步数），不是欧氏距离。
  *
  * 零 three 依赖：只吃 `Board`（`get` / `forEach`）与 `rules.generatePseudoMoves`，
- * 因此可以被纯 Node 判据直接加载（`check-facing.mjs`）。
+ * 因此可以被纯 Node 判据直接加载（无独立 check-facing 脚本；测试/探针直接 import）。
  */
 
 import { generatePseudoMoves } from '../../core/rules.ts';

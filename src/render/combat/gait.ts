@@ -66,13 +66,14 @@ export interface MoveBeats { M0: number; M1: number; M2: number; M3: number; M4:
 
 /**
  * 🔴 2026-12-08 用户裁定 A 方案「所有棋子的动作应根据细节程度统一放慢，都太快了」：
- *   以 tri/骨为权重分级（实测 B 1496/23、P 2780/19、A 2860/19、N 4836/30、
- *   K 4956/59、C 6068/58、R 12016/90），三档系数只在此处定义：
+ *   以 tri/骨为权重分级（B 1496/23、P 2780/19、A 2860/19、N 4836/30、
+ *   C 6068/58、R 12016/90；K 旧注释写 4956/59 已与实测不符 —— check-procrig 2026-12-27
+ *   实测 K tri=9348 超告警线 6528（既存告警、非失败），以门禁输出为准），三档系数只在此处定义：
  *     轻档 ×1.25 = P/A/B；基准档 ×1.30 = N/C/K；重档 ×1.50 = R。
- *   新拍长 = 旧拍长 × 该型系数。旧基准表留作 MOVE_BEATS_BASE，供 check-pacing 逐项复算，
+ *   新拍长 = 旧拍长 × 该型系数。旧基准表留作 MOVE_BEATS_BASE，供 check-gait 逐项复算（无独立 check-pacing 脚本），
  *   业务一律读 MOVE_BEATS / PAWN_MOVE_BEATS（导演时长，单一真相源）。
  * ⚠ 位移曲线不变：仍是 F-1 smoothstep(raw) 速度积分，曲线控速由包络承担，不是改 easing；
- *   SPEED_MUL / ANIM_SPEED / AI_SPEED_MUL / TENSION_TIMESCALE / distScaleFor 全部不动。
+ *   SPEED_MUL / ANIM_SPEED / AI_SPEED_MUL / distScaleFor 全部不动（张力系统已按 D3=A 删除）。
  *   A3 hitstop 冻结段不缩放（见 CombatConstants.CAPTURE_BEAT.A3）。
  */
 export const PACING_TIER: Record<string, 'light' | 'base' | 'heavy'> = {

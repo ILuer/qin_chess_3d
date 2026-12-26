@@ -23,7 +23,7 @@ import { VIGNETTE, writtenChannels, type VignetteDef } from './vignette.ts';
 import { SUBGROUP_JOINTS } from '../pieceJoints.ts';
 // 三档放慢系数唯一真相源在 gait.ts（零依赖），本文件只消费，不复制系数。
 import { PACING_MUL, SOLEMN_MUL } from './gait.ts';
-export { SOLEMN_MUL };   // 兼容旧 import 方（check-pacing 等从本模块读，单一真相源仍在 gait.ts）
+export { SOLEMN_MUL };   // 兼容旧 import 方（单一真相源仍在 gait.ts；复算门禁见 check-gait / check:anim-sot）
 
 // ═══════════════════════════════════════════════════════════════
 // §0 性能预算常量
@@ -277,7 +277,7 @@ export function getLiftMul(pieceType: string): number {
  *
  * 🔴 2026-12-08 A 方案分级放慢：新拍长 = 2026-12-02 基准 × 本型系数（gait.ts/PACING_MUL）。
  *   A0_clamp 两端 / A1 / A2 / A5 全乘；**A3 一律不乘**（冻结段不是表演驻留）。
- *   保留 CAPTURE_BEAT_BASE 作逐项复算基准，check-pacing 会验「新值 = 基准 × 系数」。
+ *   保留 CAPTURE_BEAT_BASE 作逐项复算基准（逐项复算见 check-gait 的 pacing 项；无独立 check-pacing 脚本）。
  */
 /**
  * 🔴 2026-12-10 L3 庄重系数 SOLEMN_MUL 已从本文件移到 gait.ts（零依赖单一真相源），
@@ -322,7 +322,7 @@ export const SUMMON_S1_BASE = { B: 0.30, K: 0.34 };
 export const A4_COLLAPSE_BASE = 0.90;
 /**
  * 2026-12-08 A 方案：基准档 ×1.30 ⇒ 0.90×1.30 = 1.17。
- * 保留 `= 0.90` 前缀是为兼容 check-advisor W-e 的静态守卫（该脚本不在本次所有权内）。
+ * 保留 `= 0.90` 字面前缀仅为历史口径对照（check-advisor 并不存在，勿据此以为有门禁）。
  */
 export const A4_COLLAPSE = 0.90 * PACING_MUL.base;
 
@@ -334,7 +334,7 @@ export const A4_COLLAPSE = 0.90 * PACING_MUL.base;
  *    实际口径 = 攻方 A0(取 clamp 上界，即命中帧前冲锋完成) + A1 + A2 + A3(hitstop, 不缩放) + A5；
  *    B/K 走召唤流，S0=A1、S1=SUMMON_S1、S2=A2、S3=A5，无 A0，故用 S1 替代 A0。
  *    A3 仍照原值计入总长（冻结段占墙钟，只是不乘系数）。
- *    下表按该口径逐项加出；check-pacing 逐项复算，禁止写「接近的数」。
+ *    下表按该口径逐项加出；逐项复算见 check-gait（无独立 check-pacing 脚本），禁止写「接近的数」。
  *    旧表留痕 CAPTURE_TOTAL_BASE；换算表（旧→新，系数）：
  *      P 1.07→1.315 (×1.25，按新分项重算)   A 1.05→1.265 (×1.25)
  *      B 1.61→1.935 (×1.25，S1 .30→.375)   N 1.11→1.374 (×1.30)
@@ -422,27 +422,9 @@ export function getImpactLevel(rec: { captured: unknown, status: string }, victi
 }
 
 // ═══════════════════════════════════════════════════════════════
-// §6 张力参数
-// ═══════════════════════════════════════════════════════════════
-
-/** 各张力阶段的 timeScale 基调 */
-export const TENSION_TIMESCALE = {
-  opening:             1.00,
-  midgame:             0.96,
-  'endgame-balanced':  0.90,
-  'endgame-one-sided': 0.95
-};
-
-/** hitstop 倍率（按张力阶段） */
-export const TENSION_HITSTOP_MUL = {
-  opening:             1.00,
-  midgame:             1.00,
-  'endgame-balanced':  1.05,
-  'endgame-one-sided': 1.00
-};
-
-// ═══════════════════════════════════════════════════════════════
 // §7 受害者崩解姿态参数
+// （§6 张力参数 TENSION_TIMESCALE / TENSION_HITSTOP_MUL：2026-12-27 D3=A 删除 ——
+//   setTension 全仓 0 调用、hitstopMul 只写不读；timeScale 仅由 HitstopManager 写）
 // ═══════════════════════════════════════════════════════════════
 
 /**
