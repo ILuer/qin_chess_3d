@@ -379,6 +379,10 @@ function resetSharedStage(reason: string, opts?: any): void {
   renderGs = gs;
   netClearUndoPending();
   net.queue.length = 0;
+  // 终局浮层与聊天门禁同属共享舞台：任一玩法复位都必须一并收口，
+  // 否则陷棋 next 后浮层残留、观战局间窗口失刷。
+  hud.hideGameOver();
+  refreshChatGate();
   if (sceneSys) sceneSys.invalidateShadow(reason);
 }
 
@@ -442,10 +446,17 @@ function applyMove(from: any, to: any, opts: { fromRemote?: boolean } = {}): boo
   }
   if (netMode()) {
     if (net.halted) return false;
-    if (!opts.fromRemote && net.controller) {
-      // 本地落子：MatchController 只在共享 gs 的快照上预校验 + 发送；不在这里落子
-      const pre = net.controller.localMove(from, to);
-      if (!pre.ok || net.halted) return false;
+    if (!opts.fromRemote) {
+      // 本地入口绑定本席位色：禁止非当前行棋方替对手落子（C1）
+      if (net.mySeat === null || gs.sideToMove !== net.mySeat) {
+        hud.showToast('现在不是你的回合', 'warn', 2);
+        return false;
+      }
+      if (net.controller) {
+        // 本地落子：MatchController 只在共享 gs 的快照上预校验 + 发送；不在这里落子
+        const pre = net.controller.localMove(from, to);
+        if (!pre.ok || net.halted) return false;
+      }
     }
   }
   // 唯一一次真实落子（本地 / 远端都走这条入口，force=false）
@@ -1634,6 +1645,7 @@ function fanoutChatToSpectators(m: import('./net/chat.ts').ChatMessage): void {
 /** host 收到观众 relay 后：把消息回送到 guest（主会话重加密）+ 扇出其余观众 + 本地展示。 */
 function relaySpectatorMessage(m: import('./net/chat.ts').ChatMessage, fromSp: NetSpectator): void {
   if (net.modeRole !== 'host') return;
+  if (!canChat('spectator', chatGateCtx())) return;   // 上行扇出兜底门禁（S3a）
   hud.appendChatMessage(m);
   hud.pushDanmaku(m);
   if (gameOver) hud.appendGameoverChatLine(`${m.nick}（观战）：${m.text}`);
@@ -2072,7 +2084,7 @@ async function netAutoAcceptSpectator(code: string): Promise<void> {
   const peer = new NetPeer(session, {
     onMessage: () => { hud.showToast('观战席只读，已忽略上行消息', 'warn', 2); },
     onChatMessage: (text) => {
-      const out = specChat.onWire(text);
+      const out = specChat.onWire(text, chatGateCtx());
       for (const m of out.messages) relaySpectatorMessage(m, link);
       for (const w of out.wires) peer.sendChat(w);
     },
@@ -2596,6 +2608,9 @@ function onNetWire(text: string): void {
     }
     case 'resign': {
       if (wire.gameIndex !== ms.gameIndex || gameOver) return;
+      if (wire.from !== 'host' && wire.from !== 'guest') return;
+      // 认输方颜色由对端席位派生，不采信帧内可伪造的 side（C4）
+      if (wire.side !== (ms.redSeat() === wire.from ? RED : BLACK)) return;
       if (net.undoPending) { netHalt('悔棋请求期间收到认输消息', 'DIVERGENCE'); return; }
       gs.resign(wire.side);
       ms.recordGame(gs, 'resigned', wire.side);
@@ -3393,7 +3408,7 @@ async function netAcceptJoin(): Promise<void> {
   const peer = new NetPeer(session, {
     onMessage: () => { hud.showToast('观战席只读，已忽略上行消息', 'warn', 2); },
     onChatMessage: (text) => {
-      const out = specChat.onWire(text);
+      const out = specChat.onWire(text, chatGateCtx());
       for (const m of out.messages) relaySpectatorMessage(m, link);
       for (const w of out.wires) peer.sendChat(w);
     },

@@ -30,7 +30,7 @@ import { setCoordMapper } from './core/constants.ts';
 import { FlipBoard } from './core/flip/board.ts';
 import { derivePool } from './core/flip/pool.ts';
 import { drawIndexChain, drawIndexLocal } from './core/flip/draw.ts';
-import { projectPublicView, publicViewHash, assertPublicView, serializePublicView } from './core/flip/publicView.ts';
+import { projectPublicView, publicViewHash, assertPublicView, serializePublicView, type FlipPublicView } from './core/flip/publicView.ts';
 import { canFlipDarkCell, explainIllegalFlip, generateFlipMoves, type FlipMove } from './core/flip/rules.ts';
 import { FlipState, type FlipAction } from './core/flip/state.ts';
 import { checkUndoFloor, maxUndoSteps } from './core/flip/undo.ts';
@@ -119,6 +119,8 @@ export class FlipRuntime {
   private pendingIntents = new Map<number, FlipCoord>();
   private modeProposal: { mode: FlipMode; from: string } | null = null;
   private flipUndoPending: { requester: 'host' | 'guest'; baseLen: number; steps: number } | null = null;
+  /** 观众只读公开视图（由 flip-public-state 驱动，不持有私有 FlipState） */
+  private spectatorView: FlipPublicView | null = null;
 
   // —— UI 元素 ——
   private btnMode: HTMLElement | null = null;
@@ -337,6 +339,7 @@ export class FlipRuntime {
       this.hooks.getHud()?.setRuleMode?.('xiangqi');
       this.active = false;
       this.state = null;
+      this.spectatorView = null;
       this.snapshots = [];
       this.endReason = null;
       this.gameOverReported = false;
@@ -387,11 +390,28 @@ export class FlipRuntime {
     // 落点/击杀提示抬到井盖之上（0.0605）、明棋之下（靠深度测试被明棋遮挡）
     this.hooks.getEffects()?.setHintLayer?.(0.068, 4);
     this.active = true;
-    this.state = new FlipState({ gameIndex: this.hooks.getNet()?.matchSession?.gameIndex ?? 0 });
     this.snapshots = [];
     this.endReason = null;
     this.gameOverReported = false;
     this.hooks.onGameReset();
+    if (this.hooks.getMySeat() === null) {
+      // 观众只读：不建私有 FlipState / 链状态，全部画面由 flip-public-state 驱动（P2-1）
+      this.state = null;
+      this.spectatorView = null;
+      // 先铺 32 枚暗格井盖，避免转场中点清空后、首条公开视图到达前出现空盘
+      this.silos.clear();
+      this.pieceMeshes.clear();
+      const batch = this.ensureSiloBatch();
+      batch.reset();
+      for (let i = 0; i < FLIP_CELLS; i++) {
+        const c = flipFromIndex(i);
+        this.silos.set(i, batch.get(c.file, c.rank));
+      }
+      this.updateHud();
+      this.toast('陷棋观战：32 枚暗棋待翻', 'info', 3.4);
+      return;
+    }
+    this.state = new FlipState({ gameIndex: this.hooks.getNet()?.matchSession?.gameIndex ?? 0 });
     this.checkpoint();
     this.rebuildScene();
     if (this.isNet()) this.startNetChain();
@@ -761,7 +781,25 @@ export class FlipRuntime {
     return this.hooks.getMySeat();
   }
 
+  /** 已认证对端席位（观众无对端棋手，恒 null） */
+  private peerSeat(): 'host' | 'guest' | null {
+    const seat = this.mySeatOf();
+    return seat === 'host' ? 'guest' : seat === 'guest' ? 'host' : null;
+  }
+
+  /** 取帧中声明的发送方席位；flip-move 的 from 是坐标，席位在 seat 字段 */
+  private wireSeat(w: FlipWire): string | null {
+    switch (w.t) {
+      case 'flip-move': return w.seat;
+      case 'flip-public-state': return null;
+      case 'flip-gameover': return 'host';
+      default: return w.from;
+    }
+  }
+
   private startNetChain(): void {
+    const seat = this.mySeatOf();
+    if (!seat) return;   // 观众不持有哈希链与验证器
     const gi = this.hooks.getNet()?.matchSession?.gameIndex ?? 1;
     const key = `${CHAIN_SEED_KEY}:${gi}`;
     let seedHex: string | null = null;
@@ -781,8 +819,7 @@ export class FlipRuntime {
     const savedVerifiers = this.verifiers;
     this.verifiers = { host: null, guest: null };
     this.tips = { host: null, guest: null };
-    const seat = this.mySeatOf();
-    if (seat) {
+    {
       this.tips[seat] = chainTipHex(this.myChain);
       // 🔴 本机也必须建自己的 ChainVerifier：tryResolveFlip 双源校验要求 host/guest 两个验证器齐备，
       //    仅靠 chain-tip 只会填对端槽，己方槽恒 null ⇒ 双端必报「链节校验失败」。
@@ -890,11 +927,18 @@ export class FlipRuntime {
     return out;
   }
 
-  /** 收到联机帧；mode-* 可在象棋态提前到达 */
+  /** 收到联机帧；mode-* 可在象棋态提前到达。观众走只读白名单，host/guest 走对端席位绑定。 */
   handleWire(text: string): void {
     const w = decodeFlipWire(text);
     if (!w) { this.toast('收到无法识别的陷棋联机消息', 'warn'); return; }
     const gi = this.hooks.getNet()?.matchSession?.gameIndex ?? 1;
+    if (this.mySeatOf() === null) { this.handleSpectatorWire(w, gi); return; }
+    const fromPeer = this.hooks.getNetModeRole() !== 'spectator';
+    // 对端帧席位绑定：from/seat 必须来自 DTLS 已认证的对端座位（C2/C3/C5/S07/S09）
+    if (fromPeer) {
+      const declared = this.wireSeat(w);
+      if (declared !== null && declared !== this.peerSeat()) return;
+    }
     switch (w.t) {
       case 'mode-propose': {
         // 仅「对局进行中」拒绝；终局 / 局间 / 未开局都允许协商切玩法
@@ -910,7 +954,11 @@ export class FlipRuntime {
         return;
       }
       case 'mode-accept': {
+        // 无有效提议或玩法不符一律拒收（C5/S11）
+        if (fromPeer && (!this.modeProposal || this.modeProposal.mode !== w.mode)) return;
         this.modeProposal = null;
+        // host 收到 guest 同意后补扇出给观众：guest 侧 spectators 为空，必须由 host 转发（P1-1）
+        if (this.hooks.getNetModeRole() === 'host') this.hooks.fanoutSpectators(text);
         this.showModeNegotiate(w.mode, '对方已同意，正在切换…', false);
         this.setRequestedMode(w.mode, false);
         void this.switchMode(w.mode);
@@ -1029,8 +1077,47 @@ export class FlipRuntime {
         if (ms) ms.nextGame();   // 客端镜像局号：drawIndexChain / chain seed 与房主同源
         this.resetLocalGame();
         this.startNetChain();
+        this.pushPublicStateToSpectators();
         return;
       }
+    }
+  }
+
+  /** 观众只读帧白名单：仅公开视图 / 终局 / 玩法契约 / 局号，绝不进入私有状态机 */
+  private handleSpectatorWire(w: FlipWire, gi: number): void {
+    switch (w.t) {
+      case 'flip-public-state': {
+        if (w.gameIndex !== gi) return;
+        try { assertPublicView(w.view); } catch (e) { console.error('[FLIP] 观众帧含非法公开视图', e); return; }
+        this.applySpectatorView(w.view);
+        return;
+      }
+      case 'flip-gameover': {
+        if (w.gameIndex !== gi) return;
+        this.endReason = { winner: w.winner, loser: w.loser, by: w.by };
+        this.reportGameOver();
+        return;
+      }
+      case 'mode-accept': {
+        this.modeProposal = null;
+        this.showModeNegotiate(w.mode, '对方已同意，正在切换…', false);
+        this.setRequestedMode(w.mode, false);
+        void this.switchMode(w.mode);
+        return;
+      }
+      case 'mode-reject': {
+        this.modeProposal = null;
+        this.hideModeNegotiate();
+        return;
+      }
+      case 'flip-next': {
+        if (w.gameIndex !== gi + 1) return;
+        const ms = this.hooks.getNet()?.matchSession;
+        if (ms) ms.nextGame();
+        this.resetLocalGame();
+        return;
+      }
+      default: return;   // 观众不处理 flip-intent / chain-reveal / flip-move / undo 等私有动作帧
     }
   }
 
@@ -1047,6 +1134,7 @@ export class FlipRuntime {
     if (target === this.requestedMode) { decline('当前已是该玩法'); return; }
     const seat = this.mySeatOf();
     if (!seat) { decline('未就绪，无法发起协商'); return; }
+    this.modeProposal = { mode: target, from: seat };   // 供收到 mode-accept 时核对提议存在
     this.send({ t: 'mode-propose', mode: target, from: seat });
     this.toast(`已提议切换玩法为「${target === 'flip' ? '陷棋' : '象棋'}」，等待对方确认`, 'info', 3);
   }
@@ -1065,7 +1153,8 @@ export class FlipRuntime {
     if (accept) this.setRequestedMode(target, true);
   }
 
-  private applySpectatorView(view: any): void {
+  private applySpectatorView(view: FlipPublicView): void {
+    this.spectatorView = view;
     const pg = this.hooks.getSceneSys()?.piecesGroup;
     if (!pg) return;
     while (pg.children.length) pg.remove(pg.children[0]);
@@ -1108,6 +1197,15 @@ export class FlipRuntime {
     this.flipUndoPending = null;
     this.pendingIntents.clear();
     this.reveals.clear();
+    if (this.hooks.getMySeat() === null) {
+      this.state = null;
+      this.spectatorView = null;
+      this.clearSelection();
+      this.hooks.onGameReset();
+      this.updateHud();
+      this.hooks.syncControls();
+      return;
+    }
     this.state = new FlipState({ gameIndex: this.hooks.getNet()?.matchSession?.gameIndex ?? 0 });
     this.snapshots = [];
     this.checkpoint();
@@ -1145,12 +1243,12 @@ export class FlipRuntime {
     return this.state?.sideToMove ?? null;   // 双人本地：当前行棋方认输
   }
 
-  /** 终局信息只由公开视图派生，不泄露暗棋身份 */
-  private buildGameOverInfo(): any | null {
+  /** 终局信息只由公开视图派生，不泄露暗棋身份（观众传 spectatorView） */
+  private buildGameOverInfo(viewOverride?: FlipPublicView): any | null {
     const s = this.state;
     const end = this.endResult();
-    if (!s || !end) return null;
-    const view = projectPublicView(s);
+    const view = viewOverride ?? (s ? projectPublicView(s) : null);
+    if (!view || !end) return null;
     const mySide = this.mySide();
     const tone: 'win' | 'lose' | 'draw' = !mySide ? 'draw' : (end.winner === mySide ? 'win' : 'lose');
     const visible: Record<FlipSide, number> = { r: 0, b: 0 };
@@ -1176,10 +1274,20 @@ export class FlipRuntime {
 
   private reportGameOver(): void {
     if (this.gameOverReported) return;
-    const info = this.buildGameOverInfo();
+    const view = this.state ? projectPublicView(this.state) : this.spectatorView;
+    const end = this.endResult();   // 认输取 endReason，溃散由 FlipState.winner() 派生
+    const info = this.buildGameOverInfo(view ?? undefined);
     if (info) {
       this.gameOverReported = true;
       this.hooks.onGameOver(info);
+      // 公开视图不含终局语义：host 向观众广播终局帧，使观众同样弹终局面板并开启局间聊天窗口
+      if (this.hooks.getNetModeRole() === 'host' && end && view) {
+        const gi = this.hooks.getNet()?.matchSession?.gameIndex ?? 1;
+        this.hooks.fanoutSpectators(encodeFlipWire({
+          t: 'flip-gameover', gameIndex: gi, winner: end.winner,
+          loser: end.loser, by: end.by, from: 'host'
+        }));
+      }
     }
   }
 
@@ -1253,6 +1361,8 @@ export class FlipRuntime {
     }
     // 三类公开棋子状态：存活（场上明棋）/ 击杀（已吃明棋）/ 剩余（牌池只报数量，不泄露暗棋身份）
     this.hooks.getHud()?.renderFlipStates?.(view);
+    // 陷棋全部状态变更（翻棋/走吃/共识悔棋/开局/下一局）共用此出口向观众推公开视图（P1-2/2b）
+    this.pushPublicStateToSpectators();
     void hud;
   }
 

@@ -24,6 +24,8 @@ export type FlipWire =
       gameIndex: number; baseLen: number; steps: number; from: string; reason?: string }
   | { t: 'flip-public-state'; gameIndex: number; view: FlipPublicView;
       revealed: { host: string[]; guest: string[] } }
+  | { t: 'flip-gameover'; gameIndex: number; winner: 'r' | 'b'; loser: 'r' | 'b';
+      by: 'rout' | 'resign'; from: 'host' }
   | { t: 'flip-resign'; gameIndex: number; from: string }
   | { t: 'flip-next'; gameIndex: number; from: string };
 
@@ -167,6 +169,14 @@ function decodeObject(o: Record<string, unknown>): FlipWire | null {
           guest: o.revealed.guest.map(s => s.toLowerCase())
         }
       };
+    }
+    case 'flip-gameover': {
+      if (!exactKeys(o, ['t', 'gameIndex', 'winner', 'loser', 'by', 'from'])) return null;
+      if (!isGameIndex(o.gameIndex) || o.from !== 'host') return null;
+      if ((o.winner !== 'r' && o.winner !== 'b') || (o.loser !== 'r' && o.loser !== 'b')
+        || o.winner === o.loser || (o.by !== 'rout' && o.by !== 'resign')) return null;
+      return { t, gameIndex: o.gameIndex, winner: o.winner as 'r' | 'b',
+        loser: o.loser as 'r' | 'b', by: o.by as 'rout' | 'resign', from: 'host' };
     }
     case 'flip-resign':
     case 'flip-next': {

@@ -159,7 +159,7 @@ export class ChatSession {
   }
 
   /** 收到一条 qin-chat 文本；坏帧静默忽略并出 notice，绝不影响棋局。 */
-  onWire(text: string): ChatSessionOut {
+  onWire(text: string, gate?: ChatGateCtx): ChatSessionOut {
     const out = this.empty();
     const w = decodeChatWire(text);
     if (!w) { out.events.push({ kind: 'notice', text: '收到无法识别的聊天消息，已忽略' }); return out; }
@@ -168,7 +168,7 @@ export class ChatSession {
       case 'kem': return this.onKem(w, out);
       case 'chat': return this.onChat(w, out);
       case 'voice': return this.onVoice(w, out);
-      case 'relay': return this.onRelay(w, out);
+      case 'relay': return this.onRelay(w, out, gate);
     }
   }
 
@@ -440,8 +440,11 @@ export class ChatSession {
     return out;
   }
 
-  private onRelay(w: Extract<ChatWire, { t: 'relay' }>, out: ChatSessionOut): ChatSessionOut {
+  private onRelay(w: Extract<ChatWire, { t: 'relay' }>, out: ChatSessionOut, gate?: ChatGateCtx): ChatSessionOut {
     if (this.opt.role !== 'host' || !this.isReady || !this.sessionKey || !this.peer) return out;
+    // D-IM3 必须在接收端独立执行：恶意观众可用自有 sessionKey 构造合法 relay 密文绕过 send() 门禁（S3a）。
+    // gate 缺省仅用于纯逻辑单测；真实链路一律由宿主注入当前门禁上下文。
+    if (gate && !canChat('spectator', gate)) return out;
     let text: string;
     try { text = openChat(this.sessionKey, w.ct); }
     catch (e) { out.events.push({ kind: 'notice', text: '观战消息无法解密，已忽略' }); return out; }
