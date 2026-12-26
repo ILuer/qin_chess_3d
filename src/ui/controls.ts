@@ -8,6 +8,8 @@
  * 破坏性操作（重新开局 / 认输）采用"按钮二次确认"，比 confirm() 更顺滑（Oil）。
  */
 
+import { trapFocus, type FocusTrapHandle } from './a11y.ts';
+
 const $ = (sel: string, root: Document = document): HTMLElement | null => root.querySelector(sel);
 
 /** 二次确认的等待时长（毫秒） */
@@ -32,6 +34,8 @@ export class Controls {
   btnSettings: any;
   settingsPanel: any;
   settingsBackdrop: any;
+  // T-04：设置抽屉 role="dialog" 的焦点圈定句柄
+  _settingsA11y: FocusTrapHandle | null = null;
   btnSettingsClose: any;
   valSfx: any;
   valAmbient: any;
@@ -196,6 +200,8 @@ export class Controls {
       this.settingsBackdrop.setAttribute('aria-hidden', open ? 'false' : 'true');
     }
     if (this.btnSettings) this.btnSettings.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open && !this._settingsA11y) this._settingsA11y = trapFocus(el);
+    else if (!open && this._settingsA11y) { this._settingsA11y.release(); this._settingsA11y = null; }
     if (open && this.actions.toggleHelp) this._call('toggleHelp', false);
   }
 

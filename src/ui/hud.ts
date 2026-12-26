@@ -14,6 +14,7 @@ import {
   downmixResampleToInt16, encodeMuLawPcm, muLawToFloat32,
   VOICE_SAMPLE_RATE, VOICE_MAX_MS
 } from '../voiceClip.ts';
+import { announce, trapFocus, type FocusTrapHandle } from './a11y.ts';
 
 const $ = (sel: string, root: Document = document): any => root.querySelector(sel);
 const $$ = (sel: string, root: Document = document): any[] => Array.from(root.querySelectorAll(sel));
@@ -338,6 +339,10 @@ export class HUD {
   btnQrScanSwitch: any;
   btnQrScanManual: any;
   _qrScanCtl: { stop: () => void; switchCamera: () => void } | null = null;
+  // T-04：role="dialog" 浮层焦点圈定句柄（打开 trapFocus / 关闭 release 归还焦点）
+  _a11yNetModal: FocusTrapHandle | null = null;
+  _a11yUndo: FocusTrapHandle | null = null;
+  _a11yQr: FocusTrapHandle | null = null;
   netNickname: any;
   netCodeField: any;    // code 输入框那一 .net-field 容器（含 label）
   netCodeLabel: any;    // ① label 文案
@@ -1133,7 +1138,8 @@ export class HUD {
     const container = this.toastContainer || document.body;
     const el = document.createElement('div');
     el.className = `toast toast-${type}`;
-    el.setAttribute('role', 'status');
+    // T-04：读屏播报统一走 a11y.announce（90ms 合并）；toast 元素不再挂 role=status 以免双播
+    announce(msg, 'polite');
     el.textContent = msg;
     container.appendChild(el);
     // 触发入场动画
@@ -1243,6 +1249,7 @@ export class HUD {
       this.undoRequest.setAttribute('aria-hidden', 'false');
     }
     if (this.undoRequestBackdrop) this.undoRequestBackdrop.classList.add('is-visible');
+    if (!this._a11yUndo) this._a11yUndo = trapFocus(this.undoRequest);
   }
 
   hideUndoRequest(): void {
@@ -1252,6 +1259,7 @@ export class HUD {
       this.undoRequest.setAttribute('aria-hidden', 'true');
     }
     if (this.undoRequestBackdrop) this.undoRequestBackdrop.classList.remove('is-visible');
+    if (this._a11yUndo) { this._a11yUndo.release(); this._a11yUndo = null; }
   }
 
   isUndoRequestOpen(): boolean {
@@ -1561,6 +1569,7 @@ export class HUD {
     this.netModal.classList.add('is-visible');
     this.netModal.setAttribute('aria-hidden', 'false');
     if (this.netModalBackdrop) this.netModalBackdrop.classList.add('is-visible');
+    if (!this._a11yNetModal) this._a11yNetModal = trapFocus(this.netModal, { autoFocus: false });
     const canPaste = !!(this.netCode && !(this.netCode as HTMLTextAreaElement).readOnly
       && !(this.netCodeField && (this.netCodeField as HTMLElement).hidden));
     const target: any = canPaste ? this.netCode
@@ -1585,6 +1594,7 @@ export class HUD {
         && typeof (active as HTMLElement).blur === 'function') {
       (active as HTMLElement).blur();
     }
+    if (this._a11yNetModal) { this._a11yNetModal.release(); this._a11yNetModal = null; }
   }
 
   isNetCodeModalOpen(): boolean { return !!(this.netModal && this.netModal.classList.contains('is-visible')); }
@@ -1780,6 +1790,7 @@ export class HUD {
     if (!this.qrScanModal || this.qrScanModal.classList.contains('is-visible')) return;
     this.qrScanModal.classList.add('is-visible');
     this.qrScanModal.setAttribute('aria-hidden', 'false');
+    if (!this._a11yQr) this._a11yQr = trapFocus(this.qrScanModal);
     if (this.qrScanBackdrop) {
       this.qrScanBackdrop.classList.add('is-visible');
       this.qrScanBackdrop.setAttribute('aria-hidden', 'false');
@@ -1818,6 +1829,7 @@ export class HUD {
       this.qrScanBackdrop.classList.remove('is-visible');
       this.qrScanBackdrop.setAttribute('aria-hidden', 'true');
     }
+    if (this._a11yQr) { this._a11yQr.release(); this._a11yQr = null; }
   }
 
   /** 一键分享房间：优先系统分享面板（onNetShare 内调用 navigator.share），不支持时由 main 回退复制。 */

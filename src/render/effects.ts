@@ -14,6 +14,7 @@
 import * as THREE from 'three';
 import { PALETTE, toWorld, cellWorld } from '../core/constants.ts';
 import { VFX_INTERVAL } from './combat/CombatConstants.ts';
+import { prefersReducedMotion } from './motionPrefs.ts';
 
 /**
  * 地面灰尘雾档位（2026-12-02 治本重做：L3 反馈「还是雾墙」后收口）。
@@ -769,7 +770,11 @@ export class Effects {
    */
   spawnImpactParticles(position: any, color: number = PALETTE.liuJin, opts: Record<string, any> = {}): any {
     const origin = position.isVector3 ? position : new THREE.Vector3(position.x, position.y || 0, position.z);
-    const burst = new ParticleBurst(origin, color, opts);
+    // T-04：减弱动效下粒子数减半（下限 2；不改 ripple/寿命）
+    const effOpts = prefersReducedMotion()
+      ? { ...opts, count: Math.max(2, Math.floor((Number(opts.count) || 44) / 2)) }
+      : opts;
+    const burst = new ParticleBurst(origin, color, effOpts);
     this.particleGroup.add(burst.points);
     this.bursts.push(burst);
     if (opts.ripple !== false) this.spawnRipple(origin, opts.rippleColor || color);
@@ -817,7 +822,9 @@ export class Effects {
 
   /** 相机震动（委托 SceneSystem） */
   screenShake(intensity = 0.08, duration = 0.28): void {
-    this.sceneSys.screenShake(intensity, duration);
+    // T-04：减弱动效下屏震强度 ×0.25（信号保留、幅度收敛）
+    const k = prefersReducedMotion() ? 0.25 : 1;
+    this.sceneSys.screenShake(intensity * k, duration);
   }
 
   /**
@@ -830,7 +837,8 @@ export class Effects {
     if (!el) return;
     this._flashT = 0;
     this._flashDur = duration;
-    this._flashStrength = strength;
+    // T-04：减弱动效下将军红脉冲强度 ×0.35
+    this._flashStrength = prefersReducedMotion() ? strength * 0.35 : strength;
   }
 
   _ensureFlashEl(): any {
@@ -1004,6 +1012,8 @@ export class Effects {
       o.rotation.z = Math.sin(this._ambientTime * 0.08 + o.userData.phase) * 0.03;
     }
     for (const g of this._battleBanners.values()) {
+      // T-04：减弱动效时横幅静止（仍显示、不摇摆/不飘布）
+      if (prefersReducedMotion()) break;
       const angle = g.userData.angleDeg || 0;
       if (angle <= 3) g.rotation.z = Math.sin(this._ambientTime * 1.15 + g.userData.phase) * 0.006;
       const cloth = g.userData.cloth;

@@ -1364,3 +1364,6 @@ canvas.game-canvas {
   #im-dock.is-visible:not(.is-collapsed) ~ #net-preflight,
   #settings-panel.is-visible ~ #net-preflight { display: none !important; }
 }
+
+/* T-04：无障碍专用 live region（视觉隐藏、读屏可读；供 src/ui/a11y.ts 使用） */
+.a11y-live { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
