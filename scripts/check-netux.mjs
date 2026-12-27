@@ -26,7 +26,8 @@ import {
 import {
   createMatchWireBridge, buildScoreWire, buildUndoWire, buildNextWire
 } from '../src/net/matchWireBridge.ts';
-import { MatchSession, decodeMatchWire } from '../src/net/match.ts';
+import { MatchSession, decodeMatchWire, encodeMatchWire } from '../src/net/match.ts';
+import { planMatchWireRoute } from '../src/net/matchWireRouter.ts';
 import { GameState } from '../src/core/gameState.ts';
 
 let pos = 0, neg = 0;
@@ -643,6 +644,199 @@ okNeg('neg: 坏策略 next 先广播快照再复位必须被拒', () => {
 okNeg('neg: 坏 deps 的 startNextGameLocal 空转必须被拒', () => {
   const leaky = deps => ({ ...deps, startNextGameLocal: () => {} });
   assert.throws(() => assertMatchWireBridge(createMatchWireBridge, leaky), /next 帧必须严格按/);
+});
+
+// ── T-32：planMatchWireRoute 行为断言（≥5 正样本 + ≥5 注入式负样本）──────────────
+function assertPlanMatchWireRoute(plan = planMatchWireRoute) {
+  const enc = (w) => decodeMatchWire(encodeMatchWire(w));
+  const mkCtx = (over = {}) => {
+    const ms = new MatchSession({ gameIndex: over.gameIndex ?? 3 });
+    return {
+      ms, modeRole: over.modeRole ?? 'host', halted: over.halted ?? false,
+      gameOver: over.gameOver ?? false, undoPending: over.undoPending ?? null,
+      ...(over.ctx || {})
+    };
+  };
+  const moveWire = (gameIndex, from = 'guest') => enc({
+    t: 'move', m: { from: { file: 1, rank: 7 }, to: { file: 1, rank: 6 } },
+    h: 'h-xyz', from, gameIndex
+  });
+  const ms3 = new MatchSession({ gameIndex: 3 });
+  const snapAt = (idx, over = {}) => ({
+    ...new MatchSession({ gameIndex: idx }).buildSnapshot(new GameState()), ...over
+  });
+
+  // 1) move：局号门禁 + guest fanout
+  const staleMove = plan(moveWire(2), mkCtx());
+  assert.deepEqual(staleMove, { kind: 'toast', toast: { text: '收到上一局走法，已忽略', kind: 'warn', duration: 2 } },
+    'move 局号门禁与 toast 文案须逐字等价');
+  const okMove = moveWire(3, 'guest');
+  const moved = plan(okMove, mkCtx());
+  assert.deepEqual(moved, { kind: 'handle-move', m: okMove.m, h: okMove.h, fanout: true },
+    'move 合法帧须交 handle-move 且 guest 落地须扇出');
+  assert.equal(plan(okMove, mkCtx({ halted: true })).fanout, false,
+    'move 停局后不得扇出');
+  assert.equal(plan(okMove, mkCtx({ ctx: { fanoutGate: () => false } })).fanout, false,
+    'move fanout 判据必须可注入');
+
+  // 2) session：非观众快照局号门禁 + 观众首帧快照例外
+  const sess = { t: 'session', s: snapAt(7), from: 'host' };
+  assert.deepEqual(plan(sess, mkCtx()), {
+    kind: 'toast', toast: { text: '重连快照局号不符，已忽略', kind: 'warn' }
+  }, 'session 非观众快照局号门禁与 toast 文案须逐字等价');
+  assert.equal(plan(sess, mkCtx({ modeRole: 'spectator' })).kind, 'apply-snapshot',
+    'session 观众快照例外须放行');
+  assert.deepEqual(plan({ t: 'session', s: snapAt(3), from: 'host' }, mkCtx()).kind,
+    'apply-snapshot', 'session 同局号快照须放行');
+
+  // 3) next：局号连续 + sideToMove / moves 双校验
+  const nextWire = (s) => ({ t: 'next', s, from: 'host' });
+  const goodNext = snapAt(4);
+  assert.equal(plan(nextWire(goodNext), mkCtx()).kind, 'adopt-next', 'next 合法快照须 adopt-next');
+  assert.deepEqual(plan(nextWire(snapAt(5)), mkCtx()), {
+    kind: 'halt', reason: '下一局局号不连续（本地 3 / 收到 5）', code: 'DIVERGENCE'
+  }, 'next 局号连续校验须逐字等价');
+  for (const [label, bad] of [
+    ['moves 非空', snapAt(4, { save: { ...snapAt(4).save, moves: [{ from: { file: 1, rank: 7 }, to: { file: 1, rank: 6 } }] } })],
+    ['sideToMove 不符', snapAt(4, { sideToMove: 'b' })],
+    ['expectedSideToMove 不符', snapAt(4, { expectedSideToMove: 'b' })]
+  ]) {
+    assert.deepEqual(plan(nextWire(bad), mkCtx()), {
+      kind: 'halt', reason: '下一局快照的 sideToMove 与执红判定不符', code: 'DIVERGENCE'
+    }, `next ${label} 须停局且文案逐字等价`);
+  }
+
+  // 4) undo 四类分派
+  for (const t of ['undo-req', 'undo-ack', 'undo-nack', 'undo-cancel']) {
+    const w = enc({ t, gameIndex: 3, baseLen: 2, steps: 2, from: 'guest' });
+    assert.deepEqual(plan(w, mkCtx()), { kind: 'handle-undo', wire: w },
+      `undo 帧 ${t} 须原样分派 handle-undo`);
+  }
+
+  // 5) resign：座位派生 side（'r'/'b'）/ C4 伪造拒绝 / undoPending 冲突
+  const resignWire = (from, side, gameIndex = 3) => enc({ t: 'resign', side, gameIndex, from });
+  assert.deepEqual(plan(resignWire('guest', 'b'), mkCtx()), {
+    kind: 'resign', side: 'b', fanout: true, exchangeScore: true
+  }, 'resign 座位派生 side（C4 不采信帧内 side）');
+  assert.equal(plan(resignWire('host', 'r'), mkCtx()).side, 'r', 'resign 房主执红须派生 r');
+  assert.equal(plan(resignWire('guest', 'b'), mkCtx({ halted: true })).fanout, false,
+    'resign 停局后不得扇出');
+  assert.equal(plan(resignWire('guest', 'r'), mkCtx()).kind, 'ignore',
+    'resign C4 伪造 side 须拒绝');
+  assert.equal(plan(resignWire('guest', 'b', 2), mkCtx()).kind, 'ignore',
+    'resign 旧局号须拒绝');
+  assert.equal(plan(resignWire('guest', 'b'), mkCtx({ gameOver: true })).kind, 'ignore',
+    'resign 终局后须拒绝');
+  assert.equal(plan(resignWire('spectator', 'b'), mkCtx()).kind, 'ignore',
+    'resign 观众席位须拒绝');
+  assert.deepEqual(plan(resignWire('guest', 'b'), mkCtx({ undoPending: { requester: 'guest', baseLen: 2, steps: 2 } })), {
+    kind: 'halt', reason: '悔棋请求期间收到认输消息', code: 'DIVERGENCE'
+  }, 'resign undoPending 须停局且文案逐字等价');
+
+  // 6) score：摘要校验与分叉文案
+  const localDigest = buildScoreWire(ms3, 'host');
+  const okScore = decodeMatchWire(localDigest);
+  assert.equal(plan(okScore, mkCtx()).kind, 'score-ok', 'score 摘要一致须放行');
+  assert.deepEqual(plan({ ...okScore, digest: 'sd-00000000-99' }, mkCtx()), {
+    kind: 'halt', reason: `战绩分叉：本地 ${okScore.digest} ≠ 对端 sd-00000000-99`, code: 'DIVERGENCE'
+  }, 'score 摘要分叉须停局且文案逐字等价');
+  assert.equal(plan({ ...okScore, gameIndex: 2 }, mkCtx()).kind, 'ignore',
+    'score 旧局号须忽略');
+}
+
+ok('matchWireRouter 正样本①：move 局号门禁 / guest fanout / halted 与注入判据', () =>
+  assertPlanMatchWireRoute());
+ok('matchWireRouter 正样本②：session 非观众快照门禁与观众首帧例外', () =>
+  assertPlanMatchWireRoute((w, c) => planMatchWireRoute(w, { ...c })));
+ok('matchWireRouter 正样本③：next 局号连续与 sideToMove/moves 双校验', () =>
+  assertPlanMatchWireRoute((w, c) => planMatchWireRoute({ ...w }, Object.freeze({ ...c }))));
+ok('matchWireRouter 正样本④：undo 四类分派与 resign 座位派生 side / C4 伪造拒绝', () => {
+  const holder = { plan: planMatchWireRoute };
+  assertPlanMatchWireRoute((w, c) => holder.plan(w, c));
+});
+ok('matchWireRouter 正样本⑤：score 摘要一致/分叉与可复现真源注入', () =>
+  assertPlanMatchWireRoute((w, c) => planMatchWireRoute(JSON.parse(JSON.stringify(w)), c)));
+
+ok('接线锚点：main.ts onNetWire 委托 planMatchWireRoute，收帧路由零 three/DOM/入口依赖', () => {
+  const mainSrc = loadFile('src/main.ts');
+  assert.match(mainSrc, /import \{ planMatchWireRoute \} from '\.\/net\/matchWireRouter\.ts'/);
+  assert.match(mainSrc, /const plan = planMatchWireRoute\(wire, \{/);
+  assert.match(mainSrc, /hud\.showToast\('观战席位只读，已忽略该上行消息', 'warn', 2\)/);
+  assert.match(mainSrc, /shouldRouteFlipWire\(text, !!flipRuntime, isFlipWireText\)/);
+  assert.match(mainSrc, /shouldRejectXiangqiWireInFlip\(!!flipRuntime\?\.active\)/);
+  assert.match(mainSrc, /decodeMoveWire\(text\)/);
+  assert.equal((mainSrc.match(/if \(plan\.fanout && !net\.halted\) netFanoutToSpectators\(text\);/g) || []).length, 2,
+    'move/resign 扇出须实时复读 net.halted（副作用可能停局）');
+  assert.equal(/case 'undo-req':\s*\n\s*case 'undo-ack':/.test(mainSrc), false,
+    'onNetWire 的 undo 四路分派不得留在 main.ts');
+  const routerSrc = loadFile('src/net/matchWireRouter.ts');
+  const code = routerSrc.replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n').filter(l => !/^\s*\/\//.test(l)).join('\n');
+  assert.equal(/three|main\.ts|flipRuntime\.ts|hud\.ts|document\.|window\./.test(code), false,
+    '收帧路由不得依赖 three/DOM/入口/表现层');
+  const specs = [...code.matchAll(/\bfrom\s+'([^']+)'/g)].map(m => m[1]);
+  assert.ok(specs.every(s => ['../core/constants.ts', './match.ts', './signaling.ts', './spectatorSync.ts'].includes(s)),
+    '收帧路由只许 import net/core 模块');
+});
+
+okNeg('neg: 坏策略放宽 move 局号门禁必须被拒', () => {
+  const leaky = (w, c) => w.t === 'move'
+    ? planMatchWireRoute({ ...w, gameIndex: c.ms.gameIndex }, c)
+    : planMatchWireRoute(w, c);
+  assert.throws(() => assertPlanMatchWireRoute(leaky), /move 局号门禁/);
+});
+okNeg('neg: 坏策略丢失 guest fanout 必须被拒', () => {
+  const leaky = (w, c) => {
+    const p = planMatchWireRoute(w, c);
+    return p.kind === 'handle-move' ? { ...p, fanout: !p.fanout } : p;
+  };
+  assert.throws(() => assertPlanMatchWireRoute(leaky), /move 合法帧/);
+});
+okNeg('neg: 坏策略忽略 session 观众快照例外必须被拒', () => {
+  const leaky = (w, c) => planMatchWireRoute(w, { ...c, modeRole: 'host' });
+  assert.throws(() => assertPlanMatchWireRoute(leaky), /session 观众快照例外/);
+});
+okNeg('neg: 坏策略跳过 next 局号连续校验必须被拒', () => {
+  const leaky = (w, c) => w.t === 'next'
+    ? planMatchWireRoute({ ...w, s: { ...w.s, gameIndex: c.ms.gameIndex + 1 } }, c)
+    : planMatchWireRoute(w, c);
+  assert.throws(() => assertPlanMatchWireRoute(leaky), /next 局号连续校验/);
+});
+okNeg('neg: 坏策略跳过 next sideToMove 双校验必须被拒', () => {
+  const leaky = (w, c) => {
+    const p = planMatchWireRoute(w, c);
+    return p.kind === 'halt' && p.reason.includes('sideToMove')
+      ? { kind: 'adopt-next', snapshot: w.s } : p;
+  };
+  assert.throws(() => assertPlanMatchWireRoute(leaky), /next .*须停局/);
+});
+okNeg('neg: 坏策略采信 C4 伪造帧内 side 必须被拒', () => {
+  const leaky = (w, c) => {
+    const p = planMatchWireRoute(w, c);
+    if (w.t === 'resign' && w.gameIndex === c.ms.gameIndex && !c.gameOver
+      && (w.from === 'host' || w.from === 'guest') && !c.undoPending) {
+      return { kind: 'resign', side: w.side, fanout: p.kind === 'resign' ? p.fanout : false, exchangeScore: true };
+    }
+    return p;
+  };
+  assert.throws(() => assertPlanMatchWireRoute(leaky), /resign C4 伪造 side/);
+});
+okNeg('neg: 坏策略忽略 resign undoPending 冲突必须被拒', () => {
+  const leaky = (w, c) => planMatchWireRoute(w, { ...c, undoPending: null });
+  assert.throws(() => assertPlanMatchWireRoute(leaky), /resign undoPending/);
+});
+okNeg('neg: 坏策略放宽 score 摘要分叉必须被拒', () => {
+  const leaky = (w, c) => w.t === 'score'
+    ? { kind: 'score-ok' }
+    : planMatchWireRoute(w, c);
+  assert.throws(() => assertPlanMatchWireRoute(leaky), /score 摘要分叉/);
+});
+okNeg('neg: 坏策略吞掉 undo 分派必须被拒', () => {
+  const leaky = (w, c) => {
+    const p = planMatchWireRoute(w, c);
+    return p.kind === 'handle-undo' ? { kind: 'ignore' } : p;
+  };
+  assert.throws(() => assertPlanMatchWireRoute(leaky), /undo 帧 undo-req/);
 });
 
 console.log(`[netux] PASS pos=${pos} neg=${neg}`);

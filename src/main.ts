@@ -71,7 +71,7 @@ import {
   STUN_SERVERS, type Role, type SignalErrorCode
 } from './net/signaling.ts';
 import { netDiag } from './net/diagnostics.ts';
-import { planSpectatorFanout, shouldFanoutGuestWire, shouldFanoutLocalMove } from './net/spectatorSync.ts';
+import { planSpectatorFanout, shouldFanoutLocalMove } from './net/spectatorSync.ts';
 import { toUserError } from './net/errorCopy.ts';
 import {
   attachLiveness, nextBackoffMs, shouldAutoReconnect, MAX_AUTO_RECONNECT_ATTEMPTS
@@ -114,6 +114,8 @@ import {
 } from './net/undoConsensusPolicy.ts';
 // T-31：联机出帧桥（getter 跟随 net/gs/hud 可变局部；薄壳函数一行委托）
 import { createMatchWireBridge } from './net/matchWireBridge.ts';
+// T-32：联机收帧路由纯决策外迁（副作用仍留在 onNetWire 薄壳）
+import { planMatchWireRoute } from './net/matchWireRouter.ts';
 // 联机前置网络检测：后台隐性检测网络/STUN/信令，浮层展示进度与简洁结论
 import {
   runPreflight, analyzeIceCandidates, parseCloudflareTrace, type IceObservation
@@ -130,7 +132,7 @@ import {
   MatchController, encodeMoveWire, decodeMoveWire, type MovePayload,
   MatchSession, encodeMatchWire, decodeMatchWire, normalizeSnapshot,
   redSeatOf, seatColorOf, otherSeat, expectedSideToMove, computeScoreboard, scoreDigest,
-  ScoreDivergenceError, shouldPumpNetQueue,
+  shouldPumpNetQueue,
   canRequestUndo, canApproveUndo, verifyUndoBasis, applyAgreedUndo, undoTargetFor,
   type SessionSnapshot, type Seat, type UndoPending, type UndoRequestCtx, type UndoWire
 } from './net/match.ts';
@@ -2353,72 +2355,49 @@ function onNetWire(text: string): void {
     return;
   }
   const ms = net.matchSession;
-  switch (wire.t) {
-    case 'move': {
-      if (wire.gameIndex !== ms.gameIndex) { hud.showToast('收到上一局走法，已忽略', 'warn', 2); return; }
-      handleMoveWire(wire.m, wire.h);
+  const plan = planMatchWireRoute(wire, {
+    ms,
+    modeRole: net.modeRole,
+    halted: net.halted,
+    gameOver,
+    undoPending: net.undoPending
+  });
+  switch (plan.kind) {
+    case 'ignore': return;
+    case 'toast':
+      if (plan.toast.duration === undefined) hud.showToast(plan.toast.text, plan.toast.kind);
+      else hud.showToast(plan.toast.text, plan.toast.kind, plan.toast.duration);
+      return;
+    case 'halt': netHalt(plan.reason, plan.code); return;
+    case 'handle-move': {
+      handleMoveWire(plan.m, plan.h);
       // 🔴 观战同步根因：客人走棋经房主落地（走的是 onNetWire，不是本地 net:move 事件），
       // 此前只有房主本地走棋那条事件扇出给观众，客人走棋从未扇出 → 观众从第一步起就漏棋，
       // 到房主下一手才因棋序错位被判非法、悔棋基准不符而停局。原样扇出，观众走同一状态机。
-      if (shouldFanoutGuestWire(wire.t, net.halted)) netFanoutToSpectators(text);
+      // 落子可能触发 handleMoveWire 停局，扇出门禁须实时复读 net.halted（等价原 shouldFanoutGuestWire）。
+      if (plan.fanout && !net.halted) netFanoutToSpectators(text);
       return;
     }
-    case 'session': {
-      // 观众无权威局号：房间邀请码可跨局复用，首帧快照就是局号真源。
-      if (net.modeRole !== 'spectator' && wire.s.gameIndex !== ms.gameIndex) {
-        hud.showToast('重连快照局号不符，已忽略', 'warn'); return;
-      }
-      applySnapshotWire(wire.s);
-      return;
-    }
-    case 'next': {
-      if (wire.s.gameIndex !== ms.gameIndex + 1) {
-        netHalt(`下一局局号不连续（本地 ${ms.gameIndex} / 收到 ${wire.s.gameIndex}）`, 'DIVERGENCE');
-        return;
-      }
-      if (wire.s.save.moves.length !== 0
-        || wire.s.sideToMove !== ms.sideToMove()
-        || wire.s.expectedSideToMove !== ms.sideToMove()) {
-        netHalt('下一局快照的 sideToMove 与执红判定不符', 'DIVERGENCE');
-        return;
-      }
-      ms.adoptSnapshot(wire.s);  // 回写同一个真源实例
+    case 'apply-snapshot': applySnapshotWire(plan.snapshot); return;
+    case 'adopt-next':
+      ms.adoptSnapshot(plan.snapshot);  // 回写同一个真源实例
       startNextGameLocal();
       return;
-    }
-    case 'undo-req':
-    case 'undo-ack':
-    case 'undo-nack':
-    case 'undo-cancel': {
-      handleUndoWire(wire, text);
-      return;
-    }
+    case 'handle-undo': handleUndoWire(plan.wire, text); return;
     case 'resign': {
-      if (wire.gameIndex !== ms.gameIndex || gameOver) return;
-      if (wire.from !== 'host' && wire.from !== 'guest') return;
-      // 认输方颜色由对端席位派生，不采信帧内可伪造的 side（C4）
-      if (wire.side !== (ms.redSeat() === wire.from ? RED : BLACK)) return;
-      if (net.undoPending) { netHalt('悔棋请求期间收到认输消息', 'DIVERGENCE'); return; }
-      gs.resign(wire.side);
-      ms.recordGame(gs, 'resigned', wire.side);
+      gs.resign(plan.side);
+      ms.recordGame(gs, 'resigned', plan.side);
       net.gameRecorded = true;
       hud.syncAll(gs, {});
       onGameOver();
       // 客人认输经房主落地，同样要扇出给观众；否则观众状态不含认输，
       // 紧随其后的 score 摘要会比对失败而误判「战绩分叉」停局。
-      if (shouldFanoutGuestWire(wire.t, net.halted)) netFanoutToSpectators(text);
+      // onGameOver 可能触发停局，扇出门禁须实时复读 net.halted（等价原 shouldFanoutGuestWire）。
+      if (plan.fanout && !net.halted) netFanoutToSpectators(text);
       netExchangeScore();
       return;
     }
-    case 'score': {
-      if (wire.gameIndex !== ms.gameIndex) return;
-      try {
-        if (wire.digest !== ms.digest()) throw new ScoreDivergenceError(ms.digest(), wire.digest);
-      } catch (e) {
-        netHalt((e as Error).message || '战绩分叉', 'DIVERGENCE');
-      }
-      return;
-    }
+    case 'score-ok': return;
   }
 }
 
