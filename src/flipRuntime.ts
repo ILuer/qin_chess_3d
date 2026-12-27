@@ -36,6 +36,11 @@ import { canFlipDarkCell, explainIllegalFlip, generateFlipMoves, type FlipMove }
 import { FlipState, type FlipAction } from './core/flip/state.ts';
 import { checkUndoFloor, maxUndoSteps } from './core/flip/undo.ts';
 import { DEFAULT_MODE_ID, normalizeMode } from './core/defaultMode.ts';
+// G-03 / T-21：终局/认输/重开/第二回合纯策略（行为断言取代源码文本扫描）
+import {
+  buildFlipResignWire, shouldAcceptFlipResign, deriveResignEndReason,
+  buildFlipGameOverInfo, planAfterAction, buildFlipNextWire
+} from './core/flip/endgameFlow.ts';
 
 export interface FlipRuntimeHooks {
   getSceneSys(): any;
@@ -756,7 +761,7 @@ export class FlipRuntime {
     this.clearSelection();
     if (this.isNet()) {
       const seat = this.mySeatOf();
-      if (seat) this.send({ t: 'flip-resign', gameIndex: this.state.gameIndex || 1, from: seat });
+      if (seat) this.send(buildFlipResignWire(seat, this.state.gameIndex || 1));
     }
     this.finishWithRout();
     return true;
@@ -776,7 +781,7 @@ export class FlipRuntime {
     const gi = ms.nextGame();
     // 🔴 先广播 flip-next 让客端同步局号，再建链广播 chain-tip(gi)。
     //    否则客端 gi 仍为上一局时会丢弃 chain-tip，导致「开下一局，房客翻棋即报错」。
-    this.send({ t: 'flip-next', gameIndex: gi, from: 'host' });
+    this.send(buildFlipNextWire(gi));
     this.resetLocalGame();
     this.startNetChain();
     return true;
@@ -1090,16 +1095,15 @@ export class FlipRuntime {
         return;
       }
       case 'flip-resign': {
-        if (w.gameIndex !== gi || !this.state) return;
-        if (w.from !== 'host' && w.from !== 'guest') return;
-        const loser = this.hooks.getSeatColor(w.from);
-        if (!this.endReason && !this.isGameOver()) {
-          this.endReason = { winner: flipOpposite(loser), loser, by: 'resign' };
-          this.aiBusy = false;
-          this.flipUndoPending = null;
-          this.clearSelection();
-          this.finishWithRout();
-        }
+        if (!shouldAcceptFlipResign({
+          kind: w.t, wire: w, gameIndex: gi, hasState: !!this.state,
+          hasEndReason: !!this.endReason, isGameOver: this.isGameOver()
+        })) return;
+        this.endReason = deriveResignEndReason(w.from as 'host' | 'guest', this.hooks.getSeatColor);
+        this.aiBusy = false;
+        this.flipUndoPending = null;
+        this.clearSelection();
+        this.finishWithRout();
         return;
       }
       case 'flip-next': {
@@ -1283,30 +1287,12 @@ export class FlipRuntime {
   /** 终局信息只由公开视图派生，不泄露暗棋身份（观众传 spectatorView） */
   private buildGameOverInfo(viewOverride?: FlipPublicView): any | null {
     const s = this.state;
-    const end = this.endResult();
     const view = viewOverride ?? (s ? projectPublicView(s) : null);
-    if (!view || !end) return null;
-    const mySide = this.mySide();
-    const tone: 'win' | 'lose' | 'draw' = !mySide ? 'draw' : (end.winner === mySide ? 'win' : 'lose');
-    const visible: Record<FlipSide, number> = { r: 0, b: 0 };
-    for (const cell of view.cells) if (cell.k === 'open') visible[cell.p.side]++;
-    return {
-      title: `${sideName(end.winner)}胜`,
-      detail: end.by === 'resign'
-        ? `陷棋终局 · ${sideName(end.loser)}认输`
-        : `陷棋终局 · ${sideName(end.loser)}溃散（无明棋可战 / 困毙）`,
-      tone,
-      stats: [
-        ['终局方式', end.by === 'resign' ? '认输' : '溃散'],
-        ['翻棋次数', String(view.flipNo)],
-        ['牌池余量', String(view.pool.length)],
-        ['红方明棋', String(visible.r)],
-        ['黑方明棋', String(visible.b)]
-      ],
-      // 联机房主且未停局时开放「开下一局」；客端显示局间提示但不显示按钮
-      canNext: this.isNet() && this.hooks.getNetModeRole() === 'host' && !this.hooks.getNet()?.halted,
-      nextText: ''
-    };
+    return buildFlipGameOverInfo({
+      view, end: this.endResult(), mySide: this.mySide(),
+      isNet: this.isNet(), isHost: this.hooks.getNetModeRole() === 'host',
+      netHalted: !!this.hooks.getNet()?.halted
+    });
   }
 
   private reportGameOver(): void {
@@ -1329,14 +1315,12 @@ export class FlipRuntime {
   }
 
   private afterAction(): void {
-    if (!this.state) return;
     // 🔴 AI 动作落定即解锁：aiBusy 不在这里清零会使 adapter.isLocked() 永久为真（第二回合死锁）
+    const plan = planAfterAction({ hasState: !!this.state, status: this.state?.status() ?? '' });
+    if (!plan.unlockAi) return;
     this.aiBusy = false;
-    if (this.state.status() !== 'playing') {
-      this.finishWithRout();
-      return;
-    }
-    this.hooks.syncControls();
+    if (plan.finishWithRout) { this.finishWithRout(); return; }
+    if (plan.syncControls) this.hooks.syncControls();
   }
 
   /** 井盖文字随视角正向可读：每帧按相机方位批量旋盖（InstancedMesh），与联机/AI/终局态无关 */

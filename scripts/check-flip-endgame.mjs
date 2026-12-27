@@ -9,6 +9,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+// G-03 / T-21：终局/认输/重开/第二回合纯策略行为断言（取代 14 文件源码文本扫描）
+import {
+  buildFlipResignWire, shouldAcceptFlipResign, deriveResignEndReason,
+  buildFlipGameOverInfo, planAfterAction, buildFlipNextWire, NEXT_GAME_STEPS
+} from '../src/core/flip/endgameFlow.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = [path.resolve(here, '..'), process.cwd()]
@@ -71,18 +76,53 @@ function assertResignDispatch(main) {
   check(/flipRuntime\?\.requestResign\(\)/.test(reg.slice(flipAt, xiangAt)), '陷棋会话认输必须调用 requestResign()');
 }
 
-/** ② 认输协议与终局上报：发 flip-resign + reportGameOver，对端分支也上报 */
-function assertResignRuntime(rt) {
+/** ② 认输协议与终局上报：发 flip-resign + reportGameOver，对端分支也上报（行为断言） */
+function assertResignFlow(impl = { buildFlipResignWire, shouldAcceptFlipResign, deriveResignEndReason }) {
+  const wire = impl.buildFlipResignWire('host', 3);
+  check(wire.t === 'flip-resign' && wire.gameIndex === 3 && wire.from === 'host',
+    'requestResign 必须广播 flip-resign（不复用 9×10 netResign）');
+  const base = { kind: 'flip-resign', wire, gameIndex: 3, hasState: true, hasEndReason: false, isGameOver: false };
+  check(impl.shouldAcceptFlipResign(base) === true, '同局号合法座位认输帧必须被接受');
+  check(impl.shouldAcceptFlipResign({ ...base, wire: { ...wire, gameIndex: 2 } }) === false, '异局号认输帧必须拒绝');
+  check(impl.shouldAcceptFlipResign({ ...base, wire: { ...wire, from: 'spectator' } }) === false, '观众认输帧必须拒绝');
+  check(impl.shouldAcceptFlipResign({ ...base, hasEndReason: true }) === false, '已有终局不得重复认输');
+  check(impl.shouldAcceptFlipResign({ ...base, isGameOver: true }) === false, '已终局不得重复认输');
+  const end = impl.deriveResignEndReason('guest', seat => (seat === 'host' ? 'r' : 'b'));
+  check(end.loser === 'b' && end.winner === 'r' && end.by === 'resign',
+    '认输帧败方须由座位阵营色派生，胜方取反');
+}
+function assertResignRuntime(rt, impl) {
+  assertResignFlow(impl);
+  // 窄接线锚点：两端均须走统一 finishWithRout 上报终局面板
   const req = fnBody(rt, 'requestResign');
-  check(/t:\s*'flip-resign'/.test(req), 'requestResign 必须广播 flip-resign');
-  check(/this\.finishWithRout\(\)/.test(req), 'requestResign 必须走 finishWithRout 上报终局面板');
+  check(req.includes('this.finishWithRout()'), 'requestResign 必须走 finishWithRout 上报终局面板');
   const handle = rt.slice(rt.indexOf('handleWire('));
   const resignCase = handle.slice(handle.indexOf("case 'flip-resign'"), handle.indexOf("case 'flip-next'"));
   check(resignCase.includes('this.finishWithRout()'), '对端收到 flip-resign 必须走 finishWithRout 上报终局面板');
 }
 
-/** ③ 溃散终局走统一面板信息，且公开视图派生 */
-function assertRoutPanel(rt) {
+/** ③ 溃散终局走统一面板信息，且公开视图派生（行为断言） */
+function assertGameOverInfoFlow(infoFn = buildFlipGameOverInfo) {
+  const view = { cells: [{ k: 'dark' }, { k: 'open', p: { side: 'r' } }, { k: 'open', p: { side: 'b' } }], flipNo: 5, pool: [1, 2, 3] };
+  const end = { winner: 'r', loser: 'b', by: 'resign' };
+  const info = infoFn({ view, end, mySide: 'r', isNet: true, isHost: true, netHalted: false });
+  check(info && info.title === '红方胜' && info.tone === 'win', '终局信息须由公开视图派生胜方/色调');
+  check(info.detail.includes('认输') && info.stats.some(([k, v]) => k === '牌池余量' && v === '3'),
+    '终局信息须含终局方式与牌池余量');
+  check(info.canNext === true, '联机房主未停局须开放开下一局');
+  check(infoFn({ view, end, mySide: 'b', isNet: true, isHost: false, netHalted: false })?.canNext === false,
+    '客端不得开放开下一局');
+  check(infoFn({ view, end, mySide: 'r', isNet: false, isHost: true, netHalted: false })?.canNext === false,
+    '单机不得开放联机下一局');
+  check(infoFn({ view: null, end, mySide: 'r', isNet: true, isHost: true, netHalted: false }) === null,
+    '无公开视图时不得生成终局信息');
+  // 暗格身份不得进入终局信息
+  const darkView = { ...view, cells: [{ k: 'dark', p: { side: 'b' } }] };
+  const darkInfo = infoFn({ view: darkView, end, mySide: 'r', isNet: true, isHost: true, netHalted: false });
+  check(!JSON.stringify(darkInfo).includes('暗棋'), '终局信息不得泄露暗格身份');
+}
+function assertRoutPanel(rt, infoFn) {
+  assertGameOverInfoFlow(infoFn);
   const after = fnBody(rt, 'afterAction');
   check(after.includes('this.finishWithRout()'), 'afterAction 终局必须调用 finishWithRout()');
   const info = fnBody(rt, 'buildGameOverInfo');
@@ -90,15 +130,25 @@ function assertRoutPanel(rt) {
   check(!/\bgs\./.test(info), '终局信息不得读取 9×10 GameState');
 }
 
-/** ③b AI 落定解锁：aiBusy 必须在终局分支之外清零，否则第二回合输入永久锁死 */
-function assertAiUnlock(rt) {
+/** ③b AI 落定解锁：aiBusy 必须在终局分支之外清零，否则第二回合输入永久锁死（行为断言） */
+function assertAiUnlockFlow(planFn = planAfterAction) {
+  const playing = planFn({ hasState: true, status: 'playing' });
+  check(playing.unlockAi === true && playing.syncControls === true && playing.finishWithRout === false,
+    '对局中动作落定须解锁 aiBusy 并同步控件');
+  const terminal = planFn({ hasState: true, status: 'over' });
+  check(terminal.unlockAi === true && terminal.finishWithRout === true && terminal.syncControls === false,
+    '终局动作落定须先解锁 aiBusy 再走溃散上报（防第二回合死锁）');
+  check(planFn({ hasState: false, status: '' }).unlockAi === false, '无状态不得解锁');
+}
+function assertAiUnlock(rt, planFn) {
+  assertAiUnlockFlow(planFn);
   const tick = fnBody(rt, 'tick');
   check(tick.includes('this.aiBusy = true'), 'tick 必须在 AI 思考前置 aiBusy');
   const after = fnBody(rt, 'afterAction');
-  const terminalAt = after.indexOf("if (this.state.status() !== 'playing')");
   const clearAt = after.indexOf('this.aiBusy = false');
-  check(terminalAt > 0 && clearAt > 0 && clearAt < terminalAt,
-    'afterAction 必须在非终局分支之前清零 this.aiBusy = false（防第二回合死锁）');
+  const routAt = after.indexOf('if (plan.finishWithRout)');
+  check(clearAt > 0 && routAt > 0 && clearAt < routAt,
+    'afterAction 必须在终局分支之前清零 this.aiBusy = false（防第二回合死锁）');
 }
 
 /** ④ main 终局面板接线：onFlipGameOver + hooks 注入 */
@@ -133,6 +183,14 @@ function assertResetClean(main, rt) {
   }
 }
 
+/** ⑥ 第二回合行为判据 */
+function assertNextGameFlow(buildWire = buildFlipNextWire, steps = NEXT_GAME_STEPS) {
+  check(steps[0] === 'broadcast-flip-next' && steps[1] === 'resetLocalGame' && steps[2] === 'startNetChain',
+    '第二回合协议顺序须冻结：先广播 flip-next 再复位、再建链');
+  const wire = buildWire(7);
+  check(wire.t === 'flip-next' && wire.gameIndex === 7 && wire.from === 'host',
+    'flip-next 帧须携带递增后的局号与 host 来源');
+}
 /** ⑥ 第二回合：全局菜单委托 ModeSession；flip-next 先于 chain-tip，chain-tip 双向补齐 */
 function assertNextGame(main, rt) {
   const netNext = fnBody(main, 'netNextGame');
@@ -140,9 +198,10 @@ function assertNextGame(main, rt) {
     'netNextGame 必须委托 ModeSession，禁止玩法硬编码');
   const reg = fnBody(main, 'registerModeSessions');
   check(/flipRuntime\?\.requestNextGame\(\)/.test(reg), '陷棋会话下一局必须调用 requestNextGame()');
+  assertNextGameFlow();
   const req = fnBody(rt, 'requestNextGame');
   check(req.includes('ms.nextGame()'), 'requestNextGame 必须递增 matchSession 局号');
-  check(req.indexOf("t: 'flip-next'") >= 0 && req.indexOf("t: 'flip-next'") < req.indexOf('this.startNetChain()'),
+  check(req.indexOf('buildFlipNextWire(gi)') >= 0 && req.indexOf('buildFlipNextWire(gi)') < req.indexOf('this.startNetChain()'),
     'requestNextGame 必须先广播 flip-next 再建链，防客端丢 chain-tip');
   check(req.includes('this.resetLocalGame()'), 'requestNextGame 必须复位本地局面');
   const tip = fnBody(rt, 'handleWire').slice(fnBody(rt, 'handleWire').indexOf("case 'chain-tip'"));
@@ -337,7 +396,8 @@ function assertModeSessionDecoupling(main, rt) {
     && commit.includes('preHash') && commit.includes('this.sendFlipMove(move, preHash)'),
     '陷棋联机走法哈希须取落子前公开视图（防接收端必报局面分叉）');
   const info = fnBody(rt, 'buildGameOverInfo');
-  check(info.includes("canNext: this.isNet() && this.hooks.getNetModeRole() === 'host'"),
+  check(info.includes('buildFlipGameOverInfo(')
+    && read('src/core/flip/endgameFlow.ts').includes('canNext: input.isNet && input.isHost && !input.netHalted'),
     '陷棋终局信息不得写死 canNext:false（须允许房主开下一局）');
   const wire = fnBody(rt, 'handleWire');
   const propose = wire.slice(wire.indexOf("case 'mode-propose'"), wire.indexOf("case 'mode-accept'"));
@@ -383,9 +443,23 @@ okNegative('负样本：认输退回玩法硬编码分流必须被拒', () => {
   assert.throws(() => assertResignDispatch(m), /ModeSession|硬编码/);
 });
 okNegative('负样本：溃散终局只 syncControls 不上报面板必须被拒', () => {
-  const r = RT.replace("if (this.state.status() !== 'playing') {\n      this.finishWithRout();", "if (this.state.status() !== 'playing') {\n      this.hooks.syncControls();");
+  const r = RT.replace('    if (plan.finishWithRout) { this.finishWithRout(); return; }',
+    '    if (plan.finishWithRout) { this.hooks.syncControls(); return; }');
   assert.notEqual(r, RT);
   assert.throws(() => assertRoutPanel(r), /finishWithRout/);
+});
+okNegative('负样本：终局信息泄露暗格身份必须被拒', () => {
+  assert.throws(() => assertGameOverInfoFlow(i => i.view ? {
+    title: '红方胜', detail: '陷棋终局 · 黑方认输', tone: 'win',
+    stats: [['终局方式', '认输'], ['牌池余量', '3'], ['暗棋', 'b']],
+    canNext: i.isNet && i.isHost && !i.netHalted, nextText: ''
+  } : null), /暗格身份/);
+});
+okNegative('负样本：认输帧接受异局号/观众来源必须被拒', () => {
+  assert.throws(() => assertResignFlow({
+    ...{ buildFlipResignWire, deriveResignEndReason },
+    shouldAcceptFlipResign: () => true
+  }), /异局号/);
 });
 okNegative('负样本：重开不清终局面板必须被拒', () => {
   const m = MAIN.replace('      hud.hideGameOver();\n      gameOver = false;\n      flipRuntime.resetLocalGame();', '      gameOver = false;\n      flipRuntime.resetLocalGame();');
@@ -394,16 +468,19 @@ okNegative('负样本：重开不清终局面板必须被拒', () => {
 });
 okNegative('负样本：aiBusy 只在终局分支清零（第二回合死锁）必须被拒', () => {
   const r = RT.replace(
-    '    this.aiBusy = false;\n    if (this.state.status() !== \'playing\') {',
-    '    if (this.state.status() !== \'playing\') {\n      this.aiBusy = false;'
+    '    this.aiBusy = false;\n    if (plan.finishWithRout)',
+    '    if (plan.finishWithRout) {\n      this.aiBusy = false;'
   );
   assert.notEqual(r, RT);
   assert.throws(() => assertAiUnlock(r), /aiBusy/);
+  assert.throws(() => assertAiUnlockFlow(() => ({ unlockAi: false, finishWithRout: true, syncControls: false })),
+    /解锁 aiBusy/);
 });
 okNegative('负样本：第二回合不广播 flip-next 必须被拒', () => {
-  const r = RT.replace("this.send({ t: 'flip-next', gameIndex: gi, from: 'host' });", 'void gi;');
+  const r = RT.replace('this.send(buildFlipNextWire(gi));', 'void gi;');
   assert.notEqual(r, RT);
   assert.throws(() => assertNextGame(MAIN, r), /flip-next/);
+  assert.throws(() => assertNextGameFlow(() => ({ t: 'noop' })), /flip-next/);
 });
 okNegative('负样本：井盖文字不随视角旋转必须被拒', () => {
   const b = BATCH.replace('Math.atan2(dx, dz)', '0');
