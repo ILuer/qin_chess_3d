@@ -14,6 +14,10 @@ import {
   buildFlipResignWire, shouldAcceptFlipResign, deriveResignEndReason,
   buildFlipGameOverInfo, planAfterAction, buildFlipNextWire, NEXT_GAME_STEPS
 } from '../src/core/flip/endgameFlow.ts';
+// 阶段 2 / T-23：FlipRuntime hooks 工厂行为断言（取代 main.ts hooks 字典文本扫描）
+import {
+  createFlipRuntimeHooks, playCombatMoveOnStage, playRoutEndOnStage, resolveMySeat
+} from '../src/core/flip/runtimeHooks.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = [path.resolve(here, '..'), process.cwd()]
@@ -45,6 +49,103 @@ function okNegative(name, fn) {
   catch (e) { console.error('  ❌ [负] ' + name + '\n     ' + (e.stack || e.message)); process.exitCode = 1; }
 }
 const check = (cond, msg) => { if (!cond) throw new Error(msg); };
+
+/** 构造 hooks 工厂的最小可观测外壳（判据与实现不同源：记录行为而非读源码） */
+function makeHookShell(overrides = {}) {
+  const calls = [];
+  const net = { ready: true, gameRecorded: true, lastScoreDigest: 'd', queue: ['q'], modeRole: 'host', matchSession: null, controller: null };
+  const sceneSys = {
+    piecesGroup: {
+      children: [],
+      add(m) { m.parent = this; this.children.push(m); },
+      remove(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); }
+    },
+    invalidateShadow: r => calls.push(['invalidateShadow', r])
+  };
+  const effects = { clearAllHints: () => calls.push(['clearAllHints']), showLastMoveMarker: (f, t) => calls.push(['marker', f, t]) };
+  const hud = { hideGameOver: () => calls.push(['hideGameOver']), syncAll: () => calls.push(['syncAll']) };
+  const combatDirector = {
+    playCapture: (m, v, f, t, o) => { calls.push(['playCapture', f, t, o.impactLevel]); o.onComplete(); },
+    playMove: (m, f, t, o) => { calls.push(['playMove', f, t]); o.onComplete(); }
+  };
+  const routSequence = {
+    active: false, hold: false,
+    play: o => { calls.push(['routPlay', o.status, o.winner]); o.onBeat('B2'); o.onComplete(); },
+    abort: () => calls.push(['routAbort'])
+  };
+  const modeRegistry = { active: () => ({ isNetGameInProgress: () => true }) };
+  const shell = {
+    FILES: 9, RANKS: 10, RED: 'r', BLACK: 'b',
+    getGs: () => ({ history: [] }), setGs() {}, setRenderGs() {},
+    getPieceMeshes: () => [], setPieceMeshes() {},
+    getGameOver: () => false,
+    getSceneSys: () => sceneSys, getEffects: () => effects, getHud: () => hud, getInput: () => ({}),
+    getNet: () => net, getCombatDirector: () => combatDirector, getRoutSequence: () => routSequence,
+    getFlipRuntime: () => ({ openPieceMeshes: [{}, {}] }), getModeRegistry: () => modeRegistry,
+    getAiEnabled: () => false, getDifficulty: () => 1, getHumanSide: () => 'r',
+    getNetModeRole: () => 'host', getMySeat: () => 'host', getSeatColor: () => 'r',
+    sendPeer: () => true, fanoutSpectators: () => {},
+    netMode: () => true, netClearUndoPending: () => calls.push(['netClearUndoPending']),
+    resetSharedStage: r => calls.push(['resetSharedStage', r]),
+    clearXiangqiVisualCache: () => calls.push(['clearXiangqiVisualCache']),
+    syncControls: () => calls.push(['syncControls']),
+    onFlipGameOver: info => calls.push(['onFlipGameOver', info]),
+    hudHideGameOver: () => calls.push(['hudHideGameOver']),
+    toWorld: (f, r) => ({ f, r }), resetPiecePresentation() {}, hardHideSummons() {},
+    rebuildPieces() {}, updateCheckRing() {}, getCurrentLodFar: () => null, setCurrentLodFar() {},
+    createGameState: side => ({ side, history: [] }),
+    ...overrides
+  };
+  return { shell, calls, net, hud, effects, combatDirector, routSequence, sceneSys, modeRegistry };
+}
+
+/** ④ 工厂行为：onGameOver / onGameReset 接线（取代 main.hooks 正则） */
+function assertHooksWiring(hookFn = createFlipRuntimeHooks, make = makeHookShell) {
+  const env = make();
+  const hooks = hookFn(env.shell);
+  hooks.onGameOver({ title: '红方胜' });
+  check(env.calls.some(c => c[0] === 'onFlipGameOver' && c[1]?.title === '红方胜'),
+    'hooks.onGameOver 必须注入 onFlipGameOver');
+  hooks.onGameReset();
+  check(env.calls.some(c => c[0] === 'resetSharedStage' && c[1] === 'mode-reset')
+    && env.net.gameRecorded === false && env.net.lastScoreDigest === null
+    && env.calls.some(c => c[0] === 'syncControls'),
+    'hooks.onGameReset 必须复位共享舞台、战绩摘要并同步控件');
+}
+
+/** ⑨ 演出委托行为：CombatDirector / RoutSequence 与座位真源 */
+function assertCombatDelegation(playMove = playCombatMoveOnStage, playRout = playRoutEndOnStage, seatFn = resolveMySeat, make = makeHookShell) {
+  const env = make();
+  const moving = { userData: {} }, victim = { userData: { pieceType: 'P' } };
+  let doneCount = 0;
+  playMove(env.shell, { from: 1, to: 2 }, moving, victim, () => doneCount++);
+  check(env.calls.some(c => c[0] === 'playCapture' && c[3] === 'L3')
+    && moving.userData._busy === false && victim.userData._busy === false && doneCount === 1
+    && env.calls.some(c => c[0] === 'clearAllHints') && env.calls.some(c => c[0] === 'marker'),
+    '必须沿用 combatDirector.playCapture 吃子演出并释放 _busy');
+  const env2 = make();
+  playMove(env2.shell, { from: 3, to: 4 }, moving, null, () => doneCount++);
+  check(env2.calls.some(c => c[0] === 'playMove' && c[1] === 3 && c[2] === 4) && doneCount === 2,
+    '必须沿用 combatDirector.playMove 走子演出');
+  let routDone = 0;
+  playRout(env.shell, 'r', () => routDone++);
+  check(env.calls.some(c => c[0] === 'routPlay' && c[2] === env.shell.RED) && routDone === 1,
+    '必须沿用 routSequence.play 溃散终局演出且 B2 与收尾只回调一次');
+  check(seatFn('host') === 'host' && seatFn('guest') === 'guest' && seatFn('r') === null && seatFn('b') === null,
+    '座位真源必须取 modeRole（host/guest），不能用阵营色');
+}
+
+/** ⑫ hooks 的联机进行中判定行为 */
+function assertHooksNetGate(hookFn = createFlipRuntimeHooks, make = makeHookShell) {
+  const env = make();
+  const hooks = hookFn(env.shell);
+  check(hooks.isNetGameInProgress() === true, '联机进行中应返回 true');
+  env.net.ready = false;
+  check(hooks.isNetGameInProgress() === false, '未建链不得判为对局进行中');
+  env.net.ready = true;
+  env.modeRegistry.active = () => ({ isNetGameInProgress: () => false });
+  check(hooks.isNetGameInProgress() === false, '须由 ModeSession 提供 isNetGameInProgress');
+}
 /** 同时兼容顶层 function 与类方法（按同缩进闭合大括号截断） */
 function fnBody(src, name) {
   const re = new RegExp('^[ \\t]{0,6}(?:export[ \\t]+)?(?:private[ \\t]+)?(?:async[ \\t]+)?(?:function[ \\t]+)?' + name + '[ \\t]*\\([^)\\n]*\\)[ \\t]*(?::[^\\{\\n;]+)?[ \\t]*\\{', 'm');
@@ -156,9 +257,7 @@ function assertPanelHook(main) {
   const fn = fnBody(main, 'onFlipGameOver');
   check(fn.includes('hud.showGameOver('), 'onFlipGameOver 必须显示结束面板');
   check(fn.includes('gameOver = true'), 'onFlipGameOver 必须同步 gameOver 标志');
-  const hooks = main.slice(main.indexOf('flipRuntime = new FlipRuntime('));
-  check(/onGameOver:\s*\(info: any\) => onFlipGameOver\(info\)/.test(hooks), 'hooks 必须注入 onGameOver');
-  check(/onGameReset:/.test(hooks), 'hooks 必须注入 onGameReset');
+  assertHooksWiring();
 }
 
 /** ⑤ 重开清理：全局菜单委托 ModeSession；联机终局态允许开下一局 */
@@ -256,20 +355,19 @@ function assertCombatReuse(rt, main, silo, input, constants, moveAction, capture
   check(!onSelect.includes('this.clearSelection()'), 'onSelect 严禁调用 clearSelection()（会抹掉 input.selected）');
   check(fnBody(rt, 'commitMove').includes('this.hooks.playCombatMove('),
     'commitMove 必须委托 CombatDirector 演出，不得另写简易位移');
-  const hooks = main.slice(main.indexOf('flipRuntime = new FlipRuntime('));
-  check(/playCombatMove:[\s\S]{0,2000}?combatDirector\.playCapture\(/.test(hooks),
-    '必须沿用 combatDirector.playCapture 吃子演出');
-  check(/playCombatMove:[\s\S]{0,2000}?combatDirector\.playMove\(/.test(hooks),
-    '必须沿用 combatDirector.playMove 走子演出');
-  check(/playRoutEnd:[\s\S]{0,400}?routSequence\.play\(/.test(hooks),
-    '必须沿用 routSequence.play 溃散终局演出');
+  assertCombatDelegation();
   check(rt.includes('setCoordMapper(flipToWorld)'), '迷阵态必须覆写全局格→世界映射');
   // 已联机状态下玩法协商：对方提议必须有「同意/拒绝」UI，仅对局进行中拒绝
   check(rt.includes('this.hooks.isNetGameInProgress?.()')
     && main.includes('isNetGameInProgress: () =>'),
     '联机切玩法仅对局进行中拒绝，未开局/局间允许协商');
+  const abortEnv = makeHookShell();
+  abortEnv.routSequence.active = true;
+  const abortHooks = createFlipRuntimeHooks(abortEnv.shell);
+  abortHooks.abortRout();
   check(FLIP_ANIM.includes('isBoardFlippingAlive') && rt.includes('isBoardFlippingAlive()')
-    && rt.includes('this.hooks.abortRout?.()') && MAIN.includes('abortRout: () =>'),
+    && rt.includes('this.hooks.abortRout?.()')
+    && abortEnv.calls.some(c => c[0] === 'routAbort'),
     '终局切玩法必须中止溃散演出并用存活判据自愈假 flipping');
   check(constants.includes('export function cellWorld(') && constants.includes('export function setCoordMapper('),
     'constants 必须提供可覆写 cellWorld 映射');
@@ -321,13 +419,35 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
   // 切回象棋复挂缓存棋子，避免 rebuildPieces 全量重建卡顿
   check(rt.includes('xiangqiCache') && rt.includes('this.hooks.resetXiangqiBoard(this.xiangqiCache?.pieces)'),
     '切回象棋必须复挂缓存棋子，禁止全量重建');
+  const hookEnv = makeHookShell();
+  const initialMeshes = [];
+  hookEnv.sceneSys.piecesGroup.children.length = 0;
+  for (let f = 0; f < 9; f++) for (let r = 0; r < 10; r++) {
+    const m = { userData: { cell: { file: f, rank: r }, __poseBaseline: true } };
+    hookEnv.sceneSys.piecesGroup.add(m);
+    initialMeshes[f] ??= []; initialMeshes[f][r] = m;
+  }
+  hookEnv.shell.getPieceMeshes = () => initialMeshes;
+  const hooksForInit = createFlipRuntimeHooks(hookEnv.shell);
   check(rt.includes('if (!this.hooks.isXiangqiInitial()) this.hooks.resetXiangqiBoard();')
-    && MAIN.includes('isXiangqiInitial: () =>'),
+    && hooksForInit.isXiangqiInitial() === true,
     '首次离开残局象棋必须先归位初始 32 子再缓存，防切回缺子');
   // 阶段 2 / T-22：缓存复挂逻辑已抽到 core/flip/xiangqiBoardRestore.ts（行为断言见 check-mode-stage）
   const restoreSrc = read('src', 'core', 'flip', 'xiangqiBoardRestore.ts');
-  check(main.includes('restoreXiangqiBoard(') && restoreSrc.includes('isXiangqiCacheValid(')
-    && restoreSrc.includes('deps.resetPiecePresentation(m, w)'),
+  const restoreEnv = makeHookShell();
+  let poseResets = 0, rebuilds = 0;
+  restoreEnv.shell.resetPiecePresentation = () => poseResets++;
+  restoreEnv.shell.rebuildPieces = () => rebuilds++;
+  const restoreHooks = createFlipRuntimeHooks(restoreEnv.shell);
+  const goodCache = [];
+  for (let f = 0; f < 9; f++) for (let r = 0; r < 10; r++) {
+    goodCache.push({ userData: { cell: { file: f, rank: r }, __poseBaseline: true } });
+  }
+  restoreHooks.resetXiangqiBoard(goodCache);
+  restoreHooks.resetXiangqiBoard([{ userData: { cell: { file: 0, rank: 0 }, __poseBaseline: true } }]);
+  check(restoreSrc.includes('isXiangqiCacheValid(')
+    && restoreSrc.includes('deps.resetPiecePresentation(m, w)')
+    && poseResets === 90 && rebuilds === 1,
     'resetXiangqiBoard 必须校验缓存并恢复出厂表现基线');
   const flipRules = hudSrc.slice(hudSrc.indexOf('FLIP_RULE_CHEATSHEET = ['), hudSrc.indexOf('];', hudSrc.indexOf('FLIP_RULE_CHEATSHEET = [')));
   check((flipRules.match(/\['/g) || []).length <= 6, '陷棋规则须精简为 ≤6 条');
@@ -337,8 +457,6 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
   check(!html.includes('id="flip-net-mode"') && !html.includes('id="btn-flip-mode-propose"')
     && !rt.includes('refreshNetUI'),
     '联机浮层内玩法提议设计须删除，唯一入口为功能菜单玩法按钮');
-  check(main.includes("getMySeat: () => (net.modeRole === 'host' || net.modeRole === 'guest' ? net.modeRole : null)"),
-    'getMySeat 须用 modeRole（host/guest），不能用阵营色 net.mySeat');
   check(rt.includes('const seat = w.from;') && rt.includes('this.verifiers[seat] = new ChainVerifier(tipBytes);')
     && rt.includes('vA.canVerify(flipNo, nodeA)'),
     'chain-tip 须按发件座位存验证器，且双源非破坏性预检');
@@ -386,8 +504,7 @@ function assertModeSessionDecoupling(main, rt) {
   for (const fn of ['doReset', 'doResign', 'netNextGame', 'onFlipGameOver']) {
     check(!fnBody(main, fn).includes('flipRuntime?.active'), fn + ' 不得硬编码玩法分流');
   }
-  check(main.includes('modeRegistry.active()?.isNetGameInProgress()'),
-    '对局进行中判定必须由 ModeSession 提供');
+  assertHooksNetGate();
   const reg = fnBody(main, 'registerModeSessions');
   check(reg.includes('!flipRuntime.isGameOver()'),
     '陷棋对局进行中判定须排除认输/溃散终局（允许终局切玩法）');
@@ -549,6 +666,25 @@ okNegative('负样本：终局面板挡住 HUD 玩法按钮必须被拒', () => 
   const h = HTML.replace('pointer-events: none; }   /* 终局面板不挡 HUD 玩法按钮，允许终局直接切玩法 */', 'pointer-events: auto; }');
   assert.notEqual(h, HTML);
   assert.throws(() => assertL3Fixes(MAIN, h, HUD, AI, RT), /pointer-events/);
+});
+okNegative('负样本（注入）：hooks.onGameOver 不注入 onFlipGameOver 必须被拒', () => {
+  assert.throws(() => assertHooksWiring(shell => ({ ...createFlipRuntimeHooks(shell), onGameOver() {} })),
+    /onGameOver/);
+});
+okNegative('负样本（注入）：combatDirector 吃子演出被简易位移替代必须被拒', () => {
+  assert.throws(() => assertCombatDelegation(
+    (shell, move, m, v, done) => { void shell; void move; void m; void v; done(); }
+  ), /playCapture/);
+});
+okNegative('负样本（注入）：座位真源误用阵营色必须被拒', () => {
+  assert.throws(() => assertCombatDelegation(
+    playCombatMoveOnStage, playRoutEndOnStage, () => 'r'
+  ), /modeRole/);
+});
+okNegative('负样本（注入）：isNetGameInProgress 恒真必须被拒', () => {
+  assert.throws(() => assertHooksNetGate(shell => ({
+    ...createFlipRuntimeHooks(shell), isNetGameInProgress: () => true
+  })), /ModeSession|不得判为|进行中/);
 });
 
 console.log(`── 迷阵终局门禁：正样本 ${pos} / 负样本 ${neg} ──`);

@@ -181,12 +181,13 @@ ok('共享舞台单一复位契约覆盖演出/输入/AI/特效/终局标志（�
   assertStageReset();
   assertStageResetOptions();
   // 窄锚点：所有换局/换玩法路径必须走 resetSharedStage，flipRuntime hooks 必须提供该入口
+  const HOOKS = read('src/core/flip/runtimeHooks.ts');
   for (const site of [
     fnBody(RT, 'switchMode'),
-    MAIN.slice(MAIN.indexOf('resetXiangqiBoard: ('), MAIN.indexOf('syncControls: () => syncControls()')),
+    HOOKS.slice(HOOKS.indexOf('resetXiangqiBoard: ('), HOOKS.indexOf('syncControls:')),
     fnBody(MAIN, 'doResetLocalXiangqi'),
     fnBody(MAIN, 'resetBoardForMatch'),
-    MAIN.slice(MAIN.indexOf('onGameReset: () =>'), MAIN.indexOf('playCombatMove:'))
+    HOOKS.slice(HOOKS.indexOf('onGameReset: ('), HOOKS.indexOf('playCombatMove:'))
   ]) assert.ok(site.includes('resetSharedStage(') || site.includes('restoreXiangqiBoard('),
     '所有换局/换玩法路径必须走 resetSharedStage（含 restoreXiangqiBoard 薄壳委托）');
   assert.ok(fnBody(MAIN, 'resetSharedStage').includes('resetSharedStageOnStage('), 'main 须走薄壳委托');
@@ -324,9 +325,11 @@ function assertStrictInitial(initialFn = isXiangqiBoardInitial) {
 
 ok('切玩法摘引用 + 严格初始校验 + 缓存完整性与表现基线复位（行为断言）', () => {
   assert.ok(RT.includes('this.hooks.clearXiangqiVisualCache()'), '进入陷棋必须摘 pieceMeshes 引用');
-  assert.ok(MAIN.includes('clearXiangqiVisualCache: () =>'), 'hooks 必须提供 clearXiangqiVisualCache');
-  assert.ok(MAIN.includes('restoreXiangqiBoard(') && MAIN.includes('isXiangqiBoardInitial('),
-    'main hooks 须委托棋盘缓存复挂/初始校验模块');
+  const HOOKS = read('src/core/flip/runtimeHooks.ts');
+  assert.ok(HOOKS.includes('clearXiangqiVisualCache: shell.clearXiangqiVisualCache'),
+    'hooks 必须提供 clearXiangqiVisualCache');
+  assert.ok(HOOKS.includes('restoreXiangqiBoard(boardDeps') && HOOKS.includes('isXiangqiBoardInitial(boardDeps)'),
+    'hooks 工厂须委托棋盘缓存复挂/初始校验模块');
   assertCacheRestore();
   assertStrictInitial();
 });

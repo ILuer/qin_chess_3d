@@ -13,6 +13,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MODE_TRANSITION } from '../src/render/transitionTiming.ts';
 import { shuffleCells, siloDropDelay } from '../src/render/transitionRandom.ts';
+// 阶段 2 / T-23：溃散终局单次结算行为断言（取代 main.ts 字面量扫描）
+import { playRoutEndOnStage } from '../src/core/flip/runtimeHooks.ts';
 
 const ROOT = [path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), process.cwd()]
   .find(d => fs.existsSync(path.join(d, 'src', 'main.ts'))) ?? process.cwd();
@@ -211,12 +213,15 @@ ok('陷棋→象棋井盖随机掀离 + 棋子随机回落入场', () =>
   assertReverseAnim(SRC.trans, SRC.batch));
 ok('翻牌：井盖中缝分开与棋子升起同步，整座井（含井口环）消失', () =>
   assertFlipReveal(SRC.rt, SRC.batch));
-const assertGameOverOnce = (main, rt) => {
-  assert.ok(main.includes('let settled = false;')
-    && main.includes('const once = () => { if (settled) return; settled = true; onComplete(); };')
-    && main.includes("onBeat: (beat: string) => { if (beat === 'B2') once(); }")
-    && main.includes('onComplete: () => once()'),
-    'B2 拍与演出收尾必须共用单次结算守卫');
+const assertGameOverOnce = (main, rt, playRout = playRoutEndOnStage) => {
+  let done = 0;
+  const shell = {
+    RED: 'r', BLACK: 'b',
+    getRoutSequence: () => ({ play(o) { o.onBeat('B2'); o.onComplete(); } }),
+    getFlipRuntime: () => ({ openPieceMeshes: [{}, {}] })
+  };
+  playRout(shell, 'r', () => done++);
+  assert.ok(done === 1, 'B2 拍与演出收尾必须共用单次结算守卫');
   assert.ok(rt.includes('private gameOverReported = false;')
     && rt.includes('if (this.gameOverReported) return;')
     && rt.includes('this.gameOverReported = true;')
@@ -315,10 +320,12 @@ okNegative('负样本：翻盖后井口环不消失必须被拒', () => {
   assertFlipReveal(SRC.rt, s.batch);
 });
 
-okNegative('负样本：终局浮层 B2 与收尾重复上报必须被拒', () => {
-  const s = all({ main: SRC.main.replace('const once = () => { if (settled) return; settled = true; onComplete(); };',
-    'const once = () => { onComplete(); };') });
-  assertGameOverOnce(s.main, s.rt);
+okNegative('负样本（注入）：终局浮层 B2 与收尾重复上报必须被拒', () => {
+  assertGameOverOnce(SRC.main, SRC.rt,
+    (shell, _winner, onComplete) => {
+      const o = { onBeat(b) { if (b === 'B2') onComplete(); }, onComplete };
+      shell.getRoutSequence().play(o);
+    });
 });
 
 okNegative('负样本：终局未先崩解破败棋子就飞井盖必须被拒', () => {

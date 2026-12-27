@@ -49,8 +49,8 @@ import { createPieceMesh, disposePieceFactory, setPieceLod } from './render/piec
 import { resetPiecePresentation } from './render/piecePose.ts';
 // G-07 共享舞台单一复位契约 + 待机整组节流判据（行为断言取代 main.ts 源码扫描）
 import { resetSharedStageOnStage, shouldThrottleIdle } from './render/stageReset.ts';
-// 阶段 2 / T-22：象棋棋盘缓存复挂与严格初始校验（从 hooks 字典抽出）
-import { restoreXiangqiBoard, isXiangqiBoardInitial } from './core/flip/xiangqiBoardRestore.ts';
+// 阶段 2 / T-22/T-23：象棋棋盘缓存复挂与 FlipRuntime hooks 装配（从 main 抽出）
+import { createFlipRuntimeHooks } from './core/flip/runtimeHooks.ts';
 import { preloadGlbPieces, glbAssemblyEnabled } from './render/glbAssembly.ts';
 import { createBoard, createEnvironment } from './render/boardMesh.ts';
 import { getMaterials, disposeMaterials } from './render/materials.ts';
@@ -3968,113 +3968,51 @@ async function boot(): Promise<void> {
     await raf();
 
     // 迷阵运行时（只增分流：默认 requestedMode='xiangqi'，不触发转场、不改默认首屏）
-    flipRuntime = new FlipRuntime({
+    flipRuntime = new FlipRuntime(createFlipRuntimeHooks({
+      FILES, RANKS, RED, BLACK,
+      getGs: () => gs,
+      setGs: (v: any) => { gs = v; },
+      setRenderGs: (v: any) => { renderGs = v; },
+      getPieceMeshes: () => pieceMeshes,
+      setPieceMeshes: (v: any) => { pieceMeshes = v; },
+      getGameOver: () => gameOver,
       getSceneSys: () => sceneSys,
-      getBoardGroup: () => sceneSys?.boardGroup,
       getEffects: () => effects,
       getHud: () => hud,
       getInput: () => input,
       getNet: () => net,
-      getNetModeRole: () => net.modeRole,
-      // 🔴 net.mySeat 是阵营色 'r'/'b'，不是座位名；FlipWire 的 from 与链 key 用 modeRole 'host'/'guest'
-      getMySeat: () => (net.modeRole === 'host' || net.modeRole === 'guest' ? net.modeRole : null),
-      getSeatColor: (seat) => (net.matchSession?.redSeat() === seat ? RED : BLACK),
+      getCombatDirector: () => combatDirector,
+      getRoutSequence: () => routSequence,
+      getFlipRuntime: () => flipRuntime,
+      getModeRegistry: () => modeRegistry,
       getAiEnabled: () => aiEnabled,
       getDifficulty: () => difficulty,
       getHumanSide: () => humanSide,
-      sendPeer: (text) => !!(net.peer && net.peer.send(text)),
-      fanoutSpectators: (text) => { for (const sp of net.spectators) if (sp.ready) sp.peer.send(text); },
+      getNetModeRole: () => net.modeRole,
+      getMySeat: () => (net.modeRole === 'host' || net.modeRole === 'guest' ? net.modeRole : null),
+      getSeatColor: (seat: any) => (net.matchSession?.redSeat() === seat ? RED : BLACK),
+      sendPeer: (text: string) => !!(net.peer && net.peer.send(text)),
+      fanoutSpectators: (text: string) => { for (const sp of net.spectators) if (sp.ready) sp.peer.send(text); },
+      netMode,
+      netClearUndoPending,
       resetSharedStage,
       clearXiangqiVisualCache: () => {
         // 只摘主入口引用，网格仍由 flipRuntime.xiangqiCache 持有；
         // 否则陷棋终局演出 / LOD / 将军环会写已摘下的象棋缓存棋子。
         pieceMeshes = [];
       },
-      resetXiangqiBoard: (cachedPieceNodes?: any[]) => restoreXiangqiBoard({
-        FILES, RANKS, RED,
-        resetSharedStage,
-        netMode,
-        getMatchSession: () => net.matchSession,
-        createGameState: firstSide => new GameState(undefined, firstSide),
-        setGs: v => { gs = v; },
-        getGs: () => gs,
-        setRenderGs: v => { renderGs = v; },
-        getController: () => net.controller,
-        getNet: () => net,
-        netClearUndoPending,
-        setPieceMeshes: v => { pieceMeshes = v; },
-        getPieceMeshes: () => pieceMeshes,
-        getHud: () => hud,
-        getSceneSys: () => sceneSys,
-        toWorld,
-        resetPiecePresentation,
-        hardHideSummons,
-        rebuildPieces,
-        updateCheckRing,
-        setCurrentLodFar: v => { currentLodFar = v; }
-      }, cachedPieceNodes),
       syncControls: () => syncControls(),
-      onGameOver: (info: any) => onFlipGameOver(info),
-      onGameReset: () => {
-        resetSharedStage('mode-reset');
-        net.gameRecorded = false;
-        net.lastScoreDigest = null;
-        syncControls();
-      },
-      playCombatMove: (move: any, movingMesh: any, captureMesh: any, onComplete: () => void) => {
-        const from = move.from, to = move.to;
-        if (movingMesh) movingMesh.userData._busy = true;
-        if (captureMesh) captureMesh.userData._busy = true;
-        const done = () => {
-          if (movingMesh) movingMesh.userData._busy = false;
-          if (captureMesh) captureMesh.userData._busy = false;
-          effects.clearAllHints();
-          effects.showLastMoveMarker(from, to);
-          if (sceneSys) sceneSys.invalidateShadow('move');
-          onComplete();
-        };
-        if (!combatDirector) { done(); return; }
-        if (captureMesh) {
-          const vType = captureMesh.userData.pieceType;
-          combatDirector.playCapture(movingMesh, captureMesh, from, to, {
-            aiFast: false,
-            impactLevel: vType === 'P' ? 'L3' : 'L4',
-            onComplete: done
-          });
-        } else {
-          combatDirector.playMove(movingMesh, from, to, { aiFast: false, onComplete: done });
-        }
-      },
-      playRoutEnd: (winner: any, onComplete: () => void) => {
-        const pieces = flipRuntime?.openPieceMeshes ?? [];
-        if (!routSequence || !pieces.length) { onComplete(); return; }
-        // 🔴 B2 拍与演出收尾都会回调，必须只触发一次终局浮层，
-        //    否则「快关浮层」会在演出收尾时被二次弹回。
-        let settled = false;
-        const once = () => { if (settled) return; settled = true; onComplete(); };
-        routSequence.play({
-          status: 'rout',
-          winner: winner === 'r' ? RED : BLACK,
-          pieces,
-          onBeat: (beat: string) => { if (beat === 'B2') once(); },
-          onComplete: () => once()
-        });
-      },
-      abortRout: () => {
-        if (routSequence && (routSequence.active || routSequence.hold)) routSequence.abort();
-      },
-      isXiangqiEndgame: () => gameOver || !!(routSequence && (routSequence.active || routSequence.hold)),
-      isXiangqiInitial: () => isXiangqiBoardInitial({
-        FILES, RANKS, getGs: () => gs, getSceneSys: () => sceneSys, getPieceMeshes: () => pieceMeshes
-      }),
-      isNetGameInProgress: () => net.ready && !!(modeRegistry.active()?.isNetGameInProgress()),
-      onModeSwitchNetReset: () => {
-        netClearUndoPending();
-        net.queue.length = 0;
-        net.gameRecorded = false;
-        net.lastScoreDigest = null;
-      }
-    });
+      onFlipGameOver,
+      hudHideGameOver: () => hud.hideGameOver(),
+      toWorld,
+      resetPiecePresentation,
+      hardHideSummons,
+      rebuildPieces,
+      updateCheckRing,
+      getCurrentLodFar: () => currentLodFar,
+      setCurrentLodFar: (v: any) => { currentLodFar = v; },
+      createGameState: (firstSide: string) => new GameState(undefined, firstSide)
+    }));
 
     // 注册玩法会话并接好功能菜单（全局菜单从此只依赖 ModeSession 契约）
     registerModeSessions();
