@@ -16,6 +16,8 @@ import {
 } from './core/constants.ts';
 import { GameState } from './core/gameState.ts';
 import { modeRegistry, type ModeSession } from './core/modeSession.ts';
+// 阶段 2 / T-24：全局菜单 ↔ ModeSession 装配点（从 main.ts 抽出）
+import { installModeSessions } from './core/modeSessions.ts';
 import { ReviewController } from './core/reviewController.ts';   // L2：复盘状态机（纯逻辑）
 import { loadSave, writeSave, clearSave, buildSave } from './core/save.ts';   // M4 对局存档/恢复
 // T-009：非音频设置的单一真源；与对局存档解耦（存档字段仅保留兼容，不再作为回填真源）
@@ -802,58 +804,20 @@ function doResignXiangqi(): void {
  * isNetGameInProgress / onGameOver 等全局菜单函数。
  */
 function registerModeSessions(): void {
-  /** 联机终局态由全局菜单触发下一局；对局中仍禁止重开（防局面分叉） */
-  const restartWithNetGate = (localRestart: () => void): void => {
-    if (!netMode()) { localRestart(); return; }
-    if (gameOver) {
-      if (net.modeRole === 'host') netNextGame();
-      else hud.showToast('等待房主开下一局', 'info', 2.4);
-    } else {
-      hud.showToast('联机对局中不可重开（请先离开对局）', 'warn');
-    }
-  };
-  const netCanNext = (): boolean => !!(netMode() && net.modeRole === 'host' && !net.halted);
-  const switchMode = (): void => flipRuntime?.requestModeSwitch();
-
-  const isTransitioning = (): boolean => !!flipRuntime?.transitioning;
-
-  modeRegistry.register({
-    id: 'flip', label: '陷棋',
-    isActive: () => !!flipRuntime?.active,
-    isBusy: isTransitioning,
-    restart: () => restartWithNetGate(() => {
-      if (!flipRuntime) return;
-      animator.killAll(false);
-      hud.hideGameOver();
-      gameOver = false;
-      flipRuntime.resetLocalGame();
-    }),
-    isNetGameInProgress: () => !!flipRuntime?.state?.actions.length && !flipRuntime.isGameOver(),
-    canNextGame: netCanNext,
-    nextGame: () => {
-      if (flipRuntime?.requestNextGame()) hud.showToast('陷棋下一局开始', 'success', 2.4);
-      else hud.showToast('无法开始陷棋下一局', 'warn');
-    },
-    resign: () => flipRuntime?.requestResign(),
-    requestModeSwitch: switchMode
-  });
-
-  modeRegistry.register({
-    id: 'xiangqi', label: '象棋',
-    isActive: () => !flipRuntime?.active,
-    isBusy: isTransitioning,
-    restart: () => restartWithNetGate(doResetLocalXiangqi),
-    isNetGameInProgress: () => gs.history.length > net.historyBaseline && !gameOver,
-    canNextGame: netCanNext,
-    nextGame: doNetNextGameXiangqi,
-    resign: doResignXiangqi,
-    requestModeSwitch: switchMode
-  });
-
-  // 功能菜单「玩法」按钮：全局接线一次，玩法只暴露 requestModeSwitch()
-  document.getElementById('btn-mode')?.addEventListener('click', () => {
-    modeRegistry.active()?.requestModeSwitch();
-  });
+  installModeSessions({
+    netMode,
+    getNet: () => net,
+    getGameOver: () => gameOver,
+    clearGameOver: () => { gameOver = false; },
+    getGs: () => gs,
+    getFlipRuntime: () => flipRuntime,
+    getHud: () => hud,
+    getAnimator: () => animator,
+    netNextGame,
+    doResetLocalXiangqi,
+    doNetNextGameXiangqi,
+    doResignXiangqi
+  }, modeRegistry, document);
 }
 
 function toggleAI(): void {

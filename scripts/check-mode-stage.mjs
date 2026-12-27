@@ -18,6 +18,7 @@ import {
 import {
   isXiangqiCacheValid, restoreXiangqiBoard, isXiangqiBoardInitial
 } from '../src/core/flip/xiangqiBoardRestore.ts';
+import { createModeSessionDescriptors } from '../src/core/modeSessions.ts';
 
 const ROOT = [path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), process.cwd()]
   .find(d => fs.existsSync(path.join(d, 'src', 'main.ts'))) ?? process.cwd();
@@ -338,8 +339,19 @@ ok('ModeSession 转场忙守卫杜绝重入（窄锚点）', () => {
   assert.ok(SESSION.includes('isBusy?(): boolean;'), 'ModeSession 契约须声明 isBusy');
   assert.ok(fnBody(MAIN, 'doReset').includes('active?.isBusy?.()'), 'doReset 须检查转场忙');
   assert.ok(fnBody(MAIN, 'doResign').includes('active?.isBusy?.()'), 'doResign 须检查转场忙');
-  const reg = fnBody(MAIN, 'registerModeSessions');
-  assert.equal((reg.match(/isBusy: isTransitioning/g) || []).length, 2, '两个玩法会话均须声明 isBusy');
+  const flipRuntime = { transitioning: true };
+  const deps = {
+    netMode: () => false, getNet: () => ({ modeRole: null, halted: false, historyBaseline: 0 }),
+    getGameOver: () => false, getGs: () => ({ history: [] }),
+    getFlipRuntime: () => flipRuntime, getHud: () => ({ showToast() {}, hideGameOver() {} }),
+    getAnimator: () => ({ killAll() {} }),
+    netNextGame() {}, doResetLocalXiangqi() {}, doNetNextGameXiangqi() {}, doResignXiangqi() {}
+  };
+  const sessions = createModeSessionDescriptors(deps);
+  assert.equal(sessions.length, 2, '须注册两个玩法会话');
+  assert.ok(sessions.every(s => s.isBusy?.() === true), '两个玩法会话均须声明转场忙 isBusy');
+  flipRuntime.transitioning = false;
+  assert.ok(sessions.every(s => s.isBusy?.() === false), '转场结束后 isBusy 须解除');
 });
 
 /** 负样本用独立判据函数：坏实现必须让异常冒泡给 okNegative（不嵌套 assert.throws） */
