@@ -107,6 +107,11 @@ import {
   initialBrokerProbes, mergeBrokerProgress, resolveLiveBroker,
   canRefreshBrokerMenu, withLiveTag
 } from './net/brokerMenuPolicy.ts';
+// T-30：悔棋协商纯决策外迁（副作用仍留在 main 同名薄壳）
+import {
+  isSelfUndoRequester, planAbortOnDisconnect, planAbortOnGameOver,
+  planUndoRequest, planUndoTimerFiring
+} from './net/undoConsensusPolicy.ts';
 // 联机前置网络检测：后台隐性检测网络/STUN/信令，浮层展示进度与简洁结论
 import {
   runPreflight, analyzeIceCandidates, parseCloudflareTrace, type IceObservation
@@ -2018,66 +2023,75 @@ function undoSend(t: UndoWire['t'], baseLen: number, steps: number, reason?: str
 
 /** 请求方判定只读 pending 真源，不另设 flag。 */
 function selfIsRequester(p: UndoPending): boolean {
-  return p.requester === net.modeRole;
+  return isSelfUndoRequester(p, net.modeRole);
 }
 
 /** 断连即撤回全部挂起协商（悔棋 + 玩法切换），防止“对方永远不答”导致浮层卡死与锁盘。 */
 function netUndoAbortOnDisconnect(): void {
   const p = net.undoPending;
-  const hadFlipNeg = !!(flipRuntime?.hasPendingNegotiation?.() || flipRuntime?.hasVisibleNegotiateUI?.());
-  if (!p && !hadFlipNeg) return;
-  if (p && selfIsRequester(p) && net.peer?.isOpen && !net.halted) {
-    undoSend('undo-cancel', p.baseLen, p.steps, '连接已断开');
-  }
-  netClearUndoPending();
-  flipRuntime?.cancelNegotiations();
-  hud.showToast('连接中断，联机协商已自动撤销', 'info', 3);
+  const decision = planAbortOnDisconnect({
+    pending: p,
+    hasFlipNeg: !!(flipRuntime?.hasPendingNegotiation?.() || flipRuntime?.hasVisibleNegotiateUI?.()),
+    peerOpen: !!net.peer?.isOpen,
+    halted: net.halted,
+    modeRole: net.modeRole
+  });
+  if (!decision.shouldAct) return;
+  if (decision.sendCancel && p) undoSend('undo-cancel', p.baseLen, p.steps, '连接已断开');
+  if (decision.clearPending) netClearUndoPending();
+  if (decision.cancelFlipNeg) flipRuntime?.cancelNegotiations();
+  if (decision.toast) hud.showToast(decision.toast.text, decision.toast.kind, decision.toast.duration);
 }
 
 /** 终局兜底：能发就补发撤回，随后一律清 pending 解锁。 */
 function netUndoAbortOnGameOver(): void {
   const p = net.undoPending;
-  if (!p) return;
-  if (selfIsRequester(p) && net.peer?.isOpen && !net.halted) {
-    undoSend('undo-cancel', p.baseLen, p.steps, '对局已结束');
-  }
+  const decision = planAbortOnGameOver({
+    pending: p,
+    peerOpen: !!net.peer?.isOpen,
+    halted: net.halted,
+    modeRole: net.modeRole
+  });
+  if (!decision.clearPending) return;
+  if (decision.sendCancel && p) undoSend('undo-cancel', p.baseLen, p.steps, '对局已结束');
   netClearUndoPending();
 }
 
 /** 按钮 / 快捷键统一入口：请求 → 挂起锁盘；再点 → 撤回。 */
 function netRequestUndo(): void {
-  const ms = net.matchSession;
-  if (!ms || !net.controller || !hud) return;
-  if (net.modeRole !== 'host' && net.modeRole !== 'guest') return;
-  if (net.undoPending) {
-    if (net.undoPending.requester !== net.modeRole) {
-      hud.showToast('对方已请求悔棋，请在弹出的浮层中答复', 'warn', 2.6);
+  const decision = planUndoRequest({
+    modeRole: net.modeRole,
+    hasMatchSession: !!net.matchSession,
+    hasController: !!net.controller,
+    hasHud: !!hud,
+    pending: net.undoPending,
+    peerOpen: !!net.peer?.isOpen,
+    ready: net.ready,
+    halted: net.halted,
+    disconnected: net.disconnected,
+    hasFlipNegotiation: !!flipRuntime?.hasPendingNegotiation(),
+    canRequestGate: canRequestUndo(gs, undoRequestCtx()),
+    baseLen: gs.history.length
+  });
+  switch (decision.kind) {
+    case 'noop': return;
+    case 'toast':
+      hud.showToast(decision.toast.text, decision.toast.kind, decision.toast.duration);
       return;
-    }
-    const base = net.undoPending.baseLen;
-    const steps = net.undoPending.steps;
-    netClearUndoPending();
-    if (undoSend('undo-cancel', base, steps)) hud.showToast('已撤回悔棋请求', 'info', 2.4);
-    return;
+    case 'cancel':
+      netClearUndoPending();
+      if (undoSend('undo-cancel', decision.baseLen, decision.steps)) {
+        hud.showToast(decision.toast.text, decision.toast.kind, decision.toast.duration);
+      }
+      return;
+    case 'request':
+      net.undoPending = { requester: decision.requester, baseLen: decision.baseLen, steps: decision.steps };
+      armUndoTimer();
+      if (!undoSend('undo-req', decision.baseLen, decision.steps)) { netClearUndoPending(); return; }
+      hud.showToast(decision.toast.text, decision.toast.kind, decision.toast.duration);
+      syncControls();
+      return;
   }
-  if (!net.peer?.isOpen || !net.ready || net.halted || net.disconnected) {
-    hud.showToast('连接已断开，无法发起悔棋协商', 'warn', 2.6);
-    return;
-  }
-  if (flipRuntime?.hasPendingNegotiation()) {
-    hud.showToast('玩法切换协商中，请先完成或撤销', 'warn', 2.6);
-    return;
-  }
-  const gate = canRequestUndo(gs, undoRequestCtx());
-  if (!gate.ok) { hud.showToast(gate.reason || '当前不能请求悔棋', 'warn', 2.6); return; }
-  const baseLen = gs.history.length;
-  // 步数来自 gate 的同一真源 undoTargetFor，不在别处另算（判据与执行同源）。
-  const steps = gate.steps!;
-  net.undoPending = { requester: net.modeRole, baseLen, steps };
-  armUndoTimer();
-  if (!undoSend('undo-req', baseLen, steps)) { netClearUndoPending(); return; }
-  hud.showToast(`已请求退回 ${steps} 步，等待对方同意…`, 'info', 4);
-  syncControls();
 }
 
 /** 解锁的唯一入口：清定时器 + 清 pending + 收起浮层 + 同步按钮。 */
@@ -2094,11 +2108,11 @@ function armUndoTimer(): void {
   net.undoTimer = setTimeout(() => {
     net.undoTimer = null;
     const p = net.undoPending;
+    const decision = planUndoTimerFiring({ pending: p, modeRole: net.modeRole, halted: net.halted });
     if (!p) return;
-    const selfRequester = selfIsRequester(p);
-    if (selfRequester && !net.halted) undoSend('undo-cancel', p.baseLen, p.steps, '对方未应答');
+    if (decision.sendCancel) undoSend('undo-cancel', p.baseLen, p.steps, '对方未应答');
     netClearUndoPending();
-    hud?.showToast(selfRequester ? '对方未应答，已自动撤回悔棋请求' : '对方悔棋请求超时，已自动解除', 'info', 3);
+    if (decision.toast) hud?.showToast(decision.toast.text, decision.toast.kind, decision.toast.duration);
   }, UNDO_REPLY_TIMEOUT_MS);
 }
 

@@ -19,6 +19,10 @@ import {
   reconnectViaSignal, inheritRoomId, isHostBroken, planHostOnHello,
   shouldSpectatorAutoJoin, shouldAutoAcceptSpectatorJoin, planAttachRoomLink
 } from '../src/net/roomFlow.ts';
+import {
+  isSelfUndoRequester, planAbortOnDisconnect, planAbortOnGameOver,
+  planUndoRequest, planUndoTimerFiring
+} from '../src/net/undoConsensusPolicy.ts';
 
 let pos = 0, neg = 0;
 function ok(name, fn) {
@@ -237,6 +241,174 @@ okNeg('neg: 房主自动接入异房间观众必须被拒', () => {
 okNeg('neg: 扫码离线链接误判为可接入必须被拒', () => {
   const leaky = () => 'attach';
   assert.throws(() => assertScanAttachFlow(leaky), /手动换码/);
+});
+
+// —— 6) T-30：悔棋协商纯决策（undoConsensusPolicy）行为断言 + 注入负样本 ——
+const UNDO_PENDING = { requester: 'host', baseLen: 6, steps: 2 };
+const UNDO_REQ_BASE = {
+  modeRole: 'host', hasMatchSession: true, hasController: true, hasHud: true,
+  pending: null, peerOpen: true, ready: true, halted: false, disconnected: false,
+  hasFlipNegotiation: false, canRequestGate: { ok: true, steps: 2 }, baseLen: 6
+};
+function assertUndoToast(t, text, kind, duration) {
+  assert.deepEqual(t, { text, kind, duration });
+}
+
+/** 同一判据函数：坏策略/坏输入注入即报警 */
+function assertAbortOnDisconnect(plan = planAbortOnDisconnect) {
+  const base = { pending: null, hasFlipNeg: false, peerOpen: true, halted: false, modeRole: 'host' };
+  const quiet = plan(base);
+  assert.equal(quiet.shouldAct, false, '无挂起协商时不得动作');
+  assert.equal(quiet.sendCancel, false);
+  assert.equal(quiet.clearPending, false);
+  assert.equal(quiet.cancelFlipNeg, false);
+  assert.equal(quiet.toast, null);
+  const flipOnly = plan({ ...base, hasFlipNeg: true });
+  assert.equal(flipOnly.shouldAct, true, 'hadFlipNeg 分支必须动作');
+  assert.equal(flipOnly.sendCancel, false, '无悔棋 pending 不得发 undo-cancel');
+  assert.equal(flipOnly.clearPending, true);
+  assert.equal(flipOnly.cancelFlipNeg, true);
+  assertUndoToast(flipOnly.toast, '连接中断，联机协商已自动撤销', 'info', 3);
+  const selfReq = plan({ ...base, pending: UNDO_PENDING });
+  assert.equal(selfReq.shouldAct, true);
+  assert.equal(selfReq.sendCancel, true, 'selfRequester 且 peerOpen/未停局必须补发 undo-cancel');
+  assert.equal(selfReq.clearPending, true);
+  assert.equal(selfReq.cancelFlipNeg, true);
+  assertUndoToast(selfReq.toast, '连接中断，联机协商已自动撤销', 'info', 3);
+  for (const over of [
+    { pending: { ...UNDO_PENDING, requester: 'guest' } },
+    { peerOpen: false },
+    { halted: true }
+  ]) {
+    const d = plan({ ...base, pending: UNDO_PENDING, ...over });
+    assert.equal(d.shouldAct, true);
+    assert.equal(d.sendCancel, false, '非自撤/断链/停局不得发 undo-cancel');
+    assert.equal(d.clearPending, true);
+    assert.equal(d.cancelFlipNeg, true);
+  }
+}
+
+function assertAbortOnGameOver(plan = planAbortOnGameOver) {
+  const base = { pending: null, peerOpen: true, halted: false, modeRole: 'host' };
+  assert.deepEqual(plan(base), { sendCancel: false, clearPending: false });
+  assert.deepEqual(plan({ ...base, pending: UNDO_PENDING }),
+    { sendCancel: true, clearPending: true }, '终局自撤可发则补发并解锁');
+  for (const over of [
+    { pending: { ...UNDO_PENDING, requester: 'guest' } },
+    { peerOpen: false },
+    { halted: true }
+  ]) {
+    assert.deepEqual(plan({ ...base, pending: UNDO_PENDING, ...over }),
+      { sendCancel: false, clearPending: true }, '终局兜底一律清 pending');
+  }
+}
+
+function assertUndoRequest(plan = planUndoRequest) {
+  const b = UNDO_REQ_BASE;
+  for (const over of [
+    { hasMatchSession: false }, { hasController: false }, { hasHud: false },
+    { modeRole: 'spectator' }, { modeRole: null }
+  ]) {
+    assert.equal(plan({ ...b, ...over }).kind, 'noop', '缺会话/控件/角色必须无动作');
+  }
+  const other = plan({ ...b, pending: { ...UNDO_PENDING, requester: 'guest' } });
+  assert.equal(other.kind, 'toast');
+  assertUndoToast(other.toast, '对方已请求悔棋，请在弹出的浮层中答复', 'warn', 2.6);
+  const cancel = plan({ ...b, pending: UNDO_PENDING });
+  assert.equal(cancel.kind, 'cancel', '再点自己发起的请求必须撤回');
+  assert.equal(cancel.baseLen, 6);
+  assert.equal(cancel.steps, 2);
+  assertUndoToast(cancel.toast, '已撤回悔棋请求', 'info', 2.4);
+  for (const over of [{ peerOpen: false }, { ready: false }, { halted: true }, { disconnected: true }]) {
+    const d = plan({ ...b, ...over });
+    assert.equal(d.kind, 'toast');
+    assertUndoToast(d.toast, '连接已断开，无法发起悔棋协商', 'warn', 2.6);
+  }
+  const flip = plan({ ...b, hasFlipNegotiation: true });
+  assert.equal(flip.kind, 'toast', '玩法切换协商中必须拦截');
+  assertUndoToast(flip.toast, '玩法切换协商中，请先完成或撤销', 'warn', 2.6);
+  const gateDeny = plan({ ...b, canRequestGate: { ok: false, reason: '当前局面不能悔棋' } });
+  assert.equal(gateDeny.kind, 'toast');
+  assertUndoToast(gateDeny.toast, '当前局面不能悔棋', 'warn', 2.6);
+  for (const gate of [{ ok: false }, null]) {
+    assertUndoToast(plan({ ...b, canRequestGate: gate }).toast, '当前不能请求悔棋', 'warn', 2.6);
+  }
+  const req = plan({ ...b, baseLen: 9, canRequestGate: { ok: true, steps: 2 } });
+  assert.equal(req.kind, 'request');
+  assert.equal(req.requester, 'host');
+  assert.equal(req.baseLen, 9);
+  assert.equal(req.steps, 2, '步数必须来自 gate.steps 唯一真源');
+  assertUndoToast(req.toast, '已请求退回 2 步，等待对方同意…', 'info', 4);
+}
+
+function assertUndoTimerFiring(plan = planUndoTimerFiring) {
+  assert.deepEqual(plan({ pending: null, modeRole: 'host', halted: false }),
+    { selfRequester: false, sendCancel: false, toast: null });
+  const self = plan({ pending: UNDO_PENDING, modeRole: 'host', halted: false });
+  assert.equal(self.selfRequester, true);
+  assert.equal(self.sendCancel, true);
+  assertUndoToast(self.toast, '对方未应答，已自动撤回悔棋请求', 'info', 3);
+  const halted = plan({ pending: UNDO_PENDING, modeRole: 'host', halted: true });
+  assert.equal(halted.selfRequester, true);
+  assert.equal(halted.sendCancel, false, '停局不得补发');
+  assertUndoToast(halted.toast, '对方未应答，已自动撤回悔棋请求', 'info', 3);
+  const peer = plan({ pending: { ...UNDO_PENDING, requester: 'guest' }, modeRole: 'host', halted: false });
+  assert.equal(peer.selfRequester, false);
+  assert.equal(peer.sendCancel, false);
+  assertUndoToast(peer.toast, '对方悔棋请求超时，已自动解除', 'info', 3);
+}
+
+ok('悔棋请求方判据：只读 pending.requester，角色不符即非自撤', () => {
+  assert.equal(isSelfUndoRequester(UNDO_PENDING, 'host'), true);
+  assert.equal(isSelfUndoRequester(UNDO_PENDING, 'guest'), false);
+  assert.equal(isSelfUndoRequester(UNDO_PENDING, 'spectator'), false);
+  assert.equal(isSelfUndoRequester(UNDO_PENDING, null), false);
+});
+ok('断连撤销：hadFlipNeg 与 selfRequester 两分支 + toast 文案时长', () => assertAbortOnDisconnect());
+ok('终局兜底撤销：能发补发 cancel + 一律清 pending 解锁', () => assertAbortOnGameOver());
+ok('netRequestUndo：互斥/断链/玩法协商/gate 拒绝/正常请求/再点撤回', () => assertUndoRequest());
+ok('timer 超时：自撤补发与对方超时解锁文案', () => assertUndoTimerFiring());
+
+okNeg('neg: 坏策略忽略 hadFlipNeg 必须被拒', () => {
+  const leaky = i => planAbortOnDisconnect({ ...i, hasFlipNeg: false });
+  assert.throws(() => assertAbortOnDisconnect(leaky), /hadFlipNeg 分支必须动作/);
+});
+okNeg('neg: 坏策略对非请求方也发 undo-cancel 必须被拒', () => {
+  const leaky = i => ({ ...planAbortOnDisconnect(i), sendCancel: !!(i.pending && i.peerOpen && !i.halted) });
+  assert.throws(() => assertAbortOnDisconnect(leaky), /非自撤\/断链\/停局/);
+});
+okNeg('neg: 坏策略终局不清对方 pending 必须被拒', () => {
+  const leaky = i => ({
+    ...planAbortOnGameOver(i),
+    clearPending: !!(i.pending && isSelfUndoRequester(i.pending, i.modeRole))
+  });
+  assert.throws(() => assertAbortOnGameOver(leaky), /终局兜底一律清 pending/);
+});
+okNeg('neg: 坏策略忽略玩法切换协商中必须被拒', () => {
+  const leaky = i => planUndoRequest({ ...i, hasFlipNegotiation: false });
+  assert.throws(() => assertUndoRequest(leaky), /玩法切换协商中/);
+});
+okNeg('neg: 坏输入注入（gate.steps 缺失仍放行）必须被拒', () => {
+  const badInput = i => planUndoRequest(
+    i.canRequestGate && i.canRequestGate.ok && i.baseLen === 9
+      ? { ...i, canRequestGate: { ok: true } }
+      : i
+  );
+  assert.throws(() => assertUndoRequest(badInput), /gate\.steps/);
+});
+okNeg('neg: 坏策略用 baseLen 冒充 gate.steps 必须被拒', () => {
+  const leaky = i => {
+    const d = planUndoRequest(i);
+    return d.kind === 'request' ? { ...d, steps: i.baseLen } : d;
+  };
+  assert.throws(() => assertUndoRequest(leaky), /gate\.steps/);
+});
+okNeg('neg: 坏策略对方超时误用自撤文案必须被拒', () => {
+  const leaky = i => {
+    const d = planUndoTimerFiring(i);
+    return d.toast ? { ...d, toast: { ...d.toast, text: '对方未应答，已自动撤回悔棋请求' } } : d;
+  };
+  assert.throws(() => assertUndoTimerFiring(leaky), /对方悔棋请求超时/);
 });
 
 console.log(`[netux] PASS pos=${pos} neg=${neg}`);
