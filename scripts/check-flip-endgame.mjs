@@ -324,8 +324,10 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
   check(rt.includes('if (!this.hooks.isXiangqiInitial()) this.hooks.resetXiangqiBoard();')
     && MAIN.includes('isXiangqiInitial: () =>'),
     '首次离开残局象棋必须先归位初始 32 子再缓存，防切回缺子');
-  const resetHook = main.slice(main.indexOf('resetXiangqiBoard: ('), main.indexOf('syncControls: () => syncControls()'));
-  check(resetHook.includes('if (valid)') && resetHook.includes('resetPiecePresentation(m, w)'),
+  // 阶段 2 / T-22：缓存复挂逻辑已抽到 core/flip/xiangqiBoardRestore.ts（行为断言见 check-mode-stage）
+  const restoreSrc = read('src', 'core', 'flip', 'xiangqiBoardRestore.ts');
+  check(main.includes('restoreXiangqiBoard(') && restoreSrc.includes('isXiangqiCacheValid(')
+    && restoreSrc.includes('deps.resetPiecePresentation(m, w)'),
     'resetXiangqiBoard 必须校验缓存并恢复出厂表现基线');
   const flipRules = hudSrc.slice(hudSrc.indexOf('FLIP_RULE_CHEATSHEET = ['), hudSrc.indexOf('];', hudSrc.indexOf('FLIP_RULE_CHEATSHEET = [')));
   check((flipRules.match(/\['/g) || []).length <= 6, '陷棋规则须精简为 ≤6 条');
@@ -403,9 +405,9 @@ function assertModeSessionDecoupling(main, rt) {
   const propose = wire.slice(wire.indexOf("case 'mode-propose'"), wire.indexOf("case 'mode-accept'"));
   check(!propose.includes('this.isGameOver()'),
     'mode-propose 不得以 isGameOver() 拒绝终局态切玩法（须仅由 isNetGameInProgress 判定）');
-  const xAt = main.indexOf('resetXiangqiBoard: (');
-  const xiangReset = main.slice(xAt, main.indexOf('\n        hud.syncAll(gs, {});\n      },', xAt));
-  check(xiangReset.includes('ms.sideToMove()') && xiangReset.includes('net.controller.replaceGame(gs)'),
+  // 阶段 2 / T-22：先手派生与 controller.replaceGame 已抽到 xiangqiBoardRestore.ts
+  const restoreSrc = read('src', 'core', 'flip', 'xiangqiBoardRestore.ts');
+  check(restoreSrc.includes('ms.sideToMove()') && restoreSrc.includes('controller.replaceGame(gs)'),
     '切回象棋须按联机轮红派生先手并 replaceGame（防多轮切玩法后现在不是你的回合）');
   check(fnBody(main, 'rebuildPieces').includes('while (sceneSys.piecesGroup.children.length)'),
     'rebuildPieces 必须兜底清空 piecesGroup 孤儿网格（防房主开下一局棋子重复）');

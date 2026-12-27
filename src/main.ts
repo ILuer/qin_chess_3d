@@ -49,6 +49,8 @@ import { createPieceMesh, disposePieceFactory, setPieceLod } from './render/piec
 import { resetPiecePresentation } from './render/piecePose.ts';
 // G-07 共享舞台单一复位契约 + 待机整组节流判据（行为断言取代 main.ts 源码扫描）
 import { resetSharedStageOnStage, shouldThrottleIdle } from './render/stageReset.ts';
+// 阶段 2 / T-22：象棋棋盘缓存复挂与严格初始校验（从 hooks 字典抽出）
+import { restoreXiangqiBoard, isXiangqiBoardInitial } from './core/flip/xiangqiBoardRestore.ts';
 import { preloadGlbPieces, glbAssemblyEnabled } from './render/glbAssembly.ts';
 import { createBoard, createEnvironment } from './render/boardMesh.ts';
 import { getMaterials, disposeMaterials } from './render/materials.ts';
@@ -3988,59 +3990,29 @@ async function boot(): Promise<void> {
         // 否则陷棋终局演出 / LOD / 将军环会写已摘下的象棋缓存棋子。
         pieceMeshes = [];
       },
-      resetXiangqiBoard: (cachedPieceNodes?: any[]) => {
-        resetSharedStage('xiangqi-reset');
-        // 🔴 联机多轮对局切换玩法后，先手须从 matchSession.sideToMove() 派生（轮流执红），
-        //    不能恒建红先 GameState，否则执黑方点黑子必报「现在不是你的回合」；
-        //    同时 controller 必须 replaceGame 指向新 gs，否则后续走法校验仍读旧棋盘。
-        const ms = net.matchSession;
-        const firstSide = netMode() && ms ? ms.sideToMove() : RED;
-        gs = new GameState(undefined, firstSide);
-        renderGs = gs;
-        if (net.controller) net.controller.replaceGame(gs);
-        if (netMode() && ms) {
-          net.historyBaseline = 0;
-          net.gameRecorded = false;
-          net.lastScoreDigest = null;
-          net.halted = false;
-          netClearUndoPending();
-        }
-        pieceMeshes = [];
-        hud.hideGameOver();
-        // 🔴 引用计数 dispose 可能不从父容器摘净（存档恢复残局时实测 31+32=63），显式清空
-        if (sceneSys) while (sceneSys.piecesGroup.children.length) sceneSys.piecesGroup.remove(sceneSys.piecesGroup.children[0]);
-        // 缓存完整性校验：必须恰好 32 枚且格位唯一，任何脱节/重复一律回退全量重建
-        const seen = new Set<string>();
-        let valid = !!(cachedPieceNodes && cachedPieceNodes.length === FILES * RANKS);
-        if (valid) {
-          for (const m of cachedPieceNodes!) {
-            const c = m?.userData?.cell;
-            const key = c ? `${c.file},${c.rank}` : '';
-            if (!c || c.file < 0 || c.file >= FILES || c.rank < 0 || c.rank >= RANKS
-              || seen.has(key) || !m.userData?.__poseBaseline) { valid = false; break; }
-            seen.add(key);
-          }
-        }
-        if (valid) {
-          // 复挂缓存棋子（零 createPieceMesh / 零模板重建），并恢复出厂表现基线
-          // （骨骼/材质/战旗降饱和/瞬态标记全部归零，杜绝歪倒的将/帅带进新局）
-          for (const m of cachedPieceNodes!) {
-            const c = m.userData.cell;
-            const w = toWorld(c.file, c.rank);
-            resetPiecePresentation(m, w);
-            sceneSys?.piecesGroup?.add(m);
-            if (!pieceMeshes[c.file]) pieceMeshes[c.file] = new Array(RANKS).fill(null);
-            pieceMeshes[c.file]![c.rank] = m;
-          }
-          currentLodFar = null;
-          hardHideSummons();
-          if (sceneSys) sceneSys.invalidateShadow('mode-resume');
-        } else {
-          rebuildPieces();
-        }
-        hud.syncAll(gs, {});
-        updateCheckRing();
-      },
+      resetXiangqiBoard: (cachedPieceNodes?: any[]) => restoreXiangqiBoard({
+        FILES, RANKS, RED,
+        resetSharedStage,
+        netMode,
+        getMatchSession: () => net.matchSession,
+        createGameState: firstSide => new GameState(undefined, firstSide),
+        setGs: v => { gs = v; },
+        getGs: () => gs,
+        setRenderGs: v => { renderGs = v; },
+        getController: () => net.controller,
+        getNet: () => net,
+        netClearUndoPending,
+        setPieceMeshes: v => { pieceMeshes = v; },
+        getPieceMeshes: () => pieceMeshes,
+        getHud: () => hud,
+        getSceneSys: () => sceneSys,
+        toWorld,
+        resetPiecePresentation,
+        hardHideSummons,
+        rebuildPieces,
+        updateCheckRing,
+        setCurrentLodFar: v => { currentLodFar = v; }
+      }, cachedPieceNodes),
       syncControls: () => syncControls(),
       onGameOver: (info: any) => onFlipGameOver(info),
       onGameReset: () => {
@@ -4092,24 +4064,9 @@ async function boot(): Promise<void> {
         if (routSequence && (routSequence.active || routSequence.hold)) routSequence.abort();
       },
       isXiangqiEndgame: () => gameOver || !!(routSequence && (routSequence.active || routSequence.hold)),
-      isXiangqiInitial: () => {
-        if (gs.history.length !== 0) return false;
-        // 必须核对实际容器内子节点数与格位唯一性：仅数 pieceMeshes 数组会漏掉孤儿/重复网格，
-        // 导致 xiangqiCache 缓存到 64 枚棋子或终局变形的将/帅。
-        const pg = sceneSys?.piecesGroup;
-        if (!pg || pg.children.length !== FILES * RANKS) return false;
-        let n = 0;
-        const seen = new Set<string>();
-        for (let f = 0; f < FILES; f++) for (let r = 0; r < RANKS; r++) {
-          const m = pieceMeshes[f]?.[r];
-          if (!m) continue;
-          const c = m.userData?.cell;
-          if (!c || c.file !== f || c.rank !== r || m.parent !== pg) return false;
-          seen.add(`${f},${r}`);
-          n++;
-        }
-        return n === FILES * RANKS && seen.size === FILES * RANKS;
-      },
+      isXiangqiInitial: () => isXiangqiBoardInitial({
+        FILES, RANKS, getGs: () => gs, getSceneSys: () => sceneSys, getPieceMeshes: () => pieceMeshes
+      }),
       isNetGameInProgress: () => net.ready && !!(modeRegistry.active()?.isNetGameInProgress()),
       onModeSwitchNetReset: () => {
         netClearUndoPending();

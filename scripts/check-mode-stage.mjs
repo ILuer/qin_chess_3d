@@ -15,6 +15,9 @@ import { capturePiecePoseBaseline, resetPiecePresentation } from '../src/render/
 import {
   resetSharedStageOnStage, shouldThrottleIdle, isTransitionTween, TRANSITION_TWEEN_TAGS
 } from '../src/render/stageReset.ts';
+import {
+  isXiangqiCacheValid, restoreXiangqiBoard, isXiangqiBoardInitial
+} from '../src/core/flip/xiangqiBoardRestore.ts';
 
 const ROOT = [path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), process.cwd()]
   .find(d => fs.existsSync(path.join(d, 'src', 'main.ts'))) ?? process.cwd();
@@ -184,7 +187,8 @@ ok('共享舞台单一复位契约覆盖演出/输入/AI/特效/终局标志（�
     fnBody(MAIN, 'doResetLocalXiangqi'),
     fnBody(MAIN, 'resetBoardForMatch'),
     MAIN.slice(MAIN.indexOf('onGameReset: () =>'), MAIN.indexOf('playCombatMove:'))
-  ]) assert.ok(site.includes('resetSharedStage('), '所有换局/换玩法路径必须走 resetSharedStage');
+  ]) assert.ok(site.includes('resetSharedStage(') || site.includes('restoreXiangqiBoard('),
+    '所有换局/换玩法路径必须走 resetSharedStage（含 restoreXiangqiBoard 薄壳委托）');
   assert.ok(fnBody(MAIN, 'resetSharedStage').includes('resetSharedStageOnStage('), 'main 须走薄壳委托');
 });
 
@@ -232,17 +236,99 @@ ok('RoutSequence 完整存档并回滚败方将/帅，且不动态抓错棋子�
     '转场中复位须保留 board-flip/board-fold/mode-transition 补间（判据见 stageReset.isTransitionTween），主动发起新转场才强杀');
 });
 
-ok('切玩法摘引用 + 严格初始校验 + 缓存完整性与表现基线复位（窄锚点）', () => {
+/** 缓存复挂与严格初始校验的行为断言（负样本注入同一组函数） */
+function makeCacheDeps(opts = {}) {
+  const log = [];
+  const pg = {
+    children: [],
+    remove(c) { const i = pg.children.indexOf(c); if (i >= 0) pg.children.splice(i, 1); log.push('remove'); },
+    add(c) { c.parent = pg; pg.children.push(c); log.push('add'); }
+  };
+  let meshGrid = [];
+  const net = { matchSession: opts.matchSession || null, controller: null };
+  let gs = { history: [] };
+  const hud = { hideGameOver() { log.push('hideGameOver'); }, syncAll() { log.push('syncAll'); } };
+  const deps = {
+    FILES: 9, RANKS: 10, RED: 'r',
+    resetSharedStage(reason) { log.push('reset:' + reason); },
+    netMode: () => !!opts.netMode,
+    getMatchSession: () => net.matchSession,
+    createGameState: firstSide => { log.push('create:' + firstSide); gs = { history: [], firstSide }; return gs; },
+    setGs: v => { gs = v; }, getGs: () => gs, setRenderGs: () => {},
+    getController: () => net.controller, getNet: () => net,
+    netClearUndoPending() { log.push('netClearUndoPending'); },
+    setPieceMeshes: v => { meshGrid = v; },
+    getPieceMeshes: () => meshGrid,
+    getHud: () => hud, getSceneSys: () => ({ piecesGroup: pg, invalidateShadow() { log.push('invalidateShadow'); } }),
+    toWorld: (f, r) => ({ x: f, z: r }),
+    resetPiecePresentation(m, w) { log.push('resetPose'); m.userData.poseReset = true; },
+    hardHideSummons() { log.push('hardHideSummons'); },
+    rebuildPieces() { log.push('rebuildPieces'); },
+    updateCheckRing() { log.push('updateCheckRing'); },
+    setCurrentLodFar: () => {}
+  };
+  return { deps, log, pg, net, getGs: () => gs };
+}
+function makeValidCache(deps) {
+  const out = [];
+  for (let f = 0; f < deps.FILES; f++) for (let r = 0; r < deps.RANKS; r++) {
+    out.push({ userData: { cell: { file: f, rank: r }, __poseBaseline: true } });
+  }
+  return out;
+}
+function toMeshGrid(deps, cache) {
+  const grid = [];
+  for (let f = 0; f < deps.FILES; f++) grid[f] = cache.slice(f * deps.RANKS, (f + 1) * deps.RANKS);
+  return grid;
+}
+function assertCacheRestore(cacheValidFn = isXiangqiCacheValid, restoreFn = restoreXiangqiBoard) {
+  const { deps, log, pg } = makeCacheDeps();
+  const cache = makeValidCache(deps);
+  assert.equal(cacheValidFn(deps, cache), true, '32 枚唯一且带出厂基线的缓存须有效');
+  assert.equal(cacheValidFn(deps, cache.slice(0, 31)), false, '缺 1 枚须失效');
+  assert.equal(cacheValidFn(deps, cache.map((m, i) => i === 5 ? cache[4] : m)), false, '重复格位须失效');
+  assert.equal(cacheValidFn(deps, cache.map((m, i) => i === 5 ? { userData: { cell: m.userData.cell } } : m)), false, '缺出厂基线须失效');
+  restoreFn(deps, cache);
+  assert.equal(log.includes('reset:xiangqi-reset'), true);
+  assert.equal(log.includes('create:r'), true, '单机默认红先');
+  assert.equal(log.filter(x => x === 'resetPose').length, deps.FILES * deps.RANKS,
+    '复挂全部槽位均须恢复出厂表现');
+  assert.equal(log.includes('rebuildPieces'), false, '缓存有效时不得全量重建');
+  assert.equal(log.includes('updateCheckRing'), true, '切回象棋须刷新将军环');
+  // 缓存失效 → 回退全量重建
+  const bad = makeCacheDeps();
+  restoreFn(bad.deps, [cache[0]]);
+  assert.equal(bad.log.includes('rebuildPieces'), true, '缓存失效须回退全量重建');
+  // 联机轮红先手
+  const netMode = makeCacheDeps({ netMode: true, matchSession: { sideToMove: () => 'b' } });
+  netMode.net.controller = { replaceGame(g) { netMode.log.push('replaceGame'); } };
+  restoreFn(netMode.deps, makeValidCache(netMode.deps));
+  assert.equal(netMode.log.includes('create:b'), true, '联机先手须从 matchSession.sideToMove() 派生');
+  assert.equal(netMode.log.includes('replaceGame'), true, 'controller 须 replaceGame');
+  assert.ok(pg !== null);
+}
+function assertStrictInitial(initialFn = isXiangqiBoardInitial) {
+  const okCase = makeCacheDeps();
+  const cache = makeValidCache(okCase.deps);
+  cache.forEach(c => okCase.pg.add(c));
+  okCase.deps.setPieceMeshes(toMeshGrid(okCase.deps, cache));
+  assert.equal(initialFn(okCase.deps), true, '90 子节点 + 全槽唯一归属须通过初始校验');
+  const dirty = makeCacheDeps();
+  cache.forEach(c => dirty.pg.add(c));
+  dirty.deps.setPieceMeshes(toMeshGrid(dirty.deps, cache.map((m, i) => i === 0 ? { userData: { cell: { file: 9, rank: 0 } } } : m)));
+  assert.equal(initialFn(dirty.deps), false, '格位越界须拒绝');
+  const hist = makeCacheDeps();
+  hist.getGs().history.push({});
+  assert.equal(initialFn(hist.deps), false, '非空历史不得视为初始态');
+}
+
+ok('切玩法摘引用 + 严格初始校验 + 缓存完整性与表现基线复位（行为断言）', () => {
   assert.ok(RT.includes('this.hooks.clearXiangqiVisualCache()'), '进入陷棋必须摘 pieceMeshes 引用');
   assert.ok(MAIN.includes('clearXiangqiVisualCache: () =>'), 'hooks 必须提供 clearXiangqiVisualCache');
-  const init = MAIN.slice(MAIN.indexOf('isXiangqiInitial: () =>'), MAIN.indexOf('onModeSwitchNetReset:'));
-  assert.ok(init.includes('pg.children.length !== FILES * RANKS') && init.includes('m.parent !== pg'),
-    'isXiangqiInitial 必须核对真实子节点数量与归属');
-  const reset = MAIN.slice(MAIN.indexOf('resetXiangqiBoard: ('), MAIN.indexOf('syncControls: () => syncControls()'));
-  assert.ok(reset.includes('seen.has(key)') && reset.includes('__poseBaseline'),
-    '缓存复挂前必须校验 32 格唯一且具备出厂基线');
-  assert.ok(reset.includes('resetPiecePresentation(m, w)'), '复挂缓存必须恢复出厂表现');
-  assert.ok(reset.includes('updateCheckRing()'), '切回象棋必须刷新将军环');
+  assert.ok(MAIN.includes('restoreXiangqiBoard(') && MAIN.includes('isXiangqiBoardInitial('),
+    'main hooks 须委托棋盘缓存复挂/初始校验模块');
+  assertCacheRestore();
+  assertStrictInitial();
 });
 
 ok('ModeSession 转场忙守卫杜绝重入（窄锚点）', () => {
@@ -289,6 +375,18 @@ okNegative('负样本：RoutSequence 漏存 king / finish 不交还世界时间�
   const r = ROUT.replace('this.savedKing = this.kingPiece ? this.saveState(this.kingPiece) : null;', 'this.savedKing = null;')
     .replace('    this.active = false;\n    try { this.deps.onComplete?.(skipped); }', '    try { this.deps.onComplete?.(skipped); }');
   assertRoutKingAndFinish(r);
+});
+okNegative('负样本：缓存复挂漏恢复出厂表现基线必须被拒', () => {
+  const leaky = (deps, cache) => {
+    const orig = deps.resetPiecePresentation;
+    deps.resetPiecePresentation = () => { void orig; };
+    return restoreXiangqiBoard(deps, cache);
+  };
+  assertCacheRestore(isXiangqiCacheValid, leaky);
+});
+okNegative('负样本：严格初始校验漏查格位归属必须被拒', () => {
+  const leaky = d => d.getGs().history.length === 0 && d.getSceneSys().piecesGroup.children.length === d.FILES * d.RANKS;
+  assertStrictInitial(leaky);
 });
 
 console.log(`── 共享舞台门禁：正 ${pos} / 负 ${neg} / 失败 ${fail} ──`);
