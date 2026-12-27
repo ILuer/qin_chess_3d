@@ -171,6 +171,7 @@ function assertThrottleIdle(fn = shouldThrottleIdle) {
   assert.equal(fn({ ...base, selMesh: base.pm }), false, '选中棋子不跳过');
   assert.equal(fn({ ...base, inMotion: true }), false, '演出中棋子不跳过');
   assert.equal(fn({ ...base, pm: null }), false, '空棋子不跳过');
+  assert.equal(fn({ ...base, pieceSide: undefined }), false, '缺 userData.pieceSide 的棋子不得抛错或误节流');
 }
 
 ok('共享舞台单一复位契约覆盖演出/输入/AI/特效/终局标志（行为断言）', () => {

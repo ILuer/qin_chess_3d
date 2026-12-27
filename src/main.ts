@@ -4343,7 +4343,7 @@ function startLoop(): void {
         //    （如 P.armL.rotation.x），若只隔帧跳过后者，奇数帧会露出 vignette 的 -2.38rad，
         //    偶数帧又被 genericIdle 覆盖回 0 ⇒ 非行棋方待机疯狂抽动/加速。
         const throttleIdle = shouldThrottleIdle({
-          pm, inMotion, selMesh, pieceSide: ud.pieceSide, turnSide: gs.sideToMove, idleFrame
+          pm, inMotion, selMesh, pieceSide: ud?.pieceSide, turnSide: gs.sideToMove, idleFrame
         });
         if (throttleIdle) {
           const idx = f * RANKS + r;

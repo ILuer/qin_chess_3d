@@ -90,10 +90,11 @@ export function shouldThrottleIdle(input: {
   pm: any;
   inMotion: boolean;
   selMesh: any;
-  pieceSide: string;
-  turnSide: string;
+  pieceSide: string | undefined | null;
+  turnSide: string | undefined | null;
   idleFrame: number;
 }): boolean {
   return !!input.pm && !input.inMotion && input.pm !== input.selMesh
+    && input.pieceSide != null && input.turnSide != null
     && input.pieceSide !== input.turnSide && (input.idleFrame & 1) === 1;
 }
