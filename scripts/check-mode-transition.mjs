@@ -24,7 +24,8 @@ const SRC = {
   pose: read('src/render/piecePose.ts'),
   rout: read('src/render/combat/routSequence.ts'),
   boardMesh: read('src/render/boardMesh.ts'),
-  flipMesh: read('src/render/flipBoardMesh.ts')
+  flipMesh: read('src/render/flipBoardMesh.ts'),
+  stage: read('src/render/stageReset.ts')
 };
 
 let pos = 0, neg = 0, fail = 0;
@@ -46,16 +47,16 @@ const assertLaunchExit = t => {
   const launch = t.slice(t.indexOf('// 普通态：原地高飞'), t.indexOf('export function playSiloRowsDrop'));
   assert.ok(!/mesh\.scale\b/.test(launch), '普通态起飞禁止缩小棋子');
 };
-const assertBatteredCollapse = (t, main, rout, rt) => {
+const assertBatteredCollapse = (t, main, rout, rt, stage = SRC.stage) => {
   assert.ok(t.includes('function collapseBatteredPiece('), '终局须有就地崩解函数');
   assert.ok(!t.includes('dissolvePiece'), '终局不得复用整体缩小淡出的 dissolvePiece');
   assert.ok(t.includes('const start = new Map<any,'), '崩解须以当前破败姿态为起点，绝不复位');
   assert.ok(t.includes('for (const [b, s] of start)') && t.includes('sub.crown')
     && t.includes('sub.banner') && t.includes('sub.seat'), '崩解须逐骨部件级散架');
-  assert.ok(main.includes('routSequence.releaseWorldTime()')
+  assert.ok(stage.includes('rout.releaseWorldTime()')
     && rout.includes('releaseWorldTime(): void'), '终局须交还世界时间但保留破败姿态');
-  assert.ok(main.includes('if (opts?.keepRoutPose) routSequence.releaseWorldTime();')
-    && !main.includes('if (opts?.keepRoutPose && routSequence.active)'),
+  assert.ok(stage.includes('if (opts?.keepRoutPose) rout.releaseWorldTime();')
+    && !stage.includes('&& rout.active'),
     '终局无论演出中还是已播完（completed/hold），都不许 abort 复位');
   assert.ok(rout.includes('releaseWorldTime(): void {\n    if (!this.plan) return;'),
     'releaseWorldTime 须在 completed=true 时也能保住 hold 姿态');
@@ -92,7 +93,7 @@ const assertTrueContract = (f, rt, main, bm, fm) => {
     && rt.includes('onMidpoint: () => swapAtMidpoint([oldBoard], true, true)')
     && !rt.includes('playBoardFlip({'),
     '象棋→陷棋须走收缩，逆向须走延伸，禁用整块 90° 翻转');
-  assert.ok(main.includes("tw.tag === 'board-fold'"), '收缩/延伸补间须在转场中复位保留');
+  assert.ok(SRC.stage.includes("'board-fold'"), '收缩/延伸补间须在转场中复位保留');
 };
 const assertRandomSiloDrop = t => {
   assert.ok(t.includes('siloDropSpread: 0.68') && t.includes('siloDropJitter: 0.015')
@@ -184,7 +185,7 @@ console.log('── 象棋→陷棋三段式转场门禁 ──');
 
 ok('普通态原地高飞 + 随机错峰 + 材质淡出（不缩小）', () => assertLaunchExit(SRC.trans));
 ok('终局残存破败棋子直接就地崩解（不复位/不缩小/不滑出）', () =>
-  assertBatteredCollapse(SRC.trans, SRC.main, SRC.rout, SRC.rt));
+  assertBatteredCollapse(SRC.trans, SRC.main, SRC.rout, SRC.rt, SRC.stage));
 ok('棋盘整体收缩 / 延伸，盘面格子渐隐渐显（红边随整体缩放）', () =>
   assertTrueContract(SRC.fold, SRC.rt, SRC.main, SRC.boardMesh, SRC.flipMesh));
 ok('空棋盘上 32 枚井盖随机错峰细腻落盖（含井口环同落）', () => {
@@ -225,9 +226,9 @@ okNegative('负样本：终局退回 dissolvePiece 整体缩小消失必须被�
 });
 
 okNegative('负样本：终局演出已播完时 abort 复位必须被拒', () => {
-  const s = all({ main: SRC.main.replace('if (opts?.keepRoutPose) routSequence.releaseWorldTime();',
-    'if (opts?.keepRoutPose && routSequence.active) routSequence.releaseWorldTime();') });
-  assertBatteredCollapse(s.trans, s.main, s.rout, s.rt);
+  const s = all({ stage: SRC.stage.replace('if (opts?.keepRoutPose) rout.releaseWorldTime();',
+    'if (opts?.keepRoutPose && rout.active) rout.releaseWorldTime();') });
+  assertBatteredCollapse(s.trans, s.main, s.rout, s.rt, s.stage);
 });
 
 okNegative('负样本：棋盘退回整块 90° 翻转必须被拒', () => {

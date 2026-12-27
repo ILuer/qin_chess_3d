@@ -174,7 +174,8 @@ function assertSwitchResets(rt, main, anim) {
   check(rec.includes('abortBoardFlip()') && rec.includes('this.transitioning = false'),
     'recoverStuckTransition 必须自愈 _flipping 与 transitioning 残留标志');
   check(sw.includes("this.hooks.resetSharedStage('mode-switch'")
-    && fnBody(main, 'resetSharedStage').includes('animator.killAll(false'),
+    && fnBody(main, 'resetSharedStage').includes('resetSharedStageOnStage(')
+    && read('src/render/stageReset.ts').includes('deps.animator.killAll(false'),
     'switchMode 必须走共享舞台单一复位契约清理旧补间');
   check(sw.includes('this.flipBusy = false') && sw.includes('this.aiBusy = false'),
     'switchMode 必须显式清 flipBusy / aiBusy（killAll 跳过 onComplete）');

@@ -47,6 +47,8 @@ import { createControls } from './ui/controls.ts';
 import { createAIEngine } from './ai/engine.ts';
 import { createPieceMesh, disposePieceFactory, setPieceLod } from './render/pieceFactory.ts';
 import { resetPiecePresentation } from './render/piecePose.ts';
+// G-07 共享舞台单一复位契约 + 待机整组节流判据（行为断言取代 main.ts 源码扫描）
+import { resetSharedStageOnStage, shouldThrottleIdle } from './render/stageReset.ts';
 import { preloadGlbPieces, glbAssemblyEnabled } from './render/glbAssembly.ts';
 import { createBoard, createEnvironment } from './render/boardMesh.ts';
 import { getMaterials, disposeMaterials } from './render/materials.ts';
@@ -362,44 +364,16 @@ function rebuildPieces() {
  * 现在由本函数按固定顺序一次性归零，玩法只描述自己的棋盘/状态，不碰共享舞台。
  */
 function resetSharedStage(reason: string, opts?: any): void {
-  // 1) 演出层：RoutSequence.abort 已含败方将/帅骨骼与战旗角度的完整回滚；
-  //    keepRoutPose 用于终局态切玩法：skip() 交还世界时间但保住破败姿态供「原地消散」，
-  //    真正 abort 延到换盘中点（退场棋子已摘下）。
-  if (routSequence && (routSequence.active || routSequence.hold)) {
-    // keepRoutPose：无论终局演出仍在播（active）还是已播完保持破败态（completed/hold），
-    // 都只交还世界时间、绝不 abort 复位；残破棋子须以终局原姿直接崩解。
-    if (opts?.keepRoutPose) routSequence.releaseWorldTime();
-    else routSequence.abort();
-  }
-  if (combatDirector && combatDirector.isBusy) combatDirector.abort();
-  // 转场中（含过 90° 中点复位）保留棋盘翻转与三段式转场补间，否则 onComplete 跳过 → transitioning 永久卡住；
-  // 仅主动发起新转场（forceKillBoardFlip）时才强杀旧转场补间。
-  const keepFlip = !opts?.forceKillBoardFlip && !!flipRuntime?.transitioning;
-  animator.killAll(false, keepFlip
-    ? (tw: any) => tw.tag === 'board-flip' || tw.tag === 'board-fold' || tw.tag === 'mode-transition'
-    : undefined);
-  animator.timeScale = 1;
-  if (sceneSys && sceneSys.clearCombatLight) sceneSys.clearCombatLight();
-  hardHideSummons();
-  effects?.clearAll();
-  // 2) 输入 / AI / 相机层
-  aiEngine?.cancel();
-  aiBusy = false;
-  aiCooldown = 0;
-  input?.reset();
-  if (hoverMesh) { animator.unhover(hoverMesh); hoverMesh = null; }
-  if (followCam) followCam.clearTarget();
-  // 3) 对局状态层（身份由 MatchSession 派生，不在此处写死）
-  gameOver = false;
-  lastGameOverInfo = null;
-  renderGs = gs;
-  netClearUndoPending();
-  net.queue.length = 0;
-  // 终局浮层与聊天门禁同属共享舞台：任一玩法复位都必须一并收口，
-  // 否则陷棋 next 后浮层残留、观战局间窗口失刷。
-  hud.hideGameOver();
-  refreshChatGate();
-  if (sceneSys) sceneSys.invalidateShadow(reason);
+  resetSharedStageOnStage({
+    routSequence, combatDirector, animator, sceneSys, hardHideSummons, effects, aiEngine,
+    setAiBusy: v => { aiBusy = v; }, setAiCooldown: v => { aiCooldown = v; },
+    input, hoverMesh, setHoverMesh: v => { hoverMesh = v; },
+    followCam, setGameOver: v => { gameOver = v; },
+    setLastGameOverInfo: v => { lastGameOverInfo = v; },
+    setRenderGs: v => { renderGs = v; }, gs,
+    netClearUndoPending, netQueue: net.queue, hud, refreshChatGate,
+    isTransitioning: () => !!flipRuntime?.transitioning
+  }, reason, opts);
 }
 
 // ---------------------------------------------------------------------------
@@ -4368,8 +4342,9 @@ function startLoop(): void {
         // 🔴 必须「整组同进同退」：tickIdle 的 vignette 与 applyIdleForPiece 写同一根骨
         //    （如 P.armL.rotation.x），若只隔帧跳过后者，奇数帧会露出 vignette 的 -2.38rad，
         //    偶数帧又被 genericIdle 覆盖回 0 ⇒ 非行棋方待机疯狂抽动/加速。
-        const throttleIdle = !!pm && !inMotion && pm !== selMesh
-          && ud.pieceSide !== gs.sideToMove && (idleFrame & 1) === 1;
+        const throttleIdle = shouldThrottleIdle({
+          pm, inMotion, selMesh, pieceSide: ud.pieceSide, turnSide: gs.sideToMove, idleFrame
+        });
         if (throttleIdle) {
           const idx = f * RANKS + r;
           markOrder('tickIdle', idx); markOrder('l25Write', idx);
