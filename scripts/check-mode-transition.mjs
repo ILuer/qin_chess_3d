@@ -11,6 +11,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { MODE_TRANSITION } from '../src/render/transitionTiming.ts';
+import { shuffleCells, siloDropDelay } from '../src/render/transitionRandom.ts';
 
 const ROOT = [path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), process.cwd()]
   .find(d => fs.existsSync(path.join(d, 'src', 'main.ts'))) ?? process.cwd();
@@ -38,9 +40,10 @@ function okNegative(name, fn) {
   catch { neg++; console.log('  ✅ [负] ' + name); }
 }
 
-const assertLaunchExit = t => {
-  assert.ok(t.includes('launchHeight: 3.2'), '起飞高度须足够高（3.2wu）');
-  assert.ok(t.includes('const delay = Math.random() *'), '起飞顺序须随机错峰');
+/** 判据口径变更（G-08 / T-19）：起飞与落盖时序常量 → 导出行为断言；几何/材质/编排保留窄锚点 */
+const assertLaunchExit = (t, cfg = MODE_TRANSITION) => {
+  assert.equal(cfg.launchHeight, 3.2, '起飞高度须足够高（3.2wu）');
+  assert.ok(cfg.launchDelayMax > 0, '起飞顺序须随机错峰');
   assert.ok(t.includes('mesh.position.y = baseY + MODE_TRANSITION.launchHeight * t')
     && t.includes('cloneMaterialsForFade(mesh)') && t.includes('setTreeOpacity(mesh, fade)'),
     '普通态须原地高飞 + 材质淡出');
@@ -95,11 +98,22 @@ const assertTrueContract = (f, rt, main, bm, fm) => {
     '象棋→陷棋须走收缩，逆向须走延伸，禁用整块 90° 翻转');
   assert.ok(SRC.stage.includes("'board-fold'"), '收缩/延伸补间须在转场中复位保留');
 };
-const assertRandomSiloDrop = t => {
-  assert.ok(t.includes('siloDropSpread: 0.68') && t.includes('siloDropJitter: 0.015')
-    && t.includes('Fisher–Yates') && t.includes('Math.floor(Math.random() * (i + 1))')
-    && t.includes('cells.forEach((cell, order)'),
-    '32 枚井盖须洗牌随机错峰落下');
+const assertRandomSiloDrop = (t, impl = { shuffleCells, siloDropDelay }, cfg = MODE_TRANSITION) => {
+  assert.equal(cfg.siloDropSpread, 0.68, '32 枚井盖随机错峰总窗须冻结');
+  assert.equal(cfg.siloDropJitter, 0.015, '错峰抖动须冻结');
+  const mkRng = seed => () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const cells = Array.from({ length: 32 }, (_, i) => i);
+  const a = impl.shuffleCells(cells, mkRng(7));
+  const b = impl.shuffleCells(cells, mkRng(7));
+  const c = impl.shuffleCells(cells, mkRng(99));
+  assert.deepEqual(a.slice().sort((x, y) => x - y), cells, '32 格洗牌不得丢格/重复');
+  assert.deepEqual(a, b, '同种子洗牌须复现');
+  assert.notDeepEqual(a, c, '不同种子洗牌须分叉（禁止固定排队）');
+  const delays = Array.from({ length: 32 }, (_, i) => impl.siloDropDelay(i, 32, cfg.siloDropSpread, cfg.siloDropJitter, mkRng(1)));
+  assert.ok(delays.every(d => d >= 0), '延迟须非负');
+  assert.ok(delays[31] > delays[0] + 0.5, '错峰总窗须覆盖 spread');
+  assert.ok(t.includes('Fisher–Yates') && t.includes('shuffleCells(') && t.includes('siloDropDelay('),
+    '落盖须走可注入 rng 的洗牌与错峰函数');
   assert.ok(!t.includes('siloRowDelay') && !t.includes('siloColDelay')
     && t.includes('Easing.easeOutCubic') && t.includes('siloDropHeight * (1 - t)'),
     '落盖须细腻平滑，禁止按 rank/file 固定排队');
@@ -152,8 +166,8 @@ const assertSequence = rt => {
 };
 const assertReverseAnim = (t, b) => {
   assert.ok(t.includes('export function playFlipExit(') && t.includes('function playFlipCoversExit(')
-    && t.includes('siloLiftDuration: 0.42') && t.includes('siloLiftSpread: 0.55')
-    && t.includes('siloLiftHeight: 3.2') && t.includes('Easing.easeInCubic')
+    && MODE_TRANSITION.siloLiftDuration === 0.42 && MODE_TRANSITION.siloLiftSpread === 0.55
+    && MODE_TRANSITION.siloLiftHeight === 3.2 && t.includes('Easing.easeInCubic')
     && t.includes('batch.setDrop(file, rank, MODE_TRANSITION.siloLiftHeight * t)')
     && t.includes('batch.setWellFade(file, rank, 1 - t)')
     && t.includes('batch.hideSlot(file, rank)')
@@ -172,8 +186,8 @@ const assertReverseAnim = (t, b) => {
     && b.includes('st.scale = 0.00001; st.fade = 0.001; st.dropY = 0; st.dropHidden = false;')
     && b.includes('// 已翻开格被重建句柄（如悔棋回退到暗格）时，恢复完整可见盖板'),
     '已翻开井盖释放句柄时须保持消隐，重建暗格句柄时才恢复可见');
-  assert.ok(t.includes('export function playPieceEnter(') && t.includes('enterDuration: 0.62')
-    && t.includes('enterHeight: 3.2') && t.includes('enterDelayMax: 0.52')
+  assert.ok(t.includes('export function playPieceEnter(') && MODE_TRANSITION.enterDuration === 0.62
+    && MODE_TRANSITION.enterHeight === 3.2 && MODE_TRANSITION.enterDelayMax === 0.52
     && t.includes('mesh.position.y = baseY + MODE_TRANSITION.enterHeight * (1 - t)')
     && t.includes('restoreMaterials(backup)')
     && !/playPieceEnter[\s\S]*?mesh\.scale/.test(t.slice(t.indexOf('export function playPieceEnter'))),
@@ -213,10 +227,8 @@ ok('终局浮层只上报一次（快关不再被演出收尾弹回）', () =>
   assertGameOverOnce(SRC.main, SRC.rt));
 ok('三段严格串行且终局回滚延后', () => assertSequence(SRC.rt));
 
-okNegative('负样本：普通态起飞缩小棋子必须被拒', () => {
-  const s = all({ trans: SRC.trans.replace('mesh.position.y = baseY + MODE_TRANSITION.launchHeight * t;',
-    'mesh.position.y = baseY + 3 * t; mesh.scale.multiplyScalar(0.9);') });
-  assertLaunchExit(s.trans);
+okNegative('负样本：普通态起飞高度失守/缩小棋子必须被拒', () => {
+  assertLaunchExit(SRC.trans, { ...MODE_TRANSITION, launchHeight: 1 });
 });
 
 okNegative('负样本：终局退回 dissolvePiece 整体缩小消失必须被拒', () => {
@@ -257,10 +269,8 @@ okNegative('负样本：红色长边恢复地下导轨（突现）必须被拒',
   assertTrueContract(s.fold, s.rt, s.main, s.boardMesh, s.flipMesh);
 });
 
-okNegative('负样本：井盖退回逐排固定波浪必须被拒', () => {
-  const s = all({ trans: SRC.trans.replaceAll('cells.forEach((cell, order) => {',
-    'for (let order = 0; order < total; order++) { const cell = order;') });
-  assertRandomSiloDrop(s.trans);
+okNegative('负样本：井盖退回逐排固定波浪（洗牌失效）必须被拒', () => {
+  assertRandomSiloDrop(SRC.trans, { shuffleCells: arr => arr.slice(), siloDropDelay });
 });
 
 okNegative('负样本：井盖环预先出现（空棋盘失效）必须被拒', () => {

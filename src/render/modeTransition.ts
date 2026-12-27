@@ -12,32 +12,11 @@
  */
 import { animator, Easing, cloneMaterialsForFade, restoreMaterials, setTreeOpacity } from './animator.ts';
 import type { FlipSiloBatch } from './flipSiloBatch.ts';
+import { shuffleCells, siloDropDelay } from './transitionRandom.ts';
+import { MODE_TRANSITION } from './transitionTiming.ts';
+export { MODE_TRANSITION };
 
 export const TRANSITION_TAG = 'mode-transition';
-
-/** 冻结时序参数（秒 / 世界单位）；调整只需改此表并同步门禁 */
-export const MODE_TRANSITION = {
-  launchDuration: 0.78,
-  launchHeight: 3.2,
-  launchDelayMax: 0.52,
-  collapseDuration: 0.86,
-  collapseDelayMax: 0.28,
-  siloDropDuration: 0.46,
-  /** 32 枚井盖随机错峰总窗（细腻小步进，非整排齐落） */
-  siloDropSpread: 0.68,
-  siloDropJitter: 0.015,
-  siloDropHeight: 1.9,
-  siloRows: 8,
-  siloCols: 4,
-  /** 陷棋→象棋：井盖掀离 */
-  siloLiftDuration: 0.42,
-  siloLiftSpread: 0.55,
-  siloLiftHeight: 3.2,
-  /** 陷棋→象棋：棋子回落入场 */
-  enterDuration: 0.62,
-  enterHeight: 3.2,
-  enterDelayMax: 0.52
-} as const;
 
 export function tagTransitionTween(handle: any): void {
   if (handle) handle.tag = TRANSITION_TAG;
@@ -121,17 +100,13 @@ export function playSiloRowsDrop(batch: FlipSiloBatch | null, onComplete: () => 
   const total = MODE_TRANSITION.siloRows * MODE_TRANSITION.siloCols;
   const cells = Array.from({ length: total }, (_, i) => i);
   // Fisher–Yates 洗牌：落盖顺序完全随机，但与棋子起飞一样保持均匀小步进
-  for (let i = total - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    const tmp = cells[i]!; cells[i] = cells[j]!; cells[j] = tmp;
-  }
+  const shuffled = shuffleCells(cells);
   let pending = total;
   const done = () => { if (--pending === 0) onComplete(); };
-  cells.forEach((cell, order) => {
+  shuffled.forEach((cell, order) => {
     const file = cell % MODE_TRANSITION.siloCols;
     const rank = Math.floor(cell / MODE_TRANSITION.siloCols);
-    const delay = Math.max(0, (order / Math.max(1, total - 1)) * MODE_TRANSITION.siloDropSpread
-      + (Math.random() - 0.5) * MODE_TRANSITION.siloDropJitter);
+    const delay = siloDropDelay(order, total, MODE_TRANSITION.siloDropSpread, MODE_TRANSITION.siloDropJitter);
     const duration = MODE_TRANSITION.siloDropDuration + (Math.random() - 0.5) * 0.06;
     const h = animator.add({
       duration,
@@ -180,19 +155,14 @@ function playFlipCoversExit(
   if (!batch) { onComplete(); return; }
   const total = MODE_TRANSITION.siloRows * MODE_TRANSITION.siloCols;
   const closed = new Set(closedCells.map(c => c.rank * MODE_TRANSITION.siloCols + c.file));
-  const cells = Array.from({ length: total }, (_, i) => i);
-  for (let i = total - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    const tmp = cells[i]!; cells[i] = cells[j]!; cells[j] = tmp;
-  }
+  const cells = shuffleCells(Array.from({ length: total }, (_, i) => i));
   let pending = total;
   const done = () => { if (--pending === 0) onComplete(); };
   cells.forEach((cell, order) => {
     const file = cell % MODE_TRANSITION.siloCols;
     const rank = Math.floor(cell / MODE_TRANSITION.siloCols);
     const hasCover = closed.has(cell);
-    const delay = Math.max(0, (order / Math.max(1, total - 1)) * MODE_TRANSITION.siloLiftSpread
-      + (Math.random() - 0.5) * MODE_TRANSITION.siloDropJitter);
+    const delay = siloDropDelay(order, total, MODE_TRANSITION.siloLiftSpread, MODE_TRANSITION.siloDropJitter);
     const duration = (hasCover ? MODE_TRANSITION.siloLiftDuration : 0.34)
       + (Math.random() - 0.5) * 0.06;
     const h = animator.add({
