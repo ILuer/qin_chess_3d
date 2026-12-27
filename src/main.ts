@@ -112,17 +112,13 @@ import {
   runPreflight, analyzeIceCandidates, parseCloudflareTrace, type IceObservation
 } from './net/preflight.ts';
 // T-IM：P2P 即时通讯（身份根 + E2EE 会话 + 本地存储 + 双通道）
-import {
-  generateMnemonic, isValidMnemonic, deriveIdentity, type IdentityKeys
-} from './identity.ts';
-// T-IM/保险箱：助记词用设备派生密钥加密落本机，刷新后生物识别轻触 / PIN 快速恢复
-import {
-  hasVault, loadVault, createIdentityVault, unlockIdentityVault, clearVault,
-  isValidPin, type VaultKdf
-} from './identityVault.ts';
+import type { IdentityKeys } from './identity.ts';
 import { ChatSession } from './chatSession.ts';
 import { ChatStore, canChat, chatDisabledReason, CHAT_QUICK_PHRASES } from './net/chat.ts';
 import { createChatBridge } from './chatBridge.ts';
+// T-29：身份胶水桥（getter 跟随 net/hud/storage 可变局部；薄壳函数一行委托）
+import { createIdentityBridge, type IdentityVaultState } from './identityBridge.ts';
+import type { VaultKdf } from './identityVault.ts';
 import {
   MatchController, encodeMoveWire, decodeMoveWire, type MovePayload,
   MatchSession, encodeMatchWire, decodeMatchWire, normalizeSnapshot,
@@ -281,6 +277,14 @@ const net: NetRuntime = {
   identity: null, chatStore: new ChatStore(imStorage()), chatSession: null,
   trustedUids: loadTrustedUids()
 };
+/** T-29：身份胶水桥（getter 跟随 hud/net/storage 可变局部；薄壳函数一行委托） */
+const identityBridge = createIdentityBridge({
+  getNet: () => net,
+  getHud: () => hud,
+  getStorage: () => imStorage(),
+  refreshChatGate: () => refreshChatGate(),
+  driveChatHandshake: () => driveChatHandshake()
+});
 /** T-28：聊天胶水桥（getter 跟随 hud/gameOver/net 可变局部；薄壳函数一行委托） */
 const chatBridge = createChatBridge({
   getNet: () => net,
@@ -1571,86 +1575,14 @@ function netSendChat(raw: string): void { chatBridge.netSendChat(raw); }
 function netSendVoice(pcm: Uint8Array, durMs: number): void { chatBridge.netSendVoice(pcm, durMs); }
 function netConfirmChatTrust(): void { chatBridge.netConfirmChatTrust(); }
 
-/** 身份：生成 12 词恢复码（仅返回给 UI 展示，待用户抄写确认后才派生）。 */
-function identityGenerateMnemonic(): string {
-  return generateMnemonic();
-}
-
-/** 身份公共注入尾段：把已派生的 IdentityKeys 装进运行时并续接所有会话。 */
-function identityInstall(keys: IdentityKeys): string {
-  net.identity = keys;
-  net.chatStore.setStorageKey(keys.storageKey, keys.uid); // C3：按 uid 分片重读加密历史（换身份先清空，防串历史）
-  hud.setIdentityBadge(keys.uidShort);
-  // 🔴 死锁根因：chatSession 在 netBegin 时构造，若当时无身份，构造快照 opt.identity 恒为 null，
-  // 旧的 kick() 因此永远 return，"加密会话建立中"卡死。必须把身份注入到已存在的会话实例。
-  // 主会话 + 所有观战会话都注入（host 侧每条观众链路各持一个 ChatSession）。
-  if (net.chatSession) net.chatSession.setIdentity(keys);
-  for (const sp of net.spectators) sp.chatSession?.setIdentity(keys);
-  driveChatHandshake();   // 身份就绪后立即驱动；通道未 open 也不丢（缓存帧由看门狗重发）
-  hud.setVaultState(vaultStateSnapshot());
-  refreshChatGate();
-  return keys.uidShort;
-}
-
-/** 身份：用恢复码派生身份（仅内存）。返回短 UID 或抛错由 UI 捕获。 */
-function identityRestore(mnemonic: string): string {
-  if (!isValidMnemonic(mnemonic)) throw new Error('恢复码无效（词表或校验和不匹配）');
-  // 暂存规范化恢复码，仅供紧随其后的「记住本机」封装使用；不落盘，封装后立即清零。
-  identityMnemonicInMemory = mnemonic.replace(/\s+/g, ' ').trim().toLowerCase();
-  return identityInstall(deriveIdentity(mnemonic));
-}
-
-/** 保险箱状态：给 HUD 显示「本机已记住 / 可快速解锁 / 未记住」。 */
-function vaultStateSnapshot(): { has: boolean; kdf: VaultKdf | null; unlocked: boolean; uidShort: string | null } {
-  const rec = loadVault(imStorage());
-  return {
-    has: !!rec,
-    kdf: rec?.kdf ?? null,
-    unlocked: !!net.identity && !!rec && net.identity.uid === rec.uid,
-    uidShort: rec?.uidShort ?? null
-  };
-}
-
-/** 把当前（内存中的）身份写入本机保险箱：生物识别优先，无硬件降级 PIN。 */
-async function identityRemember(pin: string, preferBiometric: boolean): Promise<{ kdf: VaultKdf; downgraded: boolean }> {
-  if (!net.identity) throw new Error('请先设置身份再记住本机');
-  if (!identityMnemonicInMemory) throw new Error('恢复码仅暂存在本次设置流程中，请重新用恢复码设置身份后再记住本机');
-  try {
-    const res = await createIdentityVault(
-      identityMnemonicInMemory,
-      { uid: net.identity.uid, uidShort: net.identity.uidShort },
-      { storage: imStorage(), pin, preferBiometric }
-    );
-    hud.setVaultState(vaultStateSnapshot());
-    return { kdf: res.kdf, downgraded: res.downgraded };
-  } finally {
-    // 明文恢复码用完即弃：无论成功失败都从内存抹除，缩小驻留窗口。
-    identityMnemonicInMemory = '';
-  }
-}
-
-/** 快速解锁：读本机保险箱 → 生物识别轻触 / PIN → 派生身份并注入。 */
-async function identityQuickUnlock(pin: string): Promise<string> {
-  const rec = loadVault(imStorage());
-  if (!rec) throw new Error('本机没有已记住的身份');
-  const { mnemonic } = await unlockIdentityVault(imStorage(), { pin });
-  const keys = deriveIdentity(mnemonic);
-  if (keys.uid !== rec.uid) throw new Error('解锁出的身份与本机记录不一致');
-  return identityInstall(keys);
-}
-
-/** 忘记本机：清除保险箱 + 内存身份（聊天历史密文留待下次身份重设时用新 key 解不开，自动为空）。 */
-function identityForget(): void {
-  clearVault(imStorage());
-  net.identity = null;
-  identityMnemonicInMemory = '';
-  hud.setIdentityBadge(null);
-  hud.setVaultState(vaultStateSnapshot());
-  refreshChatGate();
-}
-
-/** 当前已确认的恢复码（仅内存，供「记住本机」封装；不落盘）。 */
-let identityMnemonicInMemory = '';
+// T-29：身份胶水已外迁到 identityBridge.ts；以下薄壳函数一行委托，调用点零改动
+function identityGenerateMnemonic(): string { return identityBridge.generateMnemonic(); }
+function identityInstall(keys: IdentityKeys): string { return identityBridge.install(keys); }
+function identityRestore(mnemonic: string): string { return identityBridge.restore(mnemonic); }
+function vaultStateSnapshot(): IdentityVaultState { return identityBridge.vaultStateSnapshot(); }
+function identityRemember(pin: string, preferBiometric: boolean): Promise<{ kdf: VaultKdf; downgraded: boolean }> { return identityBridge.remember(pin, preferBiometric); }
+function identityQuickUnlock(pin: string): Promise<string> { return identityBridge.quickUnlock(pin); }
+function identityForget(): void { identityBridge.forget(); }
 
 // —— 房间链接：点开 / 扫码自动入房 ——
 
