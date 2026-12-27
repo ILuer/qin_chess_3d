@@ -116,6 +116,8 @@ import {
 import { createMatchWireBridge } from './net/matchWireBridge.ts';
 // T-32：联机收帧路由纯决策外迁（副作用仍留在 onNetWire 薄壳）
 import { planMatchWireRoute } from './net/matchWireRouter.ts';
+// T-33：对局复位纯决策外迁（副作用仍留在 resetBoardForMatch 薄壳）
+import { planMatchBoardReset, planMatchNetResetFields } from './core/matchResetPolicy.ts';
 // 联机前置网络检测：后台隐性检测网络/STUN/信令，浮层展示进度与简洁结论
 import {
   runPreflight, analyzeIceCandidates, parseCloudflareTrace, type IceObservation
@@ -2294,24 +2296,30 @@ function doNetNextGameXiangqi(): void { matchWireBridge.nextGameXiangqi(); }
  */
 function resetBoardForMatch(side: string, ms: MatchSession): void {
   resetSharedStage('net-match-reset');
-  if (flipRuntime?.active) {
+  const plan = planMatchBoardReset({
+    flipActive: !!flipRuntime?.active,
+    side,
+    gameIndex: ms.gameIndex,
+    redSeatName: seatOwnerName(ms.redSeat())
+  });
+  const netReset = planMatchNetResetFields();
+  exitReviewIfActive();
+  if (plan.kind === 'flip') {
     // 迷阵联机：棋盘与牌池由 flipRuntime 独占，不重建 9×10 GameState
-    exitReviewIfActive();
-    net.gameRecorded = false;
-    net.lastScoreDigest = null;
-    net.historyBaseline = 0;
-    net.halted = false;
-    flipRuntime.resetLocalGame();
+    net.gameRecorded = netReset.gameRecorded;
+    net.lastScoreDigest = netReset.lastScoreDigest;
+    net.historyBaseline = netReset.historyBaseline;
+    net.halted = netReset.halted;
+    flipRuntime!.resetLocalGame();
     return;
   }
-  exitReviewIfActive();
-  gs = new GameState(undefined, side);
+  gs = new GameState(undefined, plan.side);
   if (net.controller) net.controller.replaceGame(gs);
   renderGs = gs;
-  net.gameRecorded = false;
-  net.lastScoreDigest = null;
-  net.historyBaseline = 0;
-  net.halted = false;
+  net.gameRecorded = netReset.gameRecorded;
+  net.lastScoreDigest = netReset.lastScoreDigest;
+  net.historyBaseline = netReset.historyBaseline;
+  net.halted = netReset.halted;
   // mySeat 与弹幕阵营色均由 matchSession 实时派生，不另存缓存
   rebuildPieces();
   hud.hideGameOver();
@@ -2321,7 +2329,7 @@ function resetBoardForMatch(side: string, ms: MatchSession): void {
   syncControls();
   netStatusUpdate();
   refreshChatGate();   // T-IM：新局开始，关闭观战局间发言窗口
-  hud.showToast(`第 ${ms.gameIndex} 局开始：${seatOwnerName(ms.redSeat())}执红先走`, 'success', 3);
+  hud.showToast(plan.toastText, 'success', 3);
 }
 
 /** 双方共用的「新一局重置」：与开局走同一个复位入口，不新增 gs.move 调用点。 */

@@ -19,6 +19,7 @@ import {
   isXiangqiCacheValid, restoreXiangqiBoard, isXiangqiBoardInitial
 } from '../src/core/flip/xiangqiBoardRestore.ts';
 import { createModeSessionDescriptors } from '../src/core/modeSessions.ts';
+import { planMatchBoardReset, planMatchNetResetFields } from '../src/core/matchResetPolicy.ts';
 
 const ROOT = [path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), process.cwd()]
   .find(d => fs.existsSync(path.join(d, 'src', 'main.ts'))) ?? process.cwd();
@@ -403,6 +404,115 @@ okNegative('负样本：严格初始校验漏查格位归属必须被拒', () =>
   const leaky = d => d.getGs().history.length === 0 && d.getSceneSys().piecesGroup.children.length === d.FILES * d.RANKS;
   assertStrictInitial(leaky);
 });
+
+// ── T-33：对局复位纯决策（matchResetPolicy）行为断言 + 注入式负样本 ──
+const NET_RESET_FIELDS = { gameRecorded: false, lastScoreDigest: null, historyBaseline: 0, halted: false };
+
+/**
+ * 同一判据函数：正样本走真实实现，负样本注入坏策略 / 坏输入 / 坏接线，
+ * 任何漂移都必须抛错报警（含 flip / xiangqi 分支、toast 派生、清零同源、首行锚点）。
+ */
+function assertMatchResetPolicy(
+  planFn = planMatchBoardReset,
+  fieldsFn = planMatchNetResetFields,
+  mainSrc = MAIN,
+  inputTransform = x => x
+) {
+  // 1) flip 分支：只返回纯标签，不携带 side / toastText，不重建 9×10 GameState
+  assert.deepEqual(planFn(inputTransform({ flipActive: true, side: 'b', gameIndex: 3, redSeatName: '房主' })),
+    { kind: 'flip' }, 'flip 分支须只返回 {kind:flip}，不重建 9×10 GameState');
+  assert.deepEqual(planFn(inputTransform({ flipActive: true, side: 'r', gameIndex: 1, redSeatName: '客人' })),
+    { kind: 'flip' }, 'flip 分支须与局号/执红座位无关');
+
+  // 2) xiangqi 分支：side 透传 + toast 文案随局号与执红座位派生（逐字等价）
+  for (const [side, gameIndex, redSeatName] of [
+    ['r', 1, '房主'], ['b', 2, '客人'], ['r', 7, '张三']
+  ]) {
+    assert.deepEqual(planFn(inputTransform({ flipActive: false, side, gameIndex, redSeatName })), {
+      kind: 'xiangqi', side, toastText: `第 ${gameIndex} 局开始：${redSeatName}执红先走`
+    }, 'xiangqi 分支 side / toast 文案须逐字等价');
+  }
+
+  // 3) 清零字段完整且两路径同源（单一真源、可复现）
+  const fields = fieldsFn();
+  assert.deepEqual(fields, NET_RESET_FIELDS, '联机清零字段须四项完整且值固定');
+  assert.deepEqual(Object.keys(fields).sort(), ['gameRecorded', 'halted', 'historyBaseline', 'lastScoreDigest'],
+    '联机清零字段不得多/少键');
+  assert.deepEqual(fieldsFn(), fields, '同一策略重复调用须完全可复现');
+
+  // 4) 接线锚点：首行 resetSharedStage + 两分支同源清零 + 副作用顺序
+  const body = fnBody(mainSrc, 'resetBoardForMatch');
+  const lines = body.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('//'));
+  assert.equal(lines[1], "resetSharedStage('net-match-reset');",
+    "resetBoardForMatch 首行须保留 resetSharedStage('net-match-reset')");
+  assert.ok(body.includes('planMatchBoardReset({'), '须委托 planMatchBoardReset');
+  assert.equal((body.match(/planMatchNetResetFields\(\)/g) || []).length, 1,
+    '两条路径须共用同一次 planMatchNetResetFields 调用');
+  for (const key of Object.keys(NET_RESET_FIELDS)) {
+    assert.equal((body.match(new RegExp(`net\\.${key} = netReset\\.${key};`, 'g')) || []).length, 2,
+      `net.${key} 须在 flip / xiangqi 两分支同源清零`);
+  }
+  const atStage = body.indexOf("resetSharedStage('net-match-reset')");
+  const atPlan = body.indexOf('planMatchBoardReset({');
+  const atExitReview = body.indexOf('exitReviewIfActive()');
+  const atFlip = body.indexOf("if (plan.kind === 'flip')");
+  const atFlipReset = body.search(/flipRuntime!?\.resetLocalGame\(\)/);
+  assert.ok(atStage < atPlan && atPlan < atExitReview && atExitReview < atFlip && atFlip < atFlipReset,
+    '复位副作用顺序须与 HEAD 逐字等价');
+  const flipBranch = body.slice(atFlip, body.indexOf('return;', atFlip));
+  assert.ok(/flipRuntime!?\.resetLocalGame\(\)/.test(flipBranch), 'flip 分支须调用 flipRuntime.resetLocalGame()');
+  assert.ok(!flipBranch.includes('new GameState('), 'flip 分支不得重建 9×10 GameState');
+  assert.ok(body.includes('gs = new GameState(undefined, plan.side);'),
+    'xiangqi 分支须按 plan.side 重建 GameState');
+  assert.ok(body.includes("hud.showToast(plan.toastText, 'success', 3);"),
+    "xiangqi 分支 toast 文案/类型/时长须委托策略并保持 'success'/3 秒");
+  assert.ok(!body.includes('局开始：'), 'toast 文案不得残留在 main.ts（单一真源在 core）');
+  assert.ok(fnBody(mainSrc, 'startNextGameLocal').includes('resetBoardForMatch(ms.sideToMove(), ms);'),
+    'startNextGameLocal 须零改动继续走同一复位入口');
+}
+
+function okNeg(name, re, fn) {
+  ok('neg: ' + name, () => assert.throws(fn, re));
+}
+const resetBody = () => fnBody(MAIN, 'resetBoardForMatch');
+
+ok('matchResetPolicy 正样本①：flip 与 xiangqi 分支 + 清零字段 + 首行接线锚点', () =>
+  assertMatchResetPolicy());
+ok('matchResetPolicy 正样本②：toast 随局号与执红座位派生（输入冻结注入同一判据）', () =>
+  assertMatchResetPolicy(p => planMatchBoardReset(p), planMatchNetResetFields, MAIN, Object.freeze));
+ok('matchResetPolicy 正样本③：JSON 往返输入不改判定（同一判据函数）', () =>
+  assertMatchResetPolicy(p => planMatchBoardReset(JSON.parse(JSON.stringify(p)))));
+ok('matchResetPolicy 正样本④：核心层零 three/DOM/入口依赖 + main 唯一导入接线', () => {
+  assert.match(MAIN, /import \{ planMatchBoardReset, planMatchNetResetFields \} from '\.\/core\/matchResetPolicy\.ts';/);
+  const code = read('src/core/matchResetPolicy.ts').replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n').filter(l => !/^\s*\/\//.test(l)).join('\n');
+  assert.equal(/three|main\.ts|flipRuntime\.ts|hud\.ts|document\.|window\./.test(code), false,
+    '对局复位策略不得依赖 three/DOM/入口/表现层');
+  assert.deepEqual([...code.matchAll(/\bfrom\s+'([^']+)'/g)].map(m => m[1]), [],
+    '对局复位策略须自洽零 import');
+});
+
+okNeg('坏策略：flip 分支误判为 xiangqi 必须被拒', /flip 分支须只返回/,
+  () => assertMatchResetPolicy(p => planMatchBoardReset({ ...p, flipActive: false })));
+okNeg('坏输入：flipActive 被污染为非迷阵态必须被拒', /flip 分支须只返回/,
+  () => assertMatchResetPolicy(planMatchBoardReset, planMatchNetResetFields, MAIN, p => ({ ...p, flipActive: false })));
+okNeg('坏输入：局号被钉死为 1 导致 toast 不随局号派生必须被拒', /toast 文案须逐字等价/,
+  () => assertMatchResetPolicy(planMatchBoardReset, planMatchNetResetFields, MAIN, p => ({ ...p, gameIndex: 1 })));
+okNeg('坏策略：toast 写死执红座位必须被拒', /toast 文案须逐字等价/,
+  () => assertMatchResetPolicy(p => planMatchBoardReset({ ...p, redSeatName: '房主' })));
+okNeg('坏清零字段：漏清 halted 必须被拒', /联机清零字段须四项完整/,
+  () => assertMatchResetPolicy(planMatchBoardReset, () => ({ ...NET_RESET_FIELDS, halted: true })));
+okNeg('坏接线：丢掉首行 resetSharedStage(\'net-match-reset\') 必须被拒', /首行须保留 resetSharedStage/,
+  () => assertMatchResetPolicy(planMatchBoardReset, planMatchNetResetFields,
+    MAIN.replace(resetBody(), resetBody().replace("  resetSharedStage('net-match-reset');", ''))));
+okNeg('坏接线：flip 分支漏清单一字段（双轨漂移）必须被拒', /两分支同源清零/,
+  () => assertMatchResetPolicy(planMatchBoardReset, planMatchNetResetFields,
+    MAIN.replace(resetBody(), resetBody().replace('    net.halted = netReset.halted;\n    flipRuntime!.resetLocalGame();',
+      '    flipRuntime!.resetLocalGame();'))));
+okNeg('坏接线：toast 文案退回 main.ts 内联模板必须被拒', /toast 文案\/类型\/时长须委托策略/,
+  () => assertMatchResetPolicy(planMatchBoardReset, planMatchNetResetFields,
+    MAIN.replace("hud.showToast(plan.toastText, 'success', 3);",
+      'hud.showToast(`第 ${ms.gameIndex} 局开始：${seatOwnerName(ms.redSeat())}执红先走`, \'success\', 3);')));
 
 console.log(`── 共享舞台门禁：正 ${pos} / 负 ${neg} / 失败 ${fail} ──`);
 if (fail) process.exitCode = 1;
