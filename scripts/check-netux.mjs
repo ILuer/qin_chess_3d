@@ -23,6 +23,11 @@ import {
   isSelfUndoRequester, planAbortOnDisconnect, planAbortOnGameOver,
   planUndoRequest, planUndoTimerFiring
 } from '../src/net/undoConsensusPolicy.ts';
+import {
+  createMatchWireBridge, buildScoreWire, buildUndoWire, buildNextWire
+} from '../src/net/matchWireBridge.ts';
+import { MatchSession, decodeMatchWire } from '../src/net/match.ts';
+import { GameState } from '../src/core/gameState.ts';
 
 let pos = 0, neg = 0;
 function ok(name, fn) {
@@ -409,6 +414,235 @@ okNeg('neg: 坏策略对方超时误用自撤文案必须被拒', () => {
     return d.toast ? { ...d, toast: { ...d.toast, text: '对方未应答，已自动撤回悔棋请求' } } : d;
   };
   assert.throws(() => assertUndoTimerFiring(leaky), /对方悔棋请求超时/);
+});
+
+// —— 7) T-31：联机出帧桥（matchWireBridge）行为断言 + 注入式负样本 ——
+/** 结构化 harness：跟随可变 net/gs/hud 局部，全部副作用可观测、可注入坏 deps。 */
+function makeWireHarness({ netOver = {}, peerSend = () => true, ms = null, gs = null } = {}) {
+  const events = [];
+  const sent = [];
+  const halted = [];
+  const session = ms || new MatchSession({ gameIndex: 1, hostName: 'H', guestName: 'G' });
+  const state = gs || new GameState();
+  const net = {
+    modeRole: 'host',
+    peer: {
+      send: (text) => {
+        events.push('peer.send');
+        sent.push({ to: 'peer', text });
+        return peerSend(text);
+      }
+    },
+    halted: false,
+    matchSession: session,
+    lastScoreDigest: null,
+    ...netOver
+  };
+  const deps = {
+    getNet: () => net,
+    getGs: () => state,
+    getHud: () => null,
+    fanoutSpectators: (text) => { events.push('fanout'); sent.push({ to: 'spectator', text }); },
+    startNextGameLocal: () => { events.push('startNextGameLocal'); },
+    netHalt: (reason) => { events.push('netHalt'); halted.push(reason); net.halted = true; }
+  };
+  return { events, sent, halted, ms: session, gs: state, net, deps };
+}
+
+/** 同一判据函数：正样本跑真桥，负样本注入坏 deps / 坏策略即报警。 */
+function assertMatchWireBridge(bridgeFactory = createMatchWireBridge, depsMutator = null) {
+  const scenario = (opts = {}) => {
+    const h = makeWireHarness(opts);
+    const deps = depsMutator ? depsMutator(h.deps, h) : h.deps;
+    return { ...h, bridge: bridgeFactory(deps) };
+  };
+
+  // 纯帧构造器字段
+  const built = makeWireHarness();
+  assert.deepEqual(JSON.parse(buildScoreWire(built.ms, 'host')),
+    { t: 'score', digest: built.ms.digest(), gameIndex: 1, from: 'host' }, 'buildScoreWire 字段必须逐字等价');
+  assert.deepEqual(JSON.parse(buildUndoWire(built.ms, 'guest', 'undo-req', 6, 2, '原因')),
+    { t: 'undo-req', gameIndex: 1, baseLen: 6, steps: 2, from: 'guest', reason: '原因' }, 'buildUndoWire 带 reason 字段必须等价');
+  assert.deepEqual(JSON.parse(buildUndoWire(built.ms, 'guest', 'undo-ack', 6, 2)),
+    { t: 'undo-ack', gameIndex: 1, baseLen: 6, steps: 2, from: 'guest' }, 'buildUndoWire 空 reason 不得带 reason 字段');
+  assert.equal(JSON.parse(buildNextWire(built.ms, built.gs)).t, 'next', 'buildNextWire 必须是 next 帧');
+
+  // score 帧字段 + lastScoreDigest 写入 + fanout 同一文本
+  const score = scenario();
+  score.bridge.exchangeScore();
+  assert.equal(score.net.lastScoreDigest, score.ms.digest(), 'score 帧必须写入 lastScoreDigest');
+  assert.deepEqual(decodeMatchWire(score.sent[0]?.text),
+    { t: 'score', digest: score.ms.digest(), gameIndex: 1, from: 'host' }, 'score 帧字段必须逐字等价');
+  assert.deepEqual(score.events, ['peer.send', 'fanout'], 'score 必须先发 peer 再扇出');
+  assert.equal(score.sent.length, 2, 'score 必须同时发 peer 与观众');
+  assert.equal(score.sent[1].text, score.sent[0].text, 'fanout 必须收到同一文本');
+  const scoreGuest = scenario({ netOver: { modeRole: 'guest' } });
+  scoreGuest.bridge.exchangeScore();
+  assert.equal(decodeMatchWire(scoreGuest.sent[0]?.text)?.from, 'guest', 'score 帧 from 必须跟随 modeRole');
+  for (const over of [{ netOver: { matchSession: null } }, { netOver: { peer: null } }]) {
+    const s = scenario(over);
+    s.bridge.exchangeScore();
+    assert.equal(s.sent.length, 0, 'score 缺 ms/peer 不得发帧');
+    assert.equal(s.net.lastScoreDigest, null, 'score 缺 ms/peer 不得写摘要');
+  }
+
+  // undo 前置门禁：无 ms / 无 peer / halted / 观众角色均不发帧
+  for (const [label, over] of [
+    ['无 ms', { netOver: { matchSession: null } }],
+    ['无 peer', { netOver: { peer: null } }],
+    ['halted', { netOver: { halted: true } }],
+    ['观众角色', { netOver: { modeRole: 'spectator' } }],
+    ['未选角', { netOver: { modeRole: null } }]
+  ]) {
+    const s = scenario(over);
+    assert.equal(s.bridge.sendUndo('undo-req', 6, 2), false, `${label} 必须返回 false`);
+    assert.equal(s.sent.length, 0, `${label} 不得发帧`);
+    assert.equal(s.events.length, 0, `${label} 不得触发任何副作用`);
+    assert.equal(s.halted.length, 0, `${label} 不得触发 netHalt`);
+  }
+  const undo = scenario();
+  assert.equal(undo.bridge.sendUndo('undo-req', 6, 2, '连接已断开'), true, '合规 undo 必须返回 true');
+  assert.deepEqual(JSON.parse(undo.sent[0].text),
+    { t: 'undo-req', gameIndex: 1, baseLen: 6, steps: 2, from: 'host', reason: '连接已断开' },
+    'undo 帧字段必须逐字等价');
+  assert.deepEqual(undo.events, ['peer.send', 'fanout'], 'undo 必须先发 peer 再扇出');
+  assert.equal(undo.sent[1].text, undo.sent[0].text, 'fanout 必须收到同一文本');
+  const undoNoReason = scenario({ netOver: { modeRole: 'guest' } });
+  assert.equal(undoNoReason.bridge.sendUndo('undo-ack', 8, 2), true);
+  assert.deepEqual(JSON.parse(undoNoReason.sent[0].text),
+    { t: 'undo-ack', gameIndex: 1, baseLen: 8, steps: 2, from: 'guest' },
+    'undo 空 reason 不得带 reason 字段');
+
+  // undo 发送失败触发 netHalt 且不扇出
+  const fail = scenario({ peerSend: () => false });
+  assert.equal(fail.bridge.sendUndo('undo-req', 6, 2), false, 'undo 发送失败必须返回 false');
+  assert.deepEqual(fail.halted, ['悔棋消息发送失败，连接可能已断开'],
+    'undo 发送失败必须触发 netHalt 且文案逐字等价');
+  assert.deepEqual(fail.events, ['peer.send', 'netHalt'], 'undo 发送失败不得扇出');
+  assert.equal(fail.sent.length, 1, 'undo 发送失败不得扇出');
+
+  // next 帧调用顺序：ms.nextGame() → startNextGameLocal() → buildSnapshot(gs) → peer.send → fanout
+  const next = scenario();
+  const origNextGame = next.ms.nextGame.bind(next.ms);
+  next.ms.nextGame = () => { next.events.push('ms.nextGame'); return origNextGame(); };
+  const origSnapshot = next.ms.buildSnapshot.bind(next.ms);
+  next.ms.buildSnapshot = (gs) => { next.events.push('ms.buildSnapshot'); return origSnapshot(gs); };
+  next.bridge.nextGameXiangqi();
+  assert.deepEqual(next.events,
+    ['ms.nextGame', 'startNextGameLocal', 'ms.buildSnapshot', 'peer.send', 'fanout'],
+    'next 帧必须严格按 nextGame → startNextGameLocal → buildSnapshot → 发送 → 扇出 顺序');
+  assert.equal(next.ms.gameIndex, 2, 'next 帧必须递增 ms.gameIndex 唯一真源');
+  const nextWire = decodeMatchWire(next.sent[0]?.text);
+  assert.equal(nextWire?.t, 'next', 'next 帧类型必须为 next');
+  assert.equal(nextWire?.from, 'host', 'next 帧 from 必须为 host');
+  assert.equal(nextWire?.s.gameIndex, 2, 'next 快照必须含递增后的 gameIndex');
+  assert.equal(next.sent[1].text, next.sent[0].text, 'fanout 必须收到同一文本');
+  const nextNoMs = scenario({ netOver: { matchSession: null } });
+  nextNoMs.bridge.nextGameXiangqi();
+  assert.equal(nextNoMs.events.length, 0, 'next 缺 ms 不得发帧');
+}
+
+ok('matchWireBridge 正样本①：纯帧构造器 + score 帧字段 / lastScoreDigest 写入', () => assertMatchWireBridge());
+ok('matchWireBridge 正样本②：undo 五类前置门禁 + 带/不带 reason 帧与 fanout 同一文本', () =>
+  assertMatchWireBridge(createMatchWireBridge, deps => ({ ...deps })));
+ok('matchWireBridge 正样本③：undo 发送失败触发 netHalt 且不扇出', () =>
+  assertMatchWireBridge(deps => createMatchWireBridge(deps)));
+ok('matchWireBridge 正样本④：next 帧 nextGame → startNextGameLocal → 快照广播严格顺序', () =>
+  assertMatchWireBridge(deps => ({ ...createMatchWireBridge(deps) })));
+ok('matchWireBridge 正样本⑤：getter 跟随可变 net/gs/hud 局部（可变宿主注入）', () => {
+  assertMatchWireBridge(createMatchWireBridge, deps => {
+    const holder = { net: deps.getNet, gs: deps.getGs, hud: deps.getHud };
+    return {
+      ...deps,
+      getNet: () => holder.net(),
+      getGs: () => holder.gs(),
+      getHud: () => holder.hud()
+    };
+  });
+});
+
+ok('接线锚点：main.ts 三个出帧薄壳委托 matchWireBridge，出帧桥零 three/DOM/入口依赖', () => {
+  const mainSrc = loadFile('src/main.ts');
+  assert.match(mainSrc, /import \{ createMatchWireBridge \} from '\.\/net\/matchWireBridge\.ts'/);
+  assert.match(mainSrc, /function netExchangeScore\(\): void \{ matchWireBridge\.exchangeScore\(\); \}/);
+  assert.match(mainSrc, /return matchWireBridge\.sendUndo\(t, baseLen, steps, reason\);/);
+  assert.match(mainSrc, /function doNetNextGameXiangqi\(\): void \{ matchWireBridge\.nextGameXiangqi\(\); \}/);
+  assert.equal(/encodeMatchWire\(\{ t: 'score'/.test(mainSrc), false, 'score 出帧不得留在 main.ts');
+  const bridgeSrc = loadFile('src/net/matchWireBridge.ts');
+  const code = bridgeSrc.replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n').filter(l => !/^\s*\/\//.test(l)).join('\n');
+  assert.equal(/three|main\.ts|flipRuntime\.ts|chatBridge\.ts|document\.|window\./.test(code), false,
+    '出帧桥不得依赖 three/DOM/入口/其他桥');
+  const specs = [...code.matchAll(/\bfrom\s+'([^']+)'/g)].map(m => m[1]);
+  assert.ok(specs.every(s => ['./match.ts', './signaling.ts', '../core/gameState.ts'].includes(s)),
+    '出帧桥只许 import net/core 模块');
+});
+
+okNeg('neg: 坏 deps 吞掉 fanoutSpectators 必须被拒', () => {
+  const leaky = deps => ({ ...deps, fanoutSpectators: () => {} });
+  assert.throws(() => assertMatchWireBridge(createMatchWireBridge, leaky), /score 必须先发 peer 再扇出/);
+});
+okNeg('neg: 坏 deps 吞掉 netHalt 必须被拒', () => {
+  const leaky = deps => ({ ...deps, netHalt: () => {} });
+  assert.throws(() => assertMatchWireBridge(createMatchWireBridge, leaky), /netHalt 且文案逐字等价/);
+});
+okNeg('neg: 坏策略忽略 halted 仍发 undo 帧必须被拒', () => {
+  const leaky = deps => ({
+    ...createMatchWireBridge(deps),
+    sendUndo: (t, b, s, r) => createMatchWireBridge({
+      ...deps, getNet: () => ({ ...deps.getNet(), halted: false })
+    }).sendUndo(t, b, s, r)
+  });
+  assert.throws(() => assertMatchWireBridge(leaky), /halted 必须返回 false/);
+});
+okNeg('neg: 坏策略观众角色仍发 undo 帧必须被拒', () => {
+  const leaky = deps => ({
+    ...createMatchWireBridge(deps),
+    sendUndo: (t, b, s, r) => createMatchWireBridge({
+      ...deps, getNet: () => ({ ...deps.getNet(), modeRole: 'host' })
+    }).sendUndo(t, b, s, r)
+  });
+  assert.throws(() => assertMatchWireBridge(leaky), /观众角色 必须返回 false/);
+});
+okNeg('neg: 坏策略 score 帧 from 写死 host 必须被拒', () => {
+  const leaky = deps => ({
+    ...createMatchWireBridge(deps),
+    exchangeScore: () => {
+      const net = deps.getNet();
+      const role = net.modeRole;
+      net.modeRole = 'host';
+      try { createMatchWireBridge(deps).exchangeScore(); }
+      finally { net.modeRole = role; }
+    }
+  });
+  assert.throws(() => assertMatchWireBridge(leaky), /from 必须跟随 modeRole/);
+});
+okNeg('neg: 坏策略 undo 发送失败不触发 netHalt 必须被拒', () => {
+  const leaky = deps => ({
+    ...createMatchWireBridge(deps),
+    sendUndo: (t, b, s, r) => createMatchWireBridge({ ...deps, netHalt: () => {} }).sendUndo(t, b, s, r)
+  });
+  assert.throws(() => assertMatchWireBridge(leaky), /netHalt 且文案逐字等价/);
+});
+okNeg('neg: 坏策略 next 先广播快照再复位必须被拒', () => {
+  const leaky = deps => ({
+    ...createMatchWireBridge(deps),
+    nextGameXiangqi: () => {
+      const net = deps.getNet();
+      const ms = net.matchSession;
+      if (!ms) return;
+      const text = buildNextWire(ms, deps.getGs());
+      net.peer?.send(text);
+      deps.fanoutSpectators(text);
+      ms.nextGame();
+      deps.startNextGameLocal();
+    }
+  });
+  assert.throws(() => assertMatchWireBridge(leaky), /next 帧必须严格按/);
+});
+okNeg('neg: 坏 deps 的 startNextGameLocal 空转必须被拒', () => {
+  const leaky = deps => ({ ...deps, startNextGameLocal: () => {} });
+  assert.throws(() => assertMatchWireBridge(createMatchWireBridge, leaky), /next 帧必须严格按/);
 });
 
 console.log(`[netux] PASS pos=${pos} neg=${neg}`);

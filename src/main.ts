@@ -112,6 +112,8 @@ import {
   isSelfUndoRequester, planAbortOnDisconnect, planAbortOnGameOver,
   planUndoRequest, planUndoTimerFiring
 } from './net/undoConsensusPolicy.ts';
+// T-31：联机出帧桥（getter 跟随 net/gs/hud 可变局部；薄壳函数一行委托）
+import { createMatchWireBridge } from './net/matchWireBridge.ts';
 // 联机前置网络检测：后台隐性检测网络/STUN/信令，浮层展示进度与简洁结论
 import {
   runPreflight, analyzeIceCandidates, parseCloudflareTrace, type IceObservation
@@ -297,6 +299,15 @@ const chatBridge = createChatBridge({
   getHud: () => hud,
   refreshChatGate: () => refreshChatGate(),
   persistTrustedUids: () => persistTrustedUids()
+});
+/** T-31：联机出帧桥（getter/回调跟随 net/gs/hud 可变局部；薄壳函数一行委托） */
+const matchWireBridge = createMatchWireBridge({
+  getNet: () => net,
+  getGs: () => gs,
+  getHud: () => hud,
+  fanoutSpectators: text => netFanoutToSpectators(text),
+  startNextGameLocal: () => startNextGameLocal(),
+  netHalt: reason => netHalt(reason)
 });
 /**
  * 挂起期间没有应答就解锁：对端标签被关闭 / 切后台 / 通道假活时，
@@ -1973,15 +1984,7 @@ function applySnapshotWire(raw: unknown): boolean {
 }
 
 /** 终局双方交换计数摘要；不一致即「战绩分叉」停局，绝不取一方为准。 */
-function netExchangeScore(): void {
-  const ms = net.matchSession;
-  if (!ms || !net.peer) return;
-  const digest = ms.digest();
-  net.lastScoreDigest = digest;
-  const text = encodeMatchWire({ t: 'score', digest, gameIndex: ms.gameIndex, from: net.modeRole as Role });
-  net.peer.send(text);
-  netFanoutToSpectators(text);
-}
+function netExchangeScore(): void { matchWireBridge.exchangeScore(); }
 
 // ---------------------------------------------------------------------------
 // T-008 · 联机悔棋共识：pending 唯一真源 + baseLen 基准 + 观战跟随
@@ -2005,20 +2008,7 @@ function undoRequestCtx(): UndoRequestCtx {
 
 /** 悔棋帧只发基准+步数，不携带任何棋盘；观众收到的同一份文本由房主转发。 */
 function undoSend(t: UndoWire['t'], baseLen: number, steps: number, reason?: string): boolean {
-  const ms = net.matchSession;
-  if (!ms || !net.peer || net.halted) return false;
-  if (net.modeRole !== 'host' && net.modeRole !== 'guest') return false;
-  const from = net.modeRole as Role;
-  const wire: UndoWire = reason
-    ? { t, gameIndex: ms.gameIndex, baseLen, steps, from, reason }
-    : { t, gameIndex: ms.gameIndex, baseLen, steps, from };
-  const text = encodeMatchWire(wire);
-  if (!net.peer.send(text)) {
-    netHalt('悔棋消息发送失败，连接可能已断开');
-    return false;
-  }
-  netFanoutToSpectators(text);
-  return true;
+  return matchWireBridge.sendUndo(t, baseLen, steps, reason);
 }
 
 /** 请求方判定只读 pending 真源，不另设 flag。 */
@@ -2290,15 +2280,7 @@ function netNextGame(): void {
 }
 
 /** 象棋联机下一局：唯一真源 nextGame() → 正确 sideToMove 重开 → 广播新快照 */
-function doNetNextGameXiangqi(): void {
-  const ms = net.matchSession;
-  if (!ms) return;
-  ms.nextGame();             // 🔴 唯一递增点
-  startNextGameLocal();      // sideToMove 从 ms.sideToMove() 派生
-  const text = encodeMatchWire({ t: 'next', s: ms.buildSnapshot(gs), from: 'host' });
-  net.peer?.send(text);
-  netFanoutToSpectators(text);
-}
+function doNetNextGameXiangqi(): void { matchWireBridge.nextGameXiangqi(); }
 
 /**
  * 联机开局 / 下一局共用的唯一棋盘复位入口。
