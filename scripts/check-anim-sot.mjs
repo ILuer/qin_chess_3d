@@ -11,10 +11,9 @@
  *   A) 同一演出常量只允许一处定义：
  *        MOVE_BEAT / MOVE_CRUISE / CAPTURE_BEAT / HITSTOP → 仅 src/render/combat/CombatConstants.ts
  *        TENSION_TIMESCALE / TENSION_HITSTOP_MUL → 必须不存在（D3=A 删除张力系统）
- *   B) src 中出现的 `check-*.mjs` 引用必须存在于 scripts/；
- *      白名单仅 src/main.ts（历史 4 处，待阶段 2 拆 main 时清除；命中仅告警不判失败，白名单不得扩大）。
+ *   B) src 中出现的 `check-*.mjs` 引用必须存在于 scripts/（阶段 2 / T-27 已清 main.ts 历史 4 处，白名单归零）。
  *
- * 负样本（内存伪源码，不写盘）：重复导出 / 删除后的张力常量复现 / 非白名单悬空引用 / 白名单悬空引用。
+ * 负样本（内存伪源码，不写盘）：重复导出 / 删除后的张力常量复现 / 任意文件悬空引用（含 main.ts）。
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -35,10 +34,8 @@ const EXPECT = {
   TENSION_HITSTOP_MUL: null
 };
 
-/** 白名单：文件 → 原因（仅 main.ts，不得新增其它文件） */
-const GATE_REF_ALLOWLIST = {
-  'src/main.ts': '历史悬空引用（check-anim-arch 等）；待阶段 2 拆 main.ts 时清除'
-};
+/** 白名单已清空（T-27）：src 下任何悬空门禁引用一律判失败，不得再新增白名单 */
+const GATE_REF_ALLOWLIST = Object.freeze({});
 
 const posix = (p) => p.split(path.sep).join('/');
 
@@ -114,14 +111,13 @@ ok('A · 演出常量各仅一处定义（节拍表只在 CombatConstants；张�
   assert.deepEqual(result.exportViolations, []);
 });
 
-ok('B · src 内 check-*.mjs 引用无悬空（src/main.ts 历史引用在白名单内）', () => {
+ok('B · src 内 check-*.mjs 引用无悬空（零白名单）', () => {
   assert.deepEqual(result.gateRefViolations, []);
+  assert.deepEqual(result.allowedGateRefs, []);
 });
 
-ok('白名单未扩大：仅有 src/main.ts（且当前确有历史悬空引用待清）', () => {
-  assert.deepEqual(Object.keys(GATE_REF_ALLOWLIST), ['src/main.ts']);
-  assert.ok(result.allowedGateRefs.length >= 1, '白名单内应仍有历史引用（若已清，请同步收紧门禁与白名单）');
-  for (const line of result.allowedGateRefs) console.log('     ℹ ' + line);
+ok('白名单保持为空（不得恢复历史悬空引用豁免）', () => {
+  assert.deepEqual(Object.keys(GATE_REF_ALLOWLIST), []);
 });
 
 // ── 负样本（内存伪源码） ─────────────────────────────────────
@@ -146,17 +142,17 @@ ok('负样本：张力常量重新出现在任意文件必须被拒', () => {
   assert.ok(r.exportViolations.some((v) => v.includes('TENSION_HITSTOP_MUL')));
 });
 
-ok('负样本：非白名单文件引用不存在门禁必须被拒', () => {
+ok('负样本：任意文件引用不存在门禁必须被拒', () => {
   const fake = [{ rel: 'src/foo.ts', text: "// 见 check-nope.mjs 负样本\n" }];
   const r = analyze(fake, fakeExists);
   assert.deepEqual(r.gateRefViolations, ['src/foo.ts 引用了不存在的门禁脚本：check-nope.mjs']);
 });
 
-ok('负样本：白名单文件的历史悬空引用仅告警不判失败', () => {
+ok('负样本：main.ts 恢复历史悬空引用必须被拒', () => {
   const fake = [{ rel: 'src/main.ts', text: "// 见 check-anim-arch.mjs 负样本\n" }];
   const r = analyze(fake, fakeExists);
-  assert.equal(r.gateRefViolations.length, 0);
-  assert.equal(r.allowedGateRefs.length, 1);
+  assert.deepEqual(r.gateRefViolations, ['src/main.ts 引用了不存在的门禁脚本：check-anim-arch.mjs']);
+  assert.equal(r.allowedGateRefs.length, 0);
 });
 
 ok('正样本：引用存在的门禁不误报', () => {

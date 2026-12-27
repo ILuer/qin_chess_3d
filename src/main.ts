@@ -161,11 +161,11 @@ let animOrderWarned = false;   // #101 D-2：顺序违规只告警一次（状�
 
 /**
  * 静态守卫（模块加载时跑一次）：① 调用顺序 tickIdle < mixer.update < 状态分支；
- * ② L2.5 清零守卫由 animator.ts 的 idleGroup.rotation.x=0 承担（见 check-anim-arch.mjs 负样本）；
+ * ② L2.5 清零守卫由 animator.ts 的 idleGroup.rotation.x=0 承担；
  * ③ 通道所有权 R1 无冲突。失败直接 console.error（不静默失效）。
  */
 {
-  // 顺序的实际断言由 check-anim-arch.mjs 读源码完成；这里只做所有权运行时自检（零 IO）
+  // 顺序断言由主循环 assertRuntimeOrder() 承担；这里只做所有权运行时自检（零 IO）
   const conflicts = ownershipConflicts();
   if (conflicts.length) console.error('[ANIM-ARCH] 通道所有权冲突:', conflicts);
 }
@@ -4300,7 +4300,7 @@ function startLoop(): void {
           const ud = pm.userData;
           // 🔴 2026-12-02 L3「A 移动还是瞬移」根因：走子期间 _busy=true，
           //    旧顺序 `else if (ud._busy)` 抢在 `_advisorGait` 前面 ⇒ 步态永远不执行
-          //    （check-advisor 只测函数随 dist 变化，没测走子时是否被调用，故门禁绿着没效果）。
+          //    （旧静态门禁只测函数随 dist 变化，没测走子时是否被调用，故门禁绿着没效果）。
           //    修：_advisorKill > _advisorGait > _busy > 待机（步态与 P 兵 1269 一样独立分支）。
           if (ud._advisorKill) {
             applyAdvisorKill(ud.subGroups, ud._advisorKill.stage, ud._advisorKill.t);
@@ -4405,7 +4405,7 @@ function startLoop(): void {
         markOrder('stateBranches', f * RANKS + r);
       }
     }
-    // 🔴 阶段 A：运行时顺序断言（每帧一次，失败只告警不改语义；静态守卫在 check-anim-arch.mjs）
+    // 🔴 阶段 A：运行时顺序断言（每帧一次，失败只告警不改语义；由 orderGuard 提供判据）
     //   #101 D-2：正常帧 ok===true 不再刷 warn；仅在**违规状态翻转时**告警一次，避免每帧刷屏。
     {
       const ord = assertRuntimeOrder();
