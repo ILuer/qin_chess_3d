@@ -22,6 +22,11 @@ import {
 import {
   createModeSessionDescriptors, installModeSessions, restartWithNetGate
 } from '../src/core/modeSessions.ts';
+// 阶段 2 / T-25：拾取坐标 / 联机帧分流 / 认输帧序 / 阴影自愈触发行为断言
+import {
+  resolveBoardPickWorld, shouldRouteFlipWire, shouldRejectXiangqiWireInFlip,
+  runNetResignSync, shouldRecoverShadowOnLoopError, NET_RESIGN_WIRE_ORDER
+} from '../src/core/flip/wiringPolicy.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = [path.resolve(here, '..'), process.cwd()]
@@ -234,6 +239,36 @@ function assertSessionInstall(installFn = installModeSessions, make = makeModeSe
   check(typeof buttons['btn-mode']?.handler === 'function', '功能菜单「玩法」按钮须全局接线一次');
   buttons['btn-mode'].handler();
   check(env.calls.some(c => c[0] === 'requestModeSwitch'), '玩法按钮须委托当前会话 requestModeSwitch');
+}
+
+/** ⑩⑪⑫ main 薄接线纯决策行为 */
+function assertWiringPolicies(impl = {
+  resolveBoardPickWorld, shouldRouteFlipWire, shouldRejectXiangqiWireInFlip,
+  runNetResignSync, shouldRecoverShadowOnLoopError
+}) {
+  check(impl.resolveBoardPickWorld(1, 2, false, () => 'flip', () => 'xiangqi') === 'xiangqi'
+    && impl.resolveBoardPickWorld(1, 2, true, () => 'flip', () => 'xiangqi') === 'flip',
+    'inputGame.fromWorld 非迷阵态必须回退 9×10 fromWorld（防象棋无法走子）');
+  check(impl.shouldRouteFlipWire('{"t":"chain-tip"}', true, t => t.includes('chain-tip')) === true
+    && impl.shouldRouteFlipWire('{"t":"move"}', true, () => false) === false
+    && impl.shouldRouteFlipWire('{"t":"chain-tip"}', false, () => true) === false,
+    'onNetWire 不得按 active 过滤 chain-tip（转场途中到达须放行）');
+  check(impl.shouldRejectXiangqiWireInFlip(true) === true && impl.shouldRejectXiangqiWireInFlip(false) === false,
+    '迷阵态须拒绝象棋帧，防串线');
+  const calls = [];
+  const r = impl.runNetResignSync({
+    encodeMatchWire: () => 'wire',
+    sendPeer: t => { calls.push('send-resign:' + t); return true; },
+    fanoutSpectators: () => calls.push('fanout-spectators'),
+    exchangeScore: () => calls.push('exchange-score')
+  });
+  check(r.steps.join(',') === NET_RESIGN_WIRE_ORDER.join(',')
+    && calls[0] === 'send-resign:wire' && calls[2] === 'exchange-score',
+    'netResign 必须先发 resign 再发 score，防对端战绩分叉停局');
+  check(impl.shouldRecoverShadowOnLoopError('depthTexture=null') === true
+    && impl.shouldRecoverShadowOnLoopError('updateShadow failed') === true
+    && impl.shouldRecoverShadowOnLoopError('other error') === false,
+    '主循环捕获 depthTexture 异常必须调用阴影自愈');
 }
 
 /** ⑫ hooks 的联机进行中判定行为 */
@@ -493,8 +528,8 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
   const enable = fnBody(scene, 'setShadowsEnabled');
   check(enable.includes("this.backend !== 'webgpu'") && enable.includes('!this._shadowRecoveryDone'),
     'setShadowsEnabled 必须禁止 WebGPU 与已自愈会话重开投影（防切档/下一局复现 depthTexture）');
-  const loopCatch = main.slice(main.indexOf('// WebGPU 阴影目标失效'), main.indexOf('主循环单帧异常'));
-  check(loopCatch.includes("msg.includes('depthTexture')") && loopCatch.includes('recoverFromShadowError'),
+  assertWiringPolicies();
+  check(main.includes('shouldRecoverShadowOnLoopError(msg)') && main.includes('recoverFromShadowError'),
     '主循环捕获 depthTexture 异常必须调用阴影自愈');
   check(effects.includes('setHintLayer(') && effects.includes('_applyHintLayer('),
     'Effects 必须支持落点/击杀提示层级覆写');
@@ -568,7 +603,7 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
     'startNetChain 须保留转场途中已收到的对端链尖/验证器');
   check(rt.includes('this.verifiers[seat] = new ChainVerifier(this.myChain.tip)'),
     'startNetChain 须为自身座位建 ChainVerifier（双源校验要求 host/guest 均存在）');
-  check(main.includes('if (flipRuntime && isFlipWireText(text)) {\n    flipRuntime.handleWire(text);')
+  check(main.includes('shouldRouteFlipWire(') && main.includes('shouldRejectXiangqiWireInFlip(')
     && !main.includes("fw.t === 'mode-propose' || fw.t === 'mode-accept'"),
     'onNetWire 不得按 active 过滤 chain-tip（转场途中到达须放行）');
   check(html.includes('id="mode-negotiate"') && html.includes('id="mode-negotiate-title"')
@@ -579,14 +614,14 @@ function assertLivePlayFixes(rt, main, scene, effects, html, hudSrc) {
     '功能菜单玩法按钮在联机态须直接发起协商并显示浮层');
   check(main.includes('historyBaseline') && main.includes('net.historyBaseline = gs.history.length'),
     '对局进行中判定须排除恢复的本地存档（historyBaseline）');
-  const resign = fnBody(main, 'netResign');
-  check(resign.indexOf("t: 'resign'") < resign.indexOf('netExchangeScore()'),
+  check(main.includes('runNetResignSync('),
     'netResign 必须先发 resign 再发 score，防对端战绩分叉停局');
 }
 
 /** ⑪ L3 三项修复 + AI 品质（拾取回退 / 终局切玩法 / 规则准确 / AI 难度与反全知） */
-function assertL3Fixes(main, html, hudSrc, aiSrc, rt) {
-  check(main.includes('flipRuntime?.active ? flipFromWorld(x, z) : fromWorld(x, z)'),
+function assertL3Fixes(main, html, hudSrc, aiSrc, rt, pickWorld = resolveBoardPickWorld) {
+  check(main.includes('resolveBoardPickWorld(')
+    && pickWorld(1, 2, false, () => 'flip', () => 'xiangqi') === 'xiangqi',
     'inputGame.fromWorld 非迷阵态必须回退 9×10 fromWorld（防象棋无法走子）');
   check(/#game-over\s*\{[^}]*pointer-events:\s*none/.test(html)
     && /\.game-over-panel\s*\{[^}]*pointer-events:\s*auto/s.test(html),
@@ -745,10 +780,10 @@ okNegative('负样本：迷阵走子退回简易位移（不沿用 CombatDirecto
   assert.throws(() => assertCombatReuse(r, MAIN, SILO, INPUT, CONSTANTS, MOVE_ACTION, CAPTURE_ACTION), /commitMove|playCombatMove/);
 });
 
-okNegative('负样本：主循环不处理 depthTexture 阴影异常必须被拒', () => {
-  const m = MAIN.replace("(msg.includes('depthTexture') || msg.includes('updateShadow'))", 'false');
-  assert.notEqual(m, MAIN);
-  assert.throws(() => assertLivePlayFixes(RT, m, SCENE, EFFECTS, HTML, HUD), /depthTexture/);
+okNegative('负样本（注入）：主循环不处理 depthTexture 阴影异常必须被拒', () => {
+  assert.throws(() => assertWiringPolicies({ ...{
+    resolveBoardPickWorld, shouldRouteFlipWire, shouldRejectXiangqiWireInFlip, runNetResignSync
+  }, shouldRecoverShadowOnLoopError: () => false }), /depthTexture/);
 });
 okNegative('负样本：setShadowsEnabled 允许 WebGPU 重开投影必须被拒', () => {
   const s = SCENE.replace("this.backend !== 'webgpu' && !this._shadowRecoveryDone", 'true');
@@ -767,10 +802,26 @@ okNegative('负样本：剩余牌池改用纯文字面板必须被拒', () => {
   assert.throws(() => assertLivePlayFixes(RT, MAIN, SCENE, EFFECTS, h, HUD), /flip-remain-row|flip-piece-states/);
 });
 
-okNegative('负样本：inputGame.fromWorld 非迷阵态返回 null 必须被拒', () => {
-  const m = MAIN.replace('flipRuntime?.active ? flipFromWorld(x, z) : fromWorld(x, z)', 'flipRuntime?.active ? flipFromWorld(x, z) : null');
-  assert.notEqual(m, MAIN);
-  assert.throws(() => assertL3Fixes(m, HTML, HUD, AI, RT), /fromWorld/);
+okNegative('负样本（注入）：inputGame.fromWorld 非迷阵态返回 null 必须被拒', () => {
+  assert.throws(() => assertL3Fixes(MAIN, HTML, HUD, AI, RT, () => null), /fromWorld/);
+});
+okNegative('负样本（注入）：认输先发 score 再发 resign 必须被拒', () => {
+  assert.throws(() => assertWiringPolicies({ ...{
+    resolveBoardPickWorld, shouldRouteFlipWire, shouldRejectXiangqiWireInFlip, shouldRecoverShadowOnLoopError
+  }, runNetResignSync: deps => {
+    const text = deps.encodeMatchWire();
+    deps.exchangeScore();
+    deps.fanoutSpectators(text);
+    deps.sendPeer(text);
+    return { text, delivered: true, steps: ['exchange-score', 'fanout-spectators', 'send-resign'] };
+  } }), /resign/);
+});
+okNegative('负样本（注入）：onNetWire 按 active 过滤 chain-tip 必须被拒', () => {
+  assert.throws(() => assertWiringPolicies({ ...{
+    resolveBoardPickWorld, shouldRejectXiangqiWireInFlip, runNetResignSync, shouldRecoverShadowOnLoopError
+  }, shouldRouteFlipWire: (t, hasRt, isFlip) => hasRt && isFlip(t) && t.includes('chain-tip') === false
+    ? false
+    : (hasRt && isFlip(t) && !t.includes('chain-tip')) }), /chain-tip/);
 });
 okNegative('负样本：终局面板挡住 HUD 玩法按钮必须被拒', () => {
   const h = HTML.replace('pointer-events: none; }   /* 终局面板不挡 HUD 玩法按钮，允许终局直接切玩法 */', 'pointer-events: auto; }');

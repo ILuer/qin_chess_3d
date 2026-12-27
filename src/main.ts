@@ -53,6 +53,11 @@ import { resetPiecePresentation } from './render/piecePose.ts';
 import { resetSharedStageOnStage, shouldThrottleIdle } from './render/stageReset.ts';
 // 阶段 2 / T-22/T-23：象棋棋盘缓存复挂与 FlipRuntime hooks 装配（从 main 抽出）
 import { createFlipRuntimeHooks } from './core/flip/runtimeHooks.ts';
+// 阶段 2 / T-25：拾取坐标 / 联机帧分流 / 认输帧序 / 阴影自愈触发纯决策
+import {
+  resolveBoardPickWorld, shouldRouteFlipWire, shouldRejectXiangqiWireInFlip,
+  runNetResignSync, shouldRecoverShadowOnLoopError
+} from './core/flip/wiringPolicy.ts';
 import { preloadGlbPieces, glbAssemblyEnabled } from './render/glbAssembly.ts';
 import { createBoard, createEnvironment } from './render/boardMesh.ts';
 import { getMaterials, disposeMaterials } from './render/materials.ts';
@@ -1298,7 +1303,8 @@ function restoreFromSave(save: any): { restored: boolean, full: boolean } {
 
 const inputGame = {
   // 🔴 非迷阵态必须回退 9×10 fromWorld：返回 null 会让 pickCell 恒失败（象棋点空格=取消选中，无法走子）
-  fromWorld: (x: number, z: number): any => flipRuntime?.active ? flipFromWorld(x, z) : fromWorld(x, z),
+  fromWorld: (x: number, z: number): any =>
+    resolveBoardPickWorld(x, z, !!flipRuntime?.active, flipFromWorld, fromWorld),
   isLocked: (): boolean => flipRuntime?.active ? flipRuntime.adapter.isLocked()
     : reviewActive || animator.isBusy || aiBusy || gameOver
     || (netMode() && (net.queue.length > 0 || net.halted || net.undoPending !== null)),
@@ -2443,11 +2449,13 @@ function netResign(): void {
   });
   // 🔴 必须先发 resign 再发 score：对端按帧序先 recordGame 再校验摘要，
   //    否则 score 先到会因对端尚未记录认输战绩而误判「战绩分叉」停局断链。
-  if (!net.peer?.send(text)) {
-    hud.showToast('认输已本地生效，但可能未送达对方（请重连核对）', 'warn', 4);
-  }
-  netFanoutToSpectators(text);
-  netExchangeScore();
+  runNetResignSync({
+    encodeMatchWire: () => text,
+    sendPeer: t => !!net.peer?.send(t),
+    fanoutSpectators: netFanoutToSpectators,
+    exchangeScore: netExchangeScore,
+    onDeliverFailed: () => hud.showToast('认输已本地生效，但可能未送达对方（请重连核对）', 'warn', 4)
+  });
   syncControls();
 }
 
@@ -2529,11 +2537,11 @@ function onNetWire(text: string): void {
   // 迷阵协议（封闭联合白名单）：全部合法 FlipWire 均交 flipRuntime；
   // 🔴 chain-tip 会在棋盘翻转转场途中（active 尚未置真）到达，若按 active 过滤会丢链尖 ⇒ 双端「链节校验失败」。
   //    handleWire 内部对需要 state 的帧自有 state 判空，不会误处理。
-  if (flipRuntime && isFlipWireText(text)) {
-    flipRuntime.handleWire(text);
+  if (shouldRouteFlipWire(text, !!flipRuntime, isFlipWireText)) {
+    flipRuntime!.handleWire(text);
     return;
   }
-  if (flipRuntime?.active) return;   // 迷阵态拒绝象棋帧，避免串线
+  if (shouldRejectXiangqiWireInFlip(!!flipRuntime?.active)) return;   // 迷阵态拒绝象棋帧，避免串线
   const wire = decodeMatchWire(text);
   if (!wire) {
     const legacy = decodeMoveWire(text);   // 兼容 T-001 老走法信封
@@ -4470,7 +4478,7 @@ function startLoop(): void {
       // WebGPU 阴影目标失效（depthTexture=null）会让每帧 render 被跳过 ⇒ 棋盘假卡死；
       // 首次命中即关闭阴影投影并自愈，DOM 与棋盘交互立即恢复。
       const msg = `${err && typeof err === 'object' && 'message' in err ? (err as any).message : ''} ${String(err)}`;
-      if ((msg.includes('depthTexture') || msg.includes('updateShadow')) && sceneSys) {
+      if (shouldRecoverShadowOnLoopError(msg) && sceneSys) {
         sceneSys.recoverFromShadowError?.();
         try { sceneSys.render(); } catch (e) { console.warn('[MAIN:loop] 阴影自愈后首帧仍异常', e); }
       }
