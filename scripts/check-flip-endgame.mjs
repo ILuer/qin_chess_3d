@@ -27,6 +27,11 @@ import {
   resolveBoardPickWorld, shouldRouteFlipWire, shouldRejectXiangqiWireInFlip,
   runNetResignSync, shouldRecoverShadowOnLoopError, NET_RESIGN_WIRE_ORDER
 } from '../src/core/flip/wiringPolicy.ts';
+// 阶段 2 / T-26：切玩法 / 卡死转场自愈 / 联机协商前置门禁行为断言
+import {
+  nextModeFromActive, planTransitionRecovery, isSameModeRestart,
+  canProposeModeSwitch, shouldReenterSwitch
+} from '../src/core/flip/modeSwitchPolicy.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = [path.resolve(here, '..'), process.cwd()]
@@ -458,28 +463,62 @@ function assertSiloText(silo, rt, batch) {
   check(rt.includes('this.siloBatch?.faceAll(cam)'), 'tick 必须每帧刷新全部井盖朝向');
 }
 
+/** ⑧ 切玩法 / 卡死转场自愈 / 联机协商前置门禁的行为断言 */
+function assertModeSwitchPolicy(impl = {
+  nextModeFromActive, planTransitionRecovery, isSameModeRestart,
+  canProposeModeSwitch, shouldReenterSwitch
+}) {
+  check(impl.nextModeFromActive(false) === 'flip' && impl.nextModeFromActive(true) === 'xiangqi',
+    '玩法按钮须在 flip ↔ xiangqi 间切换');
+  const stuck = impl.planTransitionRecovery({
+    transitioning: true, boardFlipping: true, boardFlippingAlive: false, boardFoldAlive: false
+  });
+  check(stuck.abortBoardFlip === true && stuck.clearTransitioning === true,
+    'recoverStuckTransition 必须自愈 _flipping 与 transitioning 残留标志');
+  const alive = impl.planTransitionRecovery({
+    transitioning: true, boardFlipping: true, boardFlippingAlive: true, boardFoldAlive: false
+  });
+  const folding = impl.planTransitionRecovery({
+    transitioning: true, boardFlipping: false, boardFlippingAlive: false, boardFoldAlive: true
+  });
+  check(alive.abortBoardFlip === false && alive.clearTransitioning === false
+    && folding.clearTransitioning === false, '存活转场不得误杀 _flipping / transitioning');
+  check(impl.isSameModeRestart(true, true) === true && impl.isSameModeRestart(false, false) === true
+    && impl.isSameModeRestart(true, false) === false && impl.isSameModeRestart(false, true) === false,
+    '同玩法点击必须重新开局（wantFlip === active）');
+  check(impl.canProposeModeSwitch({ linkAlive: true, undoPending: false, mySeat: 'host' }).ok === true
+    && impl.canProposeModeSwitch({ linkAlive: false, undoPending: false, mySeat: 'host' }).ok === false
+    && impl.canProposeModeSwitch({ linkAlive: true, undoPending: true, mySeat: 'host' }).ok === false
+    && impl.canProposeModeSwitch({ linkAlive: true, undoPending: false, mySeat: null }).ok === false,
+    '联机协商须拦截断链/悔棋协商中/观战席');
+  check(impl.shouldReenterSwitch(false) === true && impl.shouldReenterSwitch(true) === false,
+    '真转场进行中须防重入');
+}
+
 /** ⑧ 切换玩法必须重新开局：同玩法点击也重置、下拉非联机即切盘、转场标志可强制解锁 */
 function assertSwitchResets(rt, main, anim) {
   check(/export function abortBoardFlip\(\): void \{\s*_flipping = false;/.test(anim),
     'boardFlip 必须提供 abortBoardFlip() 清除 _flipping');
+  assertModeSwitchPolicy();
   const sw = fnBody(rt, 'switchMode');
   check(/if \(isBoardFlipping\(\)\) abortBoardFlip\(\)/.test(sw), 'switchMode 必须先 if (isBoardFlipping()) abortBoardFlip() 解锁残留转场');
   const rec = fnBody(rt, 'recoverStuckTransition');
-  check(rec.includes('abortBoardFlip()') && rec.includes('this.transitioning = false'),
-    'recoverStuckTransition 必须自愈 _flipping 与 transitioning 残留标志');
+  check(rec.includes('planTransitionRecovery('), 'recoverStuckTransition 必须走自愈策略');
   check(sw.includes("this.hooks.resetSharedStage('mode-switch'")
     && fnBody(main, 'resetSharedStage').includes('resetSharedStageOnStage(')
     && read('src/render/stageReset.ts').includes('deps.animator.killAll(false'),
     'switchMode 必须走共享舞台单一复位契约清理旧补间');
   check(sw.includes('this.flipBusy = false') && sw.includes('this.aiBusy = false'),
     'switchMode 必须显式清 flipBusy / aiBusy（killAll 跳过 onComplete）');
-  check(sw.includes('if (wantFlip === this.active)'), 'switchMode 必须含 if (wantFlip === this.active) 同玩法点击＝重新开局');
+  check(sw.includes('isSameModeRestart(wantFlip, this.active)'), 'switchMode 必须走同玩法重新开局策略');
   check(sw.includes('this.resetLocalGame()') && sw.includes('this.hooks.resetXiangqiBoard()'),
     'switchMode 同玩法分支必须重建目标玩法棋盘');
   const init = fnBody(rt, 'initUI');
   check(init.includes("document.getElementById('btn-mode')") && !init.includes('flip-mode-select'),
     '玩法切换唯一入口为功能菜单按钮，联机面板下拉已删除');
-  check(fnBody(rt, 'requestModeSwitch').includes('this.recoverStuckTransition()'), 'requestModeSwitch 必须调用 recoverStuckTransition');
+  check(fnBody(rt, 'requestModeSwitch').includes('this.recoverStuckTransition()')
+    && rt.includes('canProposeModeSwitch(') && rt.includes('shouldReenterSwitch('),
+    'requestModeSwitch 必须调用 recoverStuckTransition 与联机协商前置门禁');
   check(!rt.includes("this.btnMode.addEventListener('click'"),
     '玩法按钮必须由全局菜单统一接线，玩法运行时不得自行抢绑');
   check(fnBody(main, 'doReset').includes('abortBoardFlip()'), 'doReset 必须解锁残留转场');
@@ -762,10 +801,23 @@ okNegative('负样本：切换玩法不解锁残留转场（永久无响应）�
   assert.notEqual(r, RT);
   assert.throws(() => assertSwitchResets(r, MAIN, FLIP_ANIM), /abortBoardFlip/);
 });
-okNegative('负样本：同玩法点击不重新开局必须被拒', () => {
-  const r = RT.replace("if (wantFlip === this.active) {", 'if (false) {');
-  assert.notEqual(r, RT);
-  assert.throws(() => assertSwitchResets(r, MAIN, FLIP_ANIM), /wantFlip === this\.active/);
+okNegative('负样本（注入）：同玩法点击不重新开局必须被拒', () => {
+  assert.throws(() => assertModeSwitchPolicy({
+    ...{ nextModeFromActive, planTransitionRecovery, canProposeModeSwitch, shouldReenterSwitch },
+    isSameModeRestart: () => false
+  }), /同玩法点击/);
+});
+okNegative('负样本（注入）：卡死转场不解锁 _flipping/transitioning 必须被拒', () => {
+  assert.throws(() => assertModeSwitchPolicy({
+    ...{ nextModeFromActive, isSameModeRestart, canProposeModeSwitch, shouldReenterSwitch },
+    planTransitionRecovery: () => ({ abortBoardFlip: false, clearTransitioning: false })
+  }), /自愈/);
+});
+okNegative('负样本（注入）：观战席/断链可发起玩法协商必须被拒', () => {
+  assert.throws(() => assertModeSwitchPolicy({
+    ...{ nextModeFromActive, planTransitionRecovery, isSameModeRestart, shouldReenterSwitch },
+    canProposeModeSwitch: () => ({ ok: true })
+  }), /观战席/);
 });
 
 okNegative('负样本：onSelect 调用 clearSelection 抹掉 input.selected 必须被拒', () => {

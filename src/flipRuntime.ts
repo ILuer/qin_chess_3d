@@ -41,6 +41,11 @@ import {
   buildFlipResignWire, shouldAcceptFlipResign, deriveResignEndReason,
   buildFlipGameOverInfo, planAfterAction, buildFlipNextWire
 } from './core/flip/endgameFlow.ts';
+// 阶段 2 / T-26：玩法切换 / 卡死转场自愈 / 联机协商前置门禁纯决策
+import {
+  nextModeFromActive, planTransitionRecovery, isSameModeRestart,
+  canProposeModeSwitch, shouldReenterSwitch
+} from './core/flip/modeSwitchPolicy.ts';
 
 export interface FlipRuntimeHooks {
   getSceneSys(): any;
@@ -217,8 +222,14 @@ export class FlipRuntime {
 
   /** 补间被 killAll / 终局 worldDt=0 冻结后，_flipping / transitioning 残留 ⇒ 自愈 */
   private recoverStuckTransition(): void {
-    if (isBoardFlipping() && !isBoardFlippingAlive()) abortBoardFlip();
-    if (this.transitioning && !isBoardFlipping() && !isBoardFoldAlive()) {
+    const plan = planTransitionRecovery({
+      transitioning: this.transitioning,
+      boardFlipping: isBoardFlipping(),
+      boardFlippingAlive: isBoardFlippingAlive(),
+      boardFoldAlive: isBoardFoldAlive()
+    });
+    if (plan.abortBoardFlip) abortBoardFlip();
+    if (plan.clearTransitioning) {
       this.transitioning = false;
       this.hooks.getInput()?.setEnabled?.(true);
     }
@@ -236,18 +247,21 @@ export class FlipRuntime {
 
   /** 全局菜单「玩法」按钮的唯一入口（本地直切 / 联机协商） */
   requestModeSwitch(): void {
-    const next: FlipMode = this.active ? 'xiangqi' : 'flip';
+    const next = nextModeFromActive(this.active);
     if (this.isNet()) {
       // 联机态：功能菜单的「玩法」按钮直接发起协商，浮层显示目标玩法 + 正在协商
-      if (!this.isLinkAlive()) { this.toast('连接已断开，无法发起玩法协商', 'warn'); return; }
-      if (this.hooks.getNet()?.undoPending) { this.toast('悔棋协商中，请先完成或撤销', 'warn'); return; }
-      if (this.hooks.getMySeat() === null) { this.toast('观战席不可发起玩法切换', 'warn'); return; }
+      const gate = canProposeModeSwitch({
+        linkAlive: this.isLinkAlive(),
+        undoPending: !!this.hooks.getNet()?.undoPending,
+        mySeat: this.hooks.getMySeat()
+      });
+      if (!gate.ok) { this.toast(gate.reason!, 'warn'); return; }
       this.showModeNegotiate(next, '正在协商……', false);
       this.proposeMode(next);
       return;
     }
     this.recoverStuckTransition();
-    if (this.transitioning) { this.toast('棋盘翻转中，请稍候', 'warn'); return; }
+    if (!shouldReenterSwitch(this.transitioning)) { this.toast('棋盘翻转中，请稍候', 'warn'); return; }
     this.setRequestedMode(next, false);
     void this.switchMode(next);
   }
@@ -289,7 +303,7 @@ export class FlipRuntime {
     //    keepRoutPose 让终局只交还世界时间但保住破败姿态（abort 延到换盘中点）。
     this.hooks.resetSharedStage('mode-switch', { forceKillBoardFlip: true, keepRoutPose: isEndgame });
     this.recoverStuckTransition();
-    if (this.transitioning) return;   // 真转场进行中，防重入
+    if (!shouldReenterSwitch(this.transitioning)) return;   // 真转场进行中，防重入
     const holder = this.hooks.getBoardGroup();
     const sceneSys = this.hooks.getSceneSys();
     if (!holder || !sceneSys) return;
@@ -302,7 +316,7 @@ export class FlipRuntime {
     this.hooks.getHud()?.hideGameOver?.();
 
     // 同玩法再点「玩法」＝重新开局（不静默无响应）
-    if (wantFlip === this.active) {
+    if (isSameModeRestart(wantFlip, this.active)) {
       this.requestedMode = target;
       this.hooks.onModeSwitchNetReset?.();
       if (wantFlip) this.resetLocalGame();
