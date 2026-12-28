@@ -87,7 +87,6 @@ export interface GameModeRuntime {
   readonly active: boolean;
   readonly transitioning: boolean;
   readonly requestedMode: GameModeId;
-  isNetGameInProgress(): boolean;
   hasPendingNegotiation(): boolean;
   hasVisibleNegotiateUI(): boolean;
   cancelNegotiations(): void;

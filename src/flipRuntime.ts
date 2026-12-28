@@ -62,7 +62,8 @@ const CHAIN_SEED_KEY = 'qin-flip-chain-seed-v1';
 
 function sideName(s: FlipSide): string { return s === 'r' ? '红方' : '黑方'; }
 
-export class FlipRuntime {
+export class FlipRuntime implements GameModeRuntime {
+  readonly id: GameModeId = 'flip';
   readonly hooks: FlipRuntimeHooks;
   /** 当前画面是否为陷棋（boot 默认 false） */
   active = false;

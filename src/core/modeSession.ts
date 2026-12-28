@@ -42,8 +42,11 @@ export interface ModeSession {
   handleWire?(text: string): boolean;
 }
 
+import type { GameModeRuntime } from './gameModeRuntime.ts';
+
 export class ModeRegistry {
   private readonly sessions: ModeSession[] = [];
+  private readonly runtimes = new Map<string, GameModeRuntime>();
 
   register(session: ModeSession): void {
     if (this.sessions.some(s => s.id === session.id)) {
@@ -52,13 +55,31 @@ export class ModeRegistry {
     this.sessions.push(session);
   }
 
+  /** 注册统一玩法运行时（与 ModeSession 同 id 对齐） */
+  registerRuntime(runtime: GameModeRuntime): void {
+    if (this.runtimes.has(runtime.id)) {
+      throw new Error(`GameModeRuntime 重复注册: ${runtime.id}`);
+    }
+    this.runtimes.set(runtime.id, runtime);
+  }
+
   /** 当前激活玩法；注册表为空时返回 null */
   active(): ModeSession | null {
     return this.sessions.find(s => s.isActive()) ?? null;
   }
 
+  /** 当前激活玩法对应的统一运行时（未注册返回 null） */
+  activeRuntime(): GameModeRuntime | null {
+    const active = this.active();
+    return active ? (this.runtimes.get(active.id) ?? null) : null;
+  }
+
   byId(id: string): ModeSession | undefined {
     return this.sessions.find(s => s.id === id);
+  }
+
+  runtimeById(id: string): GameModeRuntime | undefined {
+    return this.runtimes.get(id);
   }
 
   all(): readonly ModeSession[] {

@@ -31,6 +31,8 @@ import {
 import { createConsentDialog } from '../src/ui/consentDialog.ts';
 // 阶段 2d / T-48：统一玩法运行时 5 端口映射契约
 import { RUNTIME_PORTS } from '../src/core/gameModeRuntime.ts';
+// 阶段 2d / T-49：ModeRegistry 统一运行时注册行为
+import { ModeRegistry } from '../src/core/modeSession.ts';
 // 阶段 2 / T-26：切玩法 / 卡死转场自愈 / 联机协商前置门禁行为断言
 import {
   nextModeFromActive, planTransitionRecovery, isSameModeRestart,
@@ -1016,6 +1018,41 @@ okNegative('负样本（注入）：端口重复成员必须被拒', () => {
 okNegative('负样本（注入）：端口数超出 4–6 上限必须被拒', () => {
   const bad = { ...RUNTIME_PORTS, extra1: ['a'], extra2: ['b'] };
   assert.throws(() => assertRuntimePorts(bad), /4–6/);
+});
+
+// —— T-49 ModeRegistry ↔ GameModeRuntime：注册/激活跟随/重复拒绝 ——
+function assertRuntimeRegistry(makeRegistry = () => new ModeRegistry()) {
+  const reg = makeRegistry();
+  let flipActive = false;
+  const flipSession = { id: 'flip', label: '陷棋', isActive: () => flipActive, restart() {}, isNetGameInProgress: () => false, canNextGame: () => false, nextGame() {}, resign() {}, requestModeSwitch() {} };
+  const xiangqiSession = { ...flipSession, id: 'xiangqi', label: '象棋', isActive: () => !flipActive };
+  reg.register(flipSession);
+  reg.register(xiangqiSession);
+  const flipRt = { id: 'flip', active: false, transitioning: false, requestedMode: 'xiangqi', hasPendingNegotiation: () => false, hasVisibleNegotiateUI: () => false, cancelNegotiations() {}, handleWire() {}, requestModeSwitch() {}, resetLocalGame() {} };
+  reg.registerRuntime(flipRt);
+  check(reg.runtimeById('flip') === flipRt, 'runtimeById 须返回已注册运行时');
+  check(reg.runtimeById('xiangqi') === undefined, '未注册运行时不得凭空出现');
+  check(reg.activeRuntime() === null, '当前默认象棋未注册运行时，须为 null');
+  flipActive = true;
+  check(reg.activeRuntime() === flipRt, '激活陷棋后 activeRuntime 须跟随');
+  check(reg.active()?.id === 'flip', 'active session 须为 flip');
+  let dupRejected = false;
+  try { reg.registerRuntime(flipRt); } catch (e) { dupRejected = /重复注册/.test(String(e)); }
+  check(dupRejected, '重复运行时注册须被拒');
+}
+okPositive('T-49 ModeRegistry ↔ GameModeRuntime：注册/激活跟随/重复拒绝', () => assertRuntimeRegistry());
+okNegative('负样本（注入）：registerRuntime 不拒重复注册必须被拒', () => {
+  assert.throws(() => assertRuntimeRegistry(() => {
+    const reg = new ModeRegistry();
+    const orig = reg.registerRuntime.bind(reg);
+    return Object.assign(reg, { registerRuntime(r) { try { orig(r); } catch {} } });
+  }), /重复运行时注册须被拒/);
+});
+okNegative('负样本（注入）：activeRuntime 不跟随激活态必须被拒', () => {
+  assert.throws(() => assertRuntimeRegistry(() => {
+    const reg = new ModeRegistry();
+    return Object.assign(reg, { activeRuntime: () => null });
+  }), /activeRuntime 须跟随/);
 });
 
 console.log(`── 迷阵终局门禁：正样本 ${pos} / 负样本 ${neg} ──`);

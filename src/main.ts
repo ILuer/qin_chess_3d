@@ -864,6 +864,7 @@ function registerModeSessions(): void {
     doNetNextGameXiangqi,
     doResignXiangqi
   }, modeRegistry, document);
+  if (flipRuntime) modeRegistry.registerRuntime(flipRuntime);
 }
 
 function toggleAI(): void {
