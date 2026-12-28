@@ -27,6 +27,7 @@ import {
   initialBrokerProbes, mergeBrokerProgress, resolveLiveBroker,
   canRefreshBrokerMenu, withLiveTag
 } from '../src/net/brokerMenuPolicy.ts';
+import { createNetDiagnosticsView } from '../src/ui/hud/netDiagnosticsView.ts';
 
 let pass = 0, neg = 0;
 function ok(name, fn) {
@@ -319,8 +320,11 @@ ok('DOM 契约：快速建房区含信令下拉 + 重新测速按钮 + 提示，
   const qrPos = html.indexOf('id="net-qr-box"');
   assert.ok(selectPos < qrPos, '下拉应排在二维码之前（先选节点再出码）');
   const hud = readFileSync(process.cwd() + '/src/ui/hud.ts', 'utf8');
+  const diagView = readFileSync(process.cwd() + '/src/ui/hud/netDiagnosticsView.ts', 'utf8');
   assert.ok(hud.includes('setBrokerMenu'), 'HUD 需提供 setBrokerMenu');
-  assert.ok(hud.includes("document.createElement('option')"), '选项必须用 DOM API 创建');
+  assert.ok(hud.includes('createNetDiagnosticsView') && hud.includes('this.netDiagnosticsView.setBrokerMenu'),
+    'HUD 需委托 netDiagnosticsView 渲染信令菜单');
+  assert.ok(diagView.includes("document.createElement('option')"), '选项必须用 DOM API 创建');
   assert.ok(hud.includes('onNetBrokerSelect') && hud.includes('onNetSignalProbe'), 'HUD 需派发选择/测速回调');
 });
 
@@ -380,5 +384,315 @@ okNeg('neg: 非实测节点也标「实测在线」必须被拒', () => {
     withLiveTag: (label) => `● ${label} · 实测在线` };
   assert.throws(() => assertBrokerMenuFlow(leaky), /非实测节点/);
 });
+
+// ── T-41 · netDiagnosticsView 信令节点菜单 / 前置检测行为门禁（正样本 / 注入式负样本） ──
+console.log('── T-41 · netDiagnosticsView 行为门禁（正样本 / 注入式负样本） ──');
+
+const T41 = 'T-41 ';
+
+/** 极简 DOM 桩：只实现视图实际用到的节点 API，零浏览器 / 零网络。 */
+function t41Node(tag) {
+  const n = {
+    tag,
+    textContent: '',
+    className: '',
+    hidden: false,
+    disabled: false,
+    selectedIndex: 0,
+    attrs: {},
+    classes: new Set(),
+    children: [],
+    get firstChild() { return this.children[0] || null; },
+    appendChild(c) { c.parent = this; this.children.push(c); return c; },
+    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); return c; },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k] ?? null; },
+    classList: {
+      add: (c) => n.classes.add(c),
+      remove: (c) => n.classes.delete(c),
+      contains: (c) => n.classes.has(c)
+    }
+  };
+  return n;
+}
+function t41Option() {
+  const o = t41Node('option');
+  let sel = false;
+  Object.defineProperty(o, 'selected', {
+    get() { return sel; },
+    set(v) {
+      sel = !!v;
+      if (v && o.parent) {
+        const i = o.parent.children.indexOf(o);
+        if (i >= 0) o.parent.selectedIndex = i;
+      }
+    }
+  });
+  return o;
+}
+function t41Select() {
+  const s = t41Node('select');
+  const baseAppend = s.appendChild.bind(s);
+  s.appendChild = (c) => {
+    baseAppend(c);
+    if (c.tag === 'option' && c.selected) s.selectedIndex = s.children.length - 1;
+    return c;
+  };
+  Object.defineProperty(s, 'value', {
+    get() { return s.children[s.selectedIndex]?.value || ''; },
+    set(v) { const i = s.children.findIndex(o => o.value === v); if (i >= 0) s.selectedIndex = i; }
+  });
+  return s;
+}
+const t41RealDoc = globalThis.document;
+const t41RealSetTimeout = globalThis.setTimeout;
+const t41RealClearTimeout = globalThis.clearTimeout;
+globalThis.document = { createElement: (tag) => tag === 'option' ? t41Option() : t41Node(tag) };
+
+/** 同步接管 setTimeout/clearTimeout，断言 5200ms 计时与旧计时清空，不产生真实定时器。 */
+function t41WithFakeTimers(fn) {
+  const timers = [], cleared = [];
+  globalThis.setTimeout = (cb, ms) => { timers.push({ cb, ms }); return timers.length; };
+  globalThis.clearTimeout = (id) => { cleared.push(id); };
+  try { return fn({ timers, cleared }); }
+  finally { globalThis.setTimeout = t41RealSetTimeout; globalThis.clearTimeout = t41RealClearTimeout; }
+}
+
+function t41Harness(over = {}) {
+  const live = {
+    netPreflight: t41Node('div'), pfItems: t41Node('div'), pfSummary: t41Node('div'),
+    pfTimer: null,
+    netSignalSelect: t41Select(), btnNetSignalProbe: t41Node('button'), netSignalHint: t41Node('span')
+  };
+  const rec = { hideCalls: 0, pfTimerWrites: 0 };
+  const base = {
+    getNetPreflight: () => live.netPreflight,
+    getPfItems: () => live.pfItems,
+    getPfSummary: () => live.pfSummary,
+    getPfTimer: () => live.pfTimer,
+    setPfTimer: (t) => { live.pfTimer = t; rec.pfTimerWrites++; },
+    hidePreflight: () => {
+      rec.hideCalls++;
+      if (live.pfTimer != null) { clearTimeout(live.pfTimer); live.pfTimer = null; }
+    },
+    getNetSignalSelect: () => live.netSignalSelect,
+    getBtnNetSignalProbe: () => live.btnNetSignalProbe,
+    getNetSignalHint: () => live.netSignalHint
+  };
+  const deps = { ...base, ...(over.deps || {}) };
+  return { live, rec, deps, view: createNetDiagnosticsView(deps) };
+}
+
+/**
+ * 同一判据函数：正样本全项通过；注入式负样本喂坏 deps 必须报警。
+ * 覆盖：空态 option、选中与 selectedIndex 回退、locked/probing 锁定、
+ *       preflight 条目与结论淡出、5200ms 计时、getter 跟随可变局部。
+ */
+function assertNetDiagnosticsViewContract(h) {
+  const { view, live, rec } = h;
+  t41WithFakeTimers(({ timers, cleared }) => {
+    // ① 空态 option + 默认按钮/提示
+    view.setBrokerMenu([], null);
+    const sel = live.netSignalSelect;
+    assert.equal(sel.children.length, 1, T41 + '空态 option');
+    assert.equal(sel.children[0].tag, 'option', T41 + '空态 option');
+    assert.equal(sel.children[0].value, '', T41 + '空态 option');
+    assert.equal(sel.children[0].textContent, '暂无可用节点', T41 + '空态 option');
+    assert.equal(sel.disabled, false, T41 + 'locked/probing 锁定');
+    assert.equal(live.btnNetSignalProbe.disabled, false, T41 + 'locked/probing 锁定');
+    assert.equal(live.btnNetSignalProbe.textContent, '重新测速', T41 + 'locked/probing 锁定');
+    assert.equal(live.netSignalHint.textContent, '', T41 + 'locked/probing 锁定');
+
+    // ② 逐项 option + selectedUrl 选中
+    const items = [
+      { url: 'wss://cn/mqtt', label: '国内主 · 42ms 优' },
+      { url: 'wss://us/mqtt', label: '备用 · 180ms 良' }
+    ];
+    view.setBrokerMenu(items, 'wss://us/mqtt', { hint: '快检完成' });
+    assert.equal(sel.children.length, 2, T41 + '逐项 option');
+    assert.deepEqual(sel.children.map(o => [o.value, o.textContent]), [
+      ['wss://cn/mqtt', '国内主 · 42ms 优'], ['wss://us/mqtt', '备用 · 180ms 良']
+    ], T41 + '逐项 option');
+    assert.equal(sel.children[1].selected, true, T41 + '选中与 selectedIndex 回退');
+    assert.equal(sel.value, 'wss://us/mqtt', T41 + '选中与 selectedIndex 回退');
+    assert.equal(live.netSignalHint.textContent, '快检完成', T41 + 'locked/probing 锁定');
+
+    // ③ selectedUrl 不在列表 → selectedIndex = 0 回退
+    view.setBrokerMenu(items, 'wss://missing/mqtt');
+    assert.equal(sel.selectedIndex, 0, T41 + '选中与 selectedIndex 回退');
+    assert.equal(sel.value, 'wss://cn/mqtt', T41 + '选中与 selectedIndex 回退');
+
+    // ④ locked / probing 锁定
+    view.setBrokerMenu(items, 'wss://cn/mqtt', { locked: true, hint: '建房后锁定' });
+    assert.equal(sel.disabled, true, T41 + 'locked/probing 锁定');
+    assert.equal(live.btnNetSignalProbe.disabled, true, T41 + 'locked/probing 锁定');
+    assert.equal(live.btnNetSignalProbe.textContent, '重新测速', T41 + 'locked/probing 锁定');
+    assert.equal(live.netSignalHint.textContent, '建房后锁定', T41 + 'locked/probing 锁定');
+    view.setBrokerMenu(items, 'wss://cn/mqtt', { probing: true, hint: '测速中' });
+    assert.equal(sel.disabled, false, T41 + 'locked/probing 锁定');
+    assert.equal(live.btnNetSignalProbe.disabled, true, T41 + 'locked/probing 锁定');
+    assert.equal(live.btnNetSignalProbe.textContent, '测速中…', T41 + 'locked/probing 锁定');
+
+    // ⑤ setPreflight 逐项进度（conclusion = null）
+    const checks = [
+      { key: 'ws', label: '信令连接', state: 'ok', detail: '42ms' },
+      { key: 'ice', label: 'ICE 连通', state: 'warn', detail: '检测中' }
+    ];
+    view.setPreflight(checks, null);
+    assert.equal(live.pfItems.children.length, 2, T41 + 'preflight 条目与结论淡出');
+    for (let i = 0; i < checks.length; i++) {
+      const row = live.pfItems.children[i];
+      assert.equal(row.className, 'pf-item', T41 + 'preflight 条目与结论淡出');
+      assert.equal(row.getAttribute('data-state'), checks[i].state, T41 + 'preflight 条目与结论淡出');
+      assert.deepEqual(row.children.map(c => c.className), ['pf-dot', 'pf-label', 'pf-detail'], T41 + 'preflight 条目与结论淡出');
+      assert.equal(row.children[1].textContent, checks[i].label + '：', T41 + 'preflight 条目与结论淡出');
+      assert.equal(row.children[2].textContent, checks[i].detail, T41 + 'preflight 条目与结论淡出');
+    }
+    assert.equal(live.pfSummary.hidden, true, T41 + 'preflight 条目与结论淡出');
+    assert.equal(live.netPreflight.classes.has('is-open'), true, T41 + 'preflight 条目与结论淡出');
+    assert.equal(live.netPreflight.getAttribute('aria-hidden'), 'false', T41 + 'preflight 条目与结论淡出');
+    assert.equal(live.pfTimer, null, T41 + '5200ms 计时');
+
+    // ⑥ 结论 + 5200ms 计时 + 清空旧 _pfTimer + 自动淡出回调
+    view.setPreflight(checks, { verdict: 'ok', headline: '前置检测通过', advice: '可以建房' });
+    assert.equal(live.pfSummary.hidden, false, T41 + 'preflight 条目与结论淡出');
+    assert.equal(live.pfSummary.getAttribute('data-verdict'), 'ok', T41 + 'preflight 条目与结论淡出');
+    assert.equal(live.pfSummary.children.length, 2, T41 + 'preflight 条目与结论淡出');
+    assert.equal(live.pfSummary.children[0].textContent, '前置检测通过', T41 + 'preflight 条目与结论淡出');
+    assert.equal(live.pfSummary.children[1].className, 'pf-advice', T41 + 'preflight 条目与结论淡出');
+    assert.equal(live.pfSummary.children[1].textContent, '可以建房', T41 + 'preflight 条目与结论淡出');
+    assert.equal(timers.length, 1, T41 + '5200ms 计时');
+    assert.equal(timers[0].ms, 5200, T41 + '5200ms 计时');
+    assert.equal(rec.pfTimerWrites, 1, T41 + '5200ms 计时');
+    const firstTimer = live.pfTimer;
+    timers[0].cb();
+    assert.equal(rec.hideCalls, 1, T41 + 'preflight 条目与结论淡出');
+    assert.equal(cleared.includes(firstTimer), true, T41 + '5200ms 计时');
+
+    // ⑦ 新结论重置计时并清空旧条目
+    view.setPreflight([], { verdict: 'fail', headline: '前置检测未通过', advice: '' });
+    assert.equal(timers.length, 2, T41 + '5200ms 计时');
+    assert.equal(timers[1].ms, 5200, T41 + '5200ms 计时');
+    assert.equal(live.pfItems.children.length, 0, T41 + 'preflight 条目与结论淡出');
+    assert.equal(live.pfSummary.children.length, 1, T41 + 'preflight 条目与结论淡出');
+
+    // ⑧ getter 跟随可变局部（无构造快照）：换全部 DOM 与 pfTimer 后写入新对象
+    const fresh = {
+      netPreflight: t41Node('div'), pfItems: t41Node('div'), pfSummary: t41Node('div'),
+      netSignalSelect: t41Select(), btnNetSignalProbe: t41Node('button'), netSignalHint: t41Node('span')
+    };
+    const old = { ...live };
+    Object.assign(live, fresh);
+    live.pfTimer = null;
+    view.setBrokerMenu(items, 'wss://cn/mqtt', { hint: 'LIVE' });
+    view.setPreflight(checks, { verdict: 'live', headline: 'LIVE', advice: '' });
+    assert.equal(live.netSignalSelect.children.length, 2, T41 + 'deps getter 跟随可变局部（无构造快照）');
+    assert.equal(live.btnNetSignalProbe.textContent, '重新测速', T41 + 'deps getter 跟随可变局部（无构造快照）');
+    assert.equal(live.netSignalHint.textContent, 'LIVE', T41 + 'deps getter 跟随可变局部（无构造快照）');
+    assert.equal(live.pfItems.children.length, 2, T41 + 'deps getter 跟随可变局部（无构造快照）');
+    assert.equal(live.pfSummary.getAttribute('data-verdict'), 'live', T41 + 'deps getter 跟随可变局部（无构造快照）');
+    assert.equal(live.netPreflight.getAttribute('aria-hidden'), 'false', T41 + 'deps getter 跟随可变局部（无构造快照）');
+    assert.equal(old.netSignalHint.textContent, '测速中', T41 + 'deps getter 跟随可变局部（无构造快照）');
+    assert.equal(old.pfItems.children.length, 0, T41 + 'deps getter 跟随可变局部（无构造快照）');
+    assert.equal(old.pfSummary.getAttribute('data-verdict'), 'fail', T41 + 'deps getter 跟随可变局部（无构造快照）');
+    timers.at(-1).cb();
+    assert.equal(rec.hideCalls, 2, T41 + 'deps getter 跟随可变局部（无构造快照）');
+  });
+}
+
+ok('T-41 正样本 1 · 全项契约通过（空态/逐项 option、选中与回退、locked/probing、preflight 条目/结论、5200ms 计时、getter）', () => {
+  assertNetDiagnosticsViewContract(t41Harness());
+});
+
+ok('T-41 正样本 2 · 全部 DOM 节点缺失时 no-op 降级，不抛错也不写计时', () => {
+  t41WithFakeTimers(({ timers }) => {
+    const h = t41Harness();
+    h.live.netPreflight = null; h.live.pfItems = null; h.live.pfSummary = null;
+    h.live.netSignalSelect = null; h.live.btnNetSignalProbe = null; h.live.netSignalHint = null;
+    h.view.setBrokerMenu([{ url: 'wss://a', label: 'A' }], 'wss://a', { locked: true, probing: true });
+    h.view.setPreflight([{ key: 'a', label: 'A', state: 'ok', detail: '1' }],
+      { verdict: 'ok', headline: 'ok', advice: '' });
+    assert.equal(timers.length, 0, T41 + '5200ms 计时');
+    assert.equal(h.rec.hideCalls, 0, T41 + 'preflight 条目与结论淡出');
+    assert.equal(h.live.pfTimer, null, T41 + '5200ms 计时');
+  });
+});
+
+ok('T-41 正样本 3 · 部分 DOM 缺失（按钮/提示/select）安全跳过，下拉与浮层照常更新', () => {
+  const h = t41Harness();
+  h.live.btnNetSignalProbe = null;
+  h.live.netSignalHint = null;
+  h.view.setBrokerMenu([], null, { locked: true, probing: true, hint: '忽略' });
+  assert.equal(h.live.netSignalSelect.children.length, 1, T41 + '空态 option');
+  assert.equal(h.live.netSignalSelect.disabled, true, T41 + 'locked/probing 锁定');
+  h.view.setPreflight([{ key: 'a', label: 'A', state: 'ok', detail: '1' }], null);
+  assert.equal(h.live.pfItems.children.length, 1, T41 + 'preflight 条目与结论淡出');
+});
+
+ok('T-41 正样本 4 · getter 跟随可变局部（无构造快照）：换 DOM/状态局部后同一判据仍成立', () => {
+  const h1 = t41Harness(), h2 = t41Harness();
+  let current = h1.live;
+  const dynDeps = {
+    getNetPreflight: () => current.netPreflight,
+    getPfItems: () => current.pfItems,
+    getPfSummary: () => current.pfSummary,
+    getPfTimer: () => current.pfTimer,
+    setPfTimer: (t) => { current.pfTimer = t; h2.rec.pfTimerWrites++; },
+    hidePreflight: () => {
+      h2.rec.hideCalls++;
+      if (current.pfTimer != null) { clearTimeout(current.pfTimer); current.pfTimer = null; }
+    },
+    getNetSignalSelect: () => current.netSignalSelect,
+    getBtnNetSignalProbe: () => current.btnNetSignalProbe,
+    getNetSignalHint: () => current.netSignalHint
+  };
+  const view = createNetDiagnosticsView(dynDeps);
+  current = h2.live;
+  assertNetDiagnosticsViewContract({ live: h2.live, rec: h2.rec, deps: dynDeps, view });
+  assert.equal(h1.rec.hideCalls, 0, T41 + 'deps getter 跟随可变局部（无构造快照）');
+  assert.equal(h1.live.netSignalHint.textContent, '', T41 + 'deps getter 跟随可变局部（无构造快照）');
+});
+
+// 注入式负样本：坏 deps / 坏 DOM 策略喂给同一个 assertNetDiagnosticsViewContract，证明判据会报警
+ok('T-41 注入式负样本 1 · 快照式坏 getNetSignalSelect 被 getter 判据拒绝', () => {
+  const h = t41Harness();
+  const snapshot = h.live.netSignalSelect;
+  h.deps.getNetSignalSelect = () => snapshot;
+  assert.throws(() => assertNetDiagnosticsViewContract(h), /T-41 deps getter 跟随可变局部（无构造快照）/);
+});
+
+ok('T-41 注入式负样本 2 · 坏 setPfTimer（空转）被 5200ms 计时判据拒绝', () => {
+  assert.throws(
+    () => assertNetDiagnosticsViewContract(t41Harness({ deps: { setPfTimer: () => {} } })),
+    /T-41 5200ms 计时/
+  );
+});
+
+ok('T-41 注入式负样本 3 · 坏 hidePreflight（空转）被结论淡出判据拒绝', () => {
+  assert.throws(
+    () => assertNetDiagnosticsViewContract(t41Harness({ deps: { hidePreflight: () => {} } })),
+    /T-41 (preflight 条目与结论淡出|5200ms 计时|deps getter 跟随可变局部（无构造快照）)/
+  );
+});
+
+ok('T-41 注入式负样本 4 · 坏策略 getPfSummary（恒 null）被结论判据拒绝', () => {
+  assert.throws(
+    () => assertNetDiagnosticsViewContract(t41Harness({ deps: { getPfSummary: () => null } })),
+    /T-41 preflight 条目与结论淡出/
+  );
+});
+
+ok('T-41 注入式负样本 5 · 坏 DOM 策略（createElement 不产 option）被 DOM API 判据拒绝', () => {
+  const realCreate = globalThis.document.createElement;
+  globalThis.document.createElement = () => t41Node('div');
+  try {
+    assert.throws(() => assertNetDiagnosticsViewContract(t41Harness()), /T-41 空态 option/);
+  } finally {
+    globalThis.document.createElement = realCreate;
+  }
+});
+
+if (t41RealDoc === undefined) delete globalThis.document;
+else globalThis.document = t41RealDoc;
 
 console.log(`\n✓ check-serviceprobe 通过：${pass} passed / ${neg} neg passed`);

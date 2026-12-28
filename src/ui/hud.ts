@@ -23,6 +23,7 @@ import { createChatMessageView } from './chat/chatMessageView.ts';
 import { createChatControls } from './chat/chatControls.ts';
 import { createDanmakuView } from './chat/danmakuView.ts';
 import { createVaultPanel } from './hud/vaultPanel.ts';
+import { createNetDiagnosticsView } from './hud/netDiagnosticsView.ts';
 import { $, $$, isMobileLayout, prefersReducedMotion } from './dom.ts';
 
 /** 规则速查（Windex：一句话说清每个子怎么走） */
@@ -445,6 +446,7 @@ export class HUD {
   private readonly chatControls: ReturnType<typeof createChatControls>;
   private readonly danmakuView: ReturnType<typeof createDanmakuView>;
   private readonly vaultPanel: ReturnType<typeof createVaultPanel>;
+  private readonly netDiagnosticsView: ReturnType<typeof createNetDiagnosticsView>;
   _imDanmakuOn: boolean;
   _netPrimaryDisabledByPhase: boolean; // setNetBusy(false) 时据此恢复，不覆盖阶段禁用态
   /** T-005：码交互浮层（发码/贴码/复制全在此闭环，主面板只留昵称与交互入口） */
@@ -764,6 +766,18 @@ export class HUD {
     this._netPrimaryDisabledByPhase = false;
     this._toasts = [];
     this._pfTimer = null;
+    // T-41：信令节点菜单 / 前置检测视图；全部通过 getter/回调实时跟随 hud 可变局部，不快照 DOM。
+    this.netDiagnosticsView = createNetDiagnosticsView({
+      getNetPreflight: () => this.netPreflight,
+      getPfItems: () => this.pfItems,
+      getPfSummary: () => this.pfSummary,
+      getPfTimer: () => this._pfTimer,
+      setPfTimer: (t) => { this._pfTimer = t; },
+      hidePreflight: () => this.hidePreflight(),
+      getNetSignalSelect: () => this.netSignalSelect,
+      getBtnNetSignalProbe: () => this.btnNetSignalProbe,
+      getNetSignalHint: () => this.netSignalHint
+    });
     this._timerStart = 0;
     this._timerRunning = false;
     this._lastTurnSide = null;
@@ -1254,50 +1268,7 @@ export class HUD {
    */
   setPreflight(checks: Array<{ key: string, label: string, state: string, detail: string }>,
     conclusion: { verdict: string, headline: string, advice: string } | null = null): void {
-    if (!this.netPreflight || !this.pfItems || !this.pfSummary) return;
-    if (this._pfTimer != null) { clearTimeout(this._pfTimer); this._pfTimer = null; }
-
-    // 清空旧条目（DOM API）
-    while (this.pfItems.firstChild) this.pfItems.removeChild(this.pfItems.firstChild);
-    for (const c of checks) {
-      const row = document.createElement('div');
-      row.className = 'pf-item';
-      row.setAttribute('data-state', c.state);
-      const dot = document.createElement('span');
-      dot.className = 'pf-dot';
-      const label = document.createElement('span');
-      label.className = 'pf-label';
-      label.textContent = `${c.label}：`;
-      const detail = document.createElement('span');
-      detail.className = 'pf-detail';
-      detail.textContent = c.detail;
-      row.appendChild(dot); row.appendChild(label); row.appendChild(detail);
-      this.pfItems.appendChild(row);
-    }
-
-    const summary = this.pfSummary as HTMLElement;
-    while (summary.firstChild) summary.removeChild(summary.firstChild);
-    if (conclusion) {
-      summary.hidden = false;
-      summary.setAttribute('data-verdict', conclusion.verdict);
-      const head = document.createElement('span');
-      head.textContent = conclusion.headline;
-      summary.appendChild(head);
-      if (conclusion.advice) {
-        const advice = document.createElement('span');
-        advice.className = 'pf-advice';
-        advice.textContent = conclusion.advice;
-        summary.appendChild(advice);
-      }
-      // 结论展示数秒后自动淡出，不常驻占屏
-      this._pfTimer = setTimeout(() => this.hidePreflight(), 5200);
-    } else {
-      summary.hidden = true;
-    }
-
-    const el = this.netPreflight as HTMLElement;
-    el.classList.add('is-open');
-    el.setAttribute('aria-hidden', 'false');
+    this.netDiagnosticsView.setPreflight(checks, conclusion);
   }
 
   hidePreflight(): void {
@@ -1818,30 +1789,7 @@ export class HUD {
   setBrokerMenu(items: Array<{ url: string, label: string }>, selectedUrl: string | null, opts: {
     locked?: boolean; hint?: string; probing?: boolean
   } = {}): void {
-    if (!this.netSignalSelect) return;
-    const sel = this.netSignalSelect as HTMLSelectElement;
-    // 清空旧选项（DOM API）
-    while (sel.firstChild) sel.removeChild(sel.firstChild);
-    if (!items.length) {
-      const o = document.createElement('option');
-      o.value = ''; o.textContent = '暂无可用节点';
-      sel.appendChild(o);
-    } else {
-      for (const it of items) {
-        const o = document.createElement('option');
-        o.value = it.url;
-        o.textContent = it.label;
-        if (it.url === selectedUrl) o.selected = true;
-        sel.appendChild(o);
-      }
-      if (selectedUrl && sel.value !== selectedUrl) sel.selectedIndex = 0;
-    }
-    sel.disabled = !!opts.locked;
-    if (this.btnNetSignalProbe) {
-      (this.btnNetSignalProbe as HTMLButtonElement).disabled = !!opts.locked || !!opts.probing;
-      (this.btnNetSignalProbe as HTMLButtonElement).textContent = opts.probing ? '测速中…' : '重新测速';
-    }
-    if (this.netSignalHint) (this.netSignalHint as HTMLElement).textContent = opts.hint || '';
+    this.netDiagnosticsView.setBrokerMenu(items, selectedUrl, opts);
   }
 
   private copyRoomLink(): void {
