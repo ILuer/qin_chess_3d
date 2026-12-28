@@ -29,6 +29,8 @@ import {
 } from '../src/core/flip/wiringPolicy.ts';
 // 阶段 2d / T-47：ConsentDialog 协商浮层行为断言
 import { createConsentDialog } from '../src/ui/consentDialog.ts';
+// 阶段 2d / T-48：统一玩法运行时 5 端口映射契约
+import { RUNTIME_PORTS } from '../src/core/gameModeRuntime.ts';
 // 阶段 2 / T-26：切玩法 / 卡死转场自愈 / 联机协商前置门禁行为断言
 import {
   nextModeFromActive, planTransitionRecovery, isSameModeRestart,
@@ -987,6 +989,33 @@ okNegative('负样本（注入）：接受/拒绝按钮不派发回调必须被�
       globalThis.document.getElementById('btn-mode-negotiate-accept').listeners.click = () => {};
     } };
   }), /派发一次回调/);
+});
+
+// —— T-48 统一玩法运行时：27 hook → 5 端口（结构兼容，调用点零改动） ——
+function assertRuntimePorts(ports = RUNTIME_PORTS, factory = createFlipRuntimeHooks) {
+  const names = Object.keys(ports);
+  check(names.length >= 4 && names.length <= 6, '端口数须在 4–6 之间');
+  const flat = names.flatMap(k => ports[k]);
+  check(new Set(flat).size === flat.length, '端口成员不得重复');
+  check(flat.length === 27, '须恰好覆盖 27 个 hook');
+  const hooks = factory(makeHookShell().shell);
+  const missing = flat.filter(k => typeof hooks[k] !== 'function');
+  check(missing.length === 0, '5 端口成员须在 hooks 工厂返回对象中全部可用，缺=' + missing.join(','));
+  check(Object.keys(hooks).length === flat.length, 'hooks 工厂不得引入端口外成员');
+}
+okPositive('T-48 统一玩法运行时：27 hook 收为 5 端口且与工厂同构', () => assertRuntimePorts());
+okNegative('负样本（注入）：端口漏掉一个 hook 必须被拒', () => {
+  const bad = Object.fromEntries(Object.entries(RUNTIME_PORTS)
+    .map(([k, v], i) => [k, i === 0 ? v.slice(0, -1) : v]));
+  assert.throws(() => assertRuntimePorts(bad), /27 个 hook/);
+});
+okNegative('负样本（注入）：端口重复成员必须被拒', () => {
+  const bad = { ...RUNTIME_PORTS, ui: [...RUNTIME_PORTS.ui, RUNTIME_PORTS.stage[0]] };
+  assert.throws(() => assertRuntimePorts(bad), /不得重复/);
+});
+okNegative('负样本（注入）：端口数超出 4–6 上限必须被拒', () => {
+  const bad = { ...RUNTIME_PORTS, extra1: ['a'], extra2: ['b'] };
+  assert.throws(() => assertRuntimePorts(bad), /4–6/);
 });
 
 console.log(`── 迷阵终局门禁：正样本 ${pos} / 负样本 ${neg} ──`);

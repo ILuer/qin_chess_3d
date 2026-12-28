@@ -38,6 +38,8 @@ import { checkUndoFloor, maxUndoSteps } from './core/flip/undo.ts';
 import { DEFAULT_MODE_ID, normalizeMode, type GameModeId } from './core/defaultMode.ts';
 // 阶段 2d / T-47：联机玩法协商浮层 DOM 归位 ui 层
 import { createConsentDialog, type ConsentDialog } from './ui/consentDialog.ts';
+// 阶段 2d / T-48：统一玩法运行时 5 端口契约
+import type { StagePort, CombatPort, NetPort, AiPort, UiPort, GameModeRuntime } from './core/gameModeRuntime.ts';
 // G-03 / T-21：终局/认输/重开/第二回合纯策略（行为断言取代源码文本扫描）
 import {
   buildFlipResignWire, shouldAcceptFlipResign, deriveResignEndReason,
@@ -49,45 +51,8 @@ import {
   canProposeModeSwitch, shouldReenterSwitch
 } from './core/flip/modeSwitchPolicy.ts';
 
-export interface FlipRuntimeHooks {
-  getSceneSys(): any;
-  getBoardGroup(): any;       // sceneSys.boardGroup（翻转容器）
-  getEffects(): any;
-  getHud(): any;
-  getInput(): any;
-  getNet(): any;
-  getNetModeRole(): 'host' | 'guest' | 'spectator' | null;
-  getMySeat(): 'host' | 'guest' | null;
-  getSeatColor(seat: 'host' | 'guest'): FlipSide;
-  getAiEnabled(): boolean;
-  getDifficulty(): number;
-  getHumanSide(): string;
-  sendPeer(text: string): boolean;
-  fanoutSpectators(text: string): void;
-  /** 传入缓存的象棋棋子网格时复挂，不重建（消除切回卡顿）；缺省首次构建 */
-  resetXiangqiBoard(cachedPieceNodes?: any[]): void;
-  /** 象棋是否处于初始 32 子（否则首次缓存前需归位，避免缓存到残局） */
-  isXiangqiInitial(): boolean;
-  /** 离开象棋前是否终局态（决定棋子退场用「残存破败原地消散」还是「飞起消隐」） */
-  isXiangqiEndgame(): boolean;
-  /** 共享舞台单一复位契约：演出/输入/AI/特效/终局标志/棋子表现一次性归零 */
-  resetSharedStage(reason: string, opts?: { forceKillBoardFlip?: boolean; keepRoutPose?: boolean }): void;
-  /** 离开象棋时只摘 pieceMeshes 引用，不 dispose（网格由 xiangqiCache 持有） */
-  clearXiangqiVisualCache(): void;
-  syncControls(): void;
-  onGameOver(info: any): void;
-  onGameReset(): void;
-  /** 全面沿用象棋 CombatDirector 走子/吃子演出（步态、接近、击打、消散） */
-  playCombatMove(move: FlipMove, movingMesh: any, captureMesh: any, onComplete: () => void): void;
-  /** 全面沿用象棋 RoutSequence 溃散终局演出 */
-  playRoutEnd(winner: FlipSide, onComplete: () => void): void;
-  /** 切玩法前中止终局演出（其 worldDt=0 会冻结棋盘翻转补间） */
-  abortRout(): void;
-  /** 联机态是否「对局进行中」（已落子且未终局）——仅此时禁止切玩法 */
-  isNetGameInProgress(): boolean;
-  /** 联机切玩法后清理旧玩法的悔棋挂起 / 队列 / 战绩摘要 */
-  onModeSwitchNetReset(): void;
-}
+// 阶段 2d / T-48：27 hook 按职责收为 5 端口（结构兼容，调用点零改动）
+export interface FlipRuntimeHooks extends StagePort, CombatPort, NetPort, AiPort, UiPort {}
 
 type Snapshot = { board: FlipBoard; captured: FlipPiece[]; sideToMove: FlipSide; actions: FlipAction[] };
 type FlipEndReason = { winner: FlipSide; loser: FlipSide; by: 'rout' | 'resign' };
