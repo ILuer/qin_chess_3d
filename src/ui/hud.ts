@@ -24,6 +24,7 @@ import { createChatControls } from './chat/chatControls.ts';
 import { createDanmakuView } from './chat/danmakuView.ts';
 import { createVaultPanel } from './hud/vaultPanel.ts';
 import { createNetDiagnosticsView } from './hud/netDiagnosticsView.ts';
+import { createQuickRoomView } from './hud/quickRoomView.ts';
 import { $, $$, isMobileLayout, prefersReducedMotion } from './dom.ts';
 
 /** 规则速查（Windex：一句话说清每个子怎么走） */
@@ -243,6 +244,7 @@ export class HUD {
   private readonly danmakuView: ReturnType<typeof createDanmakuView>;
   private readonly vaultPanel: ReturnType<typeof createVaultPanel>;
   private readonly netDiagnosticsView: ReturnType<typeof createNetDiagnosticsView>;
+  private readonly quickRoomView: ReturnType<typeof createQuickRoomView>;
   _imDanmakuOn: boolean;
   _netPrimaryDisabledByPhase: boolean; // setNetBusy(false) 时据此恢复，不覆盖阶段禁用态
   /** T-005：码交互浮层（发码/贴码/复制全在此闭环，主面板只留昵称与交互入口） */
@@ -573,6 +575,21 @@ export class HUD {
       getNetSignalSelect: () => this.netSignalSelect,
       getBtnNetSignalProbe: () => this.btnNetSignalProbe,
       getNetSignalHint: () => this.netSignalHint
+    });
+    // T-43：快速房间（二维码/链接/角色切换）视图；全部通过 getter/回调实时跟随 hud 可变局部，不快照 DOM。
+    this.quickRoomView = createQuickRoomView({
+      getNetQuick: () => this.netQuick,
+      getNetRoomRole: () => this.netRoomRole,
+      getBtnNetRoomGuest: () => this.btnNetRoomGuest,
+      getBtnNetRoomSpectator: () => this.btnNetRoomSpectator,
+      getNetQrBox: () => this.netQrBox,
+      getNetQrImg: () => this.netQrImg,
+      getNetQrHint: () => this.netQrHint,
+      getNetLinkField: () => this.netLinkField,
+      getNetLink: () => this.netLink,
+      getBtnNetQuick: () => this.btnNetQuick,
+      getRoomRole: () => this._roomRole,
+      setRoomRole: (role) => { this._roomRole = role; }
     });
     this._timerStart = 0;
     this._timerRunning = false;
@@ -1541,40 +1558,7 @@ export class HUD {
    * qrDataUrl 为 null 时表示紧凑码过长降级为纯链接。
    */
   setQuickRoom(s: { visible: boolean; qrDataUrl?: string | null; link?: string | null; status?: string; quickEnabled?: boolean; role?: 'guest' | 'spectator' }): void {
-    if (!this.netQuick) return;
-    (this.netQuick as HTMLElement).hidden = !s.visible;
-    if (!s.visible) return;
-    if (s.role === 'guest' || s.role === 'spectator') this._roomRole = s.role;
-    // 邀请类型切换条：有可分享链接时显示（对战/观战同房同密钥）
-    const hasShare = !!s.link || !!s.qrDataUrl;
-    if (this.netRoomRole) (this.netRoomRole as HTMLElement).hidden = !hasShare;
-    for (const [btn, role] of [[this.btnNetRoomGuest, 'guest'], [this.btnNetRoomSpectator, 'spectator']] as Array<[any, string]>) {
-      if (!btn) continue;
-      const on = this._roomRole === role;
-      btn.classList.toggle('is-active', on);
-      btn.setAttribute('aria-selected', on ? 'true' : 'false');
-    }
-    if (this.netQrBox) {
-      const showQr = !!s.qrDataUrl;
-      (this.netQrBox as HTMLElement).hidden = !showQr;
-      if (showQr && this.netQrImg) (this.netQrImg as HTMLImageElement).src = s.qrDataUrl!;
-      if (this.netQrHint) this.netQrHint.textContent = showQr
-        ? (s.status || '手机扫码或复制链接发给对方')
-        : '二维码不可用，请直接复制下方房间链接';
-    }
-    if (this.netLinkField) {
-      const showLink = !!s.link;
-      (this.netLinkField as HTMLElement).hidden = !showLink;
-      if (showLink && this.netLink) (this.netLink as HTMLTextAreaElement).value = s.link!;
-    }
-    if (this.btnNetQuick) {
-      const btn = this.btnNetQuick as HTMLButtonElement;
-      // 🔴 房间已开启时按钮仍可点：语义从「开启」转为「重新显示二维码」。
-      // 禁用它曾导致二维码一旦被收起，用户点按钮毫无反应（UX 死胡同）。
-      // 点击走 netQuickRoom 幂等分支，重绘二维码并展开面板，始终给得出反馈。
-      btn.disabled = false;
-      btn.textContent = s.quickEnabled === false ? '重新显示房间二维码' : '开启快速房间（一键连接）';
-    }
+    this.quickRoomView.setQuickRoom(s);
   }
 
   /**
