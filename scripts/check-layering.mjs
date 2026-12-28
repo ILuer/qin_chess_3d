@@ -41,7 +41,7 @@ const WL = {
   netRoot: ['src/voiceClip.ts'],
   /** ui 允许 import 的 net / root 模块（A-01 归位后收紧） */
   uiNet: ['src/net/bin.ts'],
-  uiRoot: ['src/voiceClip.ts', 'src/qrScan.ts'],
+  uiRoot: ['src/voiceClip.ts'],
   /** core 允许出现 browser 全局的文件（本地存储适配；待设置/存档包一层 storage 端口后收紧） */
   coreDom: ['src/core/settings.ts', 'src/core/save.ts'],
   /** root 非入口文件允许依赖的层（当前：core/net/root；禁止 render/ui/audio/ai/three） */
@@ -173,7 +173,7 @@ ok('A · 基线无分层违规（core/ai/render/audio/net/ui/root）', () => {
 });
 ok('B · 白名单未扩大（仅 5 个文件级白名单条目，均已注明消除去向）', () => {
   assert.deepEqual(Object.keys(WL).sort(), ['coreDom', 'netRoot', 'rootTargets', 'uiNet', 'uiRoot']);
-  assert.ok(WL.netRoot.length <= 1 && WL.uiNet.length <= 1 && WL.uiRoot.length <= 2 && WL.coreDom.length <= 2);
+  assert.ok(WL.netRoot.length <= 1 && WL.uiNet.length <= 1 && WL.uiRoot.length <= 1 && WL.coreDom.length <= 2);
   console.log(`     ℹ 白名单命中 ${res.whitelistHits.length} 条：${[...new Set(res.whitelistHits)].length} 个去重项`);
 });
 
@@ -229,6 +229,50 @@ ok('正样本：白名单内 net → voiceClip 不误报', () => {
     { rel: 'src/voiceClip.ts', text: 'export const x = 1;\n' }
   ]);
   assert.deepEqual(v, []);
+});
+
+// ── T-44 / A-01：qr 与 telemetry 归位后收紧白名单的正负样本 ────────────────
+ok('正样本：ui → ui/qr/* 静态与动态 import 均不违规（qr 归位 ui 层）', () => {
+  const v = neg([
+    { rel: 'src/ui/a.ts', text: "import { encodeQr } from './qr/qr.ts';\nexport const f = () => import('./qr/qrScan.ts');\n" },
+    { rel: 'src/ui/qr/qr.ts', text: 'export const encodeQr = () => null;\n' },
+    { rel: 'src/ui/qr/qrScan.ts', text: "import jsQR from 'jsqr';\nexport const start = jsQR;\n" }
+  ]);
+  assert.deepEqual(v, []);
+});
+ok('正样本：platform/telemetry.ts 归位 root 层，entry 与 root 引用均不违规', () => {
+  const v = neg([
+    { rel: 'src/main.ts', text: "import { trackEvent } from './platform/telemetry.ts';\n" },
+    { rel: 'src/foo.ts', text: "import { trackEvent } from './platform/telemetry.ts';\n" },
+    { rel: 'src/platform/telemetry.ts', text: 'export const trackEvent = () => {};\n' }
+  ]);
+  assert.deepEqual(v, []);
+});
+ok('负样本：ui 直接 import 旧路径 src/qrScan.ts 必须被拒（uiRoot 已不含该项）', () => {
+  assert.equal(WL.uiRoot.includes('src/qrScan.ts'), false, 'uiRoot 白名单不得保留 src/qrScan.ts');
+  const v = neg([
+    { rel: 'src/ui/a.ts', text: "export const f = () => import('../qrScan.ts');\n" },
+    { rel: 'src/qrScan.ts', text: 'export const x = 1;\n' }
+  ]);
+  assert.ok(v.some((m) => m.includes('ui/a.ts') && m.includes('src/qrScan.ts')));
+});
+ok('负样本：归位后的 ui/qr/* 与 platform/telemetry.ts 跨层 import render 必须被拒', () => {
+  const v = neg([
+    { rel: 'src/ui/qr/qrScan.ts', text: "import { x } from '../../render/scene.ts';\n" },
+    { rel: 'src/platform/telemetry.ts', text: "import { x } from '../render/scene.ts';\n" },
+    { rel: 'src/render/scene.ts', text: 'export const x = 1;\n' }
+  ]);
+  assert.ok(v.some((m) => m.includes('ui/qr/qrScan.ts') && m.includes('render/scene.ts')));
+  assert.ok(v.some((m) => m.includes('platform/telemetry.ts') && m.includes('render/scene.ts')));
+});
+ok('归位核对：三个新路径存在且三个旧路径已从真实源码移除', () => {
+  const rels = new Set(real.map((f) => f.rel));
+  for (const p of ['src/ui/qr/qr.ts', 'src/ui/qr/qrScan.ts', 'src/platform/telemetry.ts']) {
+    assert.ok(rels.has(p), `缺少归位文件 ${p}`);
+  }
+  for (const p of ['src/qr.ts', 'src/qrScan.ts', 'src/telemetry.ts']) {
+    assert.equal(rels.has(p), false, `旧路径仍存在 ${p}`);
+  }
 });
 
 console.log(`\nLAYERING: ${pass} passed${process.exitCode ? ' / FAIL' : ' / 0 failed'} | 违规 ${res.violations.length} | 白名单命中 ${res.whitelistHits.length}`);

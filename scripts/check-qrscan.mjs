@@ -7,7 +7,7 @@
  */
 import assert from 'node:assert/strict';
 import jsQR from 'jsqr';
-import { encodeQr } from '../src/qr.ts';
+import { encodeQr } from '../src/ui/qr/qr.ts';
 import {
   encodeRoomLink, encodeRoomShortLink, createRoomSecret, parseRoomQrText,
   SIGNAL_CODES, ROOM_LINK_VERSION, ROOM_CODE_PREFIX, encodeRoomCode, decodeRoomLink

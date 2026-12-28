@@ -203,7 +203,7 @@ ok('扫码接入当前会话：角色/状态/sig 判定', () => assertScanAttach
 
 // —— 4) 导入边界与接线锚点：懒加载 chunk 与扫码回调不得退回静态打包 ——
 function assertScanWiring(hudSrc, mainSrc) {
-  assert.match(hudSrc, /await import\('\.\.\/qrScan\.ts'\)/, 'hud 必须动态 import qrScan（懒加载 chunk）');
+  assert.match(hudSrc, /await import\('\.\/qr\/qrScan\.ts'\)/, 'hud 必须动态 import qrScan（懒加载 chunk）');
   assert.equal(/^import[^\n]*qrScan/m.test(hudSrc), false, 'hud 不得静态 import qrScan');
   assert.equal(/jsqr|qrScan/.test(mainSrc.split('\n').filter(l => /^import\s/.test(l)).join('\n')), false, 'main 不得静态 import qrScan/jsqr');
   assert.match(mainSrc, /onNetScanText: \(text: string\) => netHandleScannedText\(text\)/, 'main 必须接线扫码文本回调');

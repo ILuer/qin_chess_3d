@@ -87,7 +87,7 @@ import {
   type RoomLink, type RoomLinkRole
 } from './net/roomLink.ts';
 // 二维码渲染：紧凑码 → QR 矩阵 → SVG data URL（<img src>，不碰 innerHTML）
-import { encodeQr, qrToSvg } from './qr.ts';
+import { encodeQr, qrToSvg } from './ui/qr/qr.ts';
 // 公共信令传输（可选）：房间 topic + 帧加密，把 SDP 码自动送到对端，零第三方运行时依赖
 import {
   MqttSignalTransport, wsSocketFactory, SIG_CTRL_HELLO, DEFAULT_BROKERS
@@ -154,7 +154,7 @@ import { abortBoardFlip } from './render/boardFlip.ts';
 import { CombatDirector } from './render/combat/CombatDirector.ts';
 // 🔴 59 §7.1：终局 GroupBeat（溃散/弃械待缚/双方同退），与主循环 dt 拆通道接线。
 import { RoutSequence } from './render/combat/routSequence.ts';
-import { trackEvent, trackError, flush as flushTelemetry, tickFps, elapsedMs, telemetryDebugEnabled } from './telemetry.ts';
+import { trackEvent, trackError, flush as flushTelemetry, tickFps, elapsedMs, telemetryDebugEnabled } from './platform/telemetry.ts';
 
 // ---------------------------------------------------------------------------
 // 全局状态

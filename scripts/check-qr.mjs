@@ -8,7 +8,7 @@
  * 这样即使惩罚分/掩码实现有差异，也能证明数据码字与布局可被标准 QR 解码器读出。
  */
 import assert from 'node:assert/strict';
-import { encodeQr, qrToSvg, __qrTest } from '../src/qr.ts';
+import { encodeQr, qrToSvg, __qrTest } from '../src/ui/qr/qr.ts';
 
 /**
  * 独立解码器：从黑盒矩阵反推码字（不复用生产的放置代码）。

@@ -10,7 +10,7 @@ import {
   createRoomSecret, normalizeRoomLink, encodeRoomLink, decodeRoomLink, roomIdFromLink,
   encodeRoomCode, decodeRoomCode, roomCodeToLink, encodeRoomShortLink
 } from '../src/net/roomLink.ts';
-import { encodeQr } from '../src/qr.ts';
+import { encodeQr } from '../src/ui/qr/qr.ts';
 import { base64UrlToBytes } from '../src/net/bin.ts';
 import {
   parseHashRoomLink, planRoomLinkEntry, planScannedTextRoute, scanAttachReject,

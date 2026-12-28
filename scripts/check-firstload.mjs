@@ -55,7 +55,7 @@ ok('force override ?webgpu=1 / ?webgpu=0 beats device policy', () => {
 ok('jsQR/qrScan not in first screen: dynamic import only (import-boundary structure)', () => {
   const main = load('src/main.ts');
   const hud = load('src/ui/hud.ts');
-  assert.match(hud, /await import\('\.\.\/qrScan\.ts'\)/, 'hud must dynamically import qrScan');
+  assert.match(hud, /await import\('\.\/qr\/qrScan\.ts'\)/, 'hud must dynamically import qrScan');
   const staticImports = (src) => src.split('\n').filter(l => /^import\s/.test(l)).join('\n');
   assert.equal(/qrScan|jsqr/.test(staticImports(main)), false, 'main must not statically import qrScan/jsqr');
   assert.equal(/qrScan|jsqr/.test(staticImports(hud)), false, 'hud must not statically import qrScan/jsqr');

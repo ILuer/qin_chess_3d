@@ -1587,7 +1587,7 @@ export class HUD {
   }
 
   /**
-   * 打开扫码浮层：动态 import('../qrScan.ts') —— 含 jsQR 的懒加载 chunk 只有点扫码才下载
+   * 打开扫码浮层：动态 import('./qr/qrScan.ts') —— 含 jsQR 的懒加载 chunk 只有点扫码才下载
    * （单机/普通联机用户零下载，首屏体积不变）。关闭时立即停摄像头并释放轨道。
    */
   async openQrScan(): Promise<void> {
@@ -1601,7 +1601,7 @@ export class HUD {
     }
     this.setQrScanHint('正在启动摄像头…');
     try {
-      const mod = await import('../qrScan.ts');
+      const mod = await import('./qr/qrScan.ts');
       if (!this.qrScanModal.classList.contains('is-visible')) return;  // 加载期间已被关闭
       this._qrScanCtl?.stop?.();
       this._qrScanCtl = mod.startQrScanner({
