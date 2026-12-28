@@ -11,6 +11,11 @@
  *  - 默认 boot 不进入本模块，不触发转场；默认场景逐项不变。
  *  - 井盖网格不携带 type/side/id；公开视图是 AI / 观众 / 快照唯一入口。
  */
+// 阶段 3 / T-50（D1=A）：迷阵明棋与象棋共用逐棋子帧动画（待机 / 步态 / 朝向 / _busy 死手保险）
+import {
+  animatePieceFrame, buildPieceFrameContext, pieceFrameIndex,
+  type PieceFrameDeps, type PieceFrameTiming
+} from './render/animatePieceFrame.ts';
 import { createPieceMesh } from './render/pieceFactory.ts';
 import { animator, Easing } from './render/animator.ts';
 import { createBoard } from './render/boardMesh.ts';
@@ -107,8 +112,13 @@ export class FlipRuntime implements GameModeRuntime {
   private flipStatus: HTMLElement | null = null;
   private consentDialog: ConsentDialog;
 
-  constructor(hooks: FlipRuntimeHooks) {
+  /** 逐棋子帧动画真实渲染依赖（由 main.ts 装配后注入，与象棋态共用同一实例） */
+  pieceFrameDeps: PieceFrameDeps | null = null;
+  private pieceIdleFrame = 0;
+
+  constructor(hooks: FlipRuntimeHooks, pieceFrameDeps?: PieceFrameDeps) {
     this.hooks = hooks;
+    this.pieceFrameDeps = pieceFrameDeps ?? null;
     this.consentDialog = createConsentDialog({
       onAccept: () => this.respondModeProposal(true),
       onReject: () => this.respondModeProposal(false)
@@ -664,7 +674,8 @@ export class FlipRuntime implements GameModeRuntime {
       this.updateHud();
       this.afterAction();
     };
-    // 全面沿用象棋 CombatDirector：步态接地 / 接近 / 击打 / 吃子消散 / 冲击等级
+    // 走子演出沿用象棋 CombatDirector：接近 / 击打 / 吃子消散 / 冲击等级；
+    // 待机 / 步态 / 朝向与 _busy 死手保险由 tick() 共用 animatePieceFrame 提供（T-50 / D1=A）
     this.hooks.playCombatMove(move, mesh, victim, finish);
     if (!fromRemote && this.isNet() && preHash) this.sendFlipMove(move, preHash);
     return true;
@@ -1292,10 +1303,45 @@ export class FlipRuntime implements GameModeRuntime {
     this.siloBatch?.faceAll(cam);
   }
 
+  /**
+   * 迷阵明棋逐帧动画：与象棋态共用 animatePieceFrame（待机 / 步态 / 朝向 / _busy 死手保险）。
+   * 安全上下文：无 9×10 gs.board ⇒ board=null，不消费 facingTarget；
+   * 转场/终局崩解期间（this.transitioning）与 GroupBeat 持有（routHold/routOwned）一律跳过，
+   * 绝不覆写崩解残破骨骼（见 switchMode 终局摘引用守卫）。
+   */
+  private animateOpenPieces(dt: number, timing?: PieceFrameTiming): void {
+    const deps = this.pieceFrameDeps;
+    if (!deps || this.transitioning || !this.pieceMeshes.size) return;
+    const frame = timing ?? {
+      tIdle: performance.now() / 1000,
+      idleFrame: ++this.pieceIdleFrame,
+      charDt: dt,
+      effectiveDt: dt,
+      farView: false,
+      routHold: false,
+      routOwned: null
+    };
+    const selMesh = this.selected?.mesh ?? null;
+    const turnSide = this.state?.sideToMove ?? this.spectatorView?.sideToMove ?? null;
+    const farView = timing ? timing.farView : !!(this.hooks.getSceneSys()?.farView);
+    for (const [idx, pm] of this.pieceMeshes) {
+      const c = flipFromIndex(idx);
+      animatePieceFrame(pm, buildPieceFrameContext({
+        file: c.file, rank: c.rank, index: pieceFrameIndex(c.file, c.rank, 8, true),
+        selMesh, turnSide, board: null,
+        tIdle: frame.tIdle, idleFrame: frame.idleFrame,
+        charDt: frame.charDt, effectiveDt: frame.effectiveDt,
+        farView, routHold: frame.routHold, routOwned: frame.routOwned,
+        deps
+      }));
+    }
+  }
+
   /** 主循环每帧调用（仅陷棋态执行） */
-  tick(dt: number): void {
+  tick(dt: number, timing?: PieceFrameTiming): void {
     if (!this.active) return;
     this.orientSilos();
+    this.animateOpenPieces(dt, timing);
     if (!this.state || this.transitioning) return;
     if (this.isNet() || !this.hooks.getAiEnabled() || this.isGameOver()) return;
     if (this.state.sideToMove !== flipOpposite(this.hooks.getHumanSide() as FlipSide)) return;

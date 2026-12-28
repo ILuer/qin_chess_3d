@@ -24,12 +24,18 @@ import {
   planFrameTiming, shouldSyncChatSeats, shouldDriveChatHandshake,
   shouldRefreshUndoOnBusyFall, shouldLogLoopError
 } from '../src/core/loopFramePolicy.ts';
+// 阶段 3 / T-50（D1=A）：逐棋子帧动画共用入口的行为断言 + 注入式负样本
+import {
+  animatePieceFrame, buildPieceFrameContext, pieceFrameIndex,
+  isPieceInMotion, idleLeanFor, idlePhaseFor, gaitRampK, shouldSkipPieceFrame
+} from '../src/render/animatePieceFrame.ts';
 
 const ROOT = [path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), process.cwd()]
   .find(d => fs.existsSync(path.join(d, 'src', 'main.ts'))) ?? process.cwd();
 const read = p => fs.readFileSync(path.join(ROOT, p), 'utf8').replace(/\r\n/g, '\n');
 const MAIN = read('src/main.ts');
 const RT = read('src/flipRuntime.ts');
+const PIECE_FRAME = read('src/render/animatePieceFrame.ts');
 const ROUT = read('src/render/combat/routSequence.ts');
 const PROCRIG = read('src/render/procRig.ts');
 const FACTORY = read('src/render/pieceFactory.ts');
@@ -201,13 +207,17 @@ ok('共享舞台单一复位契约覆盖演出/输入/AI/特效/终局标志（�
 
 ok('待机节流整组同进同退（行为断言 + 顺序锚点）', () => {
   assertThrottleIdle();
+  // T-50 等价同步：逐棋子动画段外迁到共用 animatePieceFrame，原主循环锚点平移到共用模块
   const loop = MAIN.slice(MAIN.indexOf('function startLoop('));
-  assert.ok(loop.includes('shouldThrottleIdle({'), '主循环须走节流判据导出');
-  assert.ok(loop.indexOf('shouldThrottleIdle({') < loop.indexOf('animator.tickIdle(pm, tIdle'),
+  assert.ok(loop.includes('animatePieceFrame(pm, buildPieceFrameContext({'),
+    '主循环须走共用 animatePieceFrame 入口');
+  assert.ok(PIECE_FRAME.includes('shouldThrottleIdle({'), '共用动画模块须走节流判据导出');
+  assert.ok(PIECE_FRAME.indexOf('shouldThrottleIdle({') < PIECE_FRAME.indexOf('deps.tickIdle(pm, ctx.tIdle'),
     '节流判据必须在 tickIdle 之前，跳过时连 vignette 层一起跳过');
-  assert.ok(loop.includes('if (throttleIdle)') && loop.includes("markOrder('tickIdle', idx)"),
+  assert.ok(PIECE_FRAME.includes('if (skip) { markSkipped(ctx); return; }')
+    && PIECE_FRAME.includes("ctx.deps.markOrder('tickIdle', ctx.index)"),
     '跳过整组时仍须保留顺序标记');
-  assert.ok(!loop.includes('const isTurnSide ='),
+  assert.ok(!PIECE_FRAME.includes('const isTurnSide ='),
     '禁止只在状态分支隔帧跳过 applyIdleForPiece（与 tickIdle 写同一根骨会抽动）');
 });
 
@@ -236,8 +246,9 @@ ok('RoutSequence 完整存档并回滚败方将/帅，且不动态抓错棋子�
   assert.ok(finish.includes('this.active = false'), 'finish 必须交还世界时间（active=false），否则后续切玩法补间永久冻结');
   assert.ok(ROUT.includes('get hold(): boolean'), '须有 hold 判据保住终态姿态而不冻结世界时间');
   assert.ok(MAIN.includes('const routHold = !!(routSequence && routSequence.hold)')
-    && MAIN.includes('if (pm && routHold && routSequence!.isOwned(pm))'),
-    '主循环须用 routHold 跳过 idle，用 routActive 拆 dt');
+    && MAIN.includes('routOwned: routHold ? (pm: any) => routSequence!.isOwned(pm) : null')
+    && PIECE_FRAME.includes('ctx.routHold && ctx.routOwned && ctx.routOwned(pm)'),
+    '主循环须用 routHold 跳过 idle（经共用模块 isOwned 早退），用 routActive 拆 dt');
   assert.ok(read('src/render/boardFlip.ts').includes("_handle.tag = 'board-flip'")
     && RT.includes("resetSharedStage('mode-switch', { forceKillBoardFlip: true"),
     '转场中复位须保留 board-flip/board-fold/mode-transition 补间（判据见 stageReset.isTransitionTween），主动发起新转场才强杀');
@@ -534,7 +545,8 @@ function assertLoopFramePolicy(
   handshakeFn = shouldDriveChatHandshake,
   busyFn = shouldRefreshUndoOnBusyFall,
   errFn = shouldLogLoopError,
-  mainSrc = MAIN
+  mainSrc = MAIN,
+  pieceSrc = PIECE_FRAME
 ) {
   // 1) 常规帧 / dt 上限 0.05 / timeScale=0 hitstop / routActive 世界归零且 envDt 走墙钟
   assert.deepEqual(timingFn(1016, 1000, 1, false),
@@ -607,14 +619,18 @@ function assertLoopFramePolicy(
     ['lastLoopErrAt = t;', 'lastLoopErrAt 回写须留在 main'],
     ["console.error('[MAIN:loop] 主循环单帧异常（已跳过该帧，循环继续）', { loopErrCount }, err);",
       '主循环异常日志文案须逐字不变'],
-    ['shouldThrottleIdle({', 'shouldThrottleIdle 顺序锚点须保留'],
-    ['if (throttleIdle)', 'throttleIdle 分支须保留'],
-    ["markOrder('tickIdle', idx)", '跳过整组时顺序标记须保留'],
+    ['animatePieceFrame(pm, buildPieceFrameContext({', '主循环须委托共用 animatePieceFrame'],
     ['shouldRecoverShadowOnLoopError(msg) && sceneSys', '阴影自愈分支须逐字保留']
   ]) assert.ok(loop.includes(needle), msg);
+  // T-50 等价同步：节流/顺序锚点随逐棋子动画段平移至共用模块，判据强度不变
+  for (const [needle, msg] of [
+    ['shouldThrottleIdle({', 'shouldThrottleIdle 顺序锚点须保留'],
+    ['if (skip) { markSkipped(ctx); return; }', 'throttleIdle 分支须保留'],
+    ["ctx.deps.markOrder('tickIdle', ctx.index)", '跳过整组时顺序标记须保留']
+  ]) assert.ok(pieceSrc.includes(needle), msg);
   assert.ok(loop.indexOf('planFrameTiming(') < loop.indexOf('updateTweens(worldDt);'),
     'planFrameTiming 须在 updateTweens 之前');
-  assert.ok(loop.indexOf('shouldThrottleIdle({') < loop.indexOf('animator.tickIdle(pm, tIdle'),
+  assert.ok(pieceSrc.indexOf('shouldThrottleIdle({') < pieceSrc.indexOf('deps.tickIdle(pm, ctx.tIdle'),
     'shouldThrottleIdle 须在 animator.tickIdle 之前');
 }
 
@@ -637,15 +653,26 @@ ok('loopFramePolicy 正样本④：core 层零 import / 零 three / 零 DOM / �
 });
 ok('loopFramePolicy 正样本⑤：渲染调用顺序与 shouldThrottleIdle / 阴影自愈锚点逐字等价', () => {
   const loop = MAIN.slice(MAIN.indexOf('function startLoop('));
+  // T-50 等价同步：主循环 → 共用 animatePieceFrame → 帧内顺序，相对顺序逐段守恒
   const anchors = [
-    'planFrameTiming(', 'updateTweens(worldDt);', 'shouldThrottleIdle({',
-    'animator.tickIdle(pm, tIdle', "markOrder('tickIdle', f * RANKS + r);",
-    'pumpAI(dt);', 'tickFps(dt);', 'effects.update(envDt);',
+    'planFrameTiming(', 'updateTweens(worldDt);',
+    'animatePieceFrame(pm, buildPieceFrameContext({',
+    'pumpAI(dt, {', 'tickFps(dt);', 'effects.update(envDt);',
     'sceneSys.update(worldDt, dt);', 'sceneSys.render();', 'hud.updateTimer();'
   ];
   for (let i = 0; i < anchors.length - 1; i++) {
     assert.ok(loop.indexOf(anchors[i]) >= 0 && loop.indexOf(anchors[i]) < loop.indexOf(anchors[i + 1]),
       `主循环调用顺序须保持 ${anchors[i]} → ${anchors[i + 1]}`);
+  }
+  const frameAnchors = [
+    'shouldThrottleIdle({', 'deps.tickIdle(pm, ctx.tIdle',
+    "deps.markOrder('tickIdle', index)", "deps.markOrder('l25Write', index)",
+    "deps.markOrder('mixerUpdate', index)", "deps.markOrder('stateBranches', index)"
+  ];
+  for (let i = 0; i < frameAnchors.length - 1; i++) {
+    assert.ok(PIECE_FRAME.indexOf(frameAnchors[i]) >= 0
+      && PIECE_FRAME.indexOf(frameAnchors[i]) < PIECE_FRAME.indexOf(frameAnchors[i + 1]),
+      `共用动画模块调用顺序须保持 ${frameAnchors[i]} → ${frameAnchors[i + 1]}`);
   }
   const catchAt = loop.indexOf('} catch (err) {');
   assert.ok(catchAt >= 0 && loop.indexOf('shouldRecoverShadowOnLoopError(msg) && sceneSys') > catchAt,
@@ -688,12 +715,257 @@ okNegLoop('负样本（注入）：错误日志去抖阈值放宽到 >=3000 必�
     shouldRefreshUndoOnBusyFall, (n, a) => n - a >= 3000));
 okNegLoop('负样本（注入）：丢掉 shouldThrottleIdle 顺序锚点必须被拒', /shouldThrottleIdle/, () =>
   assertLoopFramePolicy(planFrameTiming, shouldSyncChatSeats, shouldDriveChatHandshake,
-    shouldRefreshUndoOnBusyFall, shouldLogLoopError,
-    MAIN.replace('  const throttleIdle = shouldThrottleIdle({', '  const throttleIdle = false; // {')));
+    shouldRefreshUndoOnBusyFall, shouldLogLoopError, MAIN,
+    PIECE_FRAME.replace('shouldThrottleIdle({', '__removedThrottleCheck({')));
 okNegLoop('负样本（注入）：丢掉阴影自愈分支必须被拒', /阴影自愈分支须逐字保留/, () =>
   assertLoopFramePolicy(planFrameTiming, shouldSyncChatSeats, shouldDriveChatHandshake,
     shouldRefreshUndoOnBusyFall, shouldLogLoopError,
     MAIN.replace('if (shouldRecoverShadowOnLoopError(msg) && sceneSys)', 'if (sceneSys)')));
+
+// ── T-50 / D1=A：animatePieceFrame 共用逐棋子帧动画行为断言 + 注入式负样本 ──
+const FRAME_FN_NAMES = [
+  'tickIdle', 'updateMixer', 'applyPawnGait', 'applyElephantFlight',
+  'applyElephantSummon', 'applyKingSummon', 'resetAdvisorIdle', 'applyAdvisorGait',
+  'applyAdvisorKill', 'applyHorseGait', 'applyHorseKill', 'applyHorseDissolve',
+  'resetHorsePose', 'applySpearDetach', 'applyCannonGait', 'resetCannonGait',
+  'applyRookGait', 'resetRookGait', 'applyKingGait', 'resetKingGait',
+  'applySeatVisibility', 'resetIdleForPiece', 'applyIdleForPiece', 'steerFacing'
+];
+
+function makeFrameDeps(overrides = {}) {
+  const log = [], calls = [];
+  const record = (name, ...args) => { log.push(name); calls.push({ name, args }); };
+  const deps = {
+    markOrder: (which, idx) => log.push(`markOrder:${which}:${idx}`),
+    quantizeStride: total => Math.max(1, Math.round(total / 0.4))
+  };
+  for (const name of FRAME_FN_NAMES) deps[name] = (...args) => record(name, ...args);
+  Object.assign(deps, overrides);
+  return { deps, log, calls };
+}
+
+function makePieceCtx(deps) {
+  const ig = { rotation: { x: 0 } };
+  const subGroups = { hipsBaseY: 0.700, spear: {} };
+  const pm = {
+    userData: {
+      pieceType: 'P', pieceSide: 'r', subGroups, detachAnchors: { spear: {} },
+      _idleGroup: ig, _idleGroupRef: ig, _orientRef: { rotation: { x: 0, y: 0 } }
+    },
+    position: { x: 0, z: 0 },
+    rotation: { y: 0 }
+  };
+  const ctx = buildPieceFrameContext({
+    file: 2, rank: 3, selMesh: null, turnSide: 'r',
+    board: { get: () => null, forEach: () => {} },
+    tIdle: 12.5, idleFrame: 0, charDt: 0.016, effectiveDt: 0.016,
+    farView: false, routHold: false, routOwned: null, deps
+  });
+  return { pm, ctx, ig, subGroups };
+}
+
+/** 同一判据：正样本走真实 animatePieceFrame，注入式负样本注入坏 order/坏 deps/坏 wrapper */
+function assertAnimatePieceFrame(frameFn = animatePieceFrame, depsOverrides = {}) {
+  // ① 调用顺序铁律 + L2.5 pLean + mixer key + 统一待机/朝向参数
+  {
+    const { deps, log, calls } = makeFrameDeps(depsOverrides);
+    const { pm, ctx, ig } = makePieceCtx(deps);
+    ig.rotation.x = 0.11;
+    ctx.selMesh = pm;
+    const origTickIdle = deps.tickIdle;
+    deps.tickIdle = (p, t, sel, far) => { ig.rotation.x = 0; origTickIdle(p, t, sel, far); };
+    frameFn(pm, ctx);
+    assert.deepEqual(log, [
+      'tickIdle', 'markOrder:tickIdle:23', 'markOrder:l25Write:23', 'updateMixer',
+      'markOrder:mixerUpdate:23', 'applyIdleForPiece', 'steerFacing', 'markOrder:stateBranches:23'
+    ], '调用顺序铁律：tickIdle → L2.5 → mixer.update → 状态分支，markOrder 逐字齐备');
+    assert.equal(ig.rotation.x, 0.11, 'L2.5 写回须保留 tickIdle 之前保存的 pLean 意图');
+    assert.deepEqual(calls.find(c => c.name === 'tickIdle').args.slice(1), [12.5, true, false]);
+    assert.deepEqual(calls.find(c => c.name === 'updateMixer').args, ['2:3', 0.016]);
+    const idleCall = calls.find(c => c.name === 'applyIdleForPiece');
+    assert.equal(idleCall.args[3], true, '选中须 ready=true');
+    assert.equal(idleCall.args[4].phase, (2 * 0.73 + 3 * 1.37) % 5);
+  }
+  // ② 整组节流与终局 GroupBeat 早退（仅保留 4 个顺序标记）
+  {
+    const { deps, log } = makeFrameDeps(depsOverrides);
+    const { pm, ctx } = makePieceCtx(deps);
+    ctx.idleFrame = 1; ctx.turnSide = 'b';
+    frameFn(pm, ctx);
+    assert.deepEqual(log, [
+      'markOrder:tickIdle:23', 'markOrder:l25Write:23',
+      'markOrder:mixerUpdate:23', 'markOrder:stateBranches:23'
+    ], '非行棋方奇数帧须整组跳过（含 tickIdle 与 applyIdleForPiece），仅保留 4 个顺序标记');
+  }
+  {
+    const { deps, log } = makeFrameDeps(depsOverrides);
+    const { pm, ctx } = makePieceCtx(deps);
+    ctx.selMesh = pm; ctx.routHold = true; ctx.routOwned = p => p === pm;
+    frameFn(pm, ctx);
+    assert.deepEqual(log, [
+      'markOrder:tickIdle:23', 'markOrder:l25Write:23',
+      'markOrder:mixerUpdate:23', 'markOrder:stateBranches:23'
+    ], '终局 GroupBeat 持有棋子须早退，不得覆写残破骨骼');
+  }
+  // ③ A / N 优先级矩阵与 B/C/R/K / P 步态
+  {
+    const { deps, log } = makeFrameDeps(depsOverrides);
+    const { pm, ctx } = makePieceCtx(deps);
+    pm.userData.pieceType = 'A';
+    pm.userData._advisorKill = { stage: 'strike', t: 0.5 };
+    pm.userData._advisorGait = { dist: 1, stride: 1, k: 1 };
+    pm.userData._busy = true;
+    frameFn(pm, ctx);
+    assert.ok(log.includes('applyAdvisorKill') && !log.includes('applyAdvisorGait')
+      && !log.includes('resetAdvisorIdle'), 'A 优先级 _advisorKill > _advisorGait > _busy');
+  }
+  {
+    const { deps, log } = makeFrameDeps(depsOverrides);
+    const { pm, ctx } = makePieceCtx(deps);
+    pm.userData.pieceType = 'A';
+    pm.userData._aidle = true;
+    pm.userData._advisorGait = { dist: 1.2, stride: 1, k: 0.9 };
+    pm.userData._busy = true;
+    frameFn(pm, ctx);
+    assert.ok(log.includes('applyAdvisorGait') && log.includes('resetAdvisorIdle')
+      && !log.includes('applyIdleForPiece'),
+      'A _advisorGait 须抢在 _busy 前，切态先 resetAdvisorIdle');
+  }
+  {
+    const cases = [
+      ['_horseKill', { _horseKill: { stage: 'strike', t: 0.4 }, _horseDissolve: { t: 0.1 },
+        _horseGait: { dist: 1, distPerCell: 1 }, _busy: true },
+      ['applyHorseKill'], ['applyHorseDissolve', 'applyHorseGait', 'resetHorsePose']],
+      ['_horseDissolve', { _horseDissolve: { t: 0.4 }, _horseGait: { dist: 1, distPerCell: 1 }, _busy: true },
+      ['applyHorseDissolve', 'applySpearDetach'], ['applyHorseGait', 'resetHorsePose']],
+      ['_horseGait', { _horseGait: { dist: 1, distPerCell: 1 }, _busy: true },
+      ['applyHorseGait'], ['applyHorseDissolve', 'resetHorsePose']],
+      ['_busy', { _busy: true, _hnidle: true },
+      ['resetHorsePose'], ['applyHorseGait', 'applyIdleForPiece']],
+      ['idle', {}, ['resetHorsePose', 'applyIdleForPiece'], ['applyHorseGait', 'applyHorseKill']]
+    ];
+    for (const [tag, state, want, forbid] of cases) {
+      const { deps, log } = makeFrameDeps(depsOverrides);
+      const { pm, ctx } = makePieceCtx(deps);
+      pm.userData.pieceType = 'N';
+      Object.assign(pm.userData, state);
+      frameFn(pm, ctx);
+      for (const w of want) assert.ok(log.includes(w), `N ${tag} 须调用 ${w}`);
+      for (const f of forbid) assert.ok(!log.includes(f), `N ${tag} 不得调用 ${f}`);
+    }
+  }
+  {
+    const { deps, log, calls } = makeFrameDeps(depsOverrides);
+    const { pm, ctx } = makePieceCtx(deps);
+    pm.userData._elephantFlight = { t: 0.3 };
+    pm.userData._elephantSummon = { t: 0.2 };
+    pm.userData._kingSummon = { t: 0.1 };
+    pm.userData._cannonGait = { phi: 0.5, dist: 1 };
+    pm.userData._rookGait = { phi: 0.6, dist: 1 };
+    pm.userData._kingGait = { phi: 0.7, rise: 0.2, seatV: 0.5 };
+    pm.position.x = 0.03;
+    pm.userData._gait = { x0: 0, z0: 0, total: 0.6 };
+    frameFn(pm, ctx);
+    for (const w of ['applyPawnGait', 'applyElephantFlight', 'applyElephantSummon', 'applyKingSummon',
+      'applyCannonGait', 'applyRookGait', 'applyKingGait', 'applySeatVisibility']) {
+      assert.ok(log.includes(w), `须调用 ${w}`);
+    }
+    const gaitArgs = calls.find(c => c.name === 'applyPawnGait').args[2];
+    assert.equal(gaitArgs.k, 0.5, 'P 步态须按 RAMP=0.06 做起步 ramp（0.03/0.06=0.5）');
+    assert.equal(calls.find(c => c.name === 'applySeatVisibility').args[1], 0.5);
+  }
+  // ④ 迷阵安全上下文 + _busy 死手保险经 tickIdle 触达
+  {
+    const { deps, log, calls } = makeFrameDeps(depsOverrides);
+    const { pm, ctx } = makePieceCtx(deps);
+    pm.userData.pieceType = 'K';
+    ctx.board = null; ctx.turnSide = 'b'; ctx.selMesh = pm;
+    frameFn(pm, ctx);
+    assert.ok(log.includes('applyIdleForPiece') && !log.includes('steerFacing'),
+      '迷阵态 board=null 须仍走统一待机，但禁止消费 facingTarget 抛错');
+    assert.equal(calls.find(c => c.name === 'applyIdleForPiece').args[4].phase, idlePhaseFor(2, 3, 'K'));
+
+    const busy = makeFrameDeps(depsOverrides);
+    const bp = makePieceCtx(busy.deps);
+    bp.pm.userData._busy = true;
+    bp.pm.userData._gidleActive = true;
+    frameFn(bp.pm, bp.ctx);
+    assert.ok(busy.log.includes('tickIdle') && busy.log.includes('resetIdleForPiece')
+      && !busy.log.includes('applyIdleForPiece'),
+      '_busy 死手保险须经 tickIdle 触达，演出中复位待机');
+  }
+}
+
+ok('animatePieceFrame 正样本①：顺序铁律 / L2.5 pLean / 节流与终局早退（真实行为断言）', () =>
+  assertAnimatePieceFrame());
+ok('animatePieceFrame 正样本②：七兵种优先级与迷阵安全上下文（冻结上下文注入同一判据）', () =>
+  assertAnimatePieceFrame((pm, ctx) => animatePieceFrame(pm, Object.freeze({ ...ctx }))));
+ok('animatePieceFrame 正样本③：纯决策函数（索引/相位/lean/ramp/跳过）+ 双端共用接线', () => {
+  assert.equal(pieceFrameIndex(2, 3, 10), 23);
+  assert.equal(pieceFrameIndex(2, 3, 8, true), 14);
+  assert.equal(idlePhaseFor(2, 3, 'A'), (2 * 0.61 + 3 * 1.13) % 5);
+  assert.equal(idlePhaseFor(2, 3, 'P'), (2 * 0.73 + 3 * 1.37) % 5);
+  assert.equal(gaitRampK(0, 0.6), 0);
+  assert.equal(gaitRampK(0.03, 0.6), 0.5);
+  assert.equal(gaitRampK(0.3, 0.6), 1);
+  assert.ok(Math.abs(gaitRampK(0.58, 0.6) - 1 / 3) < 1e-9, '收步 ramp 须按剩余距离线性衰减');
+  const { deps } = makeFrameDeps();
+  const { pm, ctx, ig } = makePieceCtx(deps);
+  ig.rotation.x = 0.09;
+  assert.equal(idleLeanFor(pm), 0.09);
+  pm.userData.pieceType = 'N';
+  assert.equal(idleLeanFor(pm), 0, 'N 恒 0');
+  assert.equal(isPieceInMotion({ _busy: true }), true);
+  assert.equal(isPieceInMotion({}), false);
+  assert.equal(shouldSkipPieceFrame(pm, { ...ctx, idleFrame: 1, turnSide: 'b' }), 'throttle');
+  assert.equal(shouldSkipPieceFrame(pm, { ...ctx, routHold: true, routOwned: p => p === pm }), 'rout');
+  assert.equal(shouldSkipPieceFrame(pm, ctx), null);
+  // 接线锚点：主循环与 flipRuntime 共用同一 animatePieceFrame，迷阵态转场/崩解不覆写
+  assert.ok(MAIN.includes('animatePieceFrame(pm, buildPieceFrameContext({'));
+  assert.ok(MAIN.includes('}), pieceFrameDeps);'), 'main 须把真实依赖注入 FlipRuntime');
+  assert.ok(RT.includes('animatePieceFrame(pm, buildPieceFrameContext({'));
+  assert.ok(RT.includes('if (!deps || this.transitioning || !this.pieceMeshes.size) return;'),
+    '迷阵转场/终局崩解期间不得覆写残破骨骼');
+  assert.ok(RT.includes('selMesh, turnSide, board: null,'), '迷阵态须提供无 gs.board 的安全上下文');
+  assert.ok(!MAIN.includes('flipRuntime?.active ? 0 : FILES'), '主循环不得再按迷阵态跳过逐棋子动画');
+  assert.ok(!RT.includes('全面沿用象棋 CombatDirector：步态接地'), '误导注释须订正');
+});
+
+okNegLoop('负样本（注入 animatePieceFrame）：mixer.update 抢在 tickIdle 之前必须被拒',
+  /调用顺序铁律/, () => assertAnimatePieceFrame((pm, ctx) => {
+    const orig = ctx.deps.markOrder;
+    let first = true;
+    ctx.deps.markOrder = (which, idx) => {
+      if (first && which === 'tickIdle') {
+        first = false;
+        ctx.deps.updateMixer(`${ctx.file}:${ctx.rank}`, ctx.charDt);
+      }
+      orig(which, idx);
+    };
+    return animatePieceFrame(pm, ctx);
+  }));
+okNegLoop('负样本（注入 animatePieceFrame）：整组跳过漏打顺序标记必须被拒',
+  /仅保留 4 个顺序标记/, () => assertAnimatePieceFrame((pm, ctx) => {
+    const orig = ctx.deps.markOrder;
+    ctx.deps.markOrder = (which, idx) => {
+      if (shouldSkipPieceFrame(pm, ctx)) return;
+      orig(which, idx);
+    };
+    return animatePieceFrame(pm, ctx);
+  }));
+okNegLoop('负样本（注入 animatePieceFrame）：_busy 吞掉 _advisorGait 必须被拒',
+  /_advisorGait 须抢在 _busy 前/, () => assertAnimatePieceFrame((pm, ctx) => {
+    if (pm.userData?._busy && pm.userData?._advisorGait) delete pm.userData._advisorGait;
+    return animatePieceFrame(pm, ctx);
+  }));
+okNegLoop('负样本（注入 animatePieceFrame）：迷阵态消费 facingTarget 必须被拒',
+  /禁止消费 facingTarget/, () => assertAnimatePieceFrame((pm, ctx) => {
+    if (!ctx.board) ctx.board = { get: () => null, forEach: () => {} };
+    return animatePieceFrame(pm, ctx);
+  }));
+okNegLoop('负样本（注入 animatePieceFrame）：统一待机依赖被清空必须被拒',
+  /调用顺序铁律|选中须 ready=true/, () =>
+    assertAnimatePieceFrame(animatePieceFrame, { applyIdleForPiece: () => {} }));
 
 console.log(`── 共享舞台门禁：正 ${pos} / 负 ${neg} / 失败 ${fail} ──`);
 if (fail) process.exitCode = 1;

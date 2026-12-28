@@ -49,8 +49,13 @@ import { createControls } from './ui/controls.ts';
 import { createAIEngine } from './ai/engine.ts';
 import { createPieceMesh, disposePieceFactory, setPieceLod } from './render/pieceFactory.ts';
 import { resetPiecePresentation } from './render/piecePose.ts';
-// G-07 共享舞台单一复位契约 + 待机整组节流判据（行为断言取代 main.ts 源码扫描）
-import { resetSharedStageOnStage, shouldThrottleIdle } from './render/stageReset.ts';
+// G-07 共享舞台单一复位契约（行为断言取代 main.ts 源码扫描；待机节流判据已归位共用动画模块）
+import { resetSharedStageOnStage } from './render/stageReset.ts';
+// 阶段 3 / T-50（D1=A）：逐棋子帧动画共用入口（象棋态主循环与迷阵态 flipRuntime 共用）
+import {
+  animatePieceFrame, buildPieceFrameContext,
+  type PieceFrameDeps, type PieceFrameTiming
+} from './render/animatePieceFrame.ts';
 // 阶段 2 / T-22/T-23：象棋棋盘缓存复挂与 FlipRuntime hooks 装配（从 main 抽出）
 import { createFlipRuntimeHooks } from './core/flip/runtimeHooks.ts';
 // 阶段 2 / T-25：拾取坐标 / 联机帧分流 / 认输帧序 / 阴影自愈触发纯决策
@@ -174,6 +179,20 @@ let followCam: any = null;     // FollowCamera（棋子检查跟随；T 键切�
 // 🔴 阶段 A（#90）：ClipBank 地基——mixer 注册表（clip 跨枚共享、mixer per-piece）
 const animMixers = new PieceMixerRegistry();
 let animOrderWarned = false;   // #101 D-2：顺序违规只告警一次（状态翻转），不每帧刷屏
+
+/** 逐棋子帧动画真实渲染依赖：单一装配，主循环与 flipRuntime 共用同一实例（T-50） */
+const pieceFrameDeps: PieceFrameDeps = {
+  tickIdle: (pm, tIdle, selected, farView) => animator.tickIdle(pm, tIdle, selected, farView),
+  updateMixer: (key, charDt) => animMixers.updateIfPresent(key, charDt),
+  markOrder,
+  applyPawnGait, quantizeStride,
+  applyElephantFlight, applyElephantSummon, applyKingSummon,
+  resetAdvisorIdle, applyAdvisorGait, applyAdvisorKill,
+  applyHorseGait, applyHorseKill, applyHorseDissolve, resetHorsePose, applySpearDetach,
+  applyCannonGait, resetCannonGait, applyRookGait, resetRookGait,
+  applyKingGait, resetKingGait, applySeatVisibility,
+  resetIdleForPiece, applyIdleForPiece, steerFacing
+};
 
 /**
  * 静态守卫（模块加载时跑一次）：① 调用顺序 tickIdle < mixer.update < 状态分支；
@@ -650,8 +669,8 @@ let aiCooldown = 0;
 const IDLE_SOUND_INTERVAL = 1.1; // 触发周期（秒）
 let idleSoundTimer = 0;          // 倒计时
 
-function pumpAI(dt: number): void {
-  if (flipRuntime?.active) { flipRuntime.tick(dt); return; }
+function pumpAI(dt: number, frameTiming?: PieceFrameTiming): void {
+  if (flipRuntime?.active) { flipRuntime.tick(dt, frameTiming); return; }
   if (netMode()) return;      // T-002：联机模式由远端走法驱动，AI 回合泵冻结
   if (reviewActive) return;   // L2：复盘期间 AI 回合泵停止
   if (!gs || !aiEnabled || gameOver || aiBusy) return;
@@ -3762,7 +3781,7 @@ async function boot(): Promise<void> {
       getCurrentLodFar: () => currentLodFar,
       setCurrentLodFar: (v: any) => { currentLodFar = v; },
       createGameState: (firstSide: string) => new GameState(undefined, firstSide)
-    }));
+    }), pieceFrameDeps);
 
     // 注册玩法会话并接好功能菜单（全局菜单从此只依赖 ModeSession 契约）
     registerModeSessions();
@@ -3969,220 +3988,22 @@ function startLoop(): void {
     const sel = input ? input.getSelection() : null;
     const selMesh = sel ? sel.mesh : null;
     idleFrame++;
-    for (let f = 0; f < (flipRuntime?.active ? 0 : FILES); f++) {
-      if (!pieceMeshes[f]) continue;
-      for (let r = 0; r < RANKS; r++) {
-        const pm = pieceMeshes[f]![r];
-        if (pm && routHold && routSequence!.isOwned(pm)) {
-          // 终局棋子由 GroupBeat 直接驱动；保留顺序标记，避免 anim-arch 顺序守卫误报。
-          const idx = f * RANKS + r;
-          markOrder('tickIdle', idx); markOrder('l25Write', idx);
-          markOrder('mixerUpdate', idx); markOrder('stateBranches', idx);
-          continue;
+    // 阶段 3 / T-50（D1=A）：逐棋子动画唯一真源在 animatePieceFrame。
+    // 迷阵态由 flipRuntime.tick() 共用同一入口驱动 4×8 明棋；象棋态在此走 9×10 网格。
+    if (!flipRuntime?.active) {
+      for (let f = 0; f < FILES; f++) {
+        if (!pieceMeshes[f]) continue;
+        for (let r = 0; r < RANKS; r++) {
+          const pm = pieceMeshes[f]![r];
+          animatePieceFrame(pm, buildPieceFrameContext({
+            file: f, rank: r, index: f * RANKS + r,
+            selMesh, turnSide: gs.sideToMove, board: gs.board,
+            tIdle, idleFrame, charDt, effectiveDt,
+            farView: sceneSys ? !!sceneSys.farView : false,
+            routHold, routOwned: routHold ? (p: any) => routSequence!.isOwned(p) : null,
+            deps: pieceFrameDeps
+          }));
         }
-        const ud = pm?.userData;
-        const inMotion = !!(ud && (ud._busy || ud._gait || ud._advisorKill || ud._advisorGait
-          || ud._horseKill || ud._horseDissolve || ud._horseGait
-          || ud._elephantFlight || ud._elephantSummon || ud._kingSummon
-          || ud._cannonGait || ud._rookGait || ud._kingGait));
-        // CPU 节流：非当前行棋方、非选中、非演出中的棋子整组待机层隔帧更新（30Hz）。
-        // 🔴 必须「整组同进同退」：tickIdle 的 vignette 与 applyIdleForPiece 写同一根骨
-        //    （如 P.armL.rotation.x），若只隔帧跳过后者，奇数帧会露出 vignette 的 -2.38rad，
-        //    偶数帧又被 genericIdle 覆盖回 0 ⇒ 非行棋方待机疯狂抽动/加速。
-        const throttleIdle = shouldThrottleIdle({
-          pm, inMotion, selMesh, pieceSide: ud?.pieceSide, turnSide: gs.sideToMove, idleFrame
-        });
-        if (throttleIdle) {
-          const idx = f * RANKS + r;
-          markOrder('tickIdle', idx); markOrder('l25Write', idx);
-          markOrder('mixerUpdate', idx); markOrder('stateBranches', idx);
-          continue;
-        }
-        // 🔴 阶段 A（#90）L2.5：updateTweens 已在 tickIdle 之前写入 idleGroup.rotation.x（隐式层），
-        //   先保存其意图值；tickIdle 的 L0 会显式清零；随后在 L2.5 槽显式重写（N 恒 0）。
-        const pLean = pm ? (() => {
-          const orient = pm.userData._orientRef || pm;
-          const ig = pm.userData._idleGroup || pm.userData._idleGroupRef || orient;
-          return pm.userData.pieceType === 'N' ? 0 : (ig.rotation.x || 0);
-        })() : 0;
-        // A5：传 sceneSys.farView（>12 单位远景）——tickIdle 远景关 L1/L2 早退（ADR-3）
-        if (pm) animator.tickIdle(pm, tIdle, pm === selMesh, sceneSys ? !!sceneSys.farView : false);
-        // 🔴 阶段 A（#90）调用顺序铁律：tickIdle → L2.5 写回 → mixer.update → 状态分支
-        //   #101 D-2：markOrder 内部用单调 seq，传棋子下标仅作 debug 提示、不参与 > 比较。
-        if (pm) markOrder('tickIdle', f * RANKS + r);
-        // L2.5 显式写回（N 恒 0）；非 N 保持现有 lean 行为不回归（按型接地钳制留待阶段 B/C 接 blend）
-        if (pm) {
-          const orient = pm.userData._orientRef || pm;
-          const ig = pm.userData._idleGroup || pm.userData._idleGroupRef || orient;
-          ig.rotation.x = pLean;
-          markOrder('l25Write', f * RANKS + r);
-        }
-        if (pm) {
-          animMixers.updateIfPresent(`${f}:${r}`, charDt);
-          markOrder('mixerUpdate', f * RANKS + r);
-        }
-        /**
-         * 🔴 P4-MOTION-01b：步态必须写在 tickIdle **之后**。
-         *    tickIdle 在 _busy 档位会按 zeroChannels 把 legL/legR/armL/armR 的 rotation 清零，
-         *    而 zeroChannels 正是从 POSE_TABLE 派生的 —— 里面包含步态用的腿/臂通道。
-         *    上一版把步态写在 MoveAction 的 tween onUpdate 里，**同一帧就被 tickIdle 清零**，
-         *    所以「根本没有行军动作」。顺序错了，不是幅度不够。
-         */
-        if (pm && pm.userData._gait) {
-          const g0 = pm.userData._gait;
-          const travelled = Math.hypot(pm.position.x - g0.x0, pm.position.z - g0.z0);
-          /**
-           * 起步/收步淡入淡出：cos 相位的 φ=0 是**前极值**（脚跟着地），
-           * 若 k 恒为 1，走子第一帧腿就从中立位**跳到** ±0.46 rad（弹一下）；
-           * 收步同理。用「已走 / 剩余」各留 RAMP 距离做线性 ramp，两头都是 0。
-           */
-          const RAMP = 0.06;
-          const total = (g0.total as number) || 0;
-          let k = 1;
-          if (total > 1e-6) k = Math.min(1, travelled / RAMP, (total - travelled) / RAMP);
-          /**
-           * 步幅量化：本次走子恰好走**整数个摆腿周期**。
-           * 不量化的话 base 会停在半路（例如 3.7 个周期），收势时腿卡在「一脚前一脚后」。
-           */
-          applyPawnGait(pm.userData.subGroups, travelled, {
-            k: Math.max(0, k),
-            stride: quantizeStride(total)
-          });
-        }
-        /**
-         * 🔴 2026-12-02：B 相/象腾空姿态必须写在 tickIdle **之后**——
-         *   tickIdle 每帧 _writeBaseline/vignette 会覆盖 armL/armR/body/head，
-         *   写在 MoveAction 的 tween onUpdate 里会被同帧清掉（与 P 步态同一坑）。
-         *   状态由 MoveAction 写 userData._elephantFlight = {t}。
-         */
-        if (pm && pm.userData._elephantFlight) {
-          applyElephantFlight(pm.userData.subGroups, pm.userData._elephantFlight.t);
-        }
-        // 🔴 #147 召唤击杀状态分支（tickIdle 之后、与飞行互斥：召唤时 _elephantFlight 已清）
-        if (pm && pm.userData._elephantSummon) {
-          applyElephantSummon(pm.userData.subGroups, pm.userData._elephantSummon);
-        }
-        if (pm && pm.userData._kingSummon) {
-          applyKingSummon(pm.userData.subGroups, pm.userData._kingSummon);
-        }
-        /**
-         * 七兵种待机 / 转向统一在状态分支末尾接 `applyIdleForPiece` + `steerFacing`——
-         * 旧版只给 P 接这两条链，其余兵种即使有双态模块也读不到。
-         * 各兵种的击杀 / 走子状态分支仍留在原处（它们拥有各自的骨通道）。
-         */
-        /**
-         * 🔴 2026-12-02（86 号规格）：A 士双态待机 + 稳重步态，必须写在 tickIdle **之后**——
-         *   tickIdle 每帧 _writeBaseline/vignette 会覆盖 armL/armR/body/head/spear，
-         *   写在 tween onUpdate 会被同帧清掉（与 P 步态/B 腾空同一坑）。
-         *   非选中「宿卫持殳」/ 选中「警策」；走子中由 _advisorGait 写稳重步态。
-         */
-        if (pm && pm.userData.pieceType === PT.ADVISOR) {
-          const ud = pm.userData;
-          // 🔴 2026-12-02 L3「A 移动还是瞬移」根因：走子期间 _busy=true，
-          //    旧顺序 `else if (ud._busy)` 抢在 `_advisorGait` 前面 ⇒ 步态永远不执行
-          //    （旧静态门禁只测函数随 dist 变化，没测走子时是否被调用，故门禁绿着没效果）。
-          //    修：_advisorKill > _advisorGait > _busy > 待机（步态与 P 兵 1269 一样独立分支）。
-          if (ud._advisorKill) {
-            applyAdvisorKill(ud.subGroups, ud._advisorKill.stage, ud._advisorKill.t);
-          } else if (ud._advisorGait) {
-            if (ud._aidle) { resetAdvisorIdle(ud.subGroups); ud._aidle = false; ud._aidleReady = false; }
-            applyAdvisorGait(ud.subGroups, ud._advisorGait.dist, ud._advisorGait.stride, ud._advisorGait.k);
-          } else if (ud._busy) {
-            if (ud._aidle) { resetAdvisorIdle(ud.subGroups); ud._aidle = false; ud._aidleReady = false; }
-          }
-          // 双态待机由下方统一入口接管（A 已有 advisor.ts 双态，不再单写分支）。
-        }
-        /**
-         * 🔴 2026-12-02（86 号规格 §3-§5）：N 马动作姿态，必须写在 tickIdle 之后——
-         *   tickIdle 每帧 vignette 会覆盖 bodyHorse/rider/hips（VIGNETTE.N），写在 tween onUpdate 会被同帧清掉。
-         *   顺序 _horseKill > _horseGait > _busy > 待机（同 A/P 的第 4 次同族坑防护）。
-         *   规范通道：整马=bodyHorse、骑手=rider（N 不写 body、不写 horse）。
-         */
-        if (pm && pm.userData.pieceType === PT.HORSE) {
-          const ud = pm.userData;
-          // 🔴 退回单 #2：hipsBaseY 从 subGroups 实取（procRig 出厂值，N figLift 后 =0.700），
-          //   传给 applyHorseKill/resetHorsePose/applyHorseDissolve，消除 gait 残留 1cm。
-          const hBY = (ud.subGroups && ud.subGroups.hipsBaseY != null) ? (ud.subGroups.hipsBaseY as number) : 0.700;
-          if (ud._horseKill) {
-            applyHorseKill(ud.subGroups, ud._horseKill.stage, ud._horseKill.t, hBY);
-          } else if (ud._horseDissolve) {
-            applyHorseDissolve(ud.subGroups, ud._horseDissolve.t, hBY);
-            // 🔴 #72：N 销毁脱手演示——detachAnchors.spear 存在才写（非骨挂点，武器落盘不穿）
-            if (pm.userData.detachAnchors && pm.userData.detachAnchors.spear && ud.subGroups.spear) {
-              applySpearDetach(ud.subGroups.spear, ud._horseDissolve.t);
-            }
-          } else if (ud._horseGait) {
-            if (ud._hnidle) { resetHorsePose(ud.subGroups, hBY); ud._hnidle = false; }
-            applyHorseGait(ud.subGroups, ud._horseGait.dist / ud._horseGait.distPerCell, hBY);
-          } else if (ud._busy) {
-            if (ud._hnidle) { resetHorsePose(ud.subGroups, hBY); ud._hnidle = false; }
-          } else {
-            // 🔴 真调 resetHorsePose（旧版只置标志、注释说"reset 恢复"却没调 ⇒ hips 残留 0.710）。
-            //   第 3 参 keepVignette=true：保留 tickIdle 刚写的 vignette 待机旋转（bodyHorse/rider），
-            //   只清 horseRig 写过的 hips/leg.z/武器/整马 position.y，不把待机表演清零。
-            resetHorsePose(ud.subGroups, hBY, true);
-            ud._hnidle = true;
-          }
-        }
-        /**
-         * 🔴 2026-12-03（#60）：C/R/K 走子肢体可读化——必须在 tickIdle 之后写（同 A/N 契约）。
-         *   器械/席位/帅旗绑 root 无骨，只写人形真骨；φ 由 MoveAction 的已行距离驱动。
-         */
-        if (pm && pm.userData._cannonGait) {
-          applyCannonGait(pm.userData.subGroups, pm.userData._cannonGait.phi, pm.userData._cannonGait.dist);
-        } else if (pm && pm.userData.pieceType === PT.CANNON && pm.userData._cnidle) {
-          resetCannonGait(pm.userData.subGroups); pm.userData._cnidle = false;
-        }
-        if (pm && pm.userData._rookGait) {
-          applyRookGait(pm.userData.subGroups, pm.userData._rookGait.phi, pm.userData._rookGait.dist);
-        } else if (pm && pm.userData.pieceType === PT.ROOK && pm.userData._rnidle) {
-          resetRookGait(pm.userData.subGroups); pm.userData._rnidle = false;
-        }
-        if (pm && pm.userData._kingGait) {
-          const kBY = (pm.userData.subGroups && pm.userData.subGroups.hipsBaseY != null)
-            ? (pm.userData.subGroups.hipsBaseY as number) : 0.378;
-          applyKingGait(pm.userData.subGroups, pm.userData._kingGait.phi, pm.userData._kingGait.rise, kBY,
-                        !!pm.userData._kingGait.sitPhase, pm.userData._kingGait.stepDown || 0);
-          // 🔴 #120：席位可见度随五步状态写（tickIdle 之后、无 mixer 覆盖），默认 1 防 undefined。
-          applySeatVisibility(pm.userData.subGroups, pm.userData._kingGait.seatV != null ? pm.userData._kingGait.seatV : 1);
-        } else if (pm && pm.userData.pieceType === PT.KING && pm.userData._knidle) {
-          const kBY = (pm.userData.subGroups && pm.userData.subGroups.hipsBaseY != null)
-            ? (pm.userData.subGroups.hipsBaseY as number) : 0.378;
-          resetKingGait(pm.userData.subGroups, kBY);
-          applySeatVisibility(pm.userData.subGroups, 1);   // idle 复位席位必回原样
-          pm.userData._knidle = false;
-        }
-        /**
-         * 🔴 七兵种统一待机 + 选中转向（L3：「所有棋子的目标位转向……和棋子 P 一致」）：
-         *   · 必须在 tickIdle 之后写，否则 vignette/_writeBaseline 同帧覆盖（A/N/C/R/K/B 都踩过）。
-         *   · 切态先归零，避免「非选中→选中」共用旋转通道残留。
-         *   · 只有选中才消费 facingTarget；非选中保持各兵种自身观望朝向（P 语义）。
-         *   · 转向用指数逼近（facing.advanceYaw），与帧率无关，卡帧不跳。
-         */
-        if (pm && ud) {
-          const type = ud.pieceType as string;
-          const sub = ud.subGroups;
-          const opts = {hipsBaseY: sub && sub.hipsBaseY != null ? sub.hipsBaseY as number : undefined};
-          if (inMotion) {
-            if (ud._gidleActive) {
-              resetIdleForPiece(type, sub, opts);
-              ud._gidleActive = false;
-              ud._gidleReady = false;
-            }
-          } else {
-            const ready = (pm === selMesh);
-            if (ud._gidleReady !== ready) {
-              if (ud._gidleActive) resetIdleForPiece(type, sub, opts);
-              ud._gidleActive = true;
-              ud._gidleReady = ready;
-            }
-            // A 沿用原相位序列，其余兵种与 P 一致：同型多枚不同相观望。
-            const phase = type === 'A' ? (f * 0.61 + r * 1.13) % 5 : (f * 0.73 + r * 1.37) % 5;
-            applyIdleForPiece(type, sub, tIdle, ready, { phase, hipsBaseY: opts.hipsBaseY });
-            if (ready) steerFacing(pm, gs.board, f, r, ud.pieceSide, effectiveDt);
-          }
-        }
-        markOrder('stateBranches', f * RANKS + r);
       }
     }
     // 🔴 阶段 A：运行时顺序断言（每帧一次，失败只告警不改语义；由 orderGuard 提供判据）
@@ -4206,7 +4027,11 @@ function startLoop(): void {
     } else {
       idleSoundTimer = 0;
     }
-    pumpAI(dt);                       // 回合泵：rawDt（不冻回合泵）
+    pumpAI(dt, {
+      tIdle, idleFrame, charDt, effectiveDt,
+      farView: sceneSys ? !!sceneSys.farView : false,
+      routHold, routOwned: routHold ? (pm: any) => routSequence!.isOwned(pm) : null
+    });                       // 回合泵：rawDt（不冻回合泵）；迷阵态同帧时间片由此透传
     pumpNetQueueFrame();              // T-006 兜底：无 done() 也能按帧消费对端来步队列
     // 协商看门狗：链路一旦不在线，立即撤销所有挂起的悔棋 / 玩法切换协商，不依赖断线事件必达
     if (netMode() && (net.undoPending || flipRuntime?.hasPendingNegotiation() || flipRuntime?.hasVisibleNegotiateUI())) {
