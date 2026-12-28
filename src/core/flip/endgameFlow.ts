@@ -114,3 +114,48 @@ export const NEXT_GAME_STEPS = ['broadcast-flip-next', 'resetLocalGame', 'startN
 export function buildFlipNextWire(gameIndex: number): { t: 'flip-next'; gameIndex: number; from: 'host' } {
   return { t: 'flip-next', gameIndex, from: 'host' };
 }
+
+/**
+ * 终局面板呈现策略（G-03a / T-G03a）：只消费已派生的 info 与公共展示依赖，
+ * canNext 一律由当前 ModeSession 能力判定，不与 buildFlipGameOverInfo 同源自指。
+ */
+export function planGameOverPresentation(
+  info: FlipGameOverInfo | any,
+  deps: {
+    netMode(): boolean;
+    getMatchSession(): { records: any[]; gameIndex: number } | null;
+    computeScoreboard(records: any[]): {
+      host: { win: number; loss: number; draw: number };
+      guest: { win: number; loss: number; draw: number };
+    } | null;
+    redSeatOf(gameIndex: number): 'host' | 'guest';
+    seatOwnerName(seat: 'host' | 'guest'): string;
+    canNextGame(): boolean;
+  }
+): FlipGameOverInfo {
+  const ms = deps.getMatchSession();
+  const sb = (deps.netMode() && ms) ? deps.computeScoreboard(ms.records) : null;
+  const nextRedSeat = (deps.netMode() && ms) ? deps.redSeatOf(ms.gameIndex + 1) : null;
+  return {
+    ...info,
+    stats: [
+      ...(info.stats || []),
+      ...(sb ? [['累计战绩', `房主 ${sb.host.win}胜/${sb.host.loss}负/${sb.host.draw}和 · 客人 ${sb.guest.win}胜/${sb.guest.loss}负/${sb.guest.draw}和`] as [string, string]] : [])
+    ],
+    nextText: nextRedSeat ? `下一局由${deps.seatOwnerName(nextRedSeat)}执红先走` : '',
+    canNext: !!(info.canNext && deps.canNextGame())
+  };
+}
+
+/** chain-tip 双向补齐回发策略：仅当发件人是另一座位且本机已有链尖时回发 */
+export function planChainTipReply(input: {
+  seat: 'host' | 'guest';
+  self: 'host' | 'guest' | null;
+  gameIndex: number;
+  selfTip: string | null | undefined;
+}): { t: 'chain-tip'; gameIndex: number; tip: string; from: 'host' | 'guest' } | null {
+  const { seat, self, gameIndex, selfTip } = input;
+  return self && self !== seat && selfTip
+    ? { t: 'chain-tip', gameIndex, tip: selfTip, from: self }
+    : null;
+}

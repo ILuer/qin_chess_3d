@@ -17,7 +17,9 @@ import {
 import { GameState } from './core/gameState.ts';
 import { modeRegistry, type ModeSession } from './core/modeSession.ts';
 // 阶段 2 / T-24：全局菜单 ↔ ModeSession 装配点（从 main.ts 抽出）
-import { installModeSessions } from './core/modeSessions.ts';
+// G-03a / T-G03a：全局菜单动作分流
+import { installModeSessions, dispatchModeResign, dispatchModeRestart, dispatchModeNextGame } from './core/modeSessions.ts';
+import { presentFlipGameOver } from './core/flip/endgameRuntime.ts';
 import { ReviewController } from './core/reviewController.ts';   // L2：复盘状态机（纯逻辑）
 import { loadSave, writeSave, clearSave, buildSave } from './core/save.ts';   // M4 对局存档/恢复
 // T-009：非音频设置的单一真源；与对局存档解耦（存档字段仅保留兼容，不再作为回填真源）
@@ -814,7 +816,7 @@ function doReset(): void {
   abortBoardFlip();       // killAll 会跳过 onComplete；先解锁转场标志，否则之后切玩法永久无响应
   const active = modeRegistry.active();
   if (active?.isBusy?.()) { hud.showToast('棋盘翻转中，请稍候', 'warn'); return; }
-  active?.restart();
+  dispatchModeRestart({ getModeRegistry: () => modeRegistry, getHud: () => hud });
 }
 
 /** 单机象棋本地重开（联机态由 ModeSession 按对局/终局状态决定） */
@@ -850,7 +852,7 @@ function doResign(): void {
   exitReviewIfActive();   // L2：E9/E10 —— 破坏性操作优先退出复盘再执行
   const active = modeRegistry.active();
   if (active?.isBusy?.()) { hud.showToast('棋盘翻转中，请稍候', 'warn'); return; }
-  active?.resign();
+  dispatchModeResign({ getModeRegistry: () => modeRegistry, getHud: () => hud });
 }
 
 /** 单机象棋认输 / 联机象棋认输 */
@@ -1247,26 +1249,19 @@ function onGameOver(): void {
  * winner / getResultText / captured；迷阵不记 MatchSession 战绩（其 recordGame 依赖 FEN）。
  */
 function onFlipGameOver(info: any): void {
-  gameOver = true;
-  netUndoAbortOnGameOver();
-  net.gameRecorded = true;
-  net.lastScoreDigest = null;
-  const ms = net.matchSession;
-  const sb = (netMode() && ms) ? computeScoreboard(ms.records) : null;
-  const nextRedSeat: Seat | null = (netMode() && ms) ? redSeatOf(ms.gameIndex + 1) : null;
-  lastGameOverInfo = {
-    ...info,
-    stats: [
-      ...(info.stats || []),
-      ...(sb ? [['累计战绩', `房主 ${sb.host.win}胜/${sb.host.loss}负/${sb.host.draw}和 · 客人 ${sb.guest.win}胜/${sb.guest.loss}负/${sb.guest.draw}和`] as [string, string]] : [])
-    ],
-    nextText: nextRedSeat ? `下一局由${seatOwnerName(nextRedSeat)}执红先走` : '',
-    // 由玩法会话声明终局能否开下一局（不再由 endgame 面板写死覆盖）
-    canNext: !!(info.canNext && modeRegistry.active()?.canNextGame())
-  };
-  hud.showGameOver(lastGameOverInfo);
-  refreshChatGate();
-  syncControls();
+  presentFlipGameOver(info, {
+    setGameOver: v => { gameOver = v; },
+    onNetGameOver: () => { netUndoAbortOnGameOver(); net.gameRecorded = true; net.lastScoreDigest = null; },
+    netMode,
+    getMatchSession: () => net.matchSession,
+    computeScoreboard,
+    redSeatOf,
+    seatOwnerName,
+    canNextGame: () => !!modeRegistry.active()?.canNextGame(),
+    showGameOver: v => { lastGameOverInfo = v; hud.showGameOver(v); },
+    refreshChatGate,
+    syncControls
+  });
 }
 
 /** 同步控件启用 / 状态显示 */
@@ -2319,9 +2314,7 @@ function netNextGame(): void {
   if (gameOver && net.lastScoreDigest && net.lastScoreDigest !== ms.digest()) {
     hud.showToast('战绩摘要尚未对齐，暂不能开下一局', 'warn'); return;
   }
-  const mode = modeRegistry.active();
-  if (mode && mode.canNextGame()) { mode.nextGame(); return; }
-  hud.showToast('当前无法开下一局', 'warn');
+  dispatchModeNextGame({ getModeRegistry: () => modeRegistry, getHud: () => hud });
 }
 
 /** 象棋联机下一局：唯一真源 nextGame() → 正确 sideToMove 重开 → 广播新快照 */

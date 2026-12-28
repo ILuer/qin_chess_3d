@@ -46,10 +46,11 @@ import { createConsentDialog, type ConsentDialog } from './ui/consentDialog.ts';
 // 阶段 2d / T-48：统一玩法运行时 5 端口契约
 import type { StagePort, CombatPort, NetPort, AiPort, UiPort, GameModeRuntime } from './core/gameModeRuntime.ts';
 // G-03 / T-21：终局/认输/重开/第二回合纯策略（行为断言取代源码文本扫描）
+import { planChainTipReply } from './core/flip/endgameFlow.ts';
+// G-03a / T-G03a：终局/认输/重开/第二回合动作工厂（薄壳委托，导出行为断言取代源码文本扫描）
 import {
-  buildFlipResignWire, shouldAcceptFlipResign, deriveResignEndReason,
-  buildFlipGameOverInfo, planAfterAction, buildFlipNextWire
-} from './core/flip/endgameFlow.ts';
+  createFlipEndgameActions, type FlipEndgameActions, type FlipEndgameDeps
+} from './core/flip/endgameRuntime.ts';
 // 阶段 2 / T-26：玩法切换 / 卡死转场自愈 / 联机协商前置门禁纯决策
 import {
   nextModeFromActive, planTransitionRecovery, isSameModeRestart,
@@ -111,6 +112,8 @@ export class FlipRuntime implements GameModeRuntime {
   private btnMode: HTMLElement | null = null;
   private flipStatus: HTMLElement | null = null;
   private consentDialog: ConsentDialog;
+  /** G-03a / T-G03a：终局/认输/重开/下一局动作委托 */
+  private readonly endgame: FlipEndgameActions;
 
   /** 逐棋子帧动画真实渲染依赖（由 main.ts 装配后注入，与象棋态共用同一实例） */
   pieceFrameDeps: PieceFrameDeps | null = null;
@@ -123,7 +126,54 @@ export class FlipRuntime implements GameModeRuntime {
       onAccept: () => this.respondModeProposal(true),
       onReject: () => this.respondModeProposal(false)
     });
+    this.endgame = createFlipEndgameActions(this.makeEndgameDeps());
     this.initUI();
+  }
+
+  /** 宿主私有状态的窄适配面：所有读写实时落到本实例，不缓存快照 */
+  private makeEndgameDeps(): FlipEndgameDeps {
+    const self = this;
+    return {
+      hooks: self.hooks,
+      getActive: () => self.active,
+      getTransitioning: () => self.transitioning,
+      setTransitioning: v => { self.transitioning = v; },
+      getState: () => self.state,
+      setState: v => { self.state = v; },
+      getSpectatorView: () => self.spectatorView,
+      setSpectatorView: v => { self.spectatorView = v; },
+      getFlipBusy: () => self.flipBusy,
+      setFlipBusy: v => { self.flipBusy = v; },
+      setAiBusy: v => { self.aiBusy = v; },
+      getAiCooldown: () => self.aiCooldown,
+      setAiCooldown: v => { self.aiCooldown = v; },
+      getEndReason: () => self.endReason,
+      setEndReason: v => { self.endReason = v; },
+      getGameOverReported: () => self.gameOverReported,
+      setGameOverReported: v => { self.gameOverReported = v; },
+      getFlipUndoPending: () => self.flipUndoPending,
+      setFlipUndoPending: v => { self.flipUndoPending = v; },
+      isGameOver: () => self.isGameOver(),
+      isNet: () => self.isNet(),
+      mySide: () => self.mySide(),
+      mySeatOf: () => self.mySeatOf(),
+      clearSelection: () => self.clearSelection(),
+      rebuildScene: () => self.rebuildScene(),
+      checkpoint: () => self.checkpoint(),
+      updateHud: () => self.updateHud(),
+      toast: (m, t, l) => self.toast(m, t, l),
+      clearNetTransient: () => { self.pendingIntents.clear(); self.reveals.clear(); },
+      clearSnapshots: () => { self.snapshots = []; },
+      onGameReset: () => self.hooks.onGameReset(),
+      finishWithRout: () => self.finishWithRoutOnStage(),
+      send: w => self.send(w),
+      startNetChain: () => self.startNetChain(),
+      projectView: s => projectPublicView(s),
+      encodeWire: w => encodeFlipWire(w),
+      createState: gi => new FlipState({ gameIndex: gi }),
+      isBoardFlipping,
+      abortBoardFlip
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -719,44 +769,26 @@ export class FlipRuntime implements GameModeRuntime {
     return checkUndoFloor(this.state.actions, 1);
   }
 
-  /** 认输：本地终局面板 + 联机 flip-resign 同步（不复用 9×10 netResign） */
-  requestResign(): boolean {
-    if (!this.state || this.transitioning || this.isGameOver()) return false;
-    const side = this.mySide();
-    if (!side) { this.toast('观战席位不能认输', 'warn'); return false; }
-    if (this.isNet() && !this.hooks.getNet()?.ready) {
-      this.toast('联机未连接，认输无法同步给对方', 'warn'); return false;
-    }
-    this.endReason = { winner: flipOpposite(side), loser: side, by: 'resign' };
-    this.aiBusy = false;
-    this.flipUndoPending = null;
-    this.clearSelection();
-    if (this.isNet()) {
-      const seat = this.mySeatOf();
-      if (seat) this.send(buildFlipResignWire(seat, this.state.gameIndex || 1));
-    }
-    this.finishWithRout();
-    return true;
+  /** 终局溃散演出（沿用象棋 RoutSequence），演出后弹出终局面板 */
+  private finishWithRoutOnStage(): void {
+    const w = this.endResult()?.winner ?? 'r';
+    this.hooks.playRoutEnd(w, () => this.reportGameOverOnStage());
   }
 
-  /** 终局溃散演出（沿用象棋 RoutSequence），演出后弹出终局面板 */
-  private finishWithRout(): void {
-    const w = this.endResult()?.winner ?? 'r';
-    this.hooks.playRoutEnd(w, () => this.reportGameOver());
+  /** 本局终局浮层单次上报（快关不再被演出收尾弹回） */
+  private reportGameOverOnStage(): void {
+    if (this.gameOverReported) return;
+    if (this.endgame.reportGameOver()) this.gameOverReported = true;
+  }
+
+  /** 认输：本地终局面板 + 联机 flip-resign 同步（不复用 9×10 netResign） */
+  requestResign(): boolean {
+    return this.endgame.requestResign();
   }
 
   /** 房主开下一局：递增 matchSession 局号 → 复位 → 新哈希链 → 广播 flip-next */
   requestNextGame(): boolean {
-    if (!this.isNet() || !this.state || this.hooks.getNetModeRole() !== 'host') return false;
-    const ms = this.hooks.getNet()?.matchSession;
-    if (!ms || this.hooks.getNet()?.halted) return false;
-    const gi = ms.nextGame();
-    // 🔴 先广播 flip-next 让客端同步局号，再建链广播 chain-tip(gi)。
-    //    否则客端 gi 仍为上一局时会丢弃 chain-tip，导致「开下一局，房客翻棋即报错」。
-    this.send(buildFlipNextWire(gi));
-    this.resetLocalGame();
-    this.startNetChain();
-    return true;
+    return this.endgame.requestNextGame();
   }
 
   /** 联机悔棋请求：双方各自从公开历史独立计算 floor，超出即 nack（§1.4） */
@@ -993,9 +1025,8 @@ export class FlipRuntime implements GameModeRuntime {
         // 🔴 回发本机 chain-tip 促成双向补齐：抵御 flip-next / chain-tip 乱序或丢帧。
         //    对端收到相同 tip 时会在开头 return，不构成消息风暴。
         const self = this.mySeatOf();
-        if (self && self !== seat && this.tips[self]) {
-          this.send({ t: 'chain-tip', gameIndex: gi, tip: this.tips[self]!, from: self });
-        }
+        const reply = planChainTipReply({ seat, self, gameIndex: gi, selfTip: self ? this.tips[self] : null });
+        if (reply) this.send(reply);
         return;
       }
       case 'flip-intent': {
@@ -1067,15 +1098,7 @@ export class FlipRuntime implements GameModeRuntime {
         return;
       }
       case 'flip-resign': {
-        if (!shouldAcceptFlipResign({
-          kind: w.t, wire: w, gameIndex: gi, hasState: !!this.state,
-          hasEndReason: !!this.endReason, isGameOver: this.isGameOver()
-        })) return;
-        this.endReason = deriveResignEndReason(w.from as 'host' | 'guest', this.hooks.getSeatColor);
-        this.aiBusy = false;
-        this.flipUndoPending = null;
-        this.clearSelection();
-        this.finishWithRout();
+        this.endgame.onResignWire(w, gi);
         return;
       }
       case 'flip-next': {
@@ -1102,7 +1125,7 @@ export class FlipRuntime implements GameModeRuntime {
       case 'flip-gameover': {
         if (w.gameIndex !== gi) return;
         this.endReason = { winner: w.winner, loser: w.loser, by: w.by };
-        this.reportGameOver();
+        this.reportGameOverOnStage();
         return;
       }
       case 'mode-accept': {
@@ -1200,33 +1223,8 @@ export class FlipRuntime implements GameModeRuntime {
   /** 重开/下一局：清终局与全部瞬态（animator.killAll 可能跳过 onComplete，flipBusy 必须显式归零） */
   resetLocalGame(): void {
     if (!this.active) return;
-    if (isBoardFlipping()) abortBoardFlip();
-    this.transitioning = false;
-    this.flipBusy = false;
-    this.aiBusy = false;
-    this.aiCooldown = 0.45;
-    this.endReason = null;
+    this.endgame.resetLocalGame();
     this.gameOverReported = false;
-    this.flipUndoPending = null;
-    this.pendingIntents.clear();
-    this.reveals.clear();
-    if (this.hooks.getMySeat() === null) {
-      this.state = null;
-      this.spectatorView = null;
-      this.clearSelection();
-      this.hooks.onGameReset();
-      this.updateHud();
-      this.hooks.syncControls();
-      return;
-    }
-    this.state = new FlipState({ gameIndex: this.hooks.getNet()?.matchSession?.gameIndex ?? 0 });
-    this.snapshots = [];
-    this.checkpoint();
-    this.clearSelection();
-    this.rebuildScene();
-    this.hooks.onGameReset();
-    this.updateHud();
-    this.hooks.syncControls();
   }
 
   // -------------------------------------------------------------------------
@@ -1258,41 +1256,12 @@ export class FlipRuntime implements GameModeRuntime {
 
   /** 终局信息只由公开视图派生，不泄露暗棋身份（观众传 spectatorView） */
   private buildGameOverInfo(viewOverride?: FlipPublicView): any | null {
-    const s = this.state;
-    const view = viewOverride ?? (s ? projectPublicView(s) : null);
-    return buildFlipGameOverInfo({
-      view, end: this.endResult(), mySide: this.mySide(),
-      isNet: this.isNet(), isHost: this.hooks.getNetModeRole() === 'host',
-      netHalted: !!this.hooks.getNet()?.halted
-    });
-  }
-
-  private reportGameOver(): void {
-    if (this.gameOverReported) return;
-    const view = this.state ? projectPublicView(this.state) : this.spectatorView;
-    const end = this.endResult();   // 认输取 endReason，溃散由 FlipState.winner() 派生
-    const info = this.buildGameOverInfo(view ?? undefined);
-    if (info) {
-      this.gameOverReported = true;
-      this.hooks.onGameOver(info);
-      // 公开视图不含终局语义：host 向观众广播终局帧，使观众同样弹终局面板并开启局间聊天窗口
-      if (this.hooks.getNetModeRole() === 'host' && end && view) {
-        const gi = this.hooks.getNet()?.matchSession?.gameIndex ?? 1;
-        this.hooks.fanoutSpectators(encodeFlipWire({
-          t: 'flip-gameover', gameIndex: gi, winner: end.winner,
-          loser: end.loser, by: end.by, from: 'host'
-        }));
-      }
-    }
+    return this.endgame.buildGameOverInfo(viewOverride);
   }
 
   private afterAction(): void {
     // 🔴 AI 动作落定即解锁：aiBusy 不在这里清零会使 adapter.isLocked() 永久为真（第二回合死锁）
-    const plan = planAfterAction({ hasState: !!this.state, status: this.state?.status() ?? '' });
-    if (!plan.unlockAi) return;
-    this.aiBusy = false;
-    if (plan.finishWithRout) { this.finishWithRout(); return; }
-    if (plan.syncControls) this.hooks.syncControls();
+    this.endgame.afterAction();
   }
 
   /** 井盖文字随视角正向可读：每帧按相机方位批量旋盖（InstancedMesh），与联机/AI/终局态无关 */
@@ -1349,7 +1318,7 @@ export class FlipRuntime implements GameModeRuntime {
     this.aiCooldown -= dt;
     if (this.aiCooldown > 0) return;
     this.aiCooldown = 0.18;
-    this.aiBusy = true;
+    this.endgame.beginAiTurn();
     try {
       const view = projectPublicView(this.state);
       // 难度接线：入门/进阶/高手/大师 → different determinizations（此前全档恒 4）

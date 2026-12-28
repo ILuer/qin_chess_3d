@@ -4,6 +4,7 @@
  * 判据（源码契约）与被判对象（当前实现）不同源；每条判据都配原位突变负样本，
  * 证明判据确实会报警（非恒真）。防止回归：认输无终局画面、无法重开、无法第二回合、
  * 井盖文字非「秦风陷棋」或随视角倒读。
+ * 判据口径变更：文本断言 → 导出/注入断言（2026-12-29/T-G03a）
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -12,15 +13,19 @@ import { fileURLToPath } from 'node:url';
 // G-03 / T-21：终局/认输/重开/第二回合纯策略行为断言（取代 14 文件源码文本扫描）
 import {
   buildFlipResignWire, shouldAcceptFlipResign, deriveResignEndReason,
-  buildFlipGameOverInfo, planAfterAction, buildFlipNextWire, NEXT_GAME_STEPS
+  buildFlipGameOverInfo, planAfterAction, buildFlipNextWire, NEXT_GAME_STEPS,
+  planGameOverPresentation, planChainTipReply
 } from '../src/core/flip/endgameFlow.ts';
+// G-03a / T-G03a：终局动作工厂 + 面板呈现薄壳（导出/注入断言取代窄源码文本锚点）
+import { createFlipEndgameActions, presentFlipGameOver } from '../src/core/flip/endgameRuntime.ts';
 // 阶段 2 / T-23：FlipRuntime hooks 工厂行为断言（取代 main.ts hooks 字典文本扫描）
 import {
   createFlipRuntimeHooks, playCombatMoveOnStage, playRoutEndOnStage, resolveMySeat
 } from '../src/core/flip/runtimeHooks.ts';
 // 阶段 2 / T-24：ModeSession 装配行为断言（取代 main.ts 注册字典文本扫描）
 import {
-  createModeSessionDescriptors, installModeSessions, restartWithNetGate
+  createModeSessionDescriptors, installModeSessions, restartWithNetGate,
+  dispatchModeResign, dispatchModeRestart, dispatchModeNextGame
 } from '../src/core/modeSessions.ts';
 // 阶段 2 / T-25：拾取坐标 / 联机帧分流 / 认输帧序 / 阴影自愈触发行为断言
 import {
@@ -293,6 +298,117 @@ function assertHooksNetGate(hookFn = createFlipRuntimeHooks, make = makeHookShel
   env.modeRegistry.active = () => ({ isNetGameInProgress: () => false });
   check(hooks.isNetGameInProgress() === false, '须由 ModeSession 提供 isNetGameInProgress');
 }
+/** G-03a：终局动作工厂的可观测外壳（行为断言判据，与实现不同源） */
+function makeEndgameEnv(status = 'playing', overrides = {}) {
+  const log = [];
+  const shellEnv = makeHookShell();
+  shellEnv.net.ready = true;
+  shellEnv.net.halted = false;
+  shellEnv.net.matchSession = {
+    gameIndex: 3,
+    nextGame() { log.push(['ms.nextGame']); return ++shellEnv.net.matchSession.gameIndex; }
+  };
+  shellEnv.shell.getNetModeRole = () => 'host';
+  shellEnv.shell.getMySeat = () => 'host';
+  shellEnv.shell.getSeatColor = seat => (seat === 'host' ? 'r' : 'b');
+  shellEnv.shell.resetSharedStage = (r, o) => {
+    shellEnv.calls.push(['resetSharedStage', r]);
+    shellEnv.hud.hideGameOver();
+  };
+  const hooks = createFlipRuntimeHooks(shellEnv.shell);
+  hooks.syncControls = () => { log.push(['syncControls']); shellEnv.calls.push(['syncControls']); };
+  const view = {
+    cells: [{ k: 'dark' }, { k: 'open', p: { side: 'r' } }, { k: 'open', p: { side: 'b' } }],
+    flipNo: 5, pool: [1, 2, 3]
+  };
+  const host = {
+    active: true, transitioning: false, flipBusy: false, aiBusy: false,
+    aiCooldown: 0, endReason: null, gameOverReported: false, flipUndoPending: null,
+    spectatorView: null,
+    state: { gameIndex: 3, status: () => status, winner: () => (status === 'over' ? 'r' : null) }
+  };
+  const set = (key, spy) => v => { host[key] = v; log.push([spy, v]); };
+  const deps = {
+    hooks,
+    getActive: () => host.active,
+    getTransitioning: () => host.transitioning,
+    setTransitioning: set('transitioning', 'setTransitioning'),
+    getState: () => host.state,
+    setState: set('state', 'setState'),
+    getSpectatorView: () => host.spectatorView,
+    setSpectatorView: set('spectatorView', 'setSpectatorView'),
+    getFlipBusy: () => host.flipBusy,
+    setFlipBusy: set('flipBusy', 'setFlipBusy'),
+    setAiBusy: set('aiBusy', 'setAiBusy'),
+    getAiCooldown: () => host.aiCooldown,
+    setAiCooldown: set('aiCooldown', 'setAiCooldown'),
+    getEndReason: () => host.endReason,
+    setEndReason: set('endReason', 'setEndReason'),
+    getGameOverReported: () => host.gameOverReported,
+    setGameOverReported: set('gameOverReported', 'setGameOverReported'),
+    getFlipUndoPending: () => host.flipUndoPending,
+    setFlipUndoPending: set('flipUndoPending', 'setFlipUndoPending'),
+    isGameOver: () => !!host.endReason || (!!host.state && host.state.status() !== 'playing'),
+    isNet: () => true,
+    mySide: () => (hooks.getMySeat() ? hooks.getSeatColor(hooks.getMySeat()) : null),
+    mySeatOf: () => hooks.getMySeat(),
+    clearSelection: () => log.push(['clearSelection']),
+    rebuildScene: () => log.push(['rebuildScene']),
+    checkpoint: () => log.push(['checkpoint']),
+    updateHud: () => log.push(['updateHud']),
+    toast: (m, t) => log.push(['toast', m, t]),
+    clearNetTransient: () => log.push(['clearNetTransient']),
+    clearSnapshots: () => log.push(['clearSnapshots']),
+    onGameReset: () => { log.push(['onGameReset']); hooks.onGameReset(); },
+    finishWithRout: () => log.push(['finishWithRout']),
+    send: w => log.push(['send', w]),
+    startNetChain: () => log.push(['startNetChain']),
+    projectView: s => { log.push(['projectView', s]); return view; },
+    encodeWire: w => JSON.stringify(w),
+    createState: gi => ({ gameIndex: gi, status: () => 'playing', winner: () => null }),
+    isBoardFlipping: () => false,
+    abortBoardFlip: () => log.push(['abortBoardFlip']),
+    ...overrides
+  };
+  return { deps, host, log, hooks, shellEnv, view };
+}
+
+/** G-03a：全局菜单 ModeRegistry 分流外壳（复用真实装配点 installModeSessions） */
+function makeMenuDispatchEnv(flipActive = true, overrides = {}, descFn = createModeSessionDescriptors) {
+  const sessionEnv = makeModeSessionEnv();
+  const registry = new ModeRegistry();
+  const sessionDeps = {
+    ...sessionEnv.deps, ...overrides,
+    getFlipRuntime: () => ({ ...sessionEnv.flipRuntime, active: flipActive })
+  };
+  if (descFn === createModeSessionDescriptors) installModeSessions(sessionDeps, registry);
+  else for (const s of descFn(sessionDeps)) registry.register(s);
+  const deps = {
+    getModeRegistry: () => registry,
+    getHud: () => sessionEnv.hud
+  };
+  return { ...sessionEnv, deps, registry, sessionEnv };
+}
+
+/** G-03a：终局面板呈现的可观测外壳 */
+function makePanelDeps(canNext = true) {
+  const calls = [];
+  return {
+    calls,
+    setGameOver: v => calls.push(['setGameOver', v]),
+    onNetGameOver: () => calls.push(['onNetGameOver']),
+    netMode: () => true,
+    getMatchSession: () => ({ records: [], gameIndex: 4 }),
+    computeScoreboard: () => ({ host: { win: 2, loss: 1, draw: 0 }, guest: { win: 1, loss: 2, draw: 0 } }),
+    redSeatOf: () => 'host',
+    seatOwnerName: () => '房主',
+    canNextGame: () => canNext,
+    showGameOver: info => calls.push(['showGameOver', info]),
+    refreshChatGate: () => calls.push(['refreshChatGate']),
+    syncControls: () => calls.push(['syncControls'])
+  };
+}
+
 /** 同时兼容顶层 function 与类方法（按同缩进闭合大括号截断） */
 function fnBody(src, name) {
   const re = new RegExp('^[ \\t]{0,6}(?:export[ \\t]+)?(?:private[ \\t]+)?(?:async[ \\t]+)?(?:function[ \\t]+)?' + name + '[ \\t]*\\([^)\\n]*\\)[ \\t]*(?::[^\\{\\n;]+)?[ \\t]*\\{', 'm');
@@ -311,18 +427,19 @@ function fnBody(src, name) {
   throw new Error('找不到 ' + name + ' 结束');
 }
 
-/** ① 认输分流：全局菜单委托 ModeSession，陷棋会话走 requestResign */
-function assertResignDispatch(main, descFn = createModeSessionDescriptors) {
-  const body = fnBody(main, 'doResign');
-  check(body.includes('modeRegistry.active()') && body.includes('active?.resign()'),
+/** ① 认输分流：全局菜单经 ModeRegistry 激活会话分流（导出/注入断言） */
+function assertResignDispatch(env = makeMenuDispatchEnv()) {
+  check(env.deps.getModeRegistry().active()?.id === 'flip',
     'doResign 必须委托 ModeSession，禁止玩法硬编码');
-  check(!body.includes('flipRuntime?.active'), 'doResign 不得出现 flipRuntime?.active 分流');
-  const env = makeModeSessionEnv();
-  const [flip, xiangqi] = descFn(env.deps);
-  check(flip?.id === 'flip' && xiangqi?.id === 'xiangqi', '陷棋会话须先于默认象棋会话注册');
-  flip.resign(); xiangqi.resign();
-  check(env.calls.some(c => c[0] === 'requestResign') && env.calls.some(c => c[0] === 'doResignXiangqi'),
+  dispatchModeResign(env.deps);
+  check(env.calls.some(c => c[0] === 'requestResign'),
     '陷棋会话认输必须调用 requestResign()');
+  const guest = makeMenuDispatchEnv(false);
+  dispatchModeResign(guest.deps);
+  check(guest.calls.some(c => c[0] === 'doResignXiangqi') && !guest.calls.some(c => c[0] === 'requestResign'),
+    '全局认输须按会话分流，禁止玩法硬编码');
+  const [flip, xiangqi] = createModeSessionDescriptors(makeModeSessionEnv().deps);
+  check(flip?.id === 'flip' && xiangqi?.id === 'xiangqi', '陷棋会话须先于默认象棋会话注册');
 }
 
 /** ② 认输协议与终局上报：发 flip-resign + reportGameOver，对端分支也上报（行为断言） */
@@ -340,14 +457,24 @@ function assertResignFlow(impl = { buildFlipResignWire, shouldAcceptFlipResign, 
   check(end.loser === 'b' && end.winner === 'r' && end.by === 'resign',
     '认输帧败方须由座位阵营色派生，胜方取反');
 }
-function assertResignRuntime(rt, impl) {
+function assertResignRuntime(env = makeEndgameEnv(), impl) {
   assertResignFlow(impl);
-  // 窄接线锚点：两端均须走统一 finishWithRout 上报终局面板
-  const req = fnBody(rt, 'requestResign');
-  check(req.includes('this.finishWithRout()'), 'requestResign 必须走 finishWithRout 上报终局面板');
-  const handle = rt.slice(rt.indexOf('handleWire('));
-  const resignCase = handle.slice(handle.indexOf("case 'flip-resign'"), handle.indexOf("case 'flip-next'"));
-  check(resignCase.includes('this.finishWithRout()'), '对端收到 flip-resign 必须走 finishWithRout 上报终局面板');
+  const actions = createFlipEndgameActions(env.deps);
+  check(actions.requestResign() === true, 'requestResign 必须成功发起认输');
+  check(env.log.some(c => c[0] === 'finishWithRout'), 'requestResign 必须走 finishWithRout 上报终局面板');
+  check(env.log.some(c => c[0] === 'send' && c[1]?.t === 'flip-resign'
+    && c[1]?.gameIndex === 3 && c[1]?.from === 'host'),
+    'requestResign 必须广播 flip-resign（不复用 9×10 netResign）');
+  check(env.host.endReason?.winner === 'b' && env.host.endReason?.loser === 'r',
+    '本机认输须以己方阵营为败方');
+  const wireEnv = makeEndgameEnv();
+  const wireActions = createFlipEndgameActions(wireEnv.deps);
+  check(wireActions.onResignWire({ t: 'flip-resign', from: 'guest', gameIndex: 3 }, 3) === true,
+    '对端收到 flip-resign 必须接受');
+  check(wireEnv.log.some(c => c[0] === 'finishWithRout'),
+    '对端收到 flip-resign 必须走 finishWithRout 上报终局面板');
+  check(wireEnv.host.endReason?.winner === 'r' && wireEnv.host.endReason?.loser === 'b',
+    '认输帧败方须由座位阵营色派生，胜方取反');
 }
 
 /** ③ 溃散终局走统一面板信息，且公开视图派生（行为断言） */
@@ -370,13 +497,21 @@ function assertGameOverInfoFlow(infoFn = buildFlipGameOverInfo) {
   const darkInfo = infoFn({ view: darkView, end, mySide: 'r', isNet: true, isHost: true, netHalted: false });
   check(!JSON.stringify(darkInfo).includes('暗棋'), '终局信息不得泄露暗格身份');
 }
-function assertRoutPanel(rt, infoFn) {
+function assertRoutPanel(env = makeEndgameEnv('over'), infoFn = buildFlipGameOverInfo) {
   assertGameOverInfoFlow(infoFn);
-  const after = fnBody(rt, 'afterAction');
-  check(after.includes('this.finishWithRout()'), 'afterAction 终局必须调用 finishWithRout()');
-  const info = fnBody(rt, 'buildGameOverInfo');
-  check(/projectPublicView\(s\)/.test(info), '终局信息必须由公开视图派生');
-  check(!/\bgs\./.test(info), '终局信息不得读取 9×10 GameState');
+  const actions = createFlipEndgameActions(env.deps);
+  actions.afterAction();
+  check(env.log.some(c => c[0] === 'finishWithRout'), 'afterAction 终局必须调用 finishWithRout()');
+  // 终局信息必须由公开视图派生，且绝不读取 9×10 GameState（poison getter）
+  const infoEnv = makeEndgameEnv('over');
+  let gsReads = 0;
+  Object.defineProperty(infoEnv.deps, 'getGs', {
+    get: () => { gsReads++; throw new Error('终局信息不得读取 9×10 GameState'); }
+  });
+  const info = createFlipEndgameActions(infoEnv.deps).buildGameOverInfo();
+  check(infoEnv.log.some(c => c[0] === 'projectView') && gsReads === 0
+    && info?.title === '红方胜' && info?.stats.some(([k, v]) => k === '牌池余量' && v === '3'),
+    '终局信息必须由公开视图派生，不得读取 9×10 GameState');
 }
 
 /** ③b AI 落定解锁：aiBusy 必须在终局分支之外清零，否则第二回合输入永久锁死（行为断言） */
@@ -389,42 +524,71 @@ function assertAiUnlockFlow(planFn = planAfterAction) {
     '终局动作落定须先解锁 aiBusy 再走溃散上报（防第二回合死锁）');
   check(planFn({ hasState: false, status: '' }).unlockAi === false, '无状态不得解锁');
 }
-function assertAiUnlock(rt, planFn) {
+function assertAiUnlock(make = makeEndgameEnv, planFn = planAfterAction) {
   assertAiUnlockFlow(planFn);
-  const tick = fnBody(rt, 'tick');
-  check(tick.includes('this.aiBusy = true'), 'tick 必须在 AI 思考前置 aiBusy');
-  const after = fnBody(rt, 'afterAction');
-  const clearAt = after.indexOf('this.aiBusy = false');
-  const routAt = after.indexOf('if (plan.finishWithRout)');
-  check(clearAt > 0 && routAt > 0 && clearAt < routAt,
-    'afterAction 必须在终局分支之前清零 this.aiBusy = false（防第二回合死锁）');
+  const playing = make('playing');
+  const playingActions = createFlipEndgameActions(playing.deps);
+  playingActions.beginAiTurn();
+  check(playing.log[0]?.[0] === 'setAiBusy' && playing.log[0]?.[1] === true,
+    'tick 必须在 AI 思考前置 aiBusy');
+  playingActions.afterAction();
+  const clearAt = playing.log.findIndex(c => c[0] === 'setAiBusy' && c[1] === false);
+  const syncAt = playing.log.findIndex(c => c[0] === 'syncControls');
+  check(clearAt >= 0 && syncAt > clearAt, '对局中动作落定须先解锁 aiBusy 再同步控件');
+  const terminal = make('over');
+  createFlipEndgameActions(terminal.deps).afterAction();
+  const tClear = terminal.log.findIndex(c => c[0] === 'setAiBusy' && c[1] === false);
+  const tRout = terminal.log.findIndex(c => c[0] === 'finishWithRout');
+  check(tClear >= 0 && tRout > tClear,
+    'afterAction 必须在终局分支之前清零 aiBusy（防第二回合死锁）');
 }
 
-/** ④ main 终局面板接线：onFlipGameOver + hooks 注入 */
-function assertPanelHook(main) {
-  const fn = fnBody(main, 'onFlipGameOver');
-  check(fn.includes('hud.showGameOver('), 'onFlipGameOver 必须显示结束面板');
-  check(fn.includes('gameOver = true'), 'onFlipGameOver 必须同步 gameOver 标志');
+/** ④ main 终局面板接线：presentFlipGameOver + hooks 注入 */
+function assertPanelHook(deps = makePanelDeps()) {
+  presentFlipGameOver({
+    title: '红方胜', tone: 'win', detail: '陷棋终局 · 黑方认输',
+    stats: [['终局方式', '认输']], canNext: true, nextText: ''
+  }, deps);
+  check(deps.calls.some(c => c[0] === 'setGameOver' && c[1] === true),
+    'onFlipGameOver 必须同步 gameOver 标志');
+  check(deps.calls.some(c => c[0] === 'showGameOver' && c[1]?.title === '红方胜'),
+    'onFlipGameOver 必须显示结束面板');
+  const shown = deps.calls.find(c => c[0] === 'showGameOver')[1];
+  check(shown.canNext === true && shown.stats.some(([k, v]) => k === '累计战绩' && v.includes('房主 2胜'))
+    && shown.nextText.includes('执红先走'),
+    '终局面板须经 planGameOverPresentation 注入累计战绩与下一局提示');
+  // 判据独立于 buildFlipGameOverInfo：canNext 完全由注入的会话能力决定
+  const independent = planGameOverPresentation({ title: '自定义终局', stats: [], canNext: true }, {
+    netMode: () => false, getMatchSession: () => null, computeScoreboard: () => null,
+    redSeatOf: () => 'host', seatOwnerName: () => '房主', canNextGame: () => false
+  });
+  check(independent.title === '自定义终局' && independent.canNext === false,
+    'planGameOverPresentation 判据不得与 buildFlipGameOverInfo 同源自指');
   assertHooksWiring();
 }
 
 /** ⑤ 重开清理：全局菜单委托 ModeSession；联机终局态允许开下一局 */
-function assertResetClean(main, rt, descFn = createModeSessionDescriptors) {
-  const body = fnBody(main, 'doReset');
-  check(body.includes('modeRegistry.active()') && body.includes('active?.restart()'),
-    'doReset 必须委托 ModeSession');
-  check(!body.includes('flipRuntime?.active'), 'doReset 不得出现玩法硬编码');
-  assertNetRestartGate();
-  const local = makeModeSessionEnv({ netMode: () => false });
-  const [localFlip] = descFn(local.deps);
-  localFlip.restart();
+function assertResetClean(env = makeEndgameEnv()) {
+  const local = makeMenuDispatchEnv(true, { netMode: () => false });
+  dispatchModeRestart(local.deps);
   check(local.calls.some(c => c[0] === 'hideGameOver') && local.calls.some(c => c[0] === 'clearGameOver')
-    && local.calls.some(c => c[0] === 'resetLocalGame'),
+    && local.calls.some(c => c[0] === 'resetLocalGame')
+    && !local.calls.some(c => c[0] === 'doResetLocalXiangqi'),
+    'doReset 必须委托 ModeSession，禁止玩法硬编码');
+  assertNetRestartGate();
+  const localFlipEnv = makeModeSessionEnv({ netMode: () => false });
+  const [localFlip] = createModeSessionDescriptors(localFlipEnv.deps);
+  localFlip.restart();
+  check(localFlipEnv.calls.some(c => c[0] === 'hideGameOver') && localFlipEnv.calls.some(c => c[0] === 'clearGameOver')
+    && localFlipEnv.calls.some(c => c[0] === 'resetLocalGame'),
     '陷棋会话重开必须隐藏终局面板、清 gameOver 并复位迷阵');
-  const reset = fnBody(rt, 'resetLocalGame');
-  for (const key of ['this.flipBusy = false', 'this.aiBusy = false', 'this.endReason = null', 'this.hooks.onGameReset()']) {
-    check(reset.includes(key), 'resetLocalGame 必须清 ' + key);
-  }
+  createFlipEndgameActions(env.deps).resetLocalGame();
+  check(env.log.some(c => c[0] === 'setFlipBusy' && c[1] === false), 'resetLocalGame 必须清 flipBusy');
+  check(env.log.some(c => c[0] === 'setAiBusy' && c[1] === false), 'resetLocalGame 必须清 aiBusy');
+  check(env.log.some(c => c[0] === 'setEndReason' && c[1] === null), 'resetLocalGame 必须清 endReason');
+  check(env.log.some(c => c[0] === 'onGameReset')
+    && env.shellEnv.calls.some(c => c[0] === 'hideGameOver'),
+    'resetLocalGame 必须经 onGameReset 隐藏终局面板并复位共享舞台');
 }
 
 /** ⑥ 第二回合行为判据 */
@@ -436,22 +600,28 @@ function assertNextGameFlow(buildWire = buildFlipNextWire, steps = NEXT_GAME_STE
     'flip-next 帧须携带递增后的局号与 host 来源');
 }
 /** ⑥ 第二回合：全局菜单委托 ModeSession；flip-next 先于 chain-tip，chain-tip 双向补齐 */
-function assertNextGame(main, rt, descFn = createModeSessionDescriptors) {
-  const netNext = fnBody(main, 'netNextGame');
-  check(netNext.includes('modeRegistry.active()') && !netNext.includes('flipRuntime?.active'),
-    'netNextGame 必须委托 ModeSession，禁止玩法硬编码');
-  const env = makeModeSessionEnv();
-  const [flip] = descFn(env.deps);
-  flip.nextGame();
-  check(env.calls.some(c => c[0] === 'requestNextGame'), '陷棋会话下一局必须调用 requestNextGame()');
+function assertNextGame(env = makeEndgameEnv(), menu = makeMenuDispatchEnv()) {
+  dispatchModeNextGame(menu.deps);
+  check(menu.calls.some(c => c[0] === 'requestNextGame'),
+    '陷棋会话下一局必须调用 requestNextGame()');
+  const blocked = makeMenuDispatchEnv();
+  blocked.registry.active().canNextGame = () => false;
+  check(dispatchModeNextGame(blocked.deps) === false
+    && blocked.calls.some(c => c[0] === 'toast' && c[1] === '当前无法开下一局'),
+    '会话未开放下一局时不得派发');
   assertNextGameFlow();
-  const req = fnBody(rt, 'requestNextGame');
-  check(req.includes('ms.nextGame()'), 'requestNextGame 必须递增 matchSession 局号');
-  check(req.indexOf('buildFlipNextWire(gi)') >= 0 && req.indexOf('buildFlipNextWire(gi)') < req.indexOf('this.startNetChain()'),
-    'requestNextGame 必须先广播 flip-next 再建链，防客端丢 chain-tip');
-  check(req.includes('this.resetLocalGame()'), 'requestNextGame 必须复位本地局面');
-  const tip = fnBody(rt, 'handleWire').slice(fnBody(rt, 'handleWire').indexOf("case 'chain-tip'"));
-  check(tip.includes("t: 'chain-tip'"), 'chain-tip 必须回发本机链尖促成双向补齐');
+  createFlipEndgameActions(env.deps).requestNextGame();
+  check(env.log.some(c => c[0] === 'ms.nextGame'), 'requestNextGame 必须递增 matchSession 局号');
+  const sendAt = env.log.findIndex(c => c[0] === 'send' && c[1]?.t === 'flip-next' && c[1]?.gameIndex === 4);
+  const resetAt = env.log.findIndex(c => c[0] === 'onGameReset');
+  const chainAt = env.log.findIndex(c => c[0] === 'startNetChain');
+  check(sendAt >= 0 && resetAt > sendAt && chainAt > resetAt,
+    'requestNextGame 必须先广播 flip-next 再复位、再建链，防客端丢 chain-tip');
+  const reply = planChainTipReply({ seat: 'guest', self: 'host', gameIndex: 4, selfTip: 'aa' });
+  check(reply?.t === 'chain-tip' && reply.gameIndex === 4 && reply.tip === 'aa' && reply.from === 'host'
+    && planChainTipReply({ seat: 'host', self: 'host', gameIndex: 4, selfTip: 'aa' }) === null
+    && planChainTipReply({ seat: 'guest', self: 'host', gameIndex: 4, selfTip: null }) === null,
+    'chain-tip 必须回发本机链尖促成双向补齐');
 }
 
 /** ⑦ 井盖「秦风陷棋」竖排 + 随视角正向可读 */
@@ -700,9 +870,8 @@ function assertModeSessionDecoupling(main, rt, descFn = createModeSessionDescrip
   check(commit.includes('computePreMoveHash(this.state)')
     && commit.includes('preHash') && commit.includes('this.sendFlipMove(move, preHash)'),
     '陷棋联机走法哈希须取落子前公开视图（防接收端必报局面分叉）');
-  const info = fnBody(rt, 'buildGameOverInfo');
-  check(info.includes('buildFlipGameOverInfo(')
-    && read('src/core/flip/endgameFlow.ts').includes('canNext: input.isNet && input.isHost && !input.netHalted'),
+  // 2026-12-29 / T-G03a：buildGameOverInfo 公开视图派生/禁 gs 判据已迁至 assertRoutPanel 行为断言
+  check(read('src/core/flip/endgameFlow.ts').includes('canNext: input.isNet && input.isHost && !input.netHalted'),
     '陷棋终局信息不得写死 canNext:false（须允许房主开下一局）');
   const wire = fnBody(rt, 'handleWire');
   const propose = wire.slice(wire.indexOf("case 'mode-propose'"), wire.indexOf("case 'mode-accept'"));
@@ -718,13 +887,13 @@ function assertModeSessionDecoupling(main, rt, descFn = createModeSessionDescrip
 
 console.log('── T8/L1 · 迷阵终局 / 重开 / 井盖文字门禁 ──');
 
-okPositive('认输分流：迷阵优先于 9×10 netResign', () => assertResignDispatch(MAIN));
-okPositive('认输同步：flip-resign + 双方终局面板上报', () => assertResignRuntime(RT));
-okPositive('溃散终局：统一面板且仅由公开视图派生', () => assertRoutPanel(RT));
-okPositive('AI 落定解锁：aiBusy 在终局分支外清零', () => assertAiUnlock(RT));
-okPositive('面板接线：onFlipGameOver + hooks 注入', () => assertPanelHook(MAIN));
-okPositive('重开清理：gameOver / 面板 / flipBusy / endReason 归零', () => assertResetClean(MAIN, RT));
-okPositive('第二回合：matchSession 局号递增 + flip-next 广播', () => assertNextGame(MAIN, RT));
+okPositive('认输分流：迷阵优先于 9×10 netResign', () => assertResignDispatch());
+okPositive('认输同步：flip-resign + 双方终局面板上报', () => assertResignRuntime());
+okPositive('溃散终局：统一面板且仅由公开视图派生', () => assertRoutPanel());
+okPositive('AI 落定解锁：aiBusy 在终局分支外清零', () => assertAiUnlock());
+okPositive('面板接线：onFlipGameOver + hooks 注入', () => assertPanelHook());
+okPositive('重开清理：gameOver / 面板 / flipBusy / endReason 归零', () => assertResetClean());
+okPositive('第二回合：matchSession 局号递增 + flip-next 广播', () => assertNextGame());
 okPositive('井盖「秦风陷棋」竖排 + 视角正向可读', () => assertSiloText(SILO, RT, BATCH));
 okPositive('切换玩法即重新开局（含同玩法与转场中断自愈）', () => assertSwitchResets(RT, MAIN, FLIP_ANIM));
 okPositive('全面沿用象棋动作演出 + 4×8 坐标映射 + 井盖几何共享', () =>
@@ -741,17 +910,19 @@ okNegative('负样本：陷棋走法哈希取落子后视图（必报局面分�
   assert.notEqual(r, RT);
   assert.throws(() => assertModeSessionDecoupling(MAIN, r), /落子前公开视图|preHash/);
 });
-okNegative('负样本：认输退回玩法硬编码分流必须被拒', () => {
-  const m = MAIN.replace('active?.resign();',
-    "if (flipRuntime?.active) flipRuntime.requestResign(); else doResignXiangqi();");
-  assert.notEqual(m, MAIN);
-  assert.throws(() => assertResignDispatch(m), /ModeSession|硬编码/);
+okNegative('负样本（注入）：认输退回玩法硬编码分流（坏 modeRegistry）必须被拒', () => {
+  const env = makeMenuDispatchEnv();
+  let activeCalls = 0;
+  env.deps.getModeRegistry = () => ({ active: () => { activeCalls++; return null; } });
+  assert.throws(() => assertResignDispatch(env), /ModeSession|硬编码|分流/);
+  check(activeCalls > 0, '注入的坏 modeRegistry 必须实际生效');
 });
-okNegative('负样本：溃散终局只 syncControls 不上报面板必须被拒', () => {
-  const r = RT.replace('    if (plan.finishWithRout) { this.finishWithRout(); return; }',
-    '    if (plan.finishWithRout) { this.hooks.syncControls(); return; }');
-  assert.notEqual(r, RT);
-  assert.throws(() => assertRoutPanel(r), /finishWithRout/);
+okNegative('负样本（注入）：溃散终局只 syncControls 不上报面板（坏 finishWithRout）必须被拒', () => {
+  const env = makeEndgameEnv('over');
+  let badCalls = 0;
+  env.deps.finishWithRout = () => { badCalls++; env.hooks.syncControls(); };
+  assert.throws(() => assertRoutPanel(env), /finishWithRout/);
+  check(badCalls > 0, '注入的坏 finishWithRout 必须实际生效');
 });
 okNegative('负样本：终局信息泄露暗格身份必须被拒', () => {
   assert.throws(() => assertGameOverInfoFlow(i => i.view ? {
@@ -766,29 +937,35 @@ okNegative('负样本：认输帧接受异局号/观众来源必须被拒', () =
     shouldAcceptFlipResign: () => true
   }), /异局号/);
 });
-okNegative('负样本（注入）：重开不清终局面板必须被拒', () => {
-  const badDesc = deps => {
-    const [flip, xiangqi] = createModeSessionDescriptors(deps);
-    return [{ ...flip, restart: () => {
-      deps.getFlipRuntime().resetLocalGame();
-    } }, xiangqi];
-  };
-  assert.throws(() => assertResetClean(MAIN, RT, badDesc), /隐藏终局面板/);
+okNegative('负样本（注入）：重开不清终局面板（坏 onGameReset）必须被拒', () => {
+  const env = makeEndgameEnv();
+  let onGameResetCalls = 0;
+  env.deps.onGameReset = () => { onGameResetCalls++; };
+  assert.throws(() => assertResetClean(env), /隐藏终局面板/);
+  check(onGameResetCalls > 0, '突变确实生效：注入的坏 onGameReset 被调用');
 });
-okNegative('负样本：aiBusy 只在终局分支清零（第二回合死锁）必须被拒', () => {
-  const r = RT.replace(
-    '    this.aiBusy = false;\n    if (plan.finishWithRout)',
-    '    if (plan.finishWithRout) {\n      this.aiBusy = false;'
-  );
-  assert.notEqual(r, RT);
-  assert.throws(() => assertAiUnlock(r), /aiBusy/);
+okNegative('负样本（注入）：aiBusy 只在终局分支清零（坏 setAiBusy，第二回合死锁）必须被拒', () => {
+  let dropped = 0;
+  const badMake = status => {
+    const env = makeEndgameEnv(status);
+    const orig = env.deps.setAiBusy;
+    env.deps.setAiBusy = v => {
+      if (v === false && status === 'playing') { dropped++; return; }
+      orig(v);
+    };
+    return env;
+  };
+  assert.throws(() => assertAiUnlock(badMake), /aiBusy|解锁/);
+  check(dropped > 0, '注入的坏 setAiBusy 必须实际生效');
   assert.throws(() => assertAiUnlockFlow(() => ({ unlockAi: false, finishWithRout: true, syncControls: false })),
     /解锁 aiBusy/);
 });
-okNegative('负样本：第二回合不广播 flip-next 必须被拒', () => {
-  const r = RT.replace('this.send(buildFlipNextWire(gi));', 'void gi;');
-  assert.notEqual(r, RT);
-  assert.throws(() => assertNextGame(MAIN, r), /flip-next/);
+okNegative('负样本（注入）：第二回合不广播 flip-next（坏 send）必须被拒', () => {
+  const env = makeEndgameEnv();
+  let badCalls = 0;
+  env.deps.send = w => { badCalls++; void w; };
+  assert.throws(() => assertNextGame(env), /flip-next/);
+  check(badCalls > 0, '注入的坏 send 必须实际生效');
   assert.throws(() => assertNextGameFlow(() => ({ t: 'noop' })), /flip-next/);
 });
 okNegative('负样本：井盖文字不随视角旋转必须被拒', () => {
@@ -910,14 +1087,19 @@ okNegative('负样本（注入）：陷棋会话认输不调用 requestResign �
     const [flip, xiangqi] = createModeSessionDescriptors(deps);
     return [{ ...flip, resign() {} }, xiangqi];
   };
-  assert.throws(() => assertResignDispatch(MAIN, badDesc), /requestResign/);
+  const env = makeMenuDispatchEnv();
+  env.deps.getModeRegistry = () => ({ active: () => badDesc(env.sessionEnv.deps)[0] });
+  assert.throws(() => assertResignDispatch(env), /requestResign/);
 });
 okNegative('负样本（注入）：陷棋会话下一局不调用 requestNextGame 必须被拒', () => {
   const badDesc = deps => {
     const [flip, xiangqi] = createModeSessionDescriptors(deps);
     return [{ ...flip, nextGame() {} }, xiangqi];
   };
-  assert.throws(() => assertNextGame(MAIN, RT, badDesc), /requestNextGame/);
+  const env = makeEndgameEnv();
+  const menu = makeMenuDispatchEnv();
+  menu.deps.getModeRegistry = () => ({ active: () => badDesc(menu.sessionEnv.deps)[0] });
+  assert.throws(() => assertNextGame(env, menu), /requestNextGame/);
 });
 okNegative('负样本（注入）：只注册单个 ModeSession 必须被拒', () => {
   assert.throws(() => assertSessionInstall((deps, registry) => {

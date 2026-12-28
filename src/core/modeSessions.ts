@@ -92,3 +92,27 @@ export function installModeSessions(
     registry.active()?.requestModeSwitch();
   });
 }
+
+/** 全局菜单动作的唯一分流面：只经 ModeRegistry 激活会话，禁止玩法硬编码 */
+export interface MenuDispatchDeps {
+  getModeRegistry(): { active(): ModeSession | null };
+  getHud(): { showToast(msg: string, kind?: string, duration?: number): void };
+}
+
+/** 全局菜单「认输」：委托当前激活 ModeSession */
+export function dispatchModeResign(deps: MenuDispatchDeps): void {
+  deps.getModeRegistry().active()?.resign();
+}
+
+/** 全局菜单「重新开局」：委托当前激活 ModeSession */
+export function dispatchModeRestart(deps: MenuDispatchDeps): void {
+  deps.getModeRegistry().active()?.restart();
+}
+
+/** 全局菜单「开下一局」：由会话声明能力后再派发 */
+export function dispatchModeNextGame(deps: MenuDispatchDeps): boolean {
+  const mode = deps.getModeRegistry().active();
+  if (mode && mode.canNextGame()) { mode.nextGame(); return true; }
+  deps.getHud().showToast('当前无法开下一局', 'warn');
+  return false;
+}
