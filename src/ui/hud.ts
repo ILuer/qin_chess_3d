@@ -22,9 +22,7 @@ import {
 import { createChatMessageView } from './chat/chatMessageView.ts';
 import { createChatControls } from './chat/chatControls.ts';
 import { createDanmakuView } from './chat/danmakuView.ts';
-
-const $ = (sel: string, root: Document = document): any => root.querySelector(sel);
-const $$ = (sel: string, root: Document = document): any[] => Array.from(root.querySelectorAll(sel));
+import { $, $$, isMobileLayout, prefersReducedMotion } from './dom.ts';
 
 /** 规则速查（Windex：一句话说清每个子怎么走） */
 export const RULE_CHEATSHEET = [
@@ -690,10 +688,10 @@ export class HUD {
       playVoice: (m) => this.playVoice(m),
       highlightChatRecord: (uidShort, seq) => this.highlightChatRecord(uidShort, seq),
       isMobileLayout: () => this.isMobileLayout(),
-      prefersReducedMotion: () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
+      prefersReducedMotion: () => prefersReducedMotion()
     });
     // reduced-motion 时强制关弹幕，尊重系统无障碍设置。
-    const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const reduced = prefersReducedMotion();
     let saved: string | null = null;
     try { saved = typeof localStorage !== 'undefined' ? localStorage.getItem('qin-danmaku-on') : null; } catch (e) { /* 隐私模式降级 */ }
     this._imDanmakuOn = reduced ? false : saved !== '0';
@@ -750,7 +748,7 @@ export class HUD {
     this._bind();
     this.renderHelp();
     // 移动端默认折叠对局记录，避免遮挡核心棋盘（UI-FIX-123）
-    if (typeof matchMedia === 'function' && matchMedia('(max-width: 768px)').matches) {
+    if (isMobileLayout()) {
       this.toggleMoveLog(true);
     }
   }
@@ -2306,7 +2304,7 @@ export class HUD {
    * 面板与气泡互斥——联机展开时显示面板、隐藏气泡；收起时整块消失、只留气泡。
    */
   private isMobileLayout(): boolean {
-    return typeof matchMedia === 'function' && matchMedia('(max-width: 768px)').matches;
+    return isMobileLayout();
   }
 
   showDock(visible: boolean): void {
@@ -2486,7 +2484,7 @@ export class HUD {
   private playDockOpenAnim(): void {
     const d = this.imDock as HTMLElement | null;
     if (!d || typeof d.animate !== 'function') return;
-    if (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (prefersReducedMotion()) return;
     d.animate(
       [{ opacity: 0, transform: 'scale(.86)' }, { opacity: 1, transform: 'scale(1)' }],
       { duration: 170, easing: 'cubic-bezier(.2,.75,.3,1)' }

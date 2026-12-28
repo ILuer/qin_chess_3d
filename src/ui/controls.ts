@@ -9,8 +9,7 @@
  */
 
 import { trapFocus, type FocusTrapHandle } from './a11y.ts';
-
-const $ = (sel: string, root: Document = document): HTMLElement | null => root.querySelector(sel);
+import { $ } from './dom.ts';
 
 /** 二次确认的等待时长（毫秒） */
 const CONFIRM_WINDOW = 3200;
