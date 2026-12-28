@@ -483,17 +483,30 @@ class T36El {
     this.disabled = false;
     this.type = '';
     this.scrolledIntoView = null;
+    this.style = {};
+    this.attrs = {};
+    this.namespaceURI = null;
     const self = this;
     this.classList = {
       add: (...cs) => { for (const c of cs) self._classes.add(c); },
       remove: (...cs) => { for (const c of cs) self._classes.delete(c); },
-      contains: (c) => self._classes.has(c)
+      contains: (c) => self._classes.has(c),
+      toggle: (c, force) => {
+        const on = force === undefined ? !self._classes.has(c) : !!force;
+        if (on) self._classes.add(c); else self._classes.delete(c);
+        return on;
+      }
     };
   }
   get className() { return Array.from(this._classes).join(' '); }
   set className(v) { this._classes = new Set(String(v).split(/\s+/).filter(Boolean)); }
   get textContent() { return this._textContent; }
   set textContent(v) { this._textContent = String(v); this.children = []; }
+  get childElementCount() { return this.children.length; }
+  get firstElementChild() { return this.children[0] || null; }
+  get isConnected() { return this.parentNode !== null; }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === 'class') this.className = v; }
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
   appendChild(c) { c.parentNode = this; this.children.push(c); this.scrollHeight = this.children.length * 10; return c; }
   remove() {
     if (!this.parentNode) return;
@@ -1073,6 +1086,361 @@ ok('T-37 注入式负样本 6 · 快照式坏 getImChatInput 被禁言/getter �
     () => t36WithDom(() => assertChatControlsContract(t37Harness({ deps: { getImChatInput: () => snapshot } }))),
     /T-37 (禁言三控件 disabled\/title|deps getter 跟随可变局部)/
   );
+});
+
+console.log('── T-38 · danmakuView 弹幕视图行为门禁（正样本 / 注入式负样本） ──');
+
+const { createDanmakuView } = await import('../src/ui/chat/danmakuView.ts');
+
+/** T-38 DOM 桩：复用 T36El 并补 createElementNS / classList.toggle / style / dataset / isConnected，零浏览器/零网络。 */
+function t38WithDom(fn, timers = []) {
+  const prevDoc = globalThis.document;
+  const prevTimeout = globalThis.setTimeout;
+  globalThis.document = {
+    createElement: (tag) => new T36El(tag),
+    createElementNS: (ns, tag) => { const el = new T36El(tag); el.namespaceURI = ns; return el; }
+  };
+  globalThis.setTimeout = (cb, ms) => { timers.push({ fn: cb, ms }); return timers.length; };
+  try { return fn(); } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (prevTimeout === undefined) delete globalThis.setTimeout;
+    else globalThis.setTimeout = prevTimeout;
+  }
+}
+
+/** 可录制、可注入坏 deps 的 harness；DOM 与可变局部按 getter 实时读取。 */
+function t38Harness(over = {}) {
+  const danmakuLayer = new T36El('div');
+  const live = { danmakuLayer };
+  const rec = {
+    danmakuOn: true,
+    reducedMotion: false,
+    mobile: false,
+    voicePlayingKey: null,
+    seatMap: { host: 'red', guest: 'black', spectator: 'spectator' },
+    voiceMsgs: new Map(),
+    plays: [],
+    highlights: []
+  };
+  const deps = {
+    getDanmakuLayer: () => live.danmakuLayer,
+    getDanmakuOn: () => rec.danmakuOn,
+    getImSeatMap: () => rec.seatMap,
+    getVoiceMsgs: () => rec.voiceMsgs,
+    getVoicePlayingKey: () => rec.voicePlayingKey,
+    voiceKeyOf: (m) => `${m.uidShort || ''}:${typeof m.seq === 'number' ? m.seq : ''}`,
+    playVoice: (m) => { rec.plays.push(m); },
+    highlightChatRecord: (uidShort, seq) => { rec.highlights.push([uidShort, seq]); },
+    isMobileLayout: () => rec.mobile,
+    prefersReducedMotion: () => rec.reducedMotion,
+    ...(over.deps || {})
+  };
+  return {
+    rec, deps, danmakuLayer, timers: [],
+    view: createDanmakuView(deps),
+    setLayer: (v) => { live.danmakuLayer = v; }
+  };
+}
+
+/**
+ * 同一判据函数：正样本喂好 deps 全项通过；注入式负样本喂坏 deps / 坏策略必须报警。
+ * 覆盖：关闭/reduced-motion/空容器早退、席位/is-mine/昵称/纯文本 60 字截断、
+ *       语音喇叭 SVG 逐字属性/is-speaking/1.8s 静止、8 条上限与 2/4 轨错峰/animationend、
+ *       点击派发 playVoice 与 highlightChatRecord、setVoiceDanmakuSpeaking/clear、getter 跟随可变局部。
+ */
+function assertDanmakuViewContract(h) {
+  const { view, rec, danmakuLayer, timers } = h;
+  const msg = (i, over = {}) => ({ from: 'host', uidShort: `u${i}`, nick: `棋友${i}`, text: `弹幕${i}`, seq: i, ...over });
+
+  // ① 关闭 / reduced-motion / 空容器早退
+  rec.danmakuOn = false;
+  view.pushDanmaku(msg(1));
+  assert.equal(danmakuLayer.children.length, 0, 'T-38 开关关闭早退');
+  assert.equal(danmakuLayer.classList.contains('is-visible'), false, 'T-38 开关关闭早退');
+  rec.danmakuOn = true;
+  rec.reducedMotion = true;
+  view.pushDanmaku(msg(1));
+  assert.equal(danmakuLayer.children.length, 0, 'T-38 reduced-motion 早退');
+  rec.reducedMotion = false;
+  view.pushDanmaku(msg(1));
+  assert.equal(danmakuLayer.children.length, 1, 'T-38 开关关闭早退与 reduced-motion 早退后恢复渲染');
+  view.clear();
+  h.setLayer(null);
+  view.pushDanmaku(msg(1));
+  view.setVoiceDanmakuSpeaking('x', true);
+  view.clear();
+  h.setLayer(danmakuLayer);
+  assert.equal(danmakuLayer.children.length, 0, 'T-38 空容器守卫');
+
+  // ② 文字弹幕：席位/is-mine/title/昵称/纯文本 60 字截断/dataset/轨道/点击高亮
+  const inject = '<img src=x onerror=alert(1)>好棋';
+  view.pushDanmaku(msg(1, { text: inject, mine: true }));
+  let items = danmakuLayer.querySelectorAll('.danmaku-item');
+  assert.equal(items.length, 1, 'T-38 文字弹幕渲染');
+  assert.equal(items[0].className, 'danmaku-item seat-red is-mine', 'T-38 席位映射与 is-mine');
+  assert.equal(items[0].title, inject, 'T-38 文字 title 原文');
+  assert.equal(items[0].querySelector('.dm-nick').textContent, '棋友1：', 'T-38 昵称「昵称：」格式');
+  const textEl = items[0].querySelector('.dm-text');
+  assert.equal(textEl.textContent, inject, 'T-38 纯 textContent 不解析 HTML');
+  assert.equal(textEl.children.length, 0, 'T-38 纯 textContent 不解析 HTML');
+  assert.equal(items[0].dataset.uid, 'u1', 'T-38 dataset.uid/seq');
+  assert.equal(items[0].dataset.seq, '1', 'T-38 dataset.uid/seq');
+  assert.equal(items[0].style.top, '4px', 'T-38 桌面 4 轨错峰');
+  assert.equal(items[0].style.animationDuration, '9s', 'T-38 动画时长 9+(lanes%3)');
+  assert.equal(danmakuLayer.classList.contains('is-visible'), true, 'T-38 容器 is-visible');
+  items[0].click();
+  assert.deepEqual(rec.highlights, [['u1', 1]], 'T-38 文字点击派发 highlightChatRecord');
+
+  view.pushDanmaku(msg(2, { text: '棋'.repeat(65), from: 'ghost', seq: undefined }));
+  items = danmakuLayer.querySelectorAll('.danmaku-item');
+  assert.equal(items[1].className, 'danmaku-item seat-spectator', 'T-38 未知 from 回退观战席位');
+  assert.equal(items[1].querySelector('.dm-text').textContent, '棋'.repeat(60) + '…', 'T-38 文字 60 字截断加省略号');
+  assert.equal(items[1].dataset.seq, undefined, 'T-38 无 seq 不写 dataset.seq');
+  assert.equal(items[1].style.top, '34px', 'T-38 桌面 4 轨错峰');
+  assert.equal(items[1].style.animationDuration, '10s', 'T-38 动画时长 9+(lanes%3)');
+
+  // ③ 语音弹幕：内联 SVG 逐字属性 / 缓存 / is-speaking / 1.8s 静止 / 点击派发
+  const voice = msg(9, { uidShort: 'bbbb2222', from: 'guest', nick: '棋友乙', text: '', voiceMs: 1500, voiceData: 'AQID' });
+  view.pushDanmaku(voice);
+  items = danmakuLayer.querySelectorAll('.danmaku-item');
+  const vEl = items[2];
+  assert.equal(vEl.className, 'danmaku-item seat-black is-voice', 'T-38 语音类名与席位');
+  assert.equal(vEl.title, '语音 1.5 秒（点击播放）', 'T-38 语音 title');
+  assert.equal(vEl.dataset.voiceKey, 'bbbb2222:9', 'T-38 语音 voiceKeyOf 与缓存');
+  assert.equal(rec.voiceMsgs.get('bbbb2222:9'), voice, 'T-38 语音 voiceKeyOf 与缓存');
+  assert.equal(vEl.querySelector('.dm-text'), null, 'T-38 语音不渲染文字节点');
+  assert.equal(vEl.querySelector('.dm-nick').textContent, '棋友乙：', 'T-38 昵称「昵称：」格式');
+  const horn = vEl.querySelector('.dm-horn');
+  assert.ok(horn, 'T-38 语音喇叭 SVG');
+  assert.equal(horn.namespaceURI, 'http://www.w3.org/2000/svg', 'T-38 语音喇叭 SVG');
+  assert.deepEqual(horn.attrs, { viewBox: '0 0 24 24', class: 'dm-horn', 'aria-hidden': 'true' }, 'T-38 语音喇叭 SVG 属性逐字等价');
+  const paths = horn.querySelectorAll('path');
+  assert.equal(paths.length, 2, 'T-38 语音喇叭 SVG 路径');
+  assert.deepEqual(paths[0].attrs, { d: 'M4 9v6h4l5 4V5L8 9z', fill: 'currentColor' }, 'T-38 语音喇叭 SVG 路径逐字等价');
+  assert.deepEqual(paths[1].attrs, { d: 'M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12', fill: 'none', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round' }, 'T-38 语音喇叭 SVG 路径逐字等价');
+  assert.equal(vEl.classList.contains('is-speaking'), false, 'T-38 播放状态驱动 is-speaking');
+  vEl.click();
+  assert.deepEqual(rec.plays, [voice], 'T-38 有 voiceData 点击派发 playVoice');
+  assert.equal(rec.highlights.length, 1, 'T-38 语音点击不误触 highlightChatRecord');
+
+  rec.voicePlayingKey = 'bbbb2222:9';
+  const voice2 = msg(9, { uidShort: 'bbbb2222', from: 'guest', text: '', voiceMs: 2000 });
+  view.pushDanmaku(voice2);
+  const v2 = danmakuLayer.querySelectorAll('.danmaku-item')[3];
+  assert.equal(v2.classList.contains('is-speaking'), true, 'T-38 播放中语音 is-speaking');
+  v2.click();
+  assert.deepEqual(rec.highlights[1], ['bbbb2222', 9], 'T-38 无 voiceData 点击派发 highlightChatRecord');
+  assert.equal(rec.plays.length, 1, 'T-38 无 voiceData 不派发 playVoice');
+  assert.equal(rec.voiceMsgs.has('bbbb2222:9') && rec.voiceMsgs.get('bbbb2222:9') !== voice2, true, 'T-38 无 voiceData 不写缓存');
+  rec.voicePlayingKey = null;
+
+  const mineVoice = msg(11, { uidShort: 'cccc3333', text: '', voiceMs: 1200, voiceData: 'AQ', mine: true });
+  view.pushDanmaku(mineVoice);
+  const mv = danmakuLayer.querySelectorAll('.danmaku-item')[4];
+  assert.equal(mv.classList.contains('is-speaking'), true, 'T-38 自己语音 1.8s 静止');
+  const t1800 = timers.find(t => t.ms === 1800);
+  assert.ok(t1800, 'T-38 自己语音 1.8s 静止');
+  t1800.fn();
+  assert.equal(mv.classList.contains('is-speaking'), false, 'T-38 自己语音 1.8s 静止');
+
+  const tBefore = timers.length;
+  const detachedVoice = msg(12, { uidShort: 'dddd4444', text: '', voiceMs: 1000, voiceData: 'AQ', mine: true });
+  view.pushDanmaku(detachedVoice);
+  const dv = danmakuLayer.querySelectorAll('.danmaku-item')[5];
+  dv.remove();
+  timers.slice(tBefore).find(t => t.ms === 1800).fn();
+  assert.equal(dv.classList.contains('is-speaking'), true, 'T-38 自己语音 1.8s 静止仅在 isConnected 时');
+
+  // ④ setVoiceDanmakuSpeaking 按 voiceKey 切换 / clear
+  view.setVoiceDanmakuSpeaking('bbbb2222:9', true);
+  assert.equal(vEl.classList.contains('is-speaking'), true, 'T-38 setVoiceDanmakuSpeaking 切换 is-speaking');
+  assert.equal(v2.classList.contains('is-speaking'), true, 'T-38 setVoiceDanmakuSpeaking 切换 is-speaking');
+  view.setVoiceDanmakuSpeaking('bbbb2222:9', false);
+  assert.equal(vEl.classList.contains('is-speaking'), false, 'T-38 setVoiceDanmakuSpeaking 切换 is-speaking');
+  assert.equal(v2.classList.contains('is-speaking'), false, 'T-38 setVoiceDanmakuSpeaking 切换 is-speaking');
+  view.setVoiceDanmakuSpeaking('not-exist', true);
+  assert.equal(mv.classList.contains('is-speaking'), false, 'T-38 setVoiceDanmakuSpeaking 不误伤其他 key');
+
+  view.clear();
+  assert.equal(danmakuLayer.children.length, 0, 'T-38 clear 清空容器');
+  assert.equal(danmakuLayer.classList.contains('is-visible'), false, 'T-38 clear 移除 is-visible');
+
+  // ⑤ 8 条上限 / 桌面 4 轨错峰 / animationend 移除
+  for (let i = 1; i <= 9; i++) view.pushDanmaku(msg(100 + i));
+  items = danmakuLayer.querySelectorAll('.danmaku-item');
+  assert.equal(items.length, 8, 'T-38 同屏 8 条上限移除最早一条');
+  assert.equal(items[0].dataset.uid, 'u102', 'T-38 同屏 8 条上限移除最早一条');
+  assert.deepEqual(items.map(el => el.style.top), ['34px', '64px', '94px', '4px', '34px', '64px', '94px', '4px'], 'T-38 桌面 4 轨错峰');
+  assert.deepEqual(items.map(el => el.style.animationDuration), ['10s', '11s', '9s', '10s', '11s', '9s', '10s', '11s'], 'T-38 动画时长 9+(lanes%3)');
+  items[0].dispatch('animationend');
+  assert.equal(danmakuLayer.children.length, 7, 'T-38 animationend 移除');
+
+  // ⑥ 移动端 2 轨错峰
+  view.clear();
+  rec.mobile = true;
+  for (let i = 1; i <= 4; i++) view.pushDanmaku(msg(200 + i));
+  assert.deepEqual(danmakuLayer.querySelectorAll('.danmaku-item').map(el => el.style.top), ['4px', '34px', '4px', '34px'], 'T-38 移动端 2 轨错峰');
+  rec.mobile = false;
+
+  // ⑦ getter 跟随可变局部（无构造快照）：容器/席位表替换即时生效
+  view.clear();
+  const liveLayer = new T36El('div');
+  h.setLayer(liveLayer);
+  rec.seatMap = { host: 'black', guest: 'red', spectator: 'spectator' };
+  view.pushDanmaku(msg(300, { from: 'host' }));
+  assert.equal(danmakuLayer.children.length, 0, 'T-38 deps getter 跟随可变局部（无构造快照）');
+  assert.equal(liveLayer.children.length, 1, 'T-38 deps getter 跟随可变局部（无构造快照）');
+  assert.equal(liveLayer.querySelectorAll('.danmaku-item')[0].className, 'danmaku-item seat-black', 'T-38 deps getter 跟随可变局部（无构造快照）');
+  view.setVoiceDanmakuSpeaking('k', true);
+  view.clear();
+  assert.equal(liveLayer.classList.contains('is-visible'), false, 'T-38 clear 跟随可变容器');
+  h.setLayer(danmakuLayer);
+}
+
+ok('T-38 正样本 1 · 全项契约通过（早退/文字/语音SVG/1.8s/8条/2-4轨/speaking/clear/getter）', () => {
+  const h = t38Harness();
+  t38WithDom(() => assertDanmakuViewContract(h), h.timers);
+});
+
+ok('T-38 正样本 2 · 开关与 reduced-motion 动态切换后即时生效', () => {
+  t38WithDom(() => {
+    const h = t38Harness();
+    h.rec.danmakuOn = false;
+    h.rec.reducedMotion = true;
+    h.view.pushDanmaku({ from: 'host', uidShort: 'u1', nick: '甲', text: 'a', seq: 1 });
+    assert.equal(h.danmakuLayer.children.length, 0);
+    h.rec.danmakuOn = true;
+    h.view.pushDanmaku({ from: 'host', uidShort: 'u1', nick: '甲', text: 'a', seq: 1 });
+    assert.equal(h.danmakuLayer.children.length, 0, 'T-38 reduced-motion 早退');
+    h.rec.reducedMotion = false;
+    h.view.pushDanmaku({ from: 'host', uidShort: 'u1', nick: '甲', text: 'a', seq: 1 });
+    assert.equal(h.danmakuLayer.children.length, 1);
+    h.rec.danmakuOn = false;
+    h.view.pushDanmaku({ from: 'host', uidShort: 'u2', nick: '乙', text: 'b', seq: 2 });
+    assert.equal(h.danmakuLayer.children.length, 1, 'T-38 开关关闭早退');
+  });
+});
+
+ok('T-38 正样本 3 · 60/61 字截断边界与纯文本 XSS 防护', () => {
+  t38WithDom(() => {
+    const h = t38Harness();
+    const m60 = { from: 'host', uidShort: 'u1', nick: '甲', text: '<b>' + 'a'.repeat(57), seq: 1 };
+    const m61 = { from: 'host', uidShort: 'u2', nick: '乙', text: '<b>' + 'a'.repeat(58), seq: 2 };
+    h.view.pushDanmaku(m60);
+    h.view.pushDanmaku(m61);
+    const items = h.danmakuLayer.querySelectorAll('.danmaku-item');
+    assert.equal(items[0].querySelector('.dm-text').textContent, m60.text, 'T-38 文字 60 字截断加省略号');
+    assert.equal(items[1].querySelector('.dm-text').textContent, m61.text.slice(0, 60) + '…', 'T-38 文字 60 字截断加省略号');
+    assert.equal(items[0].querySelector('.dm-text').children.length, 0, 'T-38 纯 textContent 不解析 HTML');
+    assert.equal(items[0].title, m60.text, 'T-38 文字 title 原文');
+  });
+});
+
+ok('T-38 正样本 4 · 播放中 key 驱动 is-speaking 与 setVoiceDanmakuSpeaking 精确切换', () => {
+  t38WithDom(() => {
+    const h = t38Harness();
+    const v1 = { from: 'host', uidShort: 'u1', nick: '甲', text: '', seq: 1, voiceMs: 1000, voiceData: 'AQ' };
+    const v2 = { from: 'guest', uidShort: 'u2', nick: '乙', text: '', seq: 2, voiceMs: 2000, voiceData: 'Ag' };
+    h.view.pushDanmaku(v1);
+    h.view.pushDanmaku(v2);
+    const items = h.danmakuLayer.querySelectorAll('.danmaku-item');
+    assert.equal(items[0].classList.contains('is-speaking'), false);
+    assert.equal(items[1].classList.contains('is-speaking'), false);
+    h.rec.voicePlayingKey = 'u1:1';
+    const v3 = { from: 'host', uidShort: 'u1', nick: '甲', text: '', seq: 1, voiceMs: 1000 };
+    h.view.pushDanmaku(v3);
+    const all = h.danmakuLayer.querySelectorAll('.danmaku-item');
+    assert.equal(all[2].classList.contains('is-speaking'), true, 'T-38 播放中语音 is-speaking');
+    h.view.setVoiceDanmakuSpeaking('u1:1', true);
+    assert.equal(items[0].classList.contains('is-speaking'), true, 'T-38 setVoiceDanmakuSpeaking 切换 is-speaking');
+    assert.equal(items[1].classList.contains('is-speaking'), false, 'T-38 setVoiceDanmakuSpeaking 不误伤其他 key');
+    h.view.setVoiceDanmakuSpeaking('u1:1', false);
+    assert.equal(items[0].classList.contains('is-speaking'), false, 'T-38 setVoiceDanmakuSpeaking 切换 is-speaking');
+    assert.equal(all[2].classList.contains('is-speaking'), false, 'T-38 setVoiceDanmakuSpeaking 切换 is-speaking');
+    all[2].click();
+    assert.deepEqual(h.rec.highlights, [['u1', 1]], 'T-38 无 voiceData 点击派发 highlightChatRecord');
+  });
+});
+
+ok('T-38 正样本 5 · 8 条上限与 animationend 交错滚动后仍守住上限', () => {
+  t38WithDom(() => {
+    const h = t38Harness();
+    const push = (i) => h.view.pushDanmaku({ from: 'host', uidShort: 'u' + i, nick: '甲', text: 't' + i, seq: i });
+    for (let i = 1; i <= 8; i++) push(i);
+    assert.deepEqual(h.danmakuLayer.querySelectorAll('.danmaku-item').map(el => el.dataset.uid), ['u1','u2','u3','u4','u5','u6','u7','u8'], 'T-38 同屏 8 条上限移除最早一条');
+    h.danmakuLayer.querySelectorAll('.danmaku-item')[2].dispatch('animationend');
+    push(9); push(10);
+    assert.deepEqual(h.danmakuLayer.querySelectorAll('.danmaku-item').map(el => el.dataset.uid), ['u2','u4','u5','u6','u7','u8','u9','u10'], 'T-38 animationend 移除');
+    assert.equal(h.danmakuLayer.children.length, 8, 'T-38 同屏 8 条上限移除最早一条');
+    h.view.clear();
+    assert.equal(h.danmakuLayer.children.length, 0, 'T-38 clear 清空容器');
+    assert.equal(h.danmakuLayer.classList.contains('is-visible'), false, 'T-38 clear 移除 is-visible');
+  });
+});
+
+ok('T-38 正样本 6 · 注入新回调与容器后无需重建视图即生效（无构造快照）', () => {
+  t38WithDom(() => {
+    const h = t38Harness();
+    const altLayer = new T36El('div');
+    const altPlays = [];
+    const altHighlights = [];
+    h.deps.getDanmakuLayer = () => altLayer;
+    h.deps.playVoice = (m) => altPlays.push(m);
+    h.deps.highlightChatRecord = (uid, seq) => altHighlights.push([uid, seq]);
+    h.deps.getImSeatMap = () => ({ host: 'black', guest: 'red', spectator: 'spectator' });
+    h.deps.voiceKeyOf = () => 'alt-key';
+    const v = { from: 'host', uidShort: 'u1', nick: '甲', text: '', seq: 1, voiceMs: 500, voiceData: 'AQ' };
+    h.view.pushDanmaku(v);
+    assert.equal(h.danmakuLayer.children.length, 0, 'T-38 deps getter 跟随可变局部（无构造快照）');
+    assert.equal(altLayer.children.length, 1, 'T-38 deps getter 跟随可变局部（无构造快照）');
+    const item = altLayer.querySelectorAll('.danmaku-item')[0];
+    assert.equal(item.className, 'danmaku-item seat-black is-voice', 'T-38 deps getter 跟随可变局部（无构造快照）');
+    assert.equal(item.dataset.voiceKey, 'alt-key', 'T-38 语音 voiceKeyOf 与缓存');
+    item.click();
+    assert.deepEqual(altPlays, [v], 'T-38 有 voiceData 点击派发 playVoice');
+    assert.equal(altHighlights.length, 0, 'T-38 语音点击不误触 highlightChatRecord');
+    h.view.pushDanmaku({ from: 'host', uidShort: 'u2', nick: '乙', text: 'hi', seq: 2 });
+    altLayer.querySelectorAll('.danmaku-item')[1].click();
+    assert.deepEqual(altHighlights, [['u2', 2]], 'T-38 文字点击派发 highlightChatRecord');
+  });
+});
+
+// 注入式负样本：坏 deps / 坏策略注入同一个 assertDanmakuViewContract，证明判据会报警
+ok('T-38 注入式负样本 1 · 坏 getDanmakuOn（恒 false）被早退判据拒绝', () => {
+  const h = t38Harness({ deps: { getDanmakuOn: () => false } });
+  assert.throws(() => t38WithDom(() => assertDanmakuViewContract(h), h.timers), /T-38 开关关闭早退/);
+});
+
+ok('T-38 注入式负样本 2 · 坏 prefersReducedMotion（恒 true）被早退判据拒绝', () => {
+  const h = t38Harness({ deps: { prefersReducedMotion: () => true } });
+  assert.throws(() => t38WithDom(() => assertDanmakuViewContract(h), h.timers), /T-38 .*reduced-motion 早退/);
+});
+
+ok('T-38 注入式负样本 3 · 坏 isMobileLayout（恒 true）被桌面 4 轨判据拒绝', () => {
+  const h = t38Harness({ deps: { isMobileLayout: () => true } });
+  assert.throws(() => t38WithDom(() => assertDanmakuViewContract(h), h.timers), /T-38 桌面 4 轨错峰/);
+});
+
+ok('T-38 注入式负样本 4 · 坏 voiceKeyOf / getVoiceMsgs 被语音缓存与 SVG 判据拒绝', () => {
+  const h1 = t38Harness({ deps: { voiceKeyOf: () => 'bad-key' } });
+  assert.throws(() => t38WithDom(() => assertDanmakuViewContract(h1), h1.timers), /T-38 语音 voiceKeyOf 与缓存/);
+  const h2 = t38Harness({ deps: { getVoiceMsgs: () => new Map() } });
+  assert.throws(() => t38WithDom(() => assertDanmakuViewContract(h2), h2.timers), /T-38 语音 voiceKeyOf 与缓存/);
+});
+
+ok('T-38 注入式负样本 5 · 坏 playVoice / highlightChatRecord 被点击派发判据拒绝', () => {
+  const h1 = t38Harness({ deps: { playVoice: () => {} } });
+  assert.throws(() => t38WithDom(() => assertDanmakuViewContract(h1), h1.timers), /T-38 有 voiceData 点击派发 playVoice/);
+  const h2 = t38Harness({ deps: { highlightChatRecord: () => {} } });
+  assert.throws(() => t38WithDom(() => assertDanmakuViewContract(h2), h2.timers), /T-38 文字点击派发 highlightChatRecord/);
+});
+
+ok('T-38 注入式负样本 6 · 快照式坏 getDanmakuLayer 被 getter 跟随可变局部判据拒绝', () => {
+  const h = t38Harness();
+  const snapshot = h.danmakuLayer;
+  h.deps.getDanmakuLayer = () => snapshot;
+  assert.throws(() => t38WithDom(() => assertDanmakuViewContract(h), h.timers), /T-38 deps getter 跟随可变局部/);
 });
 
 console.log(`\nCHAT: ${pass} passed`);

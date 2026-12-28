@@ -21,6 +21,7 @@ import {
 } from './voiceUiPolicy.ts';
 import { createChatMessageView } from './chat/chatMessageView.ts';
 import { createChatControls } from './chat/chatControls.ts';
+import { createDanmakuView } from './chat/danmakuView.ts';
 
 const $ = (sel: string, root: Document = document): any => root.querySelector(sel);
 const $$ = (sel: string, root: Document = document): any[] => Array.from(root.querySelectorAll(sel));
@@ -443,6 +444,7 @@ export class HUD {
   _imSeatMap: Record<string, 'red' | 'black' | 'spectator'>;  // from(role) → 绝对阵营
   private readonly chatMessageView: ReturnType<typeof createChatMessageView>;
   private readonly chatControls: ReturnType<typeof createChatControls>;
+  private readonly danmakuView: ReturnType<typeof createDanmakuView>;
   _imDanmakuOn: boolean;
   _netPrimaryDisabledByPhase: boolean; // setNetBusy(false) 时据此恢复，不覆盖阶段禁用态
   /** T-005：码交互浮层（发码/贴码/复制全在此闭环，主面板只留昵称与交互入口） */
@@ -676,6 +678,19 @@ export class HUD {
       getVoiceAllowed: () => this._voiceAllowed,
       setVoiceAllowedState: (allowed) => { this._voiceAllowed = allowed; },
       setImSeatMap: (map) => { this._imSeatMap = map; }
+    });
+    // T-38：弹幕视图；全部通过 getter/回调实时跟随 hud 可变局部，不快照 DOM。
+    this.danmakuView = createDanmakuView({
+      getDanmakuLayer: () => this.danmakuLayer,
+      getDanmakuOn: () => this._imDanmakuOn,
+      getImSeatMap: () => this._imSeatMap,
+      getVoiceMsgs: () => this._voiceMsgs,
+      getVoicePlayingKey: () => this._voicePlayingKey,
+      voiceKeyOf: (m) => this.voiceKeyOf(m),
+      playVoice: (m) => this.playVoice(m),
+      highlightChatRecord: (uidShort, seq) => this.highlightChatRecord(uidShort, seq),
+      isMobileLayout: () => this.isMobileLayout(),
+      prefersReducedMotion: () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
     });
     // reduced-motion 时强制关弹幕，尊重系统无障碍设置。
     const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -2485,71 +2500,7 @@ export class HUD {
    * 三色 + 自己边框；移动端 2 轨；reduced-motion/开关关闭时不飞。
    */
   pushDanmaku(m: { from: string; uidShort: string; nick: string; text: string; mine?: boolean; seq?: number; voiceMs?: number; voiceData?: string }): void {
-    if (!this._imDanmakuOn || !this.danmakuLayer) return;
-    const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (reduced) return;
-    const seat = this._imSeatMap[m.from] || 'spectator';
-    const full = String(m.text || '');
-    const isVoice = !!m.voiceMs;
-    const key = this.voiceKeyOf(m);
-    const item = document.createElement('div');
-    item.className = `danmaku-item seat-${seat}${m.mine ? ' is-mine' : ''}${isVoice ? ' is-voice' : ''}`;
-    item.title = isVoice ? `语音 ${(m.voiceMs! / 1000).toFixed(1)} 秒（点击播放）` : full;
-    const nickEl = document.createElement('span');
-    nickEl.className = 'dm-nick';
-    // 两种格式统一以「昵称：」开头
-    nickEl.textContent = `${m.nick}：`;
-    item.appendChild(nickEl);
-    if (isVoice) {
-      if (m.voiceData) this._voiceMsgs.set(key, m);
-      item.dataset.voiceKey = key;
-      // 内联 SVG（不用 <use>：符号内部路径无法用 CSS 选中做动态）
-      const NS = 'http://www.w3.org/2000/svg';
-      const horn = document.createElementNS(NS, 'svg');
-      horn.setAttribute('viewBox', '0 0 24 24');
-      horn.setAttribute('class', 'dm-horn');
-      horn.setAttribute('aria-hidden', 'true');
-      const cone = document.createElementNS(NS, 'path');
-      cone.setAttribute('d', 'M4 9v6h4l5 4V5L8 9z');
-      cone.setAttribute('fill', 'currentColor');
-      const waves = document.createElementNS(NS, 'path');
-      waves.setAttribute('d', 'M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12');
-      waves.setAttribute('fill', 'none');
-      waves.setAttribute('stroke', 'currentColor');
-      waves.setAttribute('stroke-width', '2');
-      waves.setAttribute('stroke-linecap', 'round');
-      horn.appendChild(cone); horn.appendChild(waves);
-      item.appendChild(horn);
-      // 语音：喇叭动态由播放状态驱动；自己刚发出发言动画 1.8s 后静止
-      if (this._voicePlayingKey === key) item.classList.add('is-speaking');
-      if (m.mine) {
-        item.classList.add('is-speaking');
-        setTimeout(() => { if (item.isConnected) item.classList.remove('is-speaking'); }, 1800);
-      }
-      item.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        if (m.voiceData) void this.playVoice(m);
-        else this.highlightChatRecord(String(m.uidShort), typeof m.seq === 'number' ? m.seq : null);
-      });
-    } else {
-      const textEl = document.createElement('span');
-      textEl.className = 'dm-text';
-      textEl.textContent = full.length > 60 ? full.slice(0, 60) + '…' : full;
-      item.appendChild(textEl);
-      item.addEventListener('click', () => this.highlightChatRecord(String(m.uidShort), typeof m.seq === 'number' ? m.seq : null));
-    }
-    // 轨道错峰：同屏最多 8 条，超出移除最早一条；移动端 2 轨，桌面 4 轨。
-    const lanes = this.danmakuLayer.childElementCount;
-    if (lanes >= 8) this.danmakuLayer.firstElementChild?.remove();
-    const laneMod = this.isMobileLayout() ? 2 : 4;
-    const top = (lanes % laneMod) * 30 + 4;
-    item.style.top = `${top}px`;
-    item.style.animationDuration = `${9 + (lanes % 3)}s`;
-    item.dataset.uid = String(m.uidShort);
-    if (typeof m.seq === 'number') item.dataset.seq = String(m.seq);
-    item.addEventListener('animationend', () => item.remove());
-    this.danmakuLayer.appendChild(item);
-    this.danmakuLayer.classList.add('is-visible');
+    this.danmakuView.pushDanmaku(m);
   }
 
   // —— 语音消息：录音 / 编码 / 播放 / 弹幕喇叭状态 ——
@@ -2570,9 +2521,7 @@ export class HUD {
   }
 
   private setVoiceDanmakuSpeaking(key: string, on: boolean): void {
-    if (!this.danmakuLayer) return;
-    const items = Array.from(this.danmakuLayer.querySelectorAll('.danmaku-item.is-voice')) as HTMLElement[];
-    for (const el of items) if (el.dataset.voiceKey === key) el.classList.toggle('is-speaking', on);
+    this.danmakuView.setVoiceDanmakuSpeaking(key, on);
   }
 
   private stopVoicePlayback(updateDanmaku = true): void {
@@ -2795,10 +2744,7 @@ export class HUD {
     this.setImTab('chat');
     if (this.imChatList) this.imChatList.textContent = '';
     if (this.imChatSas) this.imChatSas.hidden = true;
-    if (this.danmakuLayer) {
-      this.danmakuLayer.textContent = '';
-      this.danmakuLayer.classList.remove('is-visible');
-    }
+    this.danmakuView.clear();
     if (this.gameoverChatLog) this.gameoverChatLog.textContent = '';
     this.showDock(false);
     this._imUnread = 0;
