@@ -36,6 +36,8 @@ import { canFlipDarkCell, explainIllegalFlip, generateFlipMoves, type FlipMove }
 import { FlipState, type FlipAction } from './core/flip/state.ts';
 import { checkUndoFloor, maxUndoSteps } from './core/flip/undo.ts';
 import { DEFAULT_MODE_ID, normalizeMode, type GameModeId } from './core/defaultMode.ts';
+// 阶段 2d / T-47：联机玩法协商浮层 DOM 归位 ui 层
+import { createConsentDialog, type ConsentDialog } from './ui/consentDialog.ts';
 // G-03 / T-21：终局/认输/重开/第二回合纯策略（行为断言取代源码文本扫描）
 import {
   buildFlipResignWire, shouldAcceptFlipResign, deriveResignEndReason,
@@ -137,14 +139,14 @@ export class FlipRuntime {
   // —— UI 元素 ——
   private btnMode: HTMLElement | null = null;
   private flipStatus: HTMLElement | null = null;
-  private modeNegotiate: HTMLElement | null = null;
-  private modeNegotiateTitle: HTMLElement | null = null;
-  private modeNegotiateStatus: HTMLElement | null = null;
-  private modeNegotiateActions: HTMLElement | null = null;
-  private modeNegotiateTimer: ReturnType<typeof setTimeout> | null = null;
+  private consentDialog: ConsentDialog;
 
   constructor(hooks: FlipRuntimeHooks) {
     this.hooks = hooks;
+    this.consentDialog = createConsentDialog({
+      onAccept: () => this.respondModeProposal(true),
+      onReject: () => this.respondModeProposal(false)
+    });
     this.initUI();
   }
 
@@ -155,40 +157,19 @@ export class FlipRuntime {
   private initUI(): void {
     this.btnMode = document.getElementById('btn-mode');
     this.flipStatus = document.getElementById('flip-status');
-    this.modeNegotiate = document.getElementById('mode-negotiate');
-    this.modeNegotiateTitle = document.getElementById('mode-negotiate-title');
-    this.modeNegotiateStatus = document.getElementById('mode-negotiate-status');
-    this.modeNegotiateActions = document.getElementById('mode-negotiate-actions');
     // 🔴 玩法按钮由全局菜单统一接线（modeRegistry.active().requestModeSwitch()），
     //    本模块只提供 requestModeSwitch()，不再自行抢绑 DOM 事件。
-    const negAccept = document.getElementById('btn-mode-negotiate-accept');
-    const negReject = document.getElementById('btn-mode-negotiate-reject');
-    if (negAccept) negAccept.addEventListener('click', () => this.respondModeProposal(true));
-    if (negReject) negReject.addEventListener('click', () => this.respondModeProposal(false));
+    this.consentDialog.init();
   }
 
 
   /** 联机玩法协商浮层：首行突出「切换玩法：玩法名称」，次行动态状态 */
   private showModeNegotiate(mode: GameModeId, status: string, showActions = false, autoHideMs = 0): void {
-    if (this.modeNegotiateTimer) { clearTimeout(this.modeNegotiateTimer); this.modeNegotiateTimer = null; }
-    if (!this.modeNegotiate) return;
-    if (this.modeNegotiateTitle) {
-      this.modeNegotiateTitle.textContent = `切换玩法：${mode === 'flip' ? '陷棋' : '象棋'}`;
-    }
-    if (this.modeNegotiateStatus) this.modeNegotiateStatus.textContent = status;
-    if (this.modeNegotiateActions) this.modeNegotiateActions.hidden = !showActions;
-    this.modeNegotiate.classList.add('is-visible');
-    this.modeNegotiate.setAttribute('aria-hidden', 'false');
-    if (autoHideMs > 0) {
-      this.modeNegotiateTimer = setTimeout(() => this.hideModeNegotiate(), autoHideMs);
-    }
+    this.consentDialog.show(mode, status, showActions, autoHideMs);
   }
 
   private hideModeNegotiate(): void {
-    if (this.modeNegotiateTimer) { clearTimeout(this.modeNegotiateTimer); this.modeNegotiateTimer = null; }
-    if (!this.modeNegotiate) return;
-    this.modeNegotiate.classList.remove('is-visible');
-    this.modeNegotiate.setAttribute('aria-hidden', 'true');
+    this.consentDialog.hide();
   }
 
   /** 联机链路是否仍在线：所有协商发起/应答均以此为准，不靠浮层或缓存状态猜。 */
@@ -211,7 +192,7 @@ export class FlipRuntime {
 
   /** 协商浮层是否可见（断线看门狗用于兜底收起提示/转场中的残留浮层）。 */
   hasVisibleNegotiateUI(): boolean {
-    return !!this.modeNegotiate?.classList.contains('is-visible');
+    return this.consentDialog.isVisible();
   }
 
   private toast(msg: string, type = 'info', life = 2.6): void {

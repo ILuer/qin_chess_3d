@@ -27,6 +27,8 @@ import {
   resolveBoardPickWorld, shouldRouteFlipWire, shouldRejectXiangqiWireInFlip,
   runNetResignSync, shouldRecoverShadowOnLoopError, NET_RESIGN_WIRE_ORDER
 } from '../src/core/flip/wiringPolicy.ts';
+// 阶段 2d / T-47：ConsentDialog 协商浮层行为断言
+import { createConsentDialog } from '../src/ui/consentDialog.ts';
 // 阶段 2 / T-26：切玩法 / 卡死转场自愈 / 联机协商前置门禁行为断言
 import {
   nextModeFromActive, planTransitionRecovery, isSameModeRestart,
@@ -917,6 +919,74 @@ okNegative('负样本（注入）：只注册单个 ModeSession 必须被拒', (
   assert.throws(() => assertSessionInstall((deps, registry) => {
     registry.register(createModeSessionDescriptors(deps)[1]);
   }), /两个 ModeSession/);
+});
+
+// —— T-47 ConsentDialog：协商浮层 UI 行为断言（DOM 桩，零浏览器） ——
+function makeConsentDom() {
+  const els = {};
+  for (const id of ['mode-negotiate', 'mode-negotiate-title', 'mode-negotiate-status',
+    'mode-negotiate-actions', 'btn-mode-negotiate-accept', 'btn-mode-negotiate-reject']) {
+    const classes = new Set();
+    els[id] = {
+      textContent: '', hidden: false, attrs: {}, listeners: {},
+      classList: { add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c) },
+      setAttribute(k, v) { this.attrs[k] = v; },
+      addEventListener(ev, fn) { this.listeners[ev] = fn; }
+    };
+  }
+  return els;
+}
+function withConsentDom(els, fn) {
+  const prev = globalThis.document;
+  globalThis.document = { getElementById: id => els[id] || null };
+  try { return fn(); } finally { globalThis.document = prev; }
+}
+function assertConsentDialog(factory = createConsentDialog) {
+  const els = makeConsentDom();
+  let accepted = 0, rejected = 0;
+  const dlg = withConsentDom(els, () => {
+    const d = factory({ onAccept: () => accepted++, onReject: () => rejected++ });
+    d.init();
+    return d;
+  });
+  withConsentDom(els, () => {
+    dlg.show('flip', '正在协商……', false, 0);
+    check(els['mode-negotiate-title'].textContent === '切换玩法：陷棋', '标题须含目标玩法名');
+    check(els['mode-negotiate-status'].textContent === '正在协商……', '状态行文案');
+    check(els['mode-negotiate-actions'].hidden === true, '协商中隐藏接受/拒绝按钮');
+    check(els['mode-negotiate'].attrs['aria-hidden'] === 'false' && dlg.isVisible() === true, '浮层须可见');
+    dlg.show('xiangqi', '对方提议切换，是否同意？', true, 0);
+    check(els['mode-negotiate-title'].textContent === '切换玩法：象棋', '切回象棋标题');
+    check(els['mode-negotiate-actions'].hidden === false, '对端提议时须露按钮');
+    els['btn-mode-negotiate-accept'].listeners.click();
+    els['btn-mode-negotiate-reject'].listeners.click();
+    check(accepted === 1 && rejected === 1, '接受/拒绝按钮须各派发一次回调');
+    dlg.hide();
+    check(dlg.isVisible() === false && els['mode-negotiate'].attrs['aria-hidden'] === 'true', '隐藏须同步 aria-hidden');
+    dlg.show('flip', '提示', false, 2400);
+    dlg.clearTimer();
+    check(dlg.isVisible() === true, '清计时器不得误关浮层');
+    dlg.hide();
+  });
+}
+okPositive('T-47 ConsentDialog：协商标题/状态/按钮/显隐/计时行为', () => assertConsentDialog());
+okNegative('负样本（注入）：协商浮层标题不写「切换玩法：」必须被拒', () => {
+  assert.throws(() => assertConsentDialog(() => ({
+    init() {}, isVisible() { return false; }, hide() {}, clearTimer() {},
+    show(mode, status) {
+      globalThis.document.getElementById('mode-negotiate-title').textContent = mode;
+      globalThis.document.getElementById('mode-negotiate-status').textContent = status;
+    }
+  })), /标题须含目标玩法名/);
+});
+okNegative('负样本（注入）：接受/拒绝按钮不派发回调必须被拒', () => {
+  assert.throws(() => assertConsentDialog(factory => {
+    const d = createConsentDialog(factory);
+    return { ...d, init() {
+      d.init();
+      globalThis.document.getElementById('btn-mode-negotiate-accept').listeners.click = () => {};
+    } };
+  }), /派发一次回调/);
 });
 
 console.log(`── 迷阵终局门禁：正样本 ${pos} / 负样本 ${neg} ──`);
