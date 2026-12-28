@@ -6,10 +6,10 @@
  * 「联机协商前置门禁」成为可注入坏依赖验证的行为契约。
  */
 
-export type FlipMode = 'xiangqi' | 'flip';
+import type { GameModeId } from '../defaultMode.ts';
 
 /** 功能菜单「玩法」按钮的目标玩法：当前陷棋则切回象棋，反之切陷棋 */
-export function nextModeFromActive(active: boolean): FlipMode {
+export function nextModeFromActive(active: boolean): GameModeId {
   return active ? 'xiangqi' : 'flip';
 }
 

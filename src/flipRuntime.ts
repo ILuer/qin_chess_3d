@@ -21,7 +21,7 @@ import { playBoardContractTransition, playBoardExpandTransition, abortBoardFold,
 import { playPieceExit, playSiloRowsDrop, playFlipExit, playPieceEnter, MODE_TRANSITION } from './render/modeTransition.ts';
 import { decideFlipAction } from './ai/flipEngine.ts';
 import { createFlipChain, chainTipHex, hexToBytes, bytesToHex, ChainVerifier, type FlipChain } from './net/flipChain.ts';
-import { encodeFlipWire, decodeFlipWire, isFlipWireText, type FlipWire, type FlipMode } from './net/flipWire.ts';
+import { encodeFlipWire, decodeFlipWire, isFlipWireText, type FlipWire } from './net/flipWire.ts';
 import {
   FLIP_CELLS, flipFromIndex, flipToWorld, flipFromWorld, flipOpposite,
   type FlipCoord, type FlipPiece, type FlipSide
@@ -35,7 +35,7 @@ import { computePreMoveHash, matchesPreMoveHash } from './core/flip/moveHash.ts'
 import { canFlipDarkCell, explainIllegalFlip, generateFlipMoves, type FlipMove } from './core/flip/rules.ts';
 import { FlipState, type FlipAction } from './core/flip/state.ts';
 import { checkUndoFloor, maxUndoSteps } from './core/flip/undo.ts';
-import { DEFAULT_MODE_ID, normalizeMode } from './core/defaultMode.ts';
+import { DEFAULT_MODE_ID, normalizeMode, type GameModeId } from './core/defaultMode.ts';
 // G-03 / T-21：终局/认输/重开/第二回合纯策略（行为断言取代源码文本扫描）
 import {
   buildFlipResignWire, shouldAcceptFlipResign, deriveResignEndReason,
@@ -100,7 +100,7 @@ export class FlipRuntime {
   /** 当前画面是否为陷棋（boot 默认 false） */
   active = false;
   /** 房间级玩法契约（默认象棋；来源契约见 core/defaultMode.ts） */
-  requestedMode: FlipMode = DEFAULT_MODE_ID;
+  requestedMode: GameModeId = DEFAULT_MODE_ID;
   state: FlipState | null = null;
 
   /** 玩法资源池常驻缓存：切换只摘挂节点，不销毁/不重建（消除切回象棋卡顿） */
@@ -129,7 +129,7 @@ export class FlipRuntime {
   private tips: { host: string | null; guest: string | null } = { host: null, guest: null };
   private reveals = new Map<number, { host: string | null; guest: string | null }>();
   private pendingIntents = new Map<number, FlipCoord>();
-  private modeProposal: { mode: FlipMode; from: string } | null = null;
+  private modeProposal: { mode: GameModeId; from: string } | null = null;
   private flipUndoPending: { requester: 'host' | 'guest'; baseLen: number; steps: number } | null = null;
   /** 观众只读公开视图（由 flip-public-state 驱动，不持有私有 FlipState） */
   private spectatorView: FlipPublicView | null = null;
@@ -169,7 +169,7 @@ export class FlipRuntime {
 
 
   /** 联机玩法协商浮层：首行突出「切换玩法：玩法名称」，次行动态状态 */
-  private showModeNegotiate(mode: FlipMode, status: string, showActions = false, autoHideMs = 0): void {
+  private showModeNegotiate(mode: GameModeId, status: string, showActions = false, autoHideMs = 0): void {
     if (this.modeNegotiateTimer) { clearTimeout(this.modeNegotiateTimer); this.modeNegotiateTimer = null; }
     if (!this.modeNegotiate) return;
     if (this.modeNegotiateTitle) {
@@ -267,15 +267,15 @@ export class FlipRuntime {
   }
 
   /** 房间级玩法契约设定；withTransition=true 时同步切换当前画面 */
-  setRequestedMode(mode: FlipMode, withTransition = false): void {
+  setRequestedMode(mode: GameModeId, withTransition = false): void {
     this.requestedMode = mode;
     if (this.btnMode) this.btnMode.textContent = mode === 'flip' ? '玩法：陷棋' : '玩法：象棋';
     if (withTransition && this.active !== (mode === 'flip')) void this.switchMode(mode);
   }
 
   /** 房间链接入房时带回的玩法；不静默降级，不一致则握手期拒绝开局 */
-  applyRoomMode(mode: FlipMode | undefined): void {
-    const target: FlipMode = normalizeMode(mode);
+  applyRoomMode(mode: GameModeId | undefined): void {
+    const target: GameModeId = normalizeMode(mode);
     this.setRequestedMode(target, false);
     if (this.requestedMode === 'flip' && !this.active) void this.switchMode('flip');
   }
@@ -285,7 +285,7 @@ export class FlipRuntime {
   // 场景切换（棋盘翻转转场；默认 boot 不触发）
   // -------------------------------------------------------------------------
 
-  async switchMode(target: FlipMode): Promise<void> {
+  async switchMode(target: GameModeId): Promise<void> {
     const wantFlip = target === 'flip';
     // 先捕获离场棋子、仍盖着的井盖格与终局态：终局须保留破败姿态做「原地崩解」，绝不先 abort 回滚
     const leavingXiangqi = wantFlip && !this.active;
@@ -1171,7 +1171,7 @@ export class FlipRuntime {
   }
 
   /** 提议切换玩法（§7 先联机后选玩法） */
-  proposeMode(target: FlipMode): void {
+  proposeMode(target: GameModeId): void {
     if (!this.isNet() || this.hooks.getMySeat() === null) return;
     if (!this.isLinkAlive()) { this.toast('连接已断开，无法发起玩法协商', 'warn'); return; }
     const decline = (reason: string) => {

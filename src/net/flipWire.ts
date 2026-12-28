@@ -10,12 +10,12 @@
 import { assertPublicView, type FlipPublicView } from '../core/flip/publicView.ts';
 import { FLIP_FILES, FLIP_RANKS, type FlipCoord } from '../core/flip/constants.ts';
 
-export type FlipMode = 'xiangqi' | 'flip';
+import type { GameModeId } from '../core/defaultMode.ts';
 
 export type FlipWire =
-  | { t: 'mode-propose'; mode: FlipMode; from: string }
-  | { t: 'mode-accept'; mode: FlipMode; from: string }
-  | { t: 'mode-reject'; mode: FlipMode; from: string; reason?: string }
+  | { t: 'mode-propose'; mode: GameModeId; from: string }
+  | { t: 'mode-accept'; mode: GameModeId; from: string }
+  | { t: 'mode-reject'; mode: GameModeId; from: string; reason?: string }
   | { t: 'chain-tip'; gameIndex: number; tip: string; from: string }
   | { t: 'flip-intent'; gameIndex: number; flipNo: number; cell: FlipCoord; from: string }
   | { t: 'chain-reveal'; gameIndex: number; flipNo: number; node: string; from: string }
@@ -57,7 +57,7 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v);
 }
 
-function isMode(v: unknown): v is FlipMode {
+function isMode(v: unknown): v is GameModeId {
   return v === 'xiangqi' || v === 'flip';
 }
 

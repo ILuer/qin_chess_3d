@@ -148,7 +148,8 @@ import {
   type SessionSnapshot, type Seat, type UndoPending, type UndoRequestCtx, type UndoWire
 } from './net/match.ts';
 import { flipFromWorld } from './core/flip/constants.ts';
-import { isFlipWireText, decodeFlipWire, type FlipMode } from './net/flipWire.ts';
+import { isFlipWireText, decodeFlipWire } from './net/flipWire.ts';
+import type { GameModeId } from './core/defaultMode.ts';
 import { FlipRuntime } from './flipRuntime.ts';
 import { abortBoardFlip } from './render/boardFlip.ts';
 import { CombatDirector } from './render/combat/CombatDirector.ts';
@@ -3794,8 +3795,8 @@ async function boot(): Promise<void> {
       // T-006：复位会换 gs 实例，调试句柄必须 getter 实时跟随，否则 QA 仍读到旧残局棋盘。
       THREE, get gs() { return gs; }, sceneSys, effects, animator, aiEngine, input, hud, controls, SFX,
       get flipRuntime() { return flipRuntime; },
-      get gameMode(): FlipMode { return flipRuntime?.requestedMode ?? 'xiangqi'; },
-      switchMode: (m: FlipMode) => flipRuntime?.switchMode(m),
+      get gameMode(): GameModeId { return flipRuntime?.requestedMode ?? 'xiangqi'; },
+      switchMode: (m: GameModeId) => flipRuntime?.switchMode(m),
       flipDebug: () => flipRuntime?.debugSnapshot() ?? null,
       // ambience 由首个用户手势惰性创建（audioInit），此处用 getter 实时反映，
       // 避免 __game 在 boot 时快照到 null 后永远读不到实例。
