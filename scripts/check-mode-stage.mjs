@@ -20,6 +20,10 @@ import {
 } from '../src/core/flip/xiangqiBoardRestore.ts';
 import { createModeSessionDescriptors } from '../src/core/modeSessions.ts';
 import { planMatchBoardReset, planMatchNetResetFields } from '../src/core/matchResetPolicy.ts';
+import {
+  planFrameTiming, shouldSyncChatSeats, shouldDriveChatHandshake,
+  shouldRefreshUndoOnBusyFall, shouldLogLoopError
+} from '../src/core/loopFramePolicy.ts';
 
 const ROOT = [path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), process.cwd()]
   .find(d => fs.existsSync(path.join(d, 'src', 'main.ts'))) ?? process.cwd();
@@ -513,6 +517,183 @@ okNeg('坏接线：toast 文案退回 main.ts 内联模板必须被拒', /toast 
   () => assertMatchResetPolicy(planMatchBoardReset, planMatchNetResetFields,
     MAIN.replace("hud.showToast(plan.toastText, 'success', 3);",
       'hud.showToast(`第 ${ms.gameIndex} 局开始：${seatOwnerName(ms.redSeat())}执红先走`, \'success\', 3);')));
+
+// ── T-35：大循环纯决策（loopFramePolicy）行为断言 + 注入式负样本 ──
+const HANDSHAKE_CTX = Object.freeze({
+  modeRole: 'host', identity: { uid: 'u1' },
+  chatSessionNotReady: true, anySpectatorChatNotReady: false
+});
+
+/**
+ * 同一判据函数：正样本走真实实现，负样本注入坏策略 / 坏输入 / 坏接线，
+ * 任何漂移（时间片上限、世界/环境时间分流、节流边界、副作用残留、渲染锚点）均抛错报警。
+ */
+function assertLoopFramePolicy(
+  timingFn = planFrameTiming,
+  seatFn = shouldSyncChatSeats,
+  handshakeFn = shouldDriveChatHandshake,
+  busyFn = shouldRefreshUndoOnBusyFall,
+  errFn = shouldLogLoopError,
+  mainSrc = MAIN
+) {
+  // 1) 常规帧 / dt 上限 0.05 / timeScale=0 hitstop / routActive 世界归零且 envDt 走墙钟
+  assert.deepEqual(timingFn(1016, 1000, 1, false),
+    { dt: 0.016, effectiveDt: 0.016, worldDt: 0.016, charDt: 0.016, envDt: 0.016 },
+    '常规帧五个时间片须逐字等价');
+  assert.deepEqual(timingFn(100000, 0, 1, false),
+    { dt: 0.05, effectiveDt: 0.05, worldDt: 0.05, charDt: 0.05, envDt: 0.05 },
+    'dt 上限须钳位 0.05s');
+  assert.deepEqual(timingFn(1032, 1000, 0, false),
+    { dt: 0.032, effectiveDt: 0, worldDt: 0, charDt: 0, envDt: 0 },
+    'timeScale=0 hitstop 须冻结全部时间片');
+  assert.deepEqual(timingFn(1016, 1000, 1, true),
+    { dt: 0.016, effectiveDt: 0, worldDt: 0, charDt: 0, envDt: 0.016 },
+    'routActive 须世界时间归零且 envDt 走墙钟 dt');
+  assert.deepEqual(timingFn(1016, 1000, 0.5, true),
+    { dt: 0.016, effectiveDt: 0, worldDt: 0, charDt: 0, envDt: 0.016 },
+    'routActive 下 envDt 须忽略 timeScale');
+  assert.deepEqual(Object.keys(timingFn(1016, 1000, 1, false)).sort(),
+    ['charDt', 'dt', 'effectiveDt', 'envDt', 'worldDt'], '时间片键集合须固定为五项');
+
+  // 2) gameIndex 变化触发；null 与 number 比较同原语义，双侧 null 不触发
+  assert.equal(seatFn(2, 1), true, 'gameIndex 变化须触发座位同步');
+  assert.equal(seatFn(null, 1), true, 'null 与 number 比较须同原语义');
+  assert.equal(seatFn(1, null), true, 'number 与 null 比较须同原语义');
+  assert.equal(seatFn(null, null), false, '双侧 null 同值不触发座位同步');
+  assert.equal(seatFn(3, 3), false, '同局号不触发座位同步');
+
+  // 3) T-IM 握手看门狗：1s 节流（严格 >）+ 身份就位 + 本机/任一观众未 ready
+  assert.equal(handshakeFn(1000, 1000, HANDSHAKE_CTX), false, '1s 节流边界须严格 >');
+  assert.equal(handshakeFn(1001, 1000, HANDSHAKE_CTX), false, '1s 节流边界须严格 >');
+  assert.equal(handshakeFn(1002, 0, HANDSHAKE_CTX), true, '超 1s 且身份/通道就须驱动握手');
+  assert.equal(handshakeFn(1002, 0, { ...HANDSHAKE_CTX, modeRole: '' }), false, 'modeRole 为空须不驱动握手');
+  assert.equal(handshakeFn(1002, 0, { ...HANDSHAKE_CTX, modeRole: null }), false, 'modeRole 为空须不驱动握手');
+  assert.equal(handshakeFn(1002, 0, { ...HANDSHAKE_CTX, identity: null }), false, 'identity 为空须不驱动握手');
+  assert.equal(handshakeFn(1002, 0, { ...HANDSHAKE_CTX, chatSessionNotReady: false, anySpectatorChatNotReady: false }),
+    false, '本机与观众通道全部 ready 须不驱动握手');
+  assert.equal(handshakeFn(1002, 0, { ...HANDSHAKE_CTX, chatSessionNotReady: false, anySpectatorChatNotReady: true }),
+    true, '任一观众未 ready 须驱动握手');
+
+  // 4) T-011 busy 下降沿
+  assert.equal(busyFn(true, false), true, 'busy 下降沿须触发');
+  assert.equal(busyFn(true, true), false, 'busy 持续中不得触发');
+  assert.equal(busyFn(false, false), false, 'busy 持续空闲不得触发');
+  assert.equal(busyFn(false, true), false, 'busy 上升沿不得触发');
+
+  // 5) 主循环异常日志 3s 去抖（严格 >）
+  assert.equal(errFn(3000, 0), false, '错误日志去抖须严格 >3000ms');
+  assert.equal(errFn(3001, 0), true, '超过 3s 须允许报错');
+  assert.equal(errFn(5000, 3000), false, '错误日志去抖须严格 >3000ms');
+  assert.equal(errFn(6001, 3000), true, '超过 3s 须允许报错');
+
+  // 6) main.ts 薄壳接线锚点：五处委托 + 全部副作用与顺序守卫逐字保留
+  const loop = mainSrc.slice(mainSrc.indexOf('function startLoop('));
+  assert.ok(loop.length > 0, 'main 须保留 startLoop');
+  for (const [needle, msg] of [
+    ['const lastMs = last;\n    last = now;', 'startLoop 须先存 lastMs 再回写 last = now'],
+    ['planFrameTiming(now, lastMs, animator.timeScale, routActive)', '帧时间片须委托 planFrameTiming'],
+    ['if (routActive) routSequence!.update(dt);', 'routSequence.update(dt) 须保留原调用'],
+    ['updateTweens(worldDt);', 'updateTweens(worldDt) 须保留原调用'],
+    ['shouldSyncChatSeats(chatSeatGi, prevChatSeatGi)', '座位同步须委托 shouldSyncChatSeats'],
+    ['prevChatSeatGi = chatSeatGi;\n      syncChatSeats();', '座位同步副作用须留在 main'],
+    ['shouldDriveChatHandshake(now, handshakeLastAt, {', '握手看门狗须委托 shouldDriveChatHandshake'],
+    ['chatHandshakeAt = now;', '握手节流时间戳回写须留在 main'],
+    ['driveChatHandshake();', 'driveChatHandshake() 副作用须留在 main'],
+    ['shouldRefreshUndoOnBusyFall(prevUndoBusy, undoBusyNow)', 'busy 下降沿须委托 shouldRefreshUndoOnBusyFall'],
+    ['prevUndoBusy = undoBusyNow;', 'prevUndoBusy 回写须留在 main'],
+    ['loopErrCount++;', 'loopErrCount 计数须留在 main'],
+    ['const t = performance.now();', '错误日志时间戳须取 performance.now()'],
+    ['shouldLogLoopError(t, lastLoopErrAt)', '错误日志去抖须委托 shouldLogLoopError'],
+    ['lastLoopErrAt = t;', 'lastLoopErrAt 回写须留在 main'],
+    ["console.error('[MAIN:loop] 主循环单帧异常（已跳过该帧，循环继续）', { loopErrCount }, err);",
+      '主循环异常日志文案须逐字不变'],
+    ['shouldThrottleIdle({', 'shouldThrottleIdle 顺序锚点须保留'],
+    ['if (throttleIdle)', 'throttleIdle 分支须保留'],
+    ["markOrder('tickIdle', idx)", '跳过整组时顺序标记须保留'],
+    ['shouldRecoverShadowOnLoopError(msg) && sceneSys', '阴影自愈分支须逐字保留']
+  ]) assert.ok(loop.includes(needle), msg);
+  assert.ok(loop.indexOf('planFrameTiming(') < loop.indexOf('updateTweens(worldDt);'),
+    'planFrameTiming 须在 updateTweens 之前');
+  assert.ok(loop.indexOf('shouldThrottleIdle({') < loop.indexOf('animator.tickIdle(pm, tIdle'),
+    'shouldThrottleIdle 须在 animator.tickIdle 之前');
+}
+
+ok('loopFramePolicy 正样本①：时间片三项边界 + 四大判据 + 薄壳接线锚点', () =>
+  assertLoopFramePolicy());
+ok('loopFramePolicy 正样本②：冻结上下文注入同一判据（可复现、零副作用）', () =>
+  assertLoopFramePolicy(planFrameTiming, shouldSyncChatSeats,
+    (n, a, c) => shouldDriveChatHandshake(n, a, Object.freeze({ ...c }))));
+ok('loopFramePolicy 正样本③：JSON 往返上下文不改握手判定（同一判据函数）', () =>
+  assertLoopFramePolicy(planFrameTiming, shouldSyncChatSeats,
+    (n, a, c) => shouldDriveChatHandshake(n, a, JSON.parse(JSON.stringify(c)))));
+ok('loopFramePolicy 正样本④：core 层零 import / 零 three / 零 DOM / 零入口依赖 + main 唯一导入接线', () => {
+  assert.match(MAIN, /import \{\s*planFrameTiming, shouldSyncChatSeats, shouldDriveChatHandshake,\s*shouldRefreshUndoOnBusyFall, shouldLogLoopError\s*\} from '\.\/core\/loopFramePolicy\.ts';/);
+  const code = read('src/core/loopFramePolicy.ts').replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n').filter(l => !/^\s*\/\//.test(l)).join('\n');
+  assert.equal(/three|main\.ts|flipRuntime\.ts|hud\.ts|document\.|window\./.test(code), false,
+    '大循环策略不得依赖 three/DOM/入口/表现层');
+  assert.deepEqual([...code.matchAll(/\bfrom\s+'([^']+)'/g)].map(m => m[1]), [],
+    '大循环策略须自洽零 import');
+});
+ok('loopFramePolicy 正样本⑤：渲染调用顺序与 shouldThrottleIdle / 阴影自愈锚点逐字等价', () => {
+  const loop = MAIN.slice(MAIN.indexOf('function startLoop('));
+  const anchors = [
+    'planFrameTiming(', 'updateTweens(worldDt);', 'shouldThrottleIdle({',
+    'animator.tickIdle(pm, tIdle', "markOrder('tickIdle', f * RANKS + r);",
+    'pumpAI(dt);', 'tickFps(dt);', 'effects.update(envDt);',
+    'sceneSys.update(worldDt, dt);', 'sceneSys.render();', 'hud.updateTimer();'
+  ];
+  for (let i = 0; i < anchors.length - 1; i++) {
+    assert.ok(loop.indexOf(anchors[i]) >= 0 && loop.indexOf(anchors[i]) < loop.indexOf(anchors[i + 1]),
+      `主循环调用顺序须保持 ${anchors[i]} → ${anchors[i + 1]}`);
+  }
+  const catchAt = loop.indexOf('} catch (err) {');
+  assert.ok(catchAt >= 0 && loop.indexOf('shouldRecoverShadowOnLoopError(msg) && sceneSys') > catchAt,
+    '阴影自愈分支须保留在 catch 内');
+});
+
+/** 注入式负样本：必须抛错且拒绝原因命中指定判据，否则门禁直接失败。 */
+function okNegLoop(name, re, fn) {
+  let err = null;
+  try { fn(); } catch (e) { err = e; }
+  assert.ok(err, name + '：负样本未触发拒绝');
+  assert.match(String(err.message || err), re, name + '：拒绝原因不符');
+  neg++; console.log('  ✅ [neg] ' + name);
+}
+
+okNegLoop('负样本（注入）：dt 上限失效必须被拒', /dt 上限须钳位 0\.05s/, () =>
+  assertLoopFramePolicy((now, lastMs, ts, ra) => ({
+    ...planFrameTiming(now, lastMs, ts, ra), dt: (now - lastMs) / 1000
+  })));
+okNegLoop('负样本（注入）：routActive 未归零世界时间或 envDt 未走墙钟必须被拒',
+  /routActive 须世界时间归零且 envDt 走墙钟 dt/, () =>
+    assertLoopFramePolicy((now, lastMs, ts, ra) => {
+      const t = planFrameTiming(now, lastMs, ts, ra);
+      const v = t.dt * ts;
+      return { ...t, effectiveDt: v, worldDt: v, charDt: v, envDt: v };
+    }));
+okNegLoop('负样本（注入）：timeScale=0 hitstop 未冻结世界时间必须被拒',
+  /timeScale=0 hitstop 须冻结全部时间片/, () =>
+    assertLoopFramePolicy((now, lastMs, ts, ra) => planFrameTiming(now, lastMs, 1, ra)));
+okNegLoop('负样本（注入）：座位同步判据取反必须被拒', /gameIndex 变化须触发座位同步/, () =>
+  assertLoopFramePolicy(planFrameTiming, (c, p) => c === p));
+okNegLoop('负样本（注入）：握手看门狗漏查 modeRole 必须被拒', /modeRole 为空须不驱动握手/, () =>
+  assertLoopFramePolicy(planFrameTiming, shouldSyncChatSeats,
+    (n, a, c) => shouldDriveChatHandshake(n, a, { ...c, modeRole: 'host' })));
+okNegLoop('负样本（注入）：busy 下降沿写成上升沿必须被拒', /busy 下降沿须触发/, () =>
+  assertLoopFramePolicy(planFrameTiming, shouldSyncChatSeats, shouldDriveChatHandshake,
+    (p, b) => !p && b));
+okNegLoop('负样本（注入）：错误日志去抖阈值放宽到 >=3000 必须被拒', /错误日志去抖须严格 >3000ms/, () =>
+  assertLoopFramePolicy(planFrameTiming, shouldSyncChatSeats, shouldDriveChatHandshake,
+    shouldRefreshUndoOnBusyFall, (n, a) => n - a >= 3000));
+okNegLoop('负样本（注入）：丢掉 shouldThrottleIdle 顺序锚点必须被拒', /shouldThrottleIdle/, () =>
+  assertLoopFramePolicy(planFrameTiming, shouldSyncChatSeats, shouldDriveChatHandshake,
+    shouldRefreshUndoOnBusyFall, shouldLogLoopError,
+    MAIN.replace('  const throttleIdle = shouldThrottleIdle({', '  const throttleIdle = false; // {')));
+okNegLoop('负样本（注入）：丢掉阴影自愈分支必须被拒', /阴影自愈分支须逐字保留/, () =>
+  assertLoopFramePolicy(planFrameTiming, shouldSyncChatSeats, shouldDriveChatHandshake,
+    shouldRefreshUndoOnBusyFall, shouldLogLoopError,
+    MAIN.replace('if (shouldRecoverShadowOnLoopError(msg) && sceneSys)', 'if (sceneSys)')));
 
 console.log(`── 共享舞台门禁：正 ${pos} / 负 ${neg} / 失败 ${fail} ──`);
 if (fail) process.exitCode = 1;

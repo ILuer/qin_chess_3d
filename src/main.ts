@@ -122,6 +122,11 @@ import {
   parseHashRoomLink, planRoomLinkEntry, planScannedTextRoute, scanAttachReject,
   buildRoomLinkPayload, planQuickRoomPanel, shouldApplyPreflightResult
 } from './net/roomEntryPolicy.ts';
+// T-35：大循环纯决策外迁（渲染调用顺序 / markOrder / 看门狗锚点均留在 main.ts）
+import {
+  planFrameTiming, shouldSyncChatSeats, shouldDriveChatHandshake,
+  shouldRefreshUndoOnBusyFall, shouldLogLoopError
+} from './core/loopFramePolicy.ts';
 // 联机前置网络检测：后台隐性检测网络/STUN/信令，浮层展示进度与简洁结论
 import {
   runPreflight, analyzeIceCandidates, parseCloudflareTrace, type IceObservation
@@ -3928,32 +3933,34 @@ function startLoop(): void {
   // 只要 gameIndex 变化即同步一次，杜绝再漏某条新局路径。
   let prevChatSeatGi: number | null = null;
   function frame(now: number): void {
-    const dt = Math.min(0.05, (now - last) / 1000);
+    const lastMs = last;
     last = now;
     try {
     const chatSeatGi = net.matchSession?.gameIndex ?? null;
-    if (chatSeatGi !== prevChatSeatGi) {
+    if (shouldSyncChatSeats(chatSeatGi, prevChatSeatGi)) {
       prevChatSeatGi = chatSeatGi;
       syncChatSeats();
     }
     // T-IM 握手看门狗：联机态且尚未 ready 时每秒幂等重发缓存握手帧，直到会话就绪。
     // 会话一旦 ready，driveChatHandshake 内全部跳过，零开销。
-    if (now - chatHandshakeAt > 1000) {
+    const handshakeDue = now - chatHandshakeAt > 1000;
+    if (handshakeDue) {
+      const handshakeLastAt = chatHandshakeAt;
       chatHandshakeAt = now;
-      if (net.modeRole && net.identity && (
-        (net.chatSession && !net.chatSession.isReady) ||
-        net.spectators.some(s => s.chatSession && !s.chatSession.isReady)
-      )) driveChatHandshake();
+      if (shouldDriveChatHandshake(now, handshakeLastAt, {
+        modeRole: net.modeRole,
+        identity: net.identity,
+        chatSessionNotReady: !!(net.chatSession && !net.chatSession.isReady),
+        anySpectatorChatNotReady: net.spectators.some(s => s.chatSession && !s.chatSession.isReady)
+      })) driveChatHandshake();
     }
     // ★ timeScale 集成：hitstop 期间 worldDt=0 ⇒ 世界冻（补间/粒子/相机）；屏震走墙钟 rawDt
     // 🔴 59 §7.2：终局 GroupBeat 直接驱动棋子，角色世界时间归零；粒子/旗/光尘另走 envDt。
     const routActive = !!(routSequence && routSequence.active);
     const routHold = !!(routSequence && routSequence.hold);
+    const { dt, effectiveDt, worldDt, charDt, envDt } =
+      planFrameTiming(now, lastMs, animator.timeScale, routActive);
     if (routActive) routSequence!.update(dt);
-    const effectiveDt = dt * animator.timeScale * (routActive ? 0 : 1);
-    const worldDt = effectiveDt;         // 角色世界时间；保持 X12 双乘防守的字面接线
-    const charDt = worldDt;
-    const envDt = routActive ? dt : effectiveDt;
     updateTweens(worldDt);               // 方案 b：timeScale 已在此处读取，animator 内部不再二次乘
     // 阶段三待机微动：遍历全部棋子施加轻量呼吸 / 摆臂（移动中自动让位）
     const tIdle = now / 1000;
@@ -4207,7 +4214,7 @@ function startLoop(): void {
     // T-011 兜底：演出 busy 的下降沿补刷按钮，治"走完子按钮永久灰"。
     // 与 undoRequestCtx().busy 同源，确保判定和刷新引用同一个信号，避免两处口径漂移。
     const undoBusyNow = !!animator?.isBusy || !!(combatDirector && combatDirector.isBusy) || aiBusy;
-    if (prevUndoBusy && !undoBusyNow) syncControls();
+    if (shouldRefreshUndoOnBusyFall(prevUndoBusy, undoBusyNow)) syncControls();
     prevUndoBusy = undoBusyNow;
     tickFps(dt);                      // H1：fps_bucket 探针（墙钟，与 scene._trackFps(rawDt) 同口径）
     if (input) input.update();        // 悬停射线（rawDt）
@@ -4256,7 +4263,7 @@ function startLoop(): void {
       // 主循环绝不能因单帧异常停摆：记录但继续调度下一帧。
       loopErrCount++;
       const t = performance.now();
-      if (t - lastLoopErrAt > 3000) {   // 去抖：同类错误 3s 内只报一次，避免每帧刷屏
+      if (shouldLogLoopError(t, lastLoopErrAt)) {   // 去抖：同类错误 3s 内只报一次，避免每帧刷屏
         lastLoopErrAt = t;
         console.error('[MAIN:loop] 主循环单帧异常（已跳过该帧，循环继续）', { loopErrCount }, err);
       }
