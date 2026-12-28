@@ -22,6 +22,7 @@ import {
 import { createChatMessageView } from './chat/chatMessageView.ts';
 import { createChatControls } from './chat/chatControls.ts';
 import { createDanmakuView } from './chat/danmakuView.ts';
+import { createVaultPanel } from './hud/vaultPanel.ts';
 import { $, $$, isMobileLayout, prefersReducedMotion } from './dom.ts';
 
 /** 规则速查（Windex：一句话说清每个子怎么走） */
@@ -443,6 +444,7 @@ export class HUD {
   private readonly chatMessageView: ReturnType<typeof createChatMessageView>;
   private readonly chatControls: ReturnType<typeof createChatControls>;
   private readonly danmakuView: ReturnType<typeof createDanmakuView>;
+  private readonly vaultPanel: ReturnType<typeof createVaultPanel>;
   _imDanmakuOn: boolean;
   _netPrimaryDisabledByPhase: boolean; // setNetBusy(false) 时据此恢复，不覆盖阶段禁用态
   /** T-005：码交互浮层（发码/贴码/复制全在此闭环，主面板只留昵称与交互入口） */
@@ -689,6 +691,27 @@ export class HUD {
       highlightChatRecord: (uidShort, seq) => this.highlightChatRecord(uidShort, seq),
       isMobileLayout: () => this.isMobileLayout(),
       prefersReducedMotion: () => prefersReducedMotion()
+    });
+    // T-40：身份徽章 / 本机保险箱面板；全部通过 getter/回调实时跟随 hud 可变局部，不快照 DOM。
+    this.vaultPanel = createVaultPanel({
+      getIdentityShort: () => this._identityShort,
+      setIdentityShort: (short) => { this._identityShort = short || null; },
+      getVaultState: () => this._vaultState,
+      setVaultState: (s) => { this._vaultState = s; },
+      getIdentityBadgeDom: () => ({
+        imIdentityBadge: this.imIdentityBadge,
+        imIdTitle: this.imIdTitle,
+        imIdDesc: this.imIdDesc,
+        imIdPrimaryRow: this.imIdPrimaryRow,
+        imVaultBox: this.imVaultBox,
+        imVaultStatus: this.imVaultStatus,
+        imVaultPinRow: this.imVaultPinRow,
+        imVaultPin: this.imVaultPin,
+        imVaultUnlock: this.imVaultUnlock,
+        imVaultRemember: this.imVaultRemember,
+        imVaultForget: this.imVaultForget
+      }),
+      repositionDock: () => this.repositionDock()
     });
     // reduced-motion 时强制关弹幕，尊重系统无障碍设置。
     const reduced = prefersReducedMotion();
@@ -2205,14 +2228,12 @@ export class HUD {
 
   /** 身份徽标：一行「短码 / 未设身份」，点击可直达身份页。 */
   setIdentityBadge(short: string | null): void {
-    this._identityShort = short || null;
-    this.renderIdentityPanel();
+    this.vaultPanel.setIdentityBadge(short);
   }
 
   /** 本机保险箱状态：has=已记住；unlocked=当前身份即本机身份。只存状态，渲染统一收口。 */
   setVaultState(s: { has: boolean; kdf: 'prf' | 'pin' | null; unlocked: boolean; uidShort: string | null }): void {
-    this._vaultState = s;
-    this.renderIdentityPanel();
+    this.vaultPanel.setVaultState(s);
   }
 
   /**
@@ -2220,48 +2241,7 @@ export class HUD {
    * 技术说明收进折叠帮助，避免旧版“恢复码/PIN/保险箱/三个按钮同时堆叠”。
    */
   private renderIdentityPanel(): void {
-    const short = this._identityShort;
-    const v = this._vaultState;
-    const active = !!short;
-    const hasVault = !!v?.has;
-    const how = v?.kdf === 'prf' ? '生物识别' : 'PIN';
-    if (this.imIdentityBadge) this.imIdentityBadge.textContent = active ? `#${short}` : (hasVault ? '本机已记住' : '未设身份');
-    if (this.imIdTitle) this.imIdTitle.textContent = active ? '身份已就绪' : (hasVault ? '解锁本机身份' : '设置棋友身份');
-    if (this.imIdDesc) {
-      this.imIdDesc.textContent = active
-        ? `当前身份 #${short}，可以正常聊天与发弹幕。`
-        : (hasVault ? `本机已记住身份 #${v?.uidShort || ''}，解锁即可开始聊天。` : '用于联机聊天与弹幕的身份标识。无需注册、不上传服务器。');
-    }
-    if (this.imIdPrimaryRow) (this.imIdPrimaryRow as HTMLElement).hidden = active;
-
-    if (this.imVaultBox) {
-      const showVault = hasVault || active;
-      (this.imVaultBox as HTMLElement).hidden = !showVault;
-      if (showVault) {
-        const needUnlock = hasVault && !active;
-        const canRemember = active && !hasVault;
-        if (this.imVaultStatus) {
-          if (active && hasVault && v?.unlocked) this.imVaultStatus.textContent = `已记住本机（${how}）· #${short} · 已解锁`;
-          else if (active) this.imVaultStatus.textContent = '仅本次有效：刷新后需重新输入恢复码。可记住本机，下次免输。';
-          else this.imVaultStatus.textContent = `本机已记住（${how}）· #${v?.uidShort || ''} · ${v?.kdf === 'prf' ? '轻触下方按钮解锁' : '输入 PIN 解锁'}`;
-        }
-        if (this.imVaultPinRow) (this.imVaultPinRow as HTMLElement).hidden = !(needUnlock || canRemember);
-        if (this.imVaultPin) {
-          (this.imVaultPin as HTMLElement).hidden = !!(needUnlock && v?.kdf === 'prf'); // 生物识别解锁无需 PIN 输入
-          (this.imVaultPin as HTMLInputElement).placeholder = needUnlock ? '输入本机 PIN（6 位以上）' : '设置 PIN（6 位以上，可选）';
-        }
-        if (this.imVaultUnlock) {
-          (this.imVaultUnlock as HTMLElement).hidden = !needUnlock;
-          (this.imVaultUnlock as HTMLButtonElement).textContent = v?.kdf === 'prf' ? '轻触解锁' : '输入 PIN 解锁';
-        }
-        if (this.imVaultRemember) {
-          (this.imVaultRemember as HTMLElement).hidden = !canRemember;
-          (this.imVaultRemember as HTMLButtonElement).textContent = '记住本机（下次免输）';
-        }
-        if (this.imVaultForget) (this.imVaultForget as HTMLElement).hidden = !hasVault;
-      }
-    }
-    this.repositionDock();
+    this.vaultPanel.renderIdentityPanel();
   }
 
   /** 追加一条消息（纯 textContent）；语音消息渲染为「语音 N 秒 + 播放」并尝试自动播放。 */

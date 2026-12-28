@@ -396,4 +396,263 @@ await okAsync('T-29 注入式负样本 5 · 坏输入：非法恢复码喂给同
   );
 });
 
+// ── T-40 · vaultPanel 身份徽章 / 本机保险箱面板行为门禁（正样本 / 注入式负样本） ──
+console.log('── T-40 · vaultPanel 身份徽章 / 本机保险箱面板行为门禁（正样本 / 注入式负样本） ──');
+
+const { createVaultPanel } = await import('../src/ui/hud/vaultPanel.ts');
+
+/** 极简 DOM 桩：仅暴露面板实际写入的 hidden / textContent / placeholder，零浏览器/零网络。 */
+const t40El = () => ({ hidden: false, textContent: '', placeholder: '' });
+const t40DomKeys = [
+  'imIdentityBadge', 'imIdTitle', 'imIdDesc', 'imIdPrimaryRow',
+  'imVaultBox', 'imVaultStatus', 'imVaultPinRow', 'imVaultPin',
+  'imVaultUnlock', 'imVaultRemember', 'imVaultForget'
+];
+const t40MakeDom = () => Object.fromEntries(t40DomKeys.map(k => [k, t40El()]));
+
+/** 可录制、可注入坏 deps 的 harness；DOM 与可变局部按 getter 实时读取（不快照）。 */
+function t40Harness(over = {}) {
+  const els = t40MakeDom();
+  const state = { identityShort: null, vaultState: null, dockCalls: 0 };
+  const live = { els, state };
+  const base = {
+    getIdentityShort: () => live.state.identityShort,
+    setIdentityShort: (short) => { live.state.identityShort = short || null; },
+    getVaultState: () => live.state.vaultState,
+    setVaultState: (s) => { live.state.vaultState = s; },
+    getIdentityBadgeDom: () => live.els,
+    repositionDock: () => { live.state.dockCalls++; }
+  };
+  const deps = { ...base, ...(over.deps || {}) };
+  return { els, state, live, deps, panel: createVaultPanel(deps) };
+}
+
+/**
+ * 同一判据函数：正样本喂好 deps 全项通过；注入式负样本喂坏 deps / 坏策略必须报警。
+ * 覆盖：未设身份/本机已记住/已就绪三态徽章与标题文案、已解锁与仅本次有效状态文案、
+ *       prf 生物识别 vs pin 的 unlock 按钮文案与 PIN 输入 hidden、
+ *       needUnlock/canRemember 的 pinRow 与 placeholder、repositionDock、getter 跟随可变局部。
+ */
+function assertVaultPanelContract(h) {
+  const { panel, state, els } = h;
+  const pinLocked = { has: true, kdf: 'pin', unlocked: false, uidShort: 'a1b2c3d4' };
+  const prfLocked = { has: true, kdf: 'prf', unlocked: false, uidShort: 'a1b2c3d4' };
+  const prfUnlocked = { has: true, kdf: 'prf', unlocked: true, uidShort: 'a1b2c3d4' };
+  const pinUnlocked = { has: true, kdf: 'pin', unlocked: true, uidShort: 'a1b2c3d4' };
+  const emptyVault = { has: false, kdf: null, unlocked: false, uidShort: null };
+
+  // ① 未设身份：徽章 / 标题 / 说明 / 主操作行 / 保险箱盒
+  panel.renderIdentityPanel();
+  assert.equal(state.dockCalls, 1, 'T-40 repositionDock 每次渲染调用');
+  assert.equal(els.imIdentityBadge.textContent, '未设身份', 'T-40 三态徽章与标题文案');
+  assert.equal(els.imIdTitle.textContent, '设置棋友身份', 'T-40 三态徽章与标题文案');
+  assert.equal(els.imIdDesc.textContent, '用于联机聊天与弹幕的身份标识。无需注册、不上传服务器。', 'T-40 三态徽章与标题文案');
+  assert.equal(els.imIdPrimaryRow.hidden, false, 'T-40 三态徽章与标题文案');
+  assert.equal(els.imVaultBox.hidden, true, 'T-40 三态徽章与标题文案');
+
+  // ② 身份已就绪、未记住本机（canRemember）：仅本次有效文案 + 记住本机按钮
+  panel.setIdentityBadge('a1b2c3d4');
+  assert.equal(state.identityShort, 'a1b2c3d4', 'T-40 setIdentityBadge 写可变局部');
+  assert.equal(state.dockCalls, 2, 'T-40 repositionDock 每次渲染调用');
+  assert.equal(els.imIdentityBadge.textContent, '#a1b2c3d4', 'T-40 三态徽章与标题文案');
+  assert.equal(els.imIdTitle.textContent, '身份已就绪', 'T-40 三态徽章与标题文案');
+  assert.equal(els.imIdDesc.textContent, '当前身份 #a1b2c3d4，可以正常聊天与发弹幕。', 'T-40 三态徽章与标题文案');
+  assert.equal(els.imIdPrimaryRow.hidden, true, 'T-40 三态徽章与标题文案');
+  assert.equal(els.imVaultBox.hidden, false, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultStatus.textContent, '仅本次有效：刷新后需重新输入恢复码。可记住本机，下次免输。', 'T-40 已解锁与仅本次有效状态文案');
+  assert.equal(els.imVaultPinRow.hidden, false, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultPin.hidden, false, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultPin.placeholder, '设置 PIN（6 位以上，可选）', 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultUnlock.hidden, true, 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
+  assert.equal(els.imVaultRemember.hidden, false, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultRemember.textContent, '记住本机（下次免输）', 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultForget.hidden, true, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+
+  // ③ 本机已记住 + PIN 待解锁（needUnlock）：PIN 输入可见、解锁按钮文案
+  panel.setIdentityBadge(null);
+  panel.setVaultState(pinLocked);
+  assert.equal(state.dockCalls, 4, 'T-40 repositionDock 每次渲染调用');
+  assert.equal(els.imIdentityBadge.textContent, '本机已记住', 'T-40 三态徽章与标题文案');
+  assert.equal(els.imIdTitle.textContent, '解锁本机身份', 'T-40 三态徽章与标题文案');
+  assert.equal(els.imIdDesc.textContent, '本机已记住身份 #a1b2c3d4，解锁即可开始聊天。', 'T-40 三态徽章与标题文案');
+  assert.equal(els.imIdPrimaryRow.hidden, false, 'T-40 三态徽章与标题文案');
+  assert.equal(els.imVaultBox.hidden, false, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultStatus.textContent, '本机已记住（PIN）· #a1b2c3d4 · 输入 PIN 解锁', 'T-40 已解锁与仅本次有效状态文案');
+  assert.equal(els.imVaultPinRow.hidden, false, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultPin.hidden, false, 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
+  assert.equal(els.imVaultPin.placeholder, '输入本机 PIN（6 位以上）', 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultUnlock.hidden, false, 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
+  assert.equal(els.imVaultUnlock.textContent, '输入 PIN 解锁', 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
+  assert.equal(els.imVaultRemember.hidden, true, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultForget.hidden, false, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+
+  // ④ 本机已记住 + PRF 待解锁：PIN 输入 hidden、轻触解锁文案
+  panel.setVaultState(prfLocked);
+  assert.equal(state.dockCalls, 5, 'T-40 repositionDock 每次渲染调用');
+  assert.equal(els.imVaultStatus.textContent, '本机已记住（生物识别）· #a1b2c3d4 · 轻触下方按钮解锁', 'T-40 已解锁与仅本次有效状态文案');
+  assert.equal(els.imVaultPinRow.hidden, false, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultPin.hidden, true, 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
+  assert.equal(els.imVaultPin.placeholder, '输入本机 PIN（6 位以上）', 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultUnlock.hidden, false, 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
+  assert.equal(els.imVaultUnlock.textContent, '轻触解锁', 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
+  assert.equal(els.imVaultRemember.hidden, true, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultForget.hidden, false, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+
+  // ⑤ 已解锁（PRF）：pinRow 隐藏、已记住本机文案、忘记本机可见
+  panel.setIdentityBadge('a1b2c3d4');
+  panel.setVaultState(prfUnlocked);
+  assert.equal(state.dockCalls, 7, 'T-40 repositionDock 每次渲染调用');
+  assert.equal(els.imIdentityBadge.textContent, '#a1b2c3d4', 'T-40 三态徽章与标题文案');
+  assert.equal(els.imIdTitle.textContent, '身份已就绪', 'T-40 三态徽章与标题文案');
+  assert.equal(els.imIdPrimaryRow.hidden, true, 'T-40 三态徽章与标题文案');
+  assert.equal(els.imVaultBox.hidden, false, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultStatus.textContent, '已记住本机（生物识别）· #a1b2c3d4 · 已解锁', 'T-40 已解锁与仅本次有效状态文案');
+  assert.equal(els.imVaultPinRow.hidden, true, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultPin.hidden, false, 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
+  assert.equal(els.imVaultPin.placeholder, '设置 PIN（6 位以上，可选）', 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultUnlock.hidden, true, 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
+  assert.equal(els.imVaultUnlock.textContent, '轻触解锁', 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
+  assert.equal(els.imVaultRemember.hidden, true, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultRemember.textContent, '记住本机（下次免输）', 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultForget.hidden, false, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+
+  // ⑥ 已解锁（PIN）：how 与按钮文案随 kdf 切换
+  panel.setVaultState(pinUnlocked);
+  assert.equal(state.vaultState, pinUnlocked, 'T-40 setVaultState 写可变局部');
+  assert.equal(state.dockCalls, 8, 'T-40 repositionDock 每次渲染调用');
+  assert.equal(els.imVaultStatus.textContent, '已记住本机（PIN）· #a1b2c3d4 · 已解锁', 'T-40 已解锁与仅本次有效状态文案');
+  assert.equal(els.imVaultUnlock.hidden, true, 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
+  assert.equal(els.imVaultUnlock.textContent, '输入 PIN 解锁', 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
+  assert.equal(els.imVaultPinRow.hidden, true, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+
+  // ⑦ 复位：空短码归一为 null，空保险箱隐藏面板
+  panel.setIdentityBadge('');
+  panel.setVaultState(emptyVault);
+  assert.equal(state.identityShort, null, 'T-40 setIdentityBadge 空短码归一为 null');
+  assert.equal(state.dockCalls, 10, 'T-40 repositionDock 每次渲染调用');
+  assert.equal(els.imIdentityBadge.textContent, '未设身份', 'T-40 三态徽章与标题文案');
+  assert.equal(els.imIdTitle.textContent, '设置棋友身份', 'T-40 三态徽章与标题文案');
+  assert.equal(els.imVaultBox.hidden, true, 'T-40 三态徽章与标题文案');
+
+  // ⑧ getter 跟随可变局部（无构造快照）：换 DOM 结构与局部状态后写入新对象
+  const liveEls = t40MakeDom();
+  const before = els.imIdentityBadge.textContent;
+  h.live.els = liveEls;
+  state.identityShort = 'live9876';
+  state.vaultState = emptyVault;
+  panel.renderIdentityPanel();
+  assert.equal(state.dockCalls, 11, 'T-40 repositionDock 每次渲染调用');
+  assert.equal(liveEls.imIdentityBadge.textContent, '#live9876', 'T-40 deps getter 跟随可变局部（无构造快照）');
+  assert.equal(liveEls.imIdDesc.textContent, '当前身份 #live9876，可以正常聊天与发弹幕。', 'T-40 deps getter 跟随可变局部（无构造快照）');
+  assert.equal(els.imIdentityBadge.textContent, before, 'T-40 deps getter 跟随可变局部（无构造快照）');
+  h.live.els = els;
+}
+
+ok('T-40 正样本 1 · 全项契约通过（三态徽章/标题/文案、prf vs pin、needUnlock/canRemember、pinRow/placeholder、repositionDock、getter）', () => {
+  assertVaultPanelContract(t40Harness());
+});
+
+ok('T-40 正样本 2 · 11 个 DOM 节点全缺失时 no-op 降级，状态与 repositionDock 照常更新', () => {
+  const h = t40Harness();
+  h.live.els = Object.fromEntries(t40DomKeys.map(k => [k, null]));
+  h.panel.setIdentityBadge('ab12cd34');
+  h.panel.setVaultState({ has: true, kdf: 'pin', unlocked: true, uidShort: 'ab12cd34' });
+  assert.equal(h.state.identityShort, 'ab12cd34', 'T-40 空 DOM 仍更新短码状态');
+  assert.equal(h.state.vaultState.kdf, 'pin', 'T-40 空 DOM 仍更新保险箱状态');
+  assert.equal(h.state.dockCalls, 2, 'T-40 repositionDock 每次渲染调用');
+});
+
+ok('T-40 正样本 3 · 空短码/vaultState=null 与部分 DOM 缺失边界', () => {
+  const h = t40Harness();
+  h.panel.setIdentityBadge('');
+  h.panel.setVaultState(null);
+  assert.equal(h.state.identityShort, null, 'T-40 setIdentityBadge 空短码归一为 null');
+  assert.equal(h.els.imIdentityBadge.textContent, '未设身份', 'T-40 三态徽章与标题文案');
+  assert.equal(h.els.imVaultBox.hidden, true, 'T-40 三态徽章与标题文案');
+  assert.equal(h.state.dockCalls, 2, 'T-40 repositionDock 每次渲染调用');
+  const partial = t40MakeDom();
+  partial.imVaultPin = null;
+  partial.imVaultUnlock = null;
+  partial.imVaultRemember = null;
+  partial.imVaultForget = null;
+  h.live.els = partial;
+  h.panel.setIdentityBadge(null);
+  h.panel.setVaultState({ has: true, kdf: 'prf', unlocked: false, uidShort: 'xy12' });
+  assert.equal(partial.imVaultStatus.textContent, '本机已记住（生物识别）· #xy12 · 轻触下方按钮解锁', 'T-40 已解锁与仅本次有效状态文案');
+  assert.equal(partial.imVaultPinRow.hidden, false, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(h.els.imVaultStatus.textContent, '', 'T-40 deps getter 跟随可变局部（无构造快照）');
+  assert.equal(h.state.dockCalls, 4, 'T-40 repositionDock 每次渲染调用');
+});
+
+ok('T-40 正样本 4 · getter 跟随可变局部（无构造快照）：换 DOM 结构与状态局部后同一判据仍成立', () => {
+  const h1 = t40Harness();
+  const h2 = t40Harness();
+  let liveEls = h1.els;
+  let liveState = h1.state;
+  const deps = {
+    getIdentityShort: () => liveState.identityShort,
+    setIdentityShort: (short) => { liveState.identityShort = short || null; },
+    getVaultState: () => liveState.vaultState,
+    setVaultState: (s) => { liveState.vaultState = s; },
+    getIdentityBadgeDom: () => h2.live.els,
+    repositionDock: () => { liveState.dockCalls++; }
+  };
+  const panel = createVaultPanel(deps);
+  liveEls = h2.els;
+  liveState = h2.state;
+  assertVaultPanelContract({ ...h2, panel, deps });
+  assert.equal(h1.state.dockCalls, 0, 'T-40 deps getter 跟随可变局部（无构造快照）');
+  assert.equal(h1.els.imIdentityBadge.textContent, '', 'T-40 deps getter 跟随可变局部（无构造快照）');
+});
+
+// 注入式负样本：坏 deps / 坏策略注入同一个 assertVaultPanelContract，证明判据会报警
+ok('T-40 注入式负样本 1 · 坏 setIdentityShort（空转）被三态徽章判据拒绝', () => {
+  assert.throws(
+    () => assertVaultPanelContract(t40Harness({ deps: { setIdentityShort: () => {} } })),
+    /T-40 (setIdentityBadge 写可变局部|三态徽章与标题文案)/
+  );
+});
+
+ok('T-40 注入式负样本 2 · 快照式坏 getIdentityBadgeDom 被 getter 判据拒绝', () => {
+  const h = t40Harness();
+  const snapshot = h.els;
+  h.deps.getIdentityBadgeDom = () => snapshot; // 构造时快照，后续换 DOM 结构不跟随
+  assert.throws(
+    () => assertVaultPanelContract(h),
+    /T-40 deps getter 跟随可变局部（无构造快照）/
+  );
+});
+
+ok('T-40 注入式负样本 3 · 坏 repositionDock（空转）被停靠判据拒绝', () => {
+  assert.throws(
+    () => assertVaultPanelContract(t40Harness({ deps: { repositionDock: () => {} } })),
+    /T-40 repositionDock 每次渲染调用/
+  );
+});
+
+ok('T-40 注入式负样本 4 · 坏 setVaultState（空转）被状态文案判据拒绝', () => {
+  assert.throws(
+    () => assertVaultPanelContract(t40Harness({ deps: { setVaultState: () => {} } })),
+    /T-40 (三态徽章与标题文案|已解锁与仅本次有效状态文案|needUnlock\/canRemember、pinRow 与 placeholder)/
+  );
+});
+
+ok('T-40 注入式负样本 5 · 坏策略 getVaultState（恒空保险箱）被 needUnlock/canRemember 判据拒绝', () => {
+  assert.throws(
+    () => assertVaultPanelContract(t40Harness({
+      deps: { getVaultState: () => ({ has: false, kdf: null, unlocked: false, uidShort: null }) }
+    })),
+    /T-40 (三态徽章与标题文案|needUnlock\/canRemember、pinRow 与 placeholder|已解锁与仅本次有效状态文案)/
+  );
+});
+
+ok('T-40 注入式负样本 6 · 坏策略 getVaultState（恒 PIN）被 prf 生物识别文案与 PIN hidden 判据拒绝', () => {
+  assert.throws(
+    () => assertVaultPanelContract(t40Harness({
+      deps: { getVaultState: () => ({ has: true, kdf: 'pin', unlocked: false, uidShort: 'a1b2c3d4' }) }
+    })),
+    /T-40 (三态徽章与标题文案|已解锁与仅本次有效状态文案|prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden)/
+  );
+});
+
 console.log(`\n✓ check-identityvault 通过：${pass} passed`);
