@@ -13,7 +13,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { computeNetPhaseView } from '../src/ui/hud.ts';
+import {
+  NET_PHASES, NET_PHASE_TABLE, HOST_AFTER_OFFER_PHASE, computeNetPhaseView
+} from '../src/ui/hud/netPhaseView.ts';
 import { SIG_CTRL_HELLO } from '../src/net/signalTransport.ts';
 import {
   reconnectViaSignal, inheritRoomId, isHostBroken, planHostOnHello,
@@ -837,6 +839,160 @@ okNeg('neg: 坏策略吞掉 undo 分派必须被拒', () => {
     return p.kind === 'handle-undo' ? { kind: 'ignore' } : p;
   };
   assert.throws(() => assertPlanMatchWireRoute(leaky), /undo 帧 undo-req/);
+});
+
+// ── T-42：netPhaseView 纯模块行为断言（≥5 正样本 + ≥4 注入式负样本）──────────────
+const T42 = 'T-42 ';
+const NET_PHASE_CONTRACT = { NET_PHASES, NET_PHASE_TABLE, HOST_AFTER_OFFER_PHASE, computeNetPhaseView };
+
+/** 同一判据函数：坏策略/坏输入注入即报警（正样本跑真模块，负样本注入坏实现）。 */
+function assertNetPhaseViewContract(mod = NET_PHASE_CONTRACT) {
+  const { NET_PHASES: phases, NET_PHASE_TABLE: table, HOST_AFTER_OFFER_PHASE: afterOffer, computeNetPhaseView: compute } = mod;
+
+  // 1) NET_PHASES 全部阶段在表中有唯一视图，compute 与表逐字段一致
+  assert.equal(phases.length, 16, T42 + 'NET_PHASES 阶段数须为 16');
+  assert.equal(new Set(phases).size, phases.length, T42 + 'NET_PHASES 不得重复');
+  assert.deepEqual(Object.keys(table).sort(), [...phases].sort(), T42 + '表键与 NET_PHASES 须一一对应');
+  assert.equal(afterOffer, 'host-await-peer', T42 + 'HOST_AFTER_OFFER_PHASE 唯一真源');
+  assert.ok(phases.includes(afterOffer), T42 + 'HOST_AFTER_OFFER_PHASE 须在阶段表中');
+  const expectedKeys = Object.keys(table.idle).filter(k => k !== 'statusWord').concat(['code', 'shareCode', 'status']).sort();
+  for (const p of phases) {
+    const base = table[p];
+    assert.equal(typeof base.statusWord, 'string', `${T42}${p} 缺 statusWord`);
+    for (const k of ['label', 'buttonText', 'buttonAction', 'placeholder', 'shareLabel', 'copyText']) {
+      assert.equal(typeof base[k], 'string', `${T42}${p}.${k} 须为字符串`);
+    }
+    for (const k of ['buttonDisabled', 'codeVisible', 'codeEditable', 'seatsVisible', 'rolesVisible',
+      'shareVisible', 'copyVisible', 'modalVisible', 'reopenVisible']) {
+      assert.equal(typeof base[k], 'boolean', `${T42}${p}.${k} 须为布尔值`);
+    }
+    const v = compute(p);
+    assert.deepEqual(Object.keys(v).sort(), expectedKeys, `${T42}${p} 视图字段集须一致且不得泄漏 statusWord`);
+    assert.equal(v.status, base.statusWord, `${T42}${p} 无 detail 时状态词须与表一致`);
+    assert.equal(v.code, null, `${T42}${p} 默认 code 须为 null`);
+    assert.equal(v.shareCode, null, `${T42}${p} 默认 shareCode 须为 null`);
+    assert.deepEqual(compute(p), v, `${T42}${p} 同一阶段视图须确定性一致`);
+    for (const k of expectedKeys.filter(k => !['code', 'shareCode', 'status'].includes(k))) {
+      assert.deepEqual(v[k], base[k], `${T42}${p}.${k} 须与表逐字等价`);
+    }
+  }
+
+  // 2) detail 前缀格式 `${detail} · ${statusWord}`（空 detail 不加前缀）
+  for (const p of phases) {
+    const v = compute(p, { detail: '局号 3 · 红方' });
+    assert.equal(v.status, `局号 3 · 红方 · ${table[p].statusWord}`, `${T42}${p} detail 前缀格式须逐字等价`);
+  }
+  assert.equal(compute('idle', { detail: '' }).status, table.idle.statusWord, T42 + '空 detail 不得加前缀');
+  assert.equal(compute('idle', { detail: null }).status, table.idle.statusWord, T42 + 'null detail 不得加前缀');
+
+  // 3) code / shareCode 字符串化与 null 语义
+  assert.deepEqual(
+    { c: compute('host-await-peer', { code: null, shareCode: undefined }).code,
+      s: compute('host-await-peer', { code: null, shareCode: undefined }).shareCode },
+    { c: null, s: null }, T42 + 'null/undefined 须保留 null 语义'
+  );
+  const empty = compute('host-await-peer', { code: '', shareCode: '' });
+  assert.equal(empty.code, '', T42 + '空串不得被当成 null 吞掉');
+  assert.equal(empty.shareCode, '', T42 + '空串 shareCode 须保留');
+  const coerced = compute('host-await-peer', { code: 12345, shareCode: 0 });
+  assert.equal(coerced.code, '12345', T42 + '数字 code 须字符串化');
+  assert.equal(coerced.shareCode, '0', T42 + '数字 0 shareCode 须字符串化为 "0"');
+  assert.equal(compute('host-await-peer', { code: false, shareCode: true }).shareCode, 'true',
+    T42 + '布尔 shareCode 须字符串化');
+
+  // 4) 未知阶段回退 idle（含 ctx 一起一致）
+  let unknown, unknownWithCtx;
+  try {
+    unknown = compute('no-such-phase');
+    unknownWithCtx = compute('no-such-phase', { detail: 'X', code: 'C', shareCode: 'S' });
+  } catch (e) {
+    assert.fail(T42 + '未知阶段须回退 idle（不得抛错：' + e.message + '）');
+  }
+  assert.deepEqual(unknown, compute('idle'), T42 + '未知阶段须回退 idle');
+  assert.deepEqual(unknownWithCtx, compute('idle', { detail: 'X', code: 'C', shareCode: 'S' }),
+    T42 + '未知阶段回退须保留 ctx 语义');
+}
+
+ok('T-42 正样本 1 · 16 阶段表一一对应、compute 与表逐字段一致且确定性', () => assertNetPhaseViewContract());
+ok('T-42 正样本 2 · 注入浅拷贝 ctx 包装的 compute 仍满足同一判据', () =>
+  assertNetPhaseViewContract({ ...NET_PHASE_CONTRACT, computeNetPhaseView: (p, c) => computeNetPhaseView(p, { ...c }) }));
+ok('T-42 正样本 3 · 冻结 phases/table 后同一判据仍成立（只读表契约）', () =>
+  assertNetPhaseViewContract({
+    ...NET_PHASE_CONTRACT,
+    NET_PHASES: Object.freeze([...NET_PHASES]),
+    NET_PHASE_TABLE: Object.freeze({ ...NET_PHASE_TABLE })
+  }));
+ok('T-42 正样本 4 · 可变宿主 holder 间接注入同一判据', () => {
+  const holder = { ...NET_PHASE_CONTRACT };
+  assertNetPhaseViewContract({
+    NET_PHASES: holder.NET_PHASES,
+    NET_PHASE_TABLE: holder.NET_PHASE_TABLE,
+    get HOST_AFTER_OFFER_PHASE() { return holder.HOST_AFTER_OFFER_PHASE; },
+    computeNetPhaseView: (p, c) => holder.computeNetPhaseView(p, c)
+  });
+});
+ok('T-42 正样本 5 · JSON 往返表与阶段列表注入同一判据', () =>
+  assertNetPhaseViewContract({
+    ...NET_PHASE_CONTRACT,
+    NET_PHASES: JSON.parse(JSON.stringify(NET_PHASES)),
+    NET_PHASE_TABLE: JSON.parse(JSON.stringify(NET_PHASE_TABLE)),
+    computeNetPhaseView: (p, c) => computeNetPhaseView(p, c)
+  }));
+
+ok('T-42 边界锚点 · 纯模块零 DOM / 零 three / 零入口依赖，hud.ts 仍 re-export 全部符号', () => {
+  const src = loadFile('src/ui/hud/netPhaseView.ts');
+  const code = src.replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n').filter(l => !/^\s*\/\//.test(l)).join('\n');
+  assert.equal(/\bdocument\b|\bwindow\b/.test(code), false, T42 + '纯模块不得含 document/window');
+  const specs = [...code.matchAll(/\bfrom\s+'([^']+)'/g)].map(m => m[1]);
+  assert.deepEqual(specs, [], T42 + '纯模块不得 import 任何模块');
+  assert.equal(/three|main\.ts|flipRuntime\.ts/.test(code), false, T42 + '纯模块不得依赖 three/入口');
+  const hud = loadFile('src/ui/hud.ts');
+  assert.match(hud, /export \{[^}]*\bNET_PHASES\b[^}]*\bNET_PHASE_TABLE\b[^}]*\bHOST_AFTER_OFFER_PHASE\b[^}]*\bcomputeNetPhaseView\b[^}]*\} from '\.\/hud\/netPhaseView\.ts'/,
+    T42 + 'hud.ts 须 re-export 全部值符号');
+  assert.match(hud, /export type \{[^}]*\bNetPhase\b[^}]*\bNetPhaseCtx\b[^}]*\bNetPhaseView\b[^}]*\} from '\.\/hud\/netPhaseView\.ts'/,
+    T42 + 'hud.ts 须 re-export 全部类型符号');
+  assert.match(hud, /import \{ computeNetPhaseView, type NetPhase, type NetPhaseCtx \} from '\.\/hud\/netPhaseView\.ts'/,
+    T42 + 'hud.ts 内部须从纯模块导入');
+});
+
+okNeg('T-42 注入式负样本 1 · 坏表漏一阶段必须被拒', () => {
+  const { failed, ...broken } = NET_PHASE_TABLE;
+  assert.throws(() => assertNetPhaseViewContract({ ...NET_PHASE_CONTRACT, NET_PHASE_TABLE: broken }),
+    /表键与 NET_PHASES 须一一对应/);
+});
+okNeg('T-42 注入式负样本 2 · 坏输入重复阶段必须被拒', () => {
+  assert.throws(() => assertNetPhaseViewContract({ ...NET_PHASE_CONTRACT, NET_PHASES: [...NET_PHASES.slice(0, -1), 'idle'] }),
+    /NET_PHASES 不得重复/);
+});
+okNeg('T-42 注入式负样本 3 · 坏策略丢失 detail 前缀分隔符必须被拒', () => {
+  const leaky = (p, c = {}) => {
+    const v = computeNetPhaseView(p, c);
+    return c.detail ? { ...v, status: `${c.detail}${v.status}` } : v;
+  };
+  assert.throws(() => assertNetPhaseViewContract({ ...NET_PHASE_CONTRACT, computeNetPhaseView: leaky }),
+    /detail 前缀格式须逐字等价/);
+});
+okNeg('T-42 注入式负样本 4 · 坏策略把 null code 写成空串必须被拒', () => {
+  const leaky = (p, c = {}) => {
+    const v = computeNetPhaseView(p, c);
+    return { ...v, code: v.code == null ? '' : v.code };
+  };
+  assert.throws(() => assertNetPhaseViewContract({ ...NET_PHASE_CONTRACT, computeNetPhaseView: leaky }),
+    /默认 code 须为 null/);
+});
+okNeg('T-42 注入式负样本 5 · 坏策略未知阶段抛错而非回退 idle 必须被拒', () => {
+  const leaky = (p, c = {}) => {
+    if (!NET_PHASE_TABLE[p]) throw new Error('unknown phase');
+    return computeNetPhaseView(p, c);
+  };
+  assert.throws(() => assertNetPhaseViewContract({ ...NET_PHASE_CONTRACT, computeNetPhaseView: leaky }),
+    /未知阶段须回退 idle/);
+});
+okNeg('T-42 注入式负样本 6 · 坏策略泄漏 statusWord 字段必须被拒', () => {
+  const leaky = (p, c = {}) => ({ ...computeNetPhaseView(p, c), statusWord: NET_PHASE_TABLE[p]?.statusWord });
+  assert.throws(() => assertNetPhaseViewContract({ ...NET_PHASE_CONTRACT, computeNetPhaseView: leaky }),
+    /不得泄漏 statusWord/);
 });
 
 console.log(`[netux] PASS pos=${pos} neg=${neg}`);

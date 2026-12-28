@@ -10,7 +10,7 @@ import {
   DEFAULT_ROOM_CAPACITY
 } from '../src/net/room.ts';
 import { SignalingSession, decodeSignalMessage, encodeSignalMessage, shouldHandleAutoFrame } from '../src/net/signaling.ts';
-import { computeNetPhaseView } from '../src/ui/hud.ts';
+import { computeNetPhaseView } from '../src/ui/hud/netPhaseView.ts';
 
 let pass = 0;
 function ok(name, fn) {
