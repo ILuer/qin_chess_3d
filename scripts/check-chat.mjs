@@ -820,4 +820,259 @@ ok('T-36 注入式负样本 5 · 坏 getImChatList（恒 null）被空态与列�
   );
 });
 
+console.log('── T-37 · chatControls 聊天控件行为门禁（正样本 / 注入式负样本） ──');
+
+const { createChatControls } = await import('../src/ui/chat/chatControls.ts');
+
+/** 可录制、可注入坏 deps 的 harness；DOM 与状态按 getter 实时读取（复用 T-36 极简 DOM 桩）。 */
+function t37Harness(over = {}) {
+  const imChatSas = new T36El('div');
+  const sasCode = new T36El('div'); sasCode.className = 'im-sas-code';
+  const sasNote = new T36El('div'); sasNote.className = 'im-sas-note';
+  const sasLabel = new T36El('div'); sasLabel.className = 'im-sas-label';
+  imChatSas.appendChild(sasCode);
+  imChatSas.appendChild(sasNote);
+  imChatSas.appendChild(sasLabel);
+  const imChatSasConfirm = new T36El('button');
+  const imChatInput = new T36El('input');
+  const imChatSend = new T36El('button');
+  const imChatMic = new T36El('button');
+  const imChatReason = new T36El('div');
+  const quickSayMic = new T36El('button');
+  const state = {
+    chatEnabled: false,
+    chatReason: '',
+    voiceAllowed: true,
+    seatMap: { host: 'red', guest: 'black', spectator: 'spectator' }
+  };
+  const live = { imChatSas, imChatSasConfirm, imChatInput, imChatSend, imChatMic, imChatReason, quickSayMic };
+  const deps = {
+    getImChatSas: () => live.imChatSas,
+    getImChatSasConfirm: () => live.imChatSasConfirm,
+    getImChatInput: () => live.imChatInput,
+    getImChatSend: () => live.imChatSend,
+    getImChatMic: () => live.imChatMic,
+    getImChatReason: () => live.imChatReason,
+    getQuickSayMic: () => live.quickSayMic,
+    getChatEnabled: () => state.chatEnabled,
+    setChatEnabledState: (v) => { state.chatEnabled = v; },
+    getChatReason: () => state.chatReason,
+    setChatReasonState: (v) => { state.chatReason = v; },
+    getVoiceAllowed: () => state.voiceAllowed,
+    setVoiceAllowedState: (v) => { state.voiceAllowed = v; },
+    setImSeatMap: (m) => { state.seatMap = m; },
+    ...(over.deps || {})
+  };
+  return {
+    state, deps,
+    els: { imChatSas, sasCode, sasNote, sasLabel, imChatSasConfirm, imChatInput, imChatSend, imChatMic, imChatReason, quickSayMic },
+    setLive: (k, v) => { live[k] = v; },
+    controls: createChatControls(deps)
+  };
+}
+
+/**
+ * 同一判据函数：正样本喂好 deps 全项通过；注入式负样本喂坏 deps / 坏策略必须报警。
+ * 覆盖：SAS verified 双态文案与按钮 hidden、禁言三控件 disabled/title 与可见 reason、
+ *       voiceOk 组合、quickSayMic 与席位映射、speechBlockReason 文案、getter 跟随可变局部。
+ */
+function assertChatControlsContract(h) {
+  const { controls, state, els } = h;
+  const sas = 'ABCD-EFGH-IJKL-MNOP';
+
+  // ① SAS 未核验 / 已核验 / 空码
+  controls.setChatSas(sas, false);
+  assert.equal(els.imChatSas.hidden, false, 'T-37 SAS 非空显示');
+  assert.equal(els.sasCode.textContent, sas, 'T-37 SAS 文案逐字等价');
+  assert.equal(els.sasLabel.textContent, '可选核验 · 与对方核对安全码', 'T-37 SAS 文案逐字等价');
+  assert.equal(els.sasNote.textContent, '消息已加密、可直接发言；如需确认对方身份，逐字核对后点下方按钮', 'T-37 SAS 文案逐字等价');
+  assert.equal(els.imChatSasConfirm.hidden, false, 'T-37 SAS 按钮未核验可见');
+  controls.setChatSas(sas, true);
+  assert.equal(els.sasLabel.textContent, '该棋友身份已核验', 'T-37 SAS verified 文案逐字等价');
+  assert.equal(els.sasNote.textContent, '已核对并通过语音/其他 App 确认，消息始终端到端加密', 'T-37 SAS verified 文案逐字等价');
+  assert.equal(els.imChatSasConfirm.hidden, true, 'T-37 SAS 已核验按钮 hidden');
+  controls.setChatSas('', false);
+  assert.equal(els.imChatSas.hidden, true, 'T-37 空 SAS 隐藏');
+  assert.equal(els.sasCode.textContent, '', 'T-37 SAS 文案逐字等价');
+
+  // ② 禁言：三控件 disabled/title + 可见 reason
+  controls.setChatEnabled(false, '观战对局中禁言');
+  assert.equal(state.chatEnabled, false, 'T-37 禁言状态更新');
+  assert.equal(state.chatReason, '观战对局中禁言', 'T-37 禁言原因更新');
+  assert.equal(els.imChatInput.disabled, true, 'T-37 禁言三控件 disabled/title');
+  assert.equal(els.imChatInput.title, '观战对局中禁言', 'T-37 禁言三控件 disabled/title');
+  assert.equal(els.imChatSend.disabled, true, 'T-37 禁言三控件 disabled/title');
+  assert.equal(els.imChatSend.title, '观战对局中禁言', 'T-37 禁言三控件 disabled/title');
+  assert.equal(els.imChatMic.disabled, true, 'T-37 禁言三控件 disabled/title');
+  assert.equal(els.imChatMic.title, '观战对局中禁言', 'T-37 禁言三控件 disabled/title');
+  assert.equal(els.imChatReason.textContent, '观战对局中禁言', 'T-37 可见 reason');
+  assert.equal(controls.speechBlockReason(), '观战对局中禁言', 'T-37 speechBlockReason 文案');
+
+  controls.setChatEnabled(false, '');
+  assert.equal(els.imChatMic.title, '当前不能发言', 'T-37 禁言空 reason 兜底文案');
+  assert.equal(els.imChatReason.textContent, '', 'T-37 可见 reason 空串等价');
+  assert.equal(controls.speechBlockReason(), '当前不能发言', 'T-37 speechBlockReason 文案');
+
+  // ③ 可发言 + 语音权限开：voiceOk 为 true
+  controls.setVoiceAllowed(true);
+  controls.setChatEnabled(true, '');
+  assert.equal(state.chatEnabled, true, 'T-37 禁言状态更新');
+  assert.equal(els.imChatInput.disabled, false, 'T-37 解禁三控件 disabled/title');
+  assert.equal(els.imChatInput.title, '', 'T-37 解禁三控件 disabled/title');
+  assert.equal(els.imChatSend.disabled, false, 'T-37 解禁三控件 disabled/title');
+  assert.equal(els.imChatMic.disabled, false, 'T-37 voiceOk 组合');
+  assert.equal(els.imChatMic.title, '按住说话', 'T-37 voiceOk 组合');
+  assert.equal(els.imChatReason.textContent, '', 'T-37 可见 reason');
+  assert.equal(controls.speechBlockReason(), '', 'T-37 speechBlockReason 文案');
+
+  // ④ quickSayMic 同步 + voiceOk 组合（enabled=true 但 voiceAllowed=false）
+  els.quickSayMic.disabled = false;
+  controls.setVoiceAllowed(true);
+  assert.equal(els.quickSayMic.disabled, false, 'T-37 quickSayMic 语音权限开启时不强制改写');
+  controls.setVoiceAllowed(false);
+  assert.equal(state.voiceAllowed, false, 'T-37 语音权限状态更新');
+  assert.equal(els.quickSayMic.disabled, true, 'T-37 quickSayMic 语音权限关闭时禁用');
+  controls.setChatEnabled(true, '');
+  assert.equal(els.imChatInput.disabled, false, 'T-37 voiceOk 组合仅禁语音');
+  assert.equal(els.imChatMic.disabled, true, 'T-37 voiceOk 组合');
+  assert.equal(els.imChatMic.title, '当前不能发言', 'T-37 voiceOk 组合');
+  assert.equal(controls.speechBlockReason(), '当前不能发言', 'T-37 speechBlockReason 文案');
+
+  // ⑤ 席位映射
+  controls.setChatSeats({ host: 'black', guest: 'red' });
+  assert.deepEqual(state.seatMap, { host: 'black', guest: 'red', spectator: 'spectator' }, 'T-37 席位映射');
+
+  // ⑥ getter 跟随可变局部（无构造快照）
+  const liveInput = new T36El('input');
+  const liveReason = new T36El('div');
+  h.setLive('imChatInput', liveInput);
+  h.setLive('imChatReason', liveReason);
+  controls.setChatEnabled(false, '切换后禁言');
+  assert.equal(liveInput.disabled, true, 'T-37 deps getter 跟随可变局部（无构造快照）');
+  assert.equal(liveInput.title, '切换后禁言', 'T-37 deps getter 跟随可变局部（无构造快照）');
+  assert.equal(liveReason.textContent, '切换后禁言', 'T-37 deps getter 跟随可变局部（无构造快照）');
+  assert.equal(els.imChatInput.title, '', 'T-37 旧 DOM 不被写入（无构造快照）');
+}
+
+ok('T-37 正样本 1 · 全项契约通过（SAS/禁言/voiceOk/quickSayMic/席位/speechBlockReason/getter）', () => {
+  t36WithDom(() => assertChatControlsContract(t37Harness()));
+});
+
+ok('T-37 正样本 2 · 非布尔 enabled 归一化与空 reason 兜底', () => {
+  t36WithDom(() => {
+    const h = t37Harness();
+    h.controls.setVoiceAllowed(1);
+    h.controls.setChatEnabled(0, '对局中');
+    assert.equal(h.state.chatEnabled, false, 'T-37 非布尔 enabled 归一化');
+    assert.equal(h.state.voiceAllowed, true, 'T-37 非布尔 allowed 归一化');
+    assert.equal(h.els.imChatInput.disabled, true);
+    assert.equal(h.controls.speechBlockReason(), '对局中');
+    h.controls.setChatEnabled(null, '');
+    assert.equal(h.state.chatReason, '', 'T-37 空 reason 归一化');
+    assert.equal(h.els.imChatMic.title, '当前不能发言', 'T-37 空 reason 兜底文案');
+    assert.equal(h.controls.speechBlockReason(), '当前不能发言', 'T-37 speechBlockReason 文案');
+    h.controls.setVoiceAllowed(0);
+    assert.equal(h.state.voiceAllowed, false, 'T-37 非布尔 allowed 归一化');
+  });
+});
+
+ok('T-37 正样本 3 · DOM 节点全缺失时 no-op 降级且状态照常更新', () => {
+  t36WithDom(() => {
+    const h = t37Harness();
+    for (const k of Object.keys(h.els)) h.setLive(k, null);
+    h.controls.setChatSas('ABCD-EFGH-IJKL-MNOP', false);
+    h.controls.setChatEnabled(false, '未连接');
+    h.controls.setVoiceAllowed(false);
+    h.controls.setChatSeats({ host: 'red', guest: 'black' });
+    assert.equal(h.state.chatEnabled, false, 'T-37 空 DOM 仍更新状态');
+    assert.equal(h.state.chatReason, '未连接', 'T-37 空 DOM 仍更新 reason');
+    assert.equal(h.state.voiceAllowed, false, 'T-37 空 DOM 仍更新语音权限');
+    assert.deepEqual(h.state.seatMap, { host: 'red', guest: 'black', spectator: 'spectator' }, 'T-37 空 DOM 仍更新席位');
+    assert.equal(h.controls.speechBlockReason(), '未连接', 'T-37 speechBlockReason 文案');
+  });
+});
+
+ok('T-37 正样本 4 · speechBlockReason 三态组合与 reason 透传', () => {
+  t36WithDom(() => {
+    const h = t37Harness();
+    h.state.chatEnabled = true;
+    h.state.voiceAllowed = true;
+    h.state.chatReason = '残留旧原因';
+    assert.equal(h.controls.speechBlockReason(), '', 'T-37 可发言且语音权限开时无阻断文案');
+    h.state.voiceAllowed = false;
+    assert.equal(h.controls.speechBlockReason(), '残留旧原因', 'T-37 语音权限关时透传 reason');
+    h.state.voiceAllowed = true;
+    h.state.chatEnabled = false;
+    assert.equal(h.controls.speechBlockReason(), '残留旧原因', 'T-37 禁言时透传 reason');
+    h.state.chatReason = '';
+    assert.equal(h.controls.speechBlockReason(), '当前不能发言', 'T-37 speechBlockReason 文案');
+    h.state.voiceAllowed = false;
+    assert.equal(h.controls.speechBlockReason(), '当前不能发言', 'T-37 speechBlockReason 文案');
+  });
+});
+
+ok('T-37 正样本 5 · 席位映射二次覆盖不残留旧字段，getter 替换依赖生效', () => {
+  t36WithDom(() => {
+    const h = t37Harness();
+    h.controls.setChatSeats({ host: 'red', guest: 'black' });
+    h.controls.setChatSeats({ host: 'black', guest: 'red' });
+    assert.deepEqual(h.state.seatMap, { host: 'black', guest: 'red', spectator: 'spectator' }, 'T-37 席位映射');
+    const alt = t37Harness();
+    h.deps.getChatEnabled = () => alt.state.chatEnabled;
+    h.deps.getChatReason = () => alt.state.chatReason;
+    alt.state.chatEnabled = false;
+    alt.state.chatReason = '外部注入原因';
+    assert.equal(h.controls.speechBlockReason(), '外部注入原因', 'T-37 deps getter 跟随可变局部（无构造快照）');
+  });
+});
+
+// 注入式负样本：坏 deps / 坏策略注入同一个 assertChatControlsContract，证明判据会报警
+ok('T-37 注入式负样本 1 · 坏 getImChatSas（恒 null）被 SAS 判据拒绝', () => {
+  assert.throws(
+    () => t36WithDom(() => assertChatControlsContract(t37Harness({ deps: { getImChatSas: () => null } }))),
+    /T-37 SAS 非空显示/
+  );
+});
+
+ok('T-37 注入式负样本 2 · 坏 getImChatSasConfirm（恒 null）被核验按钮判据拒绝', () => {
+  assert.throws(
+    () => t36WithDom(() => assertChatControlsContract(t37Harness({ deps: { getImChatSasConfirm: () => null } }))),
+    /T-37 SAS (按钮未核验可见|已核验按钮 hidden)/
+  );
+});
+
+ok('T-37 注入式负样本 3 · 坏 setChatEnabledState（no-op）被状态/voiceOk 判据拒绝', () => {
+  assert.throws(
+    () => t36WithDom(() => assertChatControlsContract(t37Harness({ deps: { setChatEnabledState: () => {} } }))),
+    /T-37 (禁言状态更新|voiceOk 组合|speechBlockReason 文案)/
+  );
+});
+
+ok('T-37 注入式负样本 4 · 坏 setVoiceAllowedState（no-op）被语音权限判据拒绝', () => {
+  assert.throws(
+    () => t36WithDom(() => assertChatControlsContract(t37Harness({ deps: { setVoiceAllowedState: () => {} } }))),
+    /T-37 (语音权限状态更新|voiceOk 组合)/
+  );
+});
+
+ok('T-37 注入式负样本 5 · 坏 setImSeatMap / getChatReason 被席位与文案判据拒绝', () => {
+  assert.throws(
+    () => t36WithDom(() => assertChatControlsContract(t37Harness({ deps: { setImSeatMap: () => {} } }))),
+    /T-37 席位映射/
+  );
+  assert.throws(
+    () => t36WithDom(() => assertChatControlsContract(t37Harness({ deps: { getChatReason: () => '' } }))),
+    /T-37 speechBlockReason 文案/
+  );
+});
+
+ok('T-37 注入式负样本 6 · 快照式坏 getImChatInput 被禁言/getter 判据拒绝', () => {
+  const h = t37Harness();
+  const snapshot = h.els.imChatInput;
+  assert.throws(
+    () => t36WithDom(() => assertChatControlsContract(t37Harness({ deps: { getImChatInput: () => snapshot } }))),
+    /T-37 (禁言三控件 disabled\/title|deps getter 跟随可变局部)/
+  );
+});
+
 console.log(`\nCHAT: ${pass} passed`);

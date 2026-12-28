@@ -20,6 +20,7 @@ import {
   markVoiceCancel, consumeVoiceDiscard, type VoiceCancelState
 } from './voiceUiPolicy.ts';
 import { createChatMessageView } from './chat/chatMessageView.ts';
+import { createChatControls } from './chat/chatControls.ts';
 
 const $ = (sel: string, root: Document = document): any => root.querySelector(sel);
 const $$ = (sel: string, root: Document = document): any[] => Array.from(root.querySelectorAll(sel));
@@ -441,6 +442,7 @@ export class HUD {
   _bubbleAnchor: { x: number; y: number } | null; // 气泡逻辑左上角坐标；脱离 display 状态，供面板锚定
   _imSeatMap: Record<string, 'red' | 'black' | 'spectator'>;  // from(role) → 绝对阵营
   private readonly chatMessageView: ReturnType<typeof createChatMessageView>;
+  private readonly chatControls: ReturnType<typeof createChatControls>;
   _imDanmakuOn: boolean;
   _netPrimaryDisabledByPhase: boolean; // setNetBusy(false) 时据此恢复，不覆盖阶段禁用态
   /** T-005：码交互浮层（发码/贴码/复制全在此闭环，主面板只留昵称与交互入口） */
@@ -657,6 +659,23 @@ export class HUD {
       showDock: (show) => this.showDock(show),
       incUnread: () => { this._imUnread++; },
       clearUnread: () => { this._imUnread = 0; }
+    });
+    // T-37：聊天状态控件；全部通过 getter/回调实时跟随 hud 可变局部，不快照 DOM。
+    this.chatControls = createChatControls({
+      getImChatSas: () => this.imChatSas,
+      getImChatSasConfirm: () => this.imChatSasConfirm,
+      getImChatInput: () => this.imChatInput,
+      getImChatSend: () => this.imChatSend,
+      getImChatMic: () => this.imChatMic,
+      getImChatReason: () => this.imChatReason,
+      getQuickSayMic: () => this.quickSayMic,
+      getChatEnabled: () => this._chatEnabled,
+      setChatEnabledState: (enabled) => { this._chatEnabled = enabled; },
+      getChatReason: () => this._chatReason,
+      setChatReasonState: (reason) => { this._chatReason = reason; },
+      getVoiceAllowed: () => this._voiceAllowed,
+      setVoiceAllowedState: (allowed) => { this._voiceAllowed = allowed; },
+      setImSeatMap: (map) => { this._imSeatMap = map; }
     });
     // reduced-motion 时强制关弹幕，尊重系统无障碍设置。
     const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -2249,52 +2268,22 @@ export class HUD {
 
   /** SAS 展示（可选核验）：4×4 等宽分组 + 核验按钮；verified=true 时只显示已核验徽章。 */
   setChatSas(sas: string, verified: boolean): void {
-    if (!this.imChatSas) return;
-    this.imChatSas.hidden = !sas;
-    const code = this.imChatSas.querySelector('.im-sas-code');
-    const note = this.imChatSas.querySelector('.im-sas-note');
-    const label = this.imChatSas.querySelector('.im-sas-label');
-    const btn = this.imChatSasConfirm;
-    if (code) code.textContent = sas || '';
-    if (label) label.textContent = verified ? '该棋友身份已核验' : '可选核验 · 与对方核对安全码';
-    if (note) note.textContent = verified
-      ? '已核对并通过语音/其他 App 确认，消息始终端到端加密'
-      : '消息已加密、可直接发言；如需确认对方身份，逐字核对后点下方按钮';
-    if (btn) (btn as HTMLElement).hidden = verified;
+    this.chatControls.setChatSas(sas, verified);
   }
 
   /** 禁用态：输入/发送置灰，title 给原因（纯语义，不弹窗）。 */
   setChatEnabled(enabled: boolean, reason: string): void {
-    this._chatEnabled = !!enabled;
-    this._chatReason = reason || '';
-    if (this.imChatInput) {
-      (this.imChatInput as HTMLInputElement).disabled = !enabled;
-      (this.imChatInput as HTMLInputElement).title = reason || '';
-    }
-    if (this.imChatSend) {
-      (this.imChatSend as HTMLButtonElement).disabled = !enabled;
-      (this.imChatSend as HTMLButtonElement).title = reason || '';
-    }
-    if (this.imChatMic) {
-      const voiceOk = enabled && this._voiceAllowed;
-      (this.imChatMic as HTMLButtonElement).disabled = !voiceOk;
-      (this.imChatMic as HTMLButtonElement).title = voiceOk ? '按住说话' : (reason || '当前不能发言');
-    }
-    // 触屏无 hover：禁用原因必须在输入区旁可见（title 不足以传达）。
-    if (this.imChatReason) this.imChatReason.textContent = enabled ? '' : (reason || '');
+    this.chatControls.setChatEnabled(enabled, reason);
   }
 
   /** 语音权限按角色同步：观战席禁用语音按钮（文字仍可用）。 */
   setVoiceAllowed(allowed: boolean): void {
-    this._voiceAllowed = !!allowed;
-    if (this.quickSayMic && this.quickSayMic.disabled !== undefined && !this._voiceAllowed) {
-      this.quickSayMic.disabled = true;
-    }
+    this.chatControls.setVoiceAllowed(allowed);
   }
 
   /** 注入本局绝对阵营映射（host/guest 谁执红由 gameIndex 派生，观战恒灰）。 */
   setChatSeats(map: { host: 'red' | 'black'; guest: 'red' | 'black' }): void {
-    this._imSeatMap = { host: map.host, guest: map.guest, spectator: 'spectator' };
+    this.chatControls.setChatSeats(map);
   }
 
   /**
@@ -2649,7 +2638,7 @@ export class HUD {
   private async startVoiceRecord(): Promise<void> {
     if (this._voiceRecording) return;
     if (!this._chatEnabled || !this._voiceAllowed) {
-      this.showToast(this._chatReason || '当前不能发言', 'warn', 2.2);
+      this.showToast(this.chatControls.speechBlockReason(), 'warn', 2.2);
       return;
     }
     const md = navigator.mediaDevices as any;
