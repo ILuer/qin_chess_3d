@@ -8,8 +8,8 @@
  * 纪律：表现层只派发语义事件（HUD 展示由调用方注入），逻辑判据统一走 canChat（D-IM3）。
  */
 
-import { canChat, type ChatGateCtx, type ChatMessage } from './net/chat.ts';
-import type { Role } from './net/signaling.ts';
+import { canChat, type ChatGateCtx, type ChatMessage } from '../net/chat.ts';
+import type { Role } from '../net/signaling.ts';
 import type { ChatSessionEvent, ChatSessionOut } from './chatSession.ts';
 
 /** 结构化 peer 契约（不 import 入口的 NetPeer / NetSpectator） */

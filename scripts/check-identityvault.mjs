@@ -8,17 +8,17 @@
 import assert from 'node:assert/strict';
 import {
   generateMnemonic, deriveIdentity, normalizeMnemonic, isValidMnemonic
-} from '../src/identity.ts';
+} from '../src/im/identity.ts';
 import {
   PIN_MIN_LEN, VAULT_STORAGE_KEY,
   isValidPin, derivePinKek, derivePrfKek, sealVault, openVault,
   encodeVault, decodeVault, hasVault, loadVault, saveVault, clearVault,
   createIdentityVault, unlockIdentityVault
-} from '../src/identityVault.ts';
+} from '../src/im/identityVault.ts';
 import { bytesToBase64Url, base64UrlToBytes } from '../src/net/bin.ts';
 import { gcm } from '@noble/ciphers/aes.js';
 import { utf8Encode } from '../src/net/bin.ts';
-import { createIdentityBridge } from '../src/identityBridge.ts';
+import { createIdentityBridge } from '../src/im/identityBridge.ts';
 
 let pass = 0;
 function ok(name, fn) {

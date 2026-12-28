@@ -11,18 +11,18 @@
  * 每条链路（host↔guest / host↔spectator）各持一个实例，互不共享会话密钥。
  */
 
-import type { Role } from './net/signaling.js';
+import type { Role } from '../net/signaling.js';
 import type { IdentityKeys } from './identity.js';
 import { signMessage, verifySignature } from './identity.js';
 import {
   encodeChatWire, decodeChatWire, wireBytes, sanitizeChat, canChat, chatDisabledReason,
   type ChatWire, type ChatGateCtx, type ChatMessage, type ChatStore
-} from './net/chat.js';
+} from '../net/chat.js';
 import {
   establishSession, acceptSession, sealChat, openChat, sealBytes, openBytes
 } from './chatCrypto.js';
-import { utf8Encode, bytesToBase64Url, base64UrlToBytes } from './net/bin.js';
-import { VOICE_MAX_MS, VOICE_MAX_BYTES } from './voiceClip.js';
+import { utf8Encode, bytesToBase64Url, base64UrlToBytes } from '../net/bin.js';
+import { VOICE_MAX_MS, VOICE_MAX_BYTES } from '../core/voiceLimits.js';
 
 export interface ChatSessionOptions {
   role: Role;

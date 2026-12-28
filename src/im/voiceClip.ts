@@ -11,9 +11,8 @@
  * 纪律：纯函数、不碰 DOM/AudioContext；采样率与上限在此唯一真源。
  */
 
-export const VOICE_SAMPLE_RATE = 8000;
-export const VOICE_MAX_MS = 15000;
-export const VOICE_MAX_BYTES = (VOICE_SAMPLE_RATE * VOICE_MAX_MS) / 1000; // 120000
+import { VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES } from '../core/voiceLimits.ts';
+export { VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES };
 
 /** 16-bit 线性 PCM 单样本 → μ-law 字节（G.711 标准算法）。 */
 export function linearToMuLaw(sample: number): number {

@@ -25,7 +25,7 @@ import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { concatBytes, bytesToHex } from './net/bin.js';
+import { concatBytes, bytesToHex } from '../net/bin.js';
 
 export const IDENTITY_VERSION = 1;
 export const MNEMONIC_WORDS = 12;          // 128 bit 熵，链强度取 min(128,192)=128

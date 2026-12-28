@@ -14,7 +14,7 @@ import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { gcm } from '@noble/ciphers/aes.js';
-import { bytesToBase64Url, base64UrlToBytes, concatBytes } from './net/bin.js';
+import { bytesToBase64Url, base64UrlToBytes, concatBytes } from '../net/bin.js';
 
 const INFO_SESSION = 'qin-chat/v1/session';
 const SAS_BLOCKS = 4;

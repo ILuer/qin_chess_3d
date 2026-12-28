@@ -5,8 +5,8 @@
  *       标记核验只影响徽章不影响收发 / 伪造身份签名拒绝 / 坏帧不影响 / 观战门禁 / MITM SAS 不一致。
  */
 import assert from 'node:assert/strict';
-import { ChatSession } from '../src/chatSession.ts';
-import { deriveIdentity } from '../src/identity.ts';
+import { ChatSession } from '../src/im/chatSession.ts';
+import { deriveIdentity } from '../src/im/identity.ts';
 import { ChatStore, decodeChatWire, encodeChatWire } from '../src/net/chat.ts';
 
 class MemStore {

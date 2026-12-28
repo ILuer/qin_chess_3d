@@ -11,9 +11,9 @@ import {
 } from '../core/constants.ts';
 import { base64UrlToBytes } from '../net/bin.ts';
 import {
-  downmixResampleToInt16, encodeMuLawPcm, muLawToFloat32,
-  VOICE_SAMPLE_RATE, VOICE_MAX_MS
-} from '../voiceClip.ts';
+  downmixResampleToInt16, encodeMuLawPcm, muLawToFloat32
+} from '../im/voiceClip.ts';
+import { VOICE_SAMPLE_RATE, VOICE_MAX_MS } from '../core/voiceLimits.ts';
 import { announce, trapFocus, type FocusTrapHandle } from './a11y.ts';
 import {
   micErrorCopy, shouldCaptureVoicePointer, negotiateVoiceRecorder,

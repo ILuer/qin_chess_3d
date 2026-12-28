@@ -11,10 +11,10 @@ import path from 'node:path';
 import {
   VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES,
   encodeMuLawPcm, muLawToFloat32, downmixResampleToInt16, linearToMuLaw, muLawToLinear
-} from '../src/voiceClip.ts';
-import { ChatSession } from '../src/chatSession.ts';
+} from '../src/im/voiceClip.ts';
+import { ChatSession } from '../src/im/chatSession.ts';
 import { ChatStore, decodeChatWire, encodeChatWire } from '../src/net/chat.ts';
-import { deriveIdentity } from '../src/identity.ts';
+import { deriveIdentity } from '../src/im/identity.ts';
 import {
   VOICE_RECORDER_MIMES, micErrorCopy, shouldCaptureVoicePointer,
   negotiateVoiceRecorder, markVoiceCancel, consumeVoiceDiscard

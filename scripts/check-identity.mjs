@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import {
   generateMnemonic, mnemonicFromEntropy, normalizeMnemonic, isValidMnemonic,
   deriveIdentity, verifyUid, verifySignature, signMessage, UID_SHORT_CHARS
-} from '../src/identity.ts';
+} from '../src/im/identity.ts';
 import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
 import { concatBytes, bytesToHex } from '../src/net/bin.ts';
 

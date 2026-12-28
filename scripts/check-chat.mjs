@@ -9,10 +9,10 @@ import {
   encodeChatWire, decodeChatWire, sanitizeChat, canChat, chatDisabledReason,
   ChatStore, CHAT_MAX_TEXT, CHAT_QUICK_PHRASES, CHAT_STORE_LIMIT
 } from '../src/net/chat.ts';
-import { establishSession, acceptSession, sealChat, openChat } from '../src/chatCrypto.ts';
-import { deriveIdentity } from '../src/identity.ts';
+import { establishSession, acceptSession, sealChat, openChat } from '../src/im/chatCrypto.ts';
+import { deriveIdentity } from '../src/im/identity.ts';
 import { base64UrlToBytes, bytesToBase64Url } from '../src/net/bin.ts';
-import { createChatBridge } from '../src/chatBridge.ts';
+import { createChatBridge } from '../src/im/chatBridge.ts';
 import { createChatMessageView } from '../src/ui/chat/chatMessageView.ts';
 
 let pass = 0;

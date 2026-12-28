@@ -132,13 +132,13 @@ import {
   runPreflight, analyzeIceCandidates, parseCloudflareTrace, type IceObservation
 } from './net/preflight.ts';
 // T-IM：P2P 即时通讯（身份根 + E2EE 会话 + 本地存储 + 双通道）
-import type { IdentityKeys } from './identity.ts';
-import { ChatSession } from './chatSession.ts';
+import type { IdentityKeys } from './im/identity.ts';
+import { ChatSession } from './im/chatSession.ts';
 import { ChatStore, canChat, chatDisabledReason, CHAT_QUICK_PHRASES } from './net/chat.ts';
-import { createChatBridge } from './chatBridge.ts';
+import { createChatBridge } from './im/chatBridge.ts';
 // T-29：身份胶水桥（getter 跟随 net/hud/storage 可变局部；薄壳函数一行委托）
-import { createIdentityBridge, type IdentityVaultState } from './identityBridge.ts';
-import type { VaultKdf } from './identityVault.ts';
+import { createIdentityBridge, type IdentityVaultState } from './im/identityBridge.ts';
+import type { VaultKdf } from './im/identityVault.ts';
 import {
   MatchController, encodeMoveWire, decodeMoveWire, type MovePayload,
   MatchSession, encodeMatchWire, decodeMatchWire, normalizeSnapshot,
@@ -1593,11 +1593,11 @@ function netFanoutToSpectators(text: string): void {
 // ---------------------------------------------------------------------------
 
 function chatGateCtx(): import('./net/chat.ts').ChatGateCtx { return chatBridge.chatGateCtx(); }
-function flushChatWires(out: import('./chatSession.ts').ChatSessionOut): void { chatBridge.flushChatWires(out); }
+function flushChatWires(out: import('./im/chatSession.ts').ChatSessionOut): void { chatBridge.flushChatWires(out); }
 function driveChatHandshake(): void { chatBridge.driveChatHandshake(); }
 function fanoutChatToSpectators(m: import('./net/chat.ts').ChatMessage): void { chatBridge.fanoutChatToSpectators(m); }
 function relaySpectatorMessage(m: import('./net/chat.ts').ChatMessage, fromSp: NetSpectator): void { chatBridge.relaySpectatorMessage(m, fromSp); }
-function handleChatEvents(out: import('./chatSession.ts').ChatSessionOut): void { chatBridge.handleChatEvents(out); }
+function handleChatEvents(out: import('./im/chatSession.ts').ChatSessionOut): void { chatBridge.handleChatEvents(out); }
 function chatLineFor(m: import('./net/chat.ts').ChatMessage): string { return chatBridge.chatLineFor(m); }
 function onChatWire(text: string): void { chatBridge.onChatWire(text); }
 function netSendChat(raw: string): void { chatBridge.netSendChat(raw); }

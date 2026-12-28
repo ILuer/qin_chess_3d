@@ -11,7 +11,7 @@
 import type { Role } from './signaling.js';
 import { gcm } from '@noble/ciphers/aes.js';
 import { bytesToBase64Url, base64UrlToBytes, concatBytes, equalBytes } from './bin.js';
-import { VOICE_MAX_MS, VOICE_MAX_BYTES } from '../voiceClip.js';
+import { VOICE_MAX_MS, VOICE_MAX_BYTES } from '../core/voiceLimits.js';
 
 export const CHAT_VERSION = 1;
 export const CHAT_MAX_TEXT = 280;                 // 单条文本上限，防刷屏
