@@ -37,15 +37,22 @@
 
   <!-- 美术样式由 art-director 提供；此处仅内联关键布局兜底，防止 CSS 未就绪时白屏/错位 -->
   <style>
-    :root { --qin-bg: #0a0b0e; --qin-ink: #e6dcc3; --qin-gold: #c9a227; }
+    :root {
+      --qin-bg: #0a0b0e; --qin-ink: #e6dcc3; --qin-gold: #c9a227;
+      /* T-51 触控最小目标与层级表（与 styles/main.css 同源；禁散点 z-index） */
+      --touch-min: 44px;
+      --z-scene: 1; --z-hud: 20; --z-controls: 30; --z-check-banner: 60;
+      --z-help-panel: 70; --z-modal: 80; --z-negotiate: 88; --z-negotiate-panel: 89;
+      --z-loading: 100; --z-toast: 120; --z-fatal: 200;
+    }
     * { box-sizing: border-box; }
     html, body { margin: 0; padding: 0; height: 100%; background: var(--qin-bg); color: var(--qin-ink);
       font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif; overflow: hidden; }
-    #canvas-container { position: fixed; inset: 0; z-index: 1; }
+    #canvas-container { position: fixed; inset: 0; z-index: var(--z-scene); }
     #canvas-container .game-canvas { display: block; width: 100%; height: 100%; touch-action: none; }
 
     /* 加载界面：全屏覆盖，必须最先可见 */
-    #loading-screen { position: fixed; inset: 0; z-index: 100; display: flex; flex-direction: column;
+    #loading-screen { position: fixed; inset: 0; z-index: var(--z-loading); display: flex; flex-direction: column;
       align-items: center; justify-content: center; gap: 18px; background:
       radial-gradient(ellipse at center, #15171c 0%, #0a0b0e 70%); transition: opacity .7s ease; }
     #loading-screen.is-hidden { opacity: 0; pointer-events: none; }
@@ -67,7 +74,7 @@
     .loading-link:hover { transform: translateY(-1px); }
 
     /* HUD / 面板：默认布局兜底，art CSS 会覆盖美化 */
-    #hud { position: fixed; top: 14px; left: 14px; z-index: 20; display: flex; flex-direction: column;
+    #hud { position: fixed; top: 14px; left: 14px; z-index: var(--z-hud); display: flex; flex-direction: column;
       gap: 8px; pointer-events: none; }
     #hud .turn-indicator, #hud .captured-row { pointer-events: auto; background: rgba(16,17,21,.82);
       border: 1px solid rgba(201,162,39,.42); border-radius: 10px; padding: 8px 12px; }
@@ -83,12 +90,12 @@
     .captured-chip.is-red { color: #ffd9d0; background: rgba(176,40,31,.35); }
     .captured-chip.is-black { color: #d8d2c2; background: rgba(28,31,38,.6); }
 
-    .check-banner { position: fixed; top: 8%; left: 50%; transform: translateX(-50%); z-index: 60;
+    .check-banner { position: fixed; top: 8%; left: 50%; transform: translateX(-50%); z-index: var(--z-check-banner);
       font-size: 34px; font-weight: 800; letter-spacing: .5em; color: #ff3b2d; text-shadow:
       0 0 18px rgba(255,43,29,.8); opacity: 0; pointer-events: none; transition: opacity .2s ease; }
     .check-banner.is-visible { opacity: 1; }
 
-    #move-log { position: fixed; top: 14px; right: 14px; z-index: 20; width: 220px; max-height: 70vh;
+    #move-log { position: fixed; top: 14px; right: 14px; z-index: var(--z-hud); width: 220px; max-height: 70vh;
       display: flex; flex-direction: column; background: rgba(16,17,21,.82);
       border: 1px solid rgba(201,162,39,.42); border-radius: 10px; overflow: hidden; }
     .panel-header { padding: 8px 12px; font-weight: 600; letter-spacing: .1em;
@@ -103,7 +110,7 @@
     .move-red { color: #ff9a8c; }
     .move-log-empty { padding: 10px 12px; opacity: .5; font-size: 12px; }
 
-    #controls { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); z-index: 30;
+    #controls { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); z-index: var(--z-controls);
       display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center;
       padding: 8px 10px; background: rgba(16,17,21,.82); border: 1px solid rgba(201,162,39,.42);
       border-radius: 12px; max-width: 94vw; }
@@ -121,7 +128,7 @@
     .btn-danger { background: rgba(176,40,31,.3); border-color: rgba(255,90,78,.6); }
     .btn.is-off { opacity: .55; }
 
-    #game-over { position: fixed; inset: 0; z-index: 80; display: none; align-items: center;
+    #game-over { position: fixed; inset: 0; z-index: var(--z-modal); display: none; align-items: center;
       justify-content: center; background: rgba(5,6,8,.6); backdrop-filter: blur(3px);
       pointer-events: none; }   /* 终局面板不挡 HUD 玩法按钮，允许终局直接切玩法 */
     #game-over.is-visible { display: flex; }
@@ -129,15 +136,21 @@
       pointer-events: auto;
       background: rgba(16,17,21,.96); border: 1px solid rgba(201,162,39,.5); border-radius: 16px;
       text-align: center; box-shadow: 0 20px 60px rgba(0,0,0,.6); }
-    .mode-negotiate { position: fixed; inset: 0; z-index: 88; display: none; align-items: center;
+    .mode-negotiate { position: fixed; inset: 0; z-index: var(--z-negotiate); display: none; align-items: center;
       justify-content: center; background: rgba(5,6,8,.6); backdrop-filter: blur(2px); pointer-events: none; }
     /* 协商态全屏模态：必须真遮挡功能菜单与聊天面板，避免误触造成协商状态错乱 */
     .mode-negotiate.is-visible { display: flex; pointer-events: auto; }
-    .mode-negotiate-panel { pointer-events: auto; width: min(360px, 86vw); padding: 22px 26px;
+    .mode-negotiate-panel { position: relative; z-index: var(--z-negotiate-panel); pointer-events: auto;
+      width: min(360px, 86vw); padding: 22px 26px;
       background: rgba(16,17,21,.96); border: 1px solid rgba(201,162,39,.55); border-radius: 14px;
       text-align: center; box-shadow: 0 18px 50px rgba(0,0,0,.55); }
     .mode-negotiate-title { font-size: 20px; font-weight: 700; letter-spacing: .12em; color: var(--qin-gold); }
     .mode-negotiate-status { margin-top: 12px; font-size: 13px; color: var(--qin-ink); }
+    .mode-negotiate-wait { margin-top: 10px; font-size: 12px; color: var(--qin-ink); }
+    .mode-negotiate-wait[hidden], .undo-wait[hidden] { display: none; }
+    .wait-progress { height: 3px; margin: 8px 0 2px; border-radius: 99px; background: rgba(201,162,39,.2); overflow: hidden; }
+    .wait-progress-fill { height: 100%; width: 100%; background: var(--qin-gold); transition: width .9s linear; }
+    .mode-negotiate-wait .btn { margin-top: 10px; min-height: var(--touch-min); min-width: var(--touch-min); }
     .mode-negotiate-actions { margin-top: 18px; display: flex; gap: 12px; justify-content: center; }
     .mode-negotiate-actions[hidden] { display: none; }
     .game-over-panel.tone-win { border-color: #6fd6a8; }
@@ -151,8 +164,8 @@
       color: var(--qin-ink); font-size: 22px; cursor: pointer; opacity: .6; }
     .game-over-close:hover { opacity: 1; }
 
-    .help-toggle { position: fixed; bottom: 14px; right: 14px; z-index: 30; }
-    .help-panel { position: fixed; top: 0; right: 0; bottom: 0; z-index: 70; width: min(360px, 90vw);
+    .help-toggle { position: fixed; bottom: 14px; right: 14px; z-index: var(--z-controls); }
+    .help-panel { position: fixed; top: 0; right: 0; bottom: 0; z-index: var(--z-help-panel); width: min(360px, 90vw);
       background: rgba(16,17,21,.97); border-left: 1px solid rgba(201,162,39,.45);
       padding: 22px 20px; overflow-y: auto; transform: translateX(100%); transition: transform .28s ease;
       box-shadow: -10px 0 40px rgba(0,0,0,.5); }
@@ -165,7 +178,7 @@
     .help-key-row kbd { background: rgba(201,162,39,.2); border: 1px solid rgba(201,162,39,.4);
       border-radius: 6px; padding: 1px 8px; font-family: inherit; }
 
-    #toast-container { position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%); z-index: 90;
+    #toast-container { position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%); z-index: var(--z-toast);
       display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none; }
     .toast { pointer-events: auto; padding: 9px 16px; border-radius: 10px; font-size: 13px;
       background: rgba(16,17,21,.94); border: 1px solid rgba(201,162,39,.5); color: var(--qin-ink);
@@ -179,7 +192,7 @@
     .toast-success { border-color: #6fd6a8; }
 
     .noscript-warn { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-      padding: 24px; text-align: center; z-index: 200; background: var(--qin-bg); }
+      padding: 24px; text-align: center; z-index: var(--z-fatal); background: var(--qin-bg); }
   </style>
 
   <link rel="stylesheet" href="styles/main.css" />
@@ -344,6 +357,11 @@
     <div class="mode-negotiate-panel">
       <div class="mode-negotiate-title" id="mode-negotiate-title">切换玩法：陷棋</div>
       <div class="mode-negotiate-status" id="mode-negotiate-status">正在协商……</div>
+      <div class="mode-negotiate-wait" id="mode-negotiate-wait" hidden>
+        <span id="mode-negotiate-waiter">等待对方确认</span> · <span id="mode-negotiate-countdown">20</span>s
+        <div class="wait-progress" aria-hidden="true"><div class="wait-progress-fill" id="mode-negotiate-progress"></div></div>
+        <button id="btn-mode-negotiate-cancel" class="btn" type="button">取消等待</button>
+      </div>
       <div class="mode-negotiate-actions" id="mode-negotiate-actions" hidden>
         <button id="btn-mode-negotiate-accept" class="btn btn-primary" type="button">同意</button>
         <button id="btn-mode-negotiate-reject" class="btn btn-danger" type="button">拒绝</button>
@@ -573,6 +591,10 @@
   <div id="undo-request-modal" class="undo-modal" role="dialog" aria-modal="true" aria-labelledby="undo-request-title" aria-hidden="true">
     <h2 id="undo-request-title" class="undo-title">对方请求悔棋</h2>
     <p id="undo-request-info" class="undo-info"></p>
+    <div id="undo-wait-info" class="undo-wait" hidden>
+      <span id="undo-waiter"></span> · 剩余 <span id="undo-countdown">20</span>s
+      <div class="wait-progress" aria-hidden="true"><div class="wait-progress-fill" id="undo-progress"></div></div>
+    </div>
     <div class="undo-actions">
       <button id="btn-undo-accept" class="btn btn-primary" type="button">同意</button>
       <button id="btn-undo-reject" class="btn" type="button">拒绝</button>

@@ -13,6 +13,7 @@ import {
   decideQualityWindow, cooldownForQualityChange
 } from './quality.ts';
 import { allowWebgpuByDevice, allowWebgpuForRenderer } from './gpuPolicy.ts';
+import { prefersReducedMotion } from './motionPrefs.ts';
 
 // 窄屏 fixed 视图自适应（QIN-UI-FIX-MOBILE-CAM）：
 // 方案与常量定义在 followCamera.js（相机 fit 逻辑同源、Node 可测），此处再导出以保持 API。
@@ -821,7 +822,9 @@ export class SceneSystem {
     // 供 resize 中途切换视口时正确回退到桌面预设距离
     const dir = new THREE.Vector3().setFromSpherical(new THREE.Spherical(1, to.phi, to.theta)).normalize();
     const radius = this._fittedRadius(to.radius, dir);
-    this._viewTween = { from, to: { ...to, radius }, baseRadius: to.radius, t: 0, dur: Math.max(0.001, duration) };
+    // T-51 ④：减弱动效下视角切换瞬移（保留目标姿态与 controls 解锁时序）
+    const dur = prefersReducedMotion() ? 0.001 : Math.max(0.001, duration);
+    this._viewTween = { from, to: { ...to, radius }, baseRadius: to.radius, t: 0, dur };
     this.controls.enabled = false;
   }
 
@@ -871,6 +874,8 @@ export class SceneSystem {
    * @param {number} duration 秒
    */
   screenShake(intensity = 0.08, duration = 0.28): void {
+    // T-51 ④：场景层也收敛屏震（effects 已缩一次，直接调用 sceneSys 同样受控）
+    if (prefersReducedMotion()) { intensity *= 0.25; duration *= 0.5; }
     // 取较强的一次，避免叠加过头
     if (intensity >= this._shake.intensity || this._shake.t >= this._shake.dur) {
       this._shake.intensity = intensity;
@@ -901,6 +906,8 @@ export class SceneSystem {
     const dir = new THREE.Vector3();
     dir.subVectors(this.controls.target, this.camera.position).normalize();
     if (dir.lengthSq() < 1e-6) return;
+    // T-51 ④：减弱动效下镜头微推收敛幅度与时长（信号保留）
+    if (prefersReducedMotion()) { strength *= 0.25; duration *= 0.5; }
 
     this._cameraPush = {
       t: 0,
@@ -936,9 +943,12 @@ export class SceneSystem {
    *      （reset/abort 清理，防未来复发）。
    */
   pulseCombatLight(level: string = 'L3'): void {
-    const boost = { L2: 1.15, L3: 1.35, L4: 1.55, L5: 1.8 }[level] || 1.35;
+    let boost = { L2: 1.15, L3: 1.35, L4: 1.55, L5: 1.8 }[level] || 1.35;
+    let dur = 0.3;
+    // T-51 ④：减弱动效下战斗灯光脉冲降幅（不闪白、不取消信号）
+    if (prefersReducedMotion()) { boost = 1 + (boost - 1) * 0.35; dur *= 0.5; }
     this._combatLight = {
-      t: 0, dur: 0.3, boost,
+      t: 0, dur, boost,
       fillBase: this.fillLight ? this.fillLight.intensity : 0,
       rimBase:  this.rimLight  ? this.rimLight.intensity  : 0,
       underBase:this.underLight? this.underLight.intensity : 0

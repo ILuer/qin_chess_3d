@@ -299,5 +299,162 @@ ok('T-39 注入式负样本 6 · dom.ts 注入 three import 或错媒体查询�
   }), /T-39 isMobileLayout 等价判据/);
 });
 
+// ── T-51 UX-P0 七条落地门禁（行为断言 + 注入式负样本，不删/放宽既有判据）──────
+const t51 = {
+  ...real,
+  consent: read('src/ui/consentDialog.ts'),
+  scene: read('src/render/scene.ts'),
+  trans: read('src/render/modeTransition.ts'),
+  main: read('src/main.ts')
+};
+
+/** T-51 纯判据：七条逐条可核，正/负样本共用（无同义反复） */
+function evaluateT51(f) {
+  const v = [];
+  const vp = f.html.match(/<meta\s+name="viewport"\s+content="([^"]*)"/i);
+  if (!vp || /user-scalable\s*=\s*no|maximum-scale\s*=/i.test(vp[1])) v.push('T51-① viewport 可缩放回归');
+  if (!/announce\(`轮到/.test(f.hud) || !/announce\(`联机状态/.test(f.hud) || !/announce\(`收到新消息/.test(f.hud)) {
+    v.push('T51-② live region 未覆盖回合指示/联机状态/未读角标');
+  }
+  if ((f.scene.match(/prefersReducedMotion\(\)/g) || []).length < 4 || !/from '\.\/motionPrefs\.ts'/.test(f.scene)) {
+    v.push('T51-④ scene 缺 reduced-motion 下沉');
+  }
+  if ((f.trans.match(/prefersReducedMotion\(\)/g) || []).length < 4 || !/from '\.\/motionPrefs\.ts'/.test(f.trans)) {
+    v.push('T51-④ modeTransition 缺 reduced-motion 下沉');
+  }
+  if (!/diag\?: string/.test(f.hud) || !/document\.createElement\('details'\)/.test(f.hud) || !/export function toUiUserError/.test(f.hud)) {
+    v.push('T51-⑥ 错误三元组/折叠高级诊断缺失');
+  }
+  if (!/toUserError\(/.test(f.main) || !/ue\.tech/.test(f.main)) {
+    v.push('T51-⑥ main 未接错误三元组诊断出口');
+  }
+  if (!/NEGOTIATE_WAIT_MS/.test(f.consent) || !/finishWait\('timeout'\)/.test(f.consent) || !/finishWait\('cancel'\)/.test(f.consent)) {
+    v.push('T51-⑦ 协商等待无倒计时/取消/超时结论');
+  }
+  if (!/showUndoWait/.test(f.hud) || !/updateUndoWait/.test(f.hud) || !/hideUndoWait/.test(f.hud)) {
+    v.push('T51-⑦ 悔棋等待反馈缺失');
+  }
+  if (!/startNegotiateWaitBridge/.test(f.main) || !/hud\.showUndoWait/.test(f.main)) {
+    v.push('T51-⑦ main 等待反馈薄接线缺失');
+  }
+  if (!/--touch-min:\s*44px/.test(f.css) || !/min-height:\s*var\(--touch-min\)/.test(f.css)) {
+    v.push('T51-⑧ 触控最小目标 token 未落地');
+  }
+  if (!/--z-negotiate:\s*88/.test(f.css) || !/--z-negotiate-panel:\s*89/.test(f.css)) {
+    v.push('T51-⑧ z-index 层级表缺协商 88/89');
+  }
+  if (/(?:^|[^-\w])z-index:\s*\d/.test(f.css) || /(?:^|[^-\w])z-index:\s*\d/.test(f.html)) {
+    v.push('T51-⑧ 仍存在散点 z-index 数字');
+  }
+  if (!/z-index:\s*var\(--z-negotiate\)/.test(f.html) || !/z-index:\s*var\(--z-negotiate-panel\)/.test(f.html)
+    || !/\.mode-negotiate\.is-visible\s*\{[^}]*pointer-events:\s*auto/.test(f.html)) {
+    v.push('T51-⑧ 协商模态 88/89 全屏 pointer-events:auto 被破坏');
+  }
+  return v;
+}
+
+const { toUiUserError } = await import('../src/ui/hud.ts');
+const { createConsentDialog, NEGOTIATE_TIMEOUT_EVENT, NEGOTIATE_CANCEL_EVENT } = await import('../src/ui/consentDialog.ts');
+
+/** T-51 ⑦ 协商等待行为断言（DOM + 定时器桩；正/负样本共用） */
+function assertNegotiateWait(factory = createConsentDialog) {
+  const ids = ['mode-negotiate', 'mode-negotiate-title', 'mode-negotiate-status',
+    'mode-negotiate-actions', 'mode-negotiate-wait', 'mode-negotiate-waiter',
+    'mode-negotiate-countdown', 'mode-negotiate-progress', 'btn-mode-negotiate-cancel',
+    'btn-mode-negotiate-accept', 'btn-mode-negotiate-reject'];
+  const els = {};
+  for (const id of ids) {
+    const classes = new Set();
+    els[id] = {
+      textContent: '', hidden: false, attrs: {}, listeners: {}, style: {},
+      classList: { add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c) },
+      setAttribute(k, v) { this.attrs[k] = v; },
+      addEventListener(ev, fn) { this.listeners[ev] = fn; }
+    };
+  }
+  const events = [];
+  const saved = {
+    document: globalThis.document, window: globalThis.window,
+    setInterval: globalThis.setInterval, clearInterval: globalThis.clearInterval
+  };
+  const intervals = [];
+  try {
+    globalThis.document = { getElementById: id => els[id] || null };
+    globalThis.window = { dispatchEvent: (e) => { events.push(e.type); return true; } };
+    globalThis.setInterval = (fn) => { intervals.push(fn); return intervals.length; };
+    globalThis.clearInterval = () => {};
+    const dlg = factory({ onAccept() {}, onReject() {} });
+    dlg.init();
+    dlg.show('flip', '正在协商……', false, 0);
+    assert.equal(els['mode-negotiate-wait'].hidden, false, 'T51-⑦ 等待条须可见');
+    assert.equal(els['mode-negotiate-countdown'].textContent, '20', 'T51-⑦ 初始倒计时 20s');
+    assert.match(els['mode-negotiate-waiter'].textContent, /等待对方确认/, 'T51-⑦ 须写明谁在等');
+    assert.equal(typeof els['btn-mode-negotiate-cancel'].listeners.click, 'function', 'T51-⑦ 须有取消入口');
+    els['btn-mode-negotiate-cancel'].listeners.click();
+    assert.ok(events.includes(NEGOTIATE_CANCEL_EVENT), 'T51-⑦ 取消须派发事件');
+    assert.equal(dlg.isVisible(), false, 'T51-⑦ 取消后须收起浮层');
+    dlg.show('flip', '正在协商……', false, 0);
+    const tick = intervals[intervals.length - 1];
+    for (let i = 0; i < 20; i++) tick();
+    assert.ok(events.includes(NEGOTIATE_TIMEOUT_EVENT), 'T51-⑦ 超时须派发事件');
+    assert.equal(dlg.isVisible(), false, 'T51-⑦ 超时后须收起浮层');
+    dlg.clearTimer();
+  } finally {
+    for (const k of Object.keys(saved)) {
+      if (saved[k] === undefined) delete globalThis[k];
+      else globalThis[k] = saved[k];
+    }
+  }
+}
+
+console.log('── T-51 UX-P0 七条（行为断言 + 注入负样本）──');
+ok('T-51 正样本 1 · 七条静态判据零违规（viewport/live/焦点/reduced/三元组/等待/token+层级）', () => {
+  assert.deepEqual(evaluateT51(t51), []);
+});
+ok('T-51 正样本 2 · 错误三元组映射（恢复码/解锁 → 人话 + 下一步 + tech 原文保留）', () => {
+  const a = toUiUserError(new Error('解锁失败：密钥错误或数据被篡改'));
+  assert.equal(a.title, '本机身份无法解锁');
+  assert.match(a.next, /恢复码/);
+  assert.equal(a.tech, '解锁失败：密钥错误或数据被篡改');
+  const b = toUiUserError('未知异常 at foo (bar.ts:1)');
+  assert.equal(b.title, '操作未完成');
+  assert.ok(!b.tech.includes('at foo') && b.next.length > 0);
+});
+ok('T-51 正样本 3 · 协商等待 20s 倒计时 / 谁在等 / 取消入口 / 超时结论', () => {
+  assertNegotiateWait();
+});
+ok('T-51 正样本 4 · 焦点陷阱与 reduced-motion 既有判据仍与 T-51 共存', () => {
+  assert.deepEqual(violations, []);
+  assert.equal((t51.hud.match(/=\s*trapFocus\(/g) || []).length + (t51.controls.match(/=\s*trapFocus\(/g) || []).length >= 4, true);
+});
+ok('T-51 注入负样本 1 · viewport 恢复禁缩放 / live region 撤掉一类必须被拒', () => {
+  assert.ok(evaluateT51({ ...t51, html: t51.html.replace('width=device-width, initial-scale=1.0', 'width=device-width, initial-scale=1.0, user-scalable=no') }).some(x => x.includes('①')));
+  assert.ok(evaluateT51({ ...t51, hud: t51.hud.replace('announce(`收到新消息', 'void `收到新消息') }).some(x => x.includes('②')));
+});
+ok('T-51 注入负样本 2 · scene/modeTransition 撤掉 reduced-motion 必须被拒', () => {
+  assert.ok(evaluateT51({ ...t51, scene: t51.scene.replace(/prefersReducedMotion\(\)/g, 'false') }).some(x => x.includes('④')));
+  assert.ok(evaluateT51({ ...t51, trans: t51.trans.replace(/prefersReducedMotion\(\)/g, 'false') }).some(x => x.includes('④')));
+});
+ok('T-51 注入负样本 3 · 折叠诊断 / 等待反馈撤掉必须被拒', () => {
+  assert.ok(evaluateT51({ ...t51, hud: t51.hud.replace("document.createElement('details')", "document.createElement('div')") }).some(x => x.includes('⑥')));
+  assert.ok(evaluateT51({ ...t51, main: t51.main.replace('hud.showUndoWait({', 'void ({') }).some(x => x.includes('⑦')));
+});
+ok('T-51 注入负样本 4 · 协商 88/89 或 pointer-events:auto 被破坏必须被拒', () => {
+  assert.ok(evaluateT51({ ...t51, css: t51.css.replace('--z-negotiate-panel: 89;', '--z-negotiate-panel: 50;') }).some(x => x.includes('⑧')));
+  assert.ok(evaluateT51({ ...t51, html: t51.html.replace('.mode-negotiate.is-visible { display: flex; pointer-events: auto; }', '.mode-negotiate.is-visible { display: flex; pointer-events: none; }') }).some(x => x.includes('⑧')));
+});
+ok('T-51 注入负样本 5 · touch token 撤掉或散点 z-index 回归必须被拒', () => {
+  assert.ok(evaluateT51({ ...t51, css: t51.css.replace('--touch-min: 44px;', '--touch-min: 20px;') }).some(x => x.includes('⑧')));
+  assert.ok(evaluateT51({ ...t51, css: t51.css.replace('z-index: var(--z-toast);', 'z-index: 120;') }).some(x => x.includes('⑧')));
+});
+ok('T-51 注入负样本 6 · 协商浮层不倒计时/不取消必须被行为判据拒绝', () => {
+  assert.throws(() => assertNegotiateWait((deps) => {
+    const d = createConsentDialog(deps);
+    return { ...d, show(mode, status, showActions, autoHideMs) {
+      d.show(mode, '无等待态', showActions, autoHideMs);
+    } };
+  }), /T51-⑦ 等待条须可见/);
+});
+
 console.log(`\nA11Y: ${pass} passed${process.exitCode ? ' / FAIL' : ' / 0 failed'} | 违规 ${violations.length}`);
 if (violations.length) for (const x of violations) console.error('  ❌ ' + x);

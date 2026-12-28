@@ -269,6 +269,7 @@ interface NetRuntime {
   historyBaseline: number;            // 进入联机时的 gs.history 长度（排除恢复的本地存档）
   undoPending: UndoPending | null;    // T-008：悔棋挂起态唯一真源（不另存第二份）
   undoTimer: ReturnType<typeof setTimeout> | null; // 无应答兜底定时器（只服务于 undoPending）
+  undoWaitInterval: ReturnType<typeof setInterval> | null; // T-51 ⑦：等待倒计时刷新（与 undoTimer 同生命周期）
   uiPhase: NetPhase;                  // T-004：联机面板阶段（唯一交给 HUD 的刷新入参）
   // —— T-IM：即时通讯 ——
   identity: IdentityKeys | null;      // 用户自持身份根；仅内存，永不落盘（C1）
@@ -312,7 +313,7 @@ const net: NetRuntime = {
   matchSession: null, spectators: [], roomId: null, roomHostUid: null,
   roomCapacity: DEFAULT_ROOM_CAPACITY, roomScope: 'open', roomSecret: null, signalUrl: null, preferredBroker: null, brokerProbes: null, probeAt: null, signalTransport: null, signalLiveBroker: null, publishedOfferCode: null, roomShareRole: 'guest', disconnected: false,
   pendingSnapshot: null, gameRecorded: false, lastScoreDigest: null, historyBaseline: 0,
-  undoPending: null, undoTimer: null,
+  undoPending: null, undoTimer: null, undoWaitInterval: null,
   uiPhase: 'idle',
   identity: null, chatStore: new ChatStore(imStorage()), chatSession: null,
   trustedUids: loadTrustedUids()
@@ -1549,7 +1550,7 @@ function netHalt(reason: string, code: SignalErrorCode = 'ICE_FAILED'): void {
   net.disconnected = false;
   net.pendingSnapshot = null;
   net.queue.length = 0;
-  if (hud) hud.showToast(`联机已停局：${reason}`, 'error', 5);
+  if (hud) hud.showToast(`联机已停局：${reason}`, 'error', 5, toUserError({ code, raw: reason }).tech);
   if (net.session && net.session.state !== 'failed') net.session.fail(code, reason);
   netStatusUpdate();
   syncControls();
@@ -2114,14 +2115,31 @@ function netRequestUndo(): void {
 /** 解锁的唯一入口：清定时器 + 清 pending + 收起浮层 + 同步按钮。 */
 function netClearUndoPending(): void {
   if (net.undoTimer !== null) { clearTimeout(net.undoTimer); net.undoTimer = null; }
+  if (net.undoWaitInterval !== null) { clearInterval(net.undoWaitInterval); net.undoWaitInterval = null; }
   net.undoPending = null;
-  if (hud) hud.hideUndoRequest();
+  if (hud) { hud.hideUndoRequest(); hud.hideUndoWait(); }
   syncControls();
 }
 
 /** 无应答兜底：避免对端标签关闭 / 切后台后双方永久锁盘，到时自动撤回 / 解锁。 */
 function armUndoTimer(): void {
   if (net.undoTimer !== null) clearTimeout(net.undoTimer);
+  if (net.undoWaitInterval !== null) clearInterval(net.undoWaitInterval);
+  const p = net.undoPending;
+  if (p && hud) {
+    const requester = selfIsRequester(p);
+    const deadline = Date.now() + UNDO_REPLY_TIMEOUT_MS;
+    hud.showUndoWait({
+      requester,
+      requesterName: seatOwnerName(p.requester),
+      steps: p.steps,
+      totalMs: UNDO_REPLY_TIMEOUT_MS,
+      onCancel: () => netRequestUndo()
+    });
+    net.undoWaitInterval = setInterval(() => {
+      hud?.updateUndoWait(Math.max(0, deadline - Date.now()));
+    }, 1000);
+  }
   net.undoTimer = setTimeout(() => {
     net.undoTimer = null;
     const p = net.undoPending;
@@ -2522,7 +2540,8 @@ function dropSpectatorLink(link: NetSpectator): boolean {
 function wireSpectatorSession(link: NetSpectator): void {
   link.session.on('net:error', (p: any) => {
     if (dropSpectatorLink(link)) {
-      hud.showToast(`观战席连接失败：${(p as any)?.detail || (p as any)?.code || '未知错误'}（席位已回收）`, 'warn', 4);
+      const ue = toUserError({ code: (p as any)?.code, raw: (p as any)?.detail, ctx: 'connect' });
+    hud.showToast(`观战席连接失败：${ue.title}。${ue.next}（席位已回收）`, 'warn', 4, ue.tech);
     }
   });
 }
@@ -2630,7 +2649,7 @@ function onNetError(e: unknown, prefix: string): void {
   const human = `${ue.title}${ue.detail ? `：${ue.detail}` : ''}。${ue.next}`;
   console.warn(`[NET:error] ${prefix}：${ue.tech || '(no tech)'}`);
   if (net.halted) {
-    hud.showToast(`联机已停局：${human}`, 'error', 6);
+    hud.showToast(`联机已停局：${human}`, 'error', 6, ue.tech);
     return;
   }
   netHalt(human, err?.code === 'NO_IPV6' ? 'NO_IPV6' : 'ICE_FAILED');
@@ -2641,7 +2660,7 @@ function userErrorToast(label: string, e: unknown, life = 6): void {
   const err = e as { message?: string, code?: string };
   const ue = toUserError({ code: err?.code, raw: err?.message ?? e, ctx: 'connect' });
   console.warn(`[NET:userError] ${label}：${ue.tech || '(no tech)'}`);
-  hud.showToast(`${label}${ue.detail ? `：${ue.detail}` : ''}。${ue.next}`, 'error', life);
+  hud.showToast(`${label}${ue.detail ? `：${ue.detail}` : ''}。${ue.next}`, 'error', life, ue.tech);
 }
 
 /**
@@ -2672,6 +2691,21 @@ function tryAutoReconnect(trigger: 'online' | 'visible'): void {
     if (!(net.disconnected || net.halted)) return;
     void netReconnect();
   }, waitMs);
+}
+
+/** T-51 ⑦：协商浮层超时/取消薄接线（复用既有 cancelNegotiations，不发新协议帧） */
+function startNegotiateWaitBridge(): void {
+  if (typeof window === 'undefined') return;
+  window.addEventListener('qin:negotiate-timeout', () => {
+    flipRuntime?.cancelNegotiations();
+    hud?.showToast('切换玩法等待超时，已自动撤销，可重新提议', 'warn', 3.6);
+    syncControls();
+  });
+  window.addEventListener('qin:negotiate-cancel', () => {
+    flipRuntime?.cancelNegotiations();
+    hud?.showToast('已取消等待对方确认切换玩法', 'info', 2.6);
+    syncControls();
+  });
 }
 
 /** T-05：挂 online / 可见性监听（仅「由隐藏变可见」触发，首挂不触发） */
@@ -3797,6 +3831,8 @@ async function boot(): Promise<void> {
 
     // T-05：联机自救监听（online / 回到前台 → 自动重连）
     startNetLiveness();
+    // T-51 ⑦：协商等待超时/取消只撤本地挂起并给结论，不改协议
+    startNegotiateWaitBridge();
 
     // 主循环
     startLoop();

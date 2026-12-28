@@ -290,6 +290,19 @@ export class HUD {
   _timerEl: HTMLElement | null = null;
   _timerText: string = '';
   _lastTurnSide: string | null;
+  /** T-51 ②：live region 去重缓存（避免 setTurn/setNetPhase 每帧重复播报） */
+  _lastAnnouncedTurn: string = '';
+  _lastAnnouncedNetStatus: string = '';
+  _lastAnnouncedUnread: number = 0;
+  /** T-51 ⑦：悔棋等待反馈（请求方复用 toast 层；批准方补倒计时到确认浮层） */
+  _undoWaitToast: HTMLElement | null = null;
+  _undoWaitCancelBtn: HTMLElement | null = null;
+  _undoWaitCountdown: HTMLElement | null = null;
+  _undoWaitProgress: HTMLElement | null = null;
+  _undoWaitModalInfo: HTMLElement | null = null;
+  _undoWaitModalCountdown: HTMLElement | null = null;
+  _undoWaitModalProgress: HTMLElement | null = null;
+  _undoWaitTotalMs = 0;
 
   constructor(opts: Record<string, any> = {}) {
     this.opts = opts;
@@ -557,6 +570,9 @@ export class HUD {
     this.undoRequest = $('#undo-request-modal');
     this.undoRequestBackdrop = $('#undo-request-backdrop');
     this.undoRequestInfo = $('#undo-request-info');
+    this._undoWaitModalInfo = $('#undo-wait-info');
+    this._undoWaitModalCountdown = $('#undo-countdown');
+    this._undoWaitModalProgress = $('#undo-progress');
     this.btnUndoAccept = $('#btn-undo-accept');
     this.btnUndoReject = $('#btn-undo-reject');
     this._undoDecision = null;
@@ -911,6 +927,12 @@ export class HUD {
     if (this.turnMeta && info.moveNumber != null) {
       this.turnMeta.textContent = `第 ${info.moveNumber} 回合`;
     }
+    // T-51 ②：回合指示接入统一 live region，仅变化时播报（合并由 a11y.announce 负责）
+    const turnText = this.turnLabel?.textContent || '';
+    if (turnText && turnText !== this._lastAnnouncedTurn) {
+      this._lastAnnouncedTurn = turnText;
+      announce(`轮到${turnText}`, 'polite');
+    }
   }
 
   /**
@@ -1034,7 +1056,7 @@ export class HUD {
    * @param {'info'|'warn'|'error'|'success'|'check'} [type]
    * @param {number} [life] 秒
    */
-  showToast(msg: string, type: string = 'info', life: number = TIMING.toastLife): HTMLElement | null {
+  showToast(msg: string, type: string = 'info', life: number = TIMING.toastLife, diag?: string): HTMLElement | null {
     if (!msg) return null;
     const container = this.toastContainer || document.body;
     const el = document.createElement('div');
@@ -1042,6 +1064,17 @@ export class HUD {
     // T-04：读屏播报统一走 a11y.announce（90ms 合并）；toast 元素不再挂 role=status 以免双播
     announce(msg, 'polite');
     el.textContent = msg;
+    // T-51 ⑥：高级诊断折叠为次级入口（仅点开可见，不丢原始错误码/技术细节）
+    if (diag) {
+      const details = document.createElement('details');
+      details.className = 'toast-diag';
+      const summary = document.createElement('summary');
+      summary.textContent = '高级诊断';
+      const code = document.createElement('code');
+      code.textContent = diag;
+      details.append(summary, code);
+      el.appendChild(details);
+    }
     container.appendChild(el);
     // 触发入场动画
     requestAnimationFrame(() => el.classList.add('is-in'));
@@ -1129,6 +1162,81 @@ export class HUD {
     this.hideUndoRequest();
     if (!d) return;
     if (accept) d.onAccept(); else d.onReject();
+  }
+
+  /**
+   * T-51 ⑦ 悔棋等待反馈（纯 UI，不改协议）：
+   * - 请求方：复用 toast 层展示「等待对方回应 + 倒计时 + 取消等待」（不新增面板）
+   * - 批准方：在既有悔棋确认浮层补「谁在等 + 倒计时 + 进度」
+   */
+  showUndoWait(info: { requester: boolean, requesterName?: string, steps: number,
+    totalMs: number, onCancel?: () => void }): void {
+    this.hideUndoWait();
+    this._undoWaitTotalMs = Math.max(1, info.totalMs);
+    const sec = Math.ceil(this._undoWaitTotalMs / 1000);
+    if (info.requester) {
+      const container = this.toastContainer || document.body;
+      const el = document.createElement('div');
+      el.className = 'toast toast-info toast-wait';
+      const row = document.createElement('div');
+      row.className = 'toast-wait-row';
+      const msg = document.createElement('span');
+      msg.textContent = `等待对方回应悔棋（退 ${info.steps} 步）· 剩余 ${sec}s`;
+      const cancel = document.createElement('button');
+      cancel.type = 'button';
+      cancel.className = 'btn';
+      cancel.textContent = '取消等待';
+      cancel.addEventListener('click', () => info.onCancel?.());
+      row.append(msg, cancel);
+      const wrap = document.createElement('div');
+      wrap.className = 'wait-progress';
+      const prog = document.createElement('div');
+      prog.className = 'wait-progress-fill';
+      wrap.appendChild(prog);
+      el.append(row, wrap);
+      container.appendChild(el);
+      this._undoWaitToast = el;
+      this._undoWaitCancelBtn = cancel;
+      this._undoWaitCountdown = msg;
+      this._undoWaitProgress = prog;
+      announce(`已发出悔棋请求，等待对方回应，${sec} 秒内无应答将自动撤回`, 'polite');
+    } else {
+      if (this._undoWaitModalInfo) this._undoWaitModalInfo.hidden = false;
+      if (this._undoWaitModalCountdown) this._undoWaitModalCountdown.textContent = String(sec);
+      if (this._undoWaitModalProgress) this._undoWaitModalProgress.style.width = '100%';
+      announce(`${info.requesterName || '对方'}请求悔棋，等待你同意或拒绝，${sec} 秒后自动解除`, 'polite');
+    }
+  }
+
+  updateUndoWait(remainingMs: number): void {
+    const sec = Math.max(0, Math.ceil(remainingMs / 1000));
+    const pct = this._undoWaitTotalMs > 0
+      ? Math.max(0, Math.min(100, Math.round((remainingMs / this._undoWaitTotalMs) * 100)))
+      : 0;
+    if (this._undoWaitProgress) this._undoWaitProgress.style.width = `${pct}%`;
+    if (this._undoWaitCountdown) {
+      this._undoWaitCountdown.textContent = `等待对方回应悔棋 · 剩余 ${sec}s`;
+    }
+    if (this._undoWaitModalCountdown) this._undoWaitModalCountdown.textContent = String(sec);
+    if (this._undoWaitModalProgress) this._undoWaitModalProgress.style.width = `${pct}%`;
+  }
+
+  hideUndoWait(): void {
+    if (this._undoWaitToast && this._undoWaitToast.parentNode) {
+      this._undoWaitToast.parentNode.removeChild(this._undoWaitToast);
+    }
+    this._undoWaitToast = null;
+    this._undoWaitCancelBtn = null;
+    this._undoWaitCountdown = null;
+    this._undoWaitProgress = null;
+    if (this._undoWaitModalInfo) this._undoWaitModalInfo.hidden = true;
+    this._undoWaitTotalMs = 0;
+  }
+
+  /** T-51 ⑥：本地身份/保险箱错误的三元组出口（错误码 → 人话 → 下一步 + 折叠诊断） */
+  showUiError(raw: unknown, fallbackTitle = '操作未完成', life = 4): void {
+    const ue = toUiUserError(raw, fallbackTitle);
+    this.showToast(`${ue.title}${ue.detail ? `：${ue.detail}` : ''}。${ue.next}`, 'error', life, ue.tech);
   }
 
   // -------------------------------------------------------------------------
@@ -1522,6 +1630,11 @@ export class HUD {
     // ④ 状态文字
     if (this.netStatus) this.netStatus.textContent = view.status;
     if (this.netModalStatus) this.netModalStatus.textContent = view.status;
+    // T-51 ②：联机状态接入统一 live region（仅在状态文案变化时播报）
+    if (view.status && view.status !== this._lastAnnouncedNetStatus) {
+      this._lastAnnouncedNetStatus = view.status;
+      announce(`联机状态：${view.status}`, 'polite');
+    }
     if (this.netSeats) (this.netSeats as HTMLElement).hidden = !view.seatsVisible;
     if (this.netRolesBox) (this.netRolesBox as HTMLElement).hidden = !view.rolesVisible;
     // ⑤ T-005 发码区（与贴码区同一阶段原子落盘，杜绝只改一半）
@@ -1773,7 +1886,7 @@ export class HUD {
           this.showToast('身份已就绪，可以开始聊天了', 'success', 2.2);
         }
       } catch (e) {
-        this.showToast((e as Error)?.message || '恢复码无效', 'error', 4);
+        this.showUiError(e, '恢复码无效', 4);
       }
     });
     // —— 本机保险箱：按当前状态只露一个主操作（解锁 / 记住本机 / 忘记本机） ——
@@ -1782,7 +1895,7 @@ export class HUD {
       try {
         const short = await this.opts.onVaultUnlock?.(pin);
         if (short) { this.setIdentityBadge(short); if (this.imVaultPin) this.imVaultPin.value = ''; this.showToast('身份已解锁', 'success', 2); }
-      } catch (e) { this.showToast((e as Error)?.message || '解锁失败', 'error', 4); }
+      } catch (e) { this.showUiError(e, '解锁失败', 4); }
     });
     if (this.imVaultRemember) this.imVaultRemember.addEventListener('click', async () => {
       const pin = String(this.imVaultPin?.value || '');
@@ -1791,7 +1904,7 @@ export class HUD {
         if (res?.kdf === 'prf') this.showToast('已绑定生物识别，下次刷新免输恢复码', 'success');
         else if (res?.kdf === 'pin') this.showToast('已用 PIN 记住本机，下次刷新免输恢复码', 'success');
         if (this.imVaultPin) this.imVaultPin.value = '';
-      } catch (e) { this.showToast((e as Error)?.message || '记住本机失败', 'error', 4); }
+      } catch (e) { this.showUiError(e, '记住本机失败', 4); }
     });
     if (this.imVaultForget) this.imVaultForget.addEventListener('click', () => {
       this.opts.onVaultForget?.();
@@ -2433,6 +2546,13 @@ export class HUD {
     const show = this._imUnread > 0;
     this.imBubbleCount.hidden = !show;
     if (show) this.imBubbleCount.textContent = String(this._imUnread);
+    // T-51 ②：未读角标接入统一 live region（只读次数变化，不与聊天记录 aria-live 双播计数）
+    if (this._imUnread > 0 && this._imUnread !== this._lastAnnouncedUnread) {
+      this._lastAnnouncedUnread = this._imUnread;
+      announce(`收到新消息，未读 ${this._imUnread} 条`, 'polite');
+    } else if (this._imUnread === 0) {
+      this._lastAnnouncedUnread = 0;
+    }
   }
 
   /** 重置聊天区（离开对局时）。 */
@@ -2502,6 +2622,33 @@ export class HUD {
     if (this.imChatCount) this.imChatCount.textContent = `(${this._imUnread})`;
     this.refreshBubble(); // 收起态气泡角标同步，确保唯一入口能提示未读
   }
+}
+
+/** T-51 ⑥：UI 侧错误三元组映射（纯函数；不依赖 net 层，满足分层门禁） */
+export interface UiUserError { title: string; detail: string; next: string; tech: string; }
+
+const UI_ERROR_COPY: Array<{ match: RegExp, title: string, detail: string, next: string }> = [
+  { match: /恢复码无效|恢复码校验失败/,
+    title: '恢复码无法通过校验', detail: '12 词恢复码与本机记录不一致',
+    next: '请逐字核对恢复码后重试；忘记可重新生成身份' },
+  { match: /解锁失败|密钥错误|数据被篡改|保险箱版本不兼容|保险箱数据损坏|保险箱 KDF 未知/,
+    title: '本机身份无法解锁', detail: '密钥不匹配或保险箱数据异常',
+    next: '请用 12 词恢复码重新解锁；仍失败可重置本机身份' },
+  { match: /PIN|生物识别|PRF/,
+    title: '本机凭据不可用', detail: 'PIN 或生物识别凭据不符合要求',
+    next: '请按提示重新设置 PIN，或改用 12 词恢复码继续' },
+  { match: /没有身份保险箱|缺少凭据/,
+    title: '本机尚未绑定身份', detail: '未找到可复用的本机凭据',
+    next: '请用 12 词恢复码建立身份后再继续聊天' }
+];
+
+export function toUiUserError(raw: unknown, fallbackTitle = '操作未完成'): UiUserError {
+  const msg = raw instanceof Error ? String(raw.message || '') : String(raw ?? '');
+  const clean = msg.replace(/\s+at\s+\S+.*$/, '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const hit = UI_ERROR_COPY.find(x => x.match.test(clean));
+  return hit
+    ? { title: hit.title, detail: hit.detail, next: hit.next, tech: clean || hit.title }
+    : { title: fallbackTitle, detail: clean, next: '请检查输入后重试；仍失败可刷新页面', tech: clean };
 }
 
 function escapeHtml(s: unknown): string {

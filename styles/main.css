@@ -71,6 +71,46 @@
   --font-num: "SF Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
 
   --ease: cubic-bezier(.22,.61,.36,1);
+
+  /* T-51 触控目标最小尺寸 token（移动端 ≥44×44 逻辑像素；PC 保持紧凑） */
+  --touch-min: 44px;
+
+  /* T-51 UI 层级表（唯一真源；所有 z-index 只用变量，禁止散点数字）
+   * 3D 场景(1) < 世界空间 UI(33..45) / HUD(20) / 控制栏(30) < 面板(55..80)
+   * < 模态弹窗(83..89) < 加载/系统提示(100..120) < 致命兜底(200)
+   * 协商模态 88(全屏 pointer-events:auto) / 89(面板) 为强约束，不得下调 */
+  --z-local: 1;
+  --z-scene: 1;
+  --z-hud: 20;
+  --z-controls: 30;
+  --z-world-fx: 33;
+  --z-im-dock: 34;
+  --z-im-bubble: 35;
+  --z-quick-say: 36;
+  --z-check-flash: 40;
+  --z-im-drag: 42;
+  --z-im-dock-mobile: 45;
+  --z-review: 55;
+  --z-check-banner: 60;
+  --z-help-backdrop: 65;
+  --z-help-panel: 70;
+  --z-export: 75;
+  --z-net-panel: 76;
+  --z-modal-backdrop: 79;
+  --z-modal: 80;
+  --z-settings-backdrop: 83;
+  --z-settings-panel: 84;
+  --z-qr-backdrop: 86;
+  --z-qr-modal: 87;
+  --z-negotiate: 88;
+  --z-undo-backdrop: 88;
+  --z-preflight: 88;
+  --z-negotiate-panel: 89;
+  --z-undo-modal: 89;
+  --z-size-warning: 95;
+  --z-loading: 100;
+  --z-toast: 120;
+  --z-fatal: 200;
 }
 
 /* ---------------------------------------------------------------------------
@@ -89,7 +129,13 @@ body {
   text-rendering: optimizeLegibility;
   user-select: none;
 }
-button { font-family: inherit; color: inherit; cursor: pointer; }
+button { font-family: inherit; color: inherit; cursor: pointer; touch-action: manipulation; }
+/* T-51 ⑧：弹窗/浮层操作按钮统一满足 44×44 逻辑像素触控底线 */
+.undo-actions .btn, .mode-negotiate-actions .btn, .mode-negotiate-wait .btn,
+.net-modal-actions .btn, .qr-scan-actions .btn, .game-over-actions .btn,
+.toast-wait .btn, .toast-diag summary, .panel-close, .help-close, .game-over-close {
+  min-width: var(--touch-min); min-height: var(--touch-min);
+}
 kbd {
   font-family: var(--font-num);
   font-size: 11px;
@@ -104,7 +150,7 @@ kbd {
  * 2. 3D 视口（#canvas-container）
  * ========================================================================= */
 #canvas-container {
-  position: fixed; inset: 0; z-index: 1;
+  position: fixed; inset: 0; z-index: var(--z-scene);
   background:
     radial-gradient(120% 90% at 50% 18%, #2b3140 0%, #1a1f2a 60%, #10141c 100%);
 }
@@ -119,7 +165,7 @@ canvas.game-canvas {
  * 3. 左上 HUD 浮动卡（#hud）
  * ========================================================================= */
 #hud {
-  position: fixed; top: 14px; left: 14px; z-index: 20;
+  position: fixed; top: 14px; left: 14px; z-index: var(--z-hud);
   display: flex; flex-direction: column; gap: 8px;
   pointer-events: none;          /* 卡片不挡点击，子元素各自开启 */
   width: 232px;
@@ -198,7 +244,7 @@ canvas.game-canvas {
  * ========================================================================= */
 .check-banner {
   position: fixed; top: 8%; left: 50%; transform: translateX(-50%);
-  z-index: 60;
+  z-index: var(--z-check-banner);
   font-weight: 800; letter-spacing: .4em;
   font-size: 30px;
   color: #fff;
@@ -224,7 +270,7 @@ canvas.game-canvas {
  * 5. 右侧走子记录（#move-log，右上浮动）
  * ========================================================================= */
 #move-log {
-  position: fixed; top: 14px; right: 14px; z-index: 20;
+  position: fixed; top: 14px; right: 14px; z-index: var(--z-hud);
   width: 240px; max-height: 72vh;
   display: flex; flex-direction: column;
   background: var(--panel-bg);
@@ -298,7 +344,7 @@ canvas.game-canvas {
  * ========================================================================= */
 #controls {
   position: fixed; bottom: calc(14px + var(--safe-b)); left: 50%; transform: translateX(-50%);
-  z-index: 30;
+  z-index: var(--z-controls);
   display: flex; flex-wrap: wrap; gap: 0;
   align-items: center; justify-content: center;
   padding: 8px 10px;
@@ -397,18 +443,18 @@ canvas.game-canvas {
  *    UI-FIX-123：新增关闭按钮 × + 遮罩点击关闭（移动端可正常关闭浮层）
  * ========================================================================= */
 .help-toggle {
-  position: fixed; bottom: 14px; right: 14px; z-index: 30;
+  position: fixed; bottom: 14px; right: 14px; z-index: var(--z-controls);
   /* .btn 基础样式已提供外观；此处固定定位 */
 }
 .help-backdrop {
-  position: fixed; inset: 0; z-index: 65;
+  position: fixed; inset: 0; z-index: var(--z-help-backdrop);
   background: rgba(5,6,8,0.5);
   opacity: 0; pointer-events: none;
   transition: opacity .25s var(--ease);
 }
 .help-backdrop.is-open { opacity: 1; pointer-events: auto; }
 .help-panel {
-  position: fixed; top: 0; right: 0; bottom: 0; z-index: 70;
+  position: fixed; top: 0; right: 0; bottom: 0; z-index: var(--z-help-panel);
   width: min(360px, 90vw);
   background: rgba(38,44,56,0.97);
   border-left: 1px solid var(--panel-border);
@@ -440,7 +486,7 @@ canvas.game-canvas {
 
 /* —— 设置抽屉（对局 / 声音 / 视角 分组；替代把 9 个按钮+2 滑块全堆在底栏） —— */
 .settings-backdrop {
-  position: fixed; inset: 0; z-index: 83;
+  position: fixed; inset: 0; z-index: var(--z-settings-backdrop);
   background: rgba(0, 0, 0, .5);
   opacity: 0; pointer-events: none;
   transition: opacity .18s var(--ease);
@@ -448,7 +494,7 @@ canvas.game-canvas {
 .settings-backdrop.is-visible { opacity: 1; pointer-events: auto; }
 .settings-panel {
   position: fixed; top: 50%; left: 50%; transform: translate(-50%, -46%) scale(.97);
-  z-index: 84; width: min(420px, 92vw); max-height: 82vh;
+  z-index: var(--z-settings-panel); width: min(420px, 92vw); max-height: 82vh;
   display: flex; flex-direction: column;
   background: rgba(38, 44, 56, .97);
   border: 1px solid var(--hairline); border-radius: var(--r-md);
@@ -482,7 +528,7 @@ canvas.game-canvas {
 
 /* —— 扫码加入浮层（摄像头预览 + 取景框）—— */
 .qr-scan-backdrop {
-  position: fixed; inset: 0; z-index: 86;
+  position: fixed; inset: 0; z-index: var(--z-qr-backdrop);
   background: rgba(0, 0, 0, .62);
   opacity: 0; pointer-events: none;
   transition: opacity .18s var(--ease);
@@ -490,7 +536,7 @@ canvas.game-canvas {
 .qr-scan-backdrop.is-visible { opacity: 1; pointer-events: auto; }
 .qr-scan-modal {
   position: fixed; top: 50%; left: 50%; transform: translate(-50%, -46%) scale(.97);
-  z-index: 87; width: min(340px, 92vw); max-height: 88vh;
+  z-index: var(--z-qr-modal); width: min(340px, 92vw); max-height: 88vh;
   display: flex; flex-direction: column;
   background: rgba(38, 44, 56, .98);
   border: 1px solid var(--hairline); border-radius: var(--r-md);
@@ -530,7 +576,7 @@ canvas.game-canvas {
 #toast-container {
   /* 顶部居中：旧位置 bottom:25% 正压在房间二维码/链接框上，实测遮挡关键内容 */
   position: fixed; left: 50%; top: 12px; transform: translateX(-50%);
-  z-index: 120;
+  z-index: var(--z-toast);
   display: flex; flex-direction: column; align-items: center; gap: 8px;
   pointer-events: none;
 }
@@ -557,13 +603,34 @@ canvas.game-canvas {
 .toast-check   { border-color: var(--check); color: #fff;
   background: linear-gradient(90deg, #b0281f, #ff3b2e);
   box-shadow: 0 0 22px rgba(255,43,29,0.5); }
+/* T-51 ⑥：错误三元组的高级诊断折叠次级入口（原文/错误码不丢，但不混进主文案） */
+.toast-diag { pointer-events: auto; margin-top: 8px; padding-top: 6px;
+  border-top: 1px solid var(--hairline); text-align: left; font-size: 11px;
+  font-weight: 400; color: var(--text-dim); }
+.toast-diag summary { cursor: pointer; display: flex; align-items: center; }
+.toast-diag code { display: block; white-space: pre-wrap; word-break: break-all;
+  max-height: 96px; overflow: auto; font-family: var(--font-num);
+  font-size: 11px; color: var(--text-faint); }
+/* T-51 ⑦：悔棋等待反馈（复用 toast 层，不新增面板） */
+.toast.toast-wait { pointer-events: auto; border-radius: var(--r-md);
+  text-align: left; font-weight: 500; }
+.toast-wait-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.toast-wait .btn { padding: 0 10px; font-size: 12px; }
+/* T-51 ⑦：协商与悔棋等待的倒计时/进度条 */
+.mode-negotiate-wait, .undo-wait { margin-top: 10px; font-size: 12px; color: var(--text-dim); }
+.mode-negotiate-wait[hidden], .undo-wait[hidden] { display: none; }
+.wait-progress { height: 3px; margin: 8px 0 2px; border-radius: 99px;
+  background: rgba(201,162,39,.2); overflow: hidden; }
+.wait-progress-fill { height: 100%; width: 100%; background: var(--liu-jin);
+  transition: width .9s linear; }
+.mode-negotiate-wait .btn { margin-top: 10px; }
 
 /* ===========================================================================
  * 8b. 联机前置网络检测浮层（#net-preflight，隐性后台检测，不挡点击）
  * =========================================================================== */
 .net-preflight {
   position: fixed; top: 64px; left: 50%; transform: translateX(-50%) translateY(-8px);
-  z-index: 88; width: min(320px, 88vw); pointer-events: none;
+  z-index: var(--z-preflight); width: min(320px, 88vw); pointer-events: none;
   padding: 10px 14px; border-radius: 12px;
   background: rgba(38,44,56,0.96); border: 1px solid var(--panel-border);
   box-shadow: var(--shadow-2); opacity: 0;
@@ -598,7 +665,7 @@ canvas.game-canvas {
  * 9. 结算浮层（#game-over，z=80，模态）
  * ========================================================================= */
 #game-over {
-  position: fixed; inset: 0; z-index: 80;
+  position: fixed; inset: 0; z-index: var(--z-modal);
   display: none;                  /* 由 .is-visible 切换为 flex（对齐 hud.js） */
   align-items: center; justify-content: center;
   background: rgba(5,6,8,0.66);
@@ -651,7 +718,7 @@ canvas.game-canvas {
  * 10. 加载遮罩（#loading-screen，z=100）
  * ========================================================================= */
 #loading-screen {
-  position: fixed; inset: 0; z-index: 100;
+  position: fixed; inset: 0; z-index: var(--z-loading);
   display: flex; flex-direction: column;
   align-items: center; justify-content: center; gap: 18px;
   background:
@@ -697,7 +764,7 @@ canvas.game-canvas {
  * ========================================================================= */
 #check-flash, .check-flash {
   position: fixed; inset: 0;
-  z-index: 40;
+  z-index: var(--z-check-flash);
   pointer-events: none;
   opacity: 0;
   background: radial-gradient(ellipse at center,
@@ -715,7 +782,7 @@ canvas.game-canvas {
  * ========================================================================= */
 .size-warning {
   position: fixed; left: 50%; bottom: 10px; transform: translateX(-50%);
-  z-index: 95;
+  z-index: var(--z-size-warning);
   padding: 8px 14px;
   border-radius: 999px;
   background: rgba(38,44,56,0.92);
@@ -786,7 +853,7 @@ canvas.game-canvas {
   .control-field label { font-size: 10px; }
   .vol-slider { width: 56px; }
   .btn, #btn-restart, #btn-undo, #btn-follow-cam, #btn-flip,
-  #btn-top, #btn-sound, #btn-ai, #btn-resign { height: 40px; padding: 0 7px; font-size: 11px; }
+  #btn-top, #btn-sound, #btn-ai, #btn-resign { height: var(--touch-min); padding: 0 7px; font-size: 11px; }
   .help-panel { width: min(320px, 94vw); padding-top: 48px; }
   /* 规则按钮上移到控制栏之上，旧位置与单行控制栏重叠 */
   .help-toggle { bottom: calc(70px + var(--safe-b)); right: 8px; }
@@ -798,7 +865,7 @@ canvas.game-canvas {
   #move-log { top: 8px; right: 8px; width: 150px; }
   #controls { bottom: 8px; gap: 0; padding: 4px 5px; }
   .btn, #btn-restart, #btn-undo, #btn-follow-cam, #btn-flip,
-  #btn-top, #btn-sound, #btn-ai, #btn-resign { height: 40px; padding: 0 7px; font-size: 11px; }
+  #btn-top, #btn-sound, #btn-ai, #btn-resign { height: var(--touch-min); padding: 0 7px; font-size: 11px; }
   .size-warning { display: block; }
 }
 
@@ -838,7 +905,7 @@ canvas.game-canvas {
 /* —— 导出面板 —— */
 .export-panel {
   position: fixed; top: 50%; left: 50%; transform: translate(-50%, -46%) scale(.96);
-  z-index: 75;
+  z-index: var(--z-export);
   width: min(520px, 92vw);
   max-height: 78vh;
   display: flex; flex-direction: column;
@@ -894,7 +961,7 @@ canvas.game-canvas {
 /* —— 复盘控制条 —— */
 .review-bar {
   position: fixed; left: 50%; bottom: 88px; transform: translateX(-50%);
-  z-index: 55;
+  z-index: var(--z-review);
   display: flex; align-items: center; gap: 6px;
   padding: 8px 12px;
   background: rgba(38,44,56,0.94);
@@ -923,7 +990,7 @@ canvas.game-canvas {
 /* —— T-002 联机面板 —— */
 .net-panel {
   position: fixed; top: 50%; left: 50%; transform: translate(-50%, -46%) scale(.96);
-  z-index: 76;
+  z-index: var(--z-net-panel);
   width: min(560px, 92vw);
   max-height: 82vh;
   display: flex; flex-direction: column;
@@ -961,7 +1028,7 @@ canvas.game-canvas {
 }
 .net-scan-btn .fn-icon { width: 16px; height: 16px; }
 .net-scan-btn:active { transform: translateY(1px); }
-.net-scan-btn:focus-visible { outline: 2px solid var(--liu-jin-light, #e8cf72); outline-offset: 1px; z-index: 1; }
+.net-scan-btn:focus-visible { outline: 2px solid var(--liu-jin-light, #e8cf72); outline-offset: 1px; z-index: var(--z-local); }
 .net-body { padding: 8px 12px 12px; overflow: auto; }
 .net-field { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
 .net-field label { min-width: 40px; color: var(--text-dim); font-size: 12px; }
@@ -983,7 +1050,7 @@ canvas.game-canvas {
 
 /* —— T-IM：联机会话停靠面板（仅联机态显示；左下角停靠，四角固定 UI 不变）—— */
 .im-dock {
-  position: fixed; left: 14px; bottom: 14px; z-index: 34;
+  position: fixed; left: 14px; bottom: 14px; z-index: var(--z-im-dock);
   width: 300px; max-width: 92vw; max-height: 62vh;
   display: none; flex-direction: column;
   background: rgba(38,44,56,.94); border: 1px solid var(--hairline);
@@ -1107,7 +1174,7 @@ canvas.game-canvas {
 
 /* —— 弹幕覆盖层：pointer-events:none，不挡点击；三色 + 自己边框 —— */
 .danmaku-layer {
-  position: fixed; left: 0; right: 0; top: 76px; height: 132px; z-index: 33;
+  position: fixed; left: 0; right: 0; top: 76px; height: 132px; z-index: var(--z-world-fx);
   pointer-events: none; overflow: hidden; display: none;
 }
 .danmaku-layer.is-visible { display: block; }
@@ -1141,7 +1208,7 @@ canvas.game-canvas {
 /* —— 屏上快捷发言条：不打开聊天框一键直发（昵称+喇叭弹幕同步） —— */
 .quick-say {
   position: fixed; left: 50%; bottom: 74px; transform: translateX(-50%);
-  z-index: 36; max-width: 94vw;
+  z-index: var(--z-quick-say); max-width: 94vw;
   display: flex; align-items: center; gap: 6px;
 }
 .quick-say-mic {
@@ -1181,7 +1248,7 @@ canvas.game-canvas {
 
 /* —— 气泡按钮：联机收起态唯一入口，全屏可拖拽；PC/移动一致 —— */
 .im-bubble {
-  position: fixed; right: 14px; bottom: 60px; z-index: 35;
+  position: fixed; right: 14px; bottom: 60px; z-index: var(--z-im-bubble);
   width: 46px; height: 46px; border-radius: 50%; display: none;
   align-items: center; justify-content: center; cursor: grab;
   touch-action: none; user-select: none; -webkit-user-select: none; /* 拖拽不触发页面滚动/选中 */
@@ -1189,7 +1256,7 @@ canvas.game-canvas {
   box-shadow: 0 4px 14px rgba(0,0,0,.4);
 }
 .im-bubble.is-visible { display: flex; }
-.im-bubble.is-dragging { cursor: grabbing; z-index: 42; background: rgba(232,207,114,.95); }
+.im-bubble.is-dragging { cursor: grabbing; z-index: var(--z-im-drag); background: rgba(232,207,114,.95); }
 .im-bubble .fn-icon { width: 30px; height: 30px; flex: 0 0 30px; color: #0a0b0e; pointer-events: none; }
 .im-bubble-count {
   position: absolute; top: -4px; right: -4px; min-width: 16px; height: 16px; padding: 0 4px;
@@ -1206,7 +1273,7 @@ canvas.game-canvas {
 
 /* —— 对局码浮层：承载全部码操作，盖在联机面板之上 —— */
 .net-modal-backdrop {
-  position: fixed; inset: 0; z-index: 79;
+  position: fixed; inset: 0; z-index: var(--z-modal-backdrop);
   background: rgba(0, 0, 0, .5);
   opacity: 0; pointer-events: none;
   transition: opacity .18s var(--ease);
@@ -1214,7 +1281,7 @@ canvas.game-canvas {
 .net-modal-backdrop.is-visible { opacity: 1; pointer-events: auto; }
 .net-modal {
   position: fixed; top: 50%; left: 50%; transform: translate(-50%, -46%) scale(.96);
-  z-index: 80;
+  z-index: var(--z-modal);
   width: min(520px, 92vw);
   max-height: 82vh;
   display: flex; flex-direction: column;
@@ -1288,14 +1355,14 @@ canvas.game-canvas {
 
 /* —— T-008：悔棋确认浮层（复用对联机浮层的遮罩 / 面板语言，信息在前按钮在后） —— */
 .undo-backdrop {
-  position: fixed; inset: 0; z-index: 88;
+  position: fixed; inset: 0; z-index: var(--z-undo-backdrop);
   background: rgba(0, 0, 0, .55);
   opacity: 0; pointer-events: none;
   transition: opacity .18s var(--ease);
 }
 .undo-backdrop.is-visible { opacity: 1; pointer-events: auto; }
 .undo-modal {
-  position: fixed; top: 50%; left: 50%; z-index: 89;
+  position: fixed; top: 50%; left: 50%; z-index: var(--z-undo-modal);
   transform: translate(-50%, -46%) scale(.96);
   width: min(420px, 90vw);
   padding: 20px 22px 18px;
@@ -1324,11 +1391,11 @@ canvas.game-canvas {
   .net-code { max-height: 18vh; }
   #move-log .panel-header { gap: 4px; }
   .move-log-tools { gap: 4px; }
-  .btn-mini { padding: 0 7px; font-size: 11px; height: 24px; }
+  .btn-mini { padding: 0 7px; font-size: 11px; min-height: var(--touch-min); min-width: var(--touch-min); }
   /* 手机端：联机会话收成底部抽屉（占据控制栏上方，不再压在控制栏/面板上）；默认收起由气泡唤起 */
   .im-dock {
     left: 8px !important; right: 8px !important; top: auto !important; bottom: calc(70px + var(--safe-b)) !important;
-    width: auto !important; max-width: none; max-height: 52vh; z-index: 45;
+    width: auto !important; max-width: none; max-height: 52vh; z-index: var(--z-im-dock-mobile);
   }
   .im-mnemonic-text.is-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   /* 联机面板打开时让位（z 76 盖住它只会造成叠层噪声） */
@@ -1340,7 +1407,7 @@ canvas.game-canvas {
   .im-bubble { bottom: calc(104px + var(--safe-b)); }
   /* 快捷发言条：贴控制栏上方通栏（语音键 + 短语芯片） */
   .quick-say { left: 8px; right: 8px; bottom: calc(70px + var(--safe-b)); transform: none; max-width: none; }
-  .quick-say-mic { height: 38px; padding: 0 10px; }
+  .quick-say-mic { height: var(--touch-min); padding: 0 10px; }
   .quick-say-chips { max-width: 100%; }
   /* 预检浮层移动端降噪：只留标题+结论，不占屏、不压 HUD */
   .net-preflight {

@@ -14,7 +14,13 @@ import { animator, Easing, cloneMaterialsForFade, restoreMaterials, setTreeOpaci
 import type { FlipSiloBatch } from './flipSiloBatch.ts';
 import { shuffleCells, siloDropDelay } from './transitionRandom.ts';
 import { MODE_TRANSITION } from './transitionTiming.ts';
+import { prefersReducedMotion } from './motionPrefs.ts';
 export { MODE_TRANSITION };
+
+/** T-51 ④：减弱动效压缩错峰延迟/时长/高度，保留三段式顺序与完成回调 */
+const rmDur = (v: number): number => prefersReducedMotion() ? v * 0.2 : v;
+const rmDelay = (v: number): number => prefersReducedMotion() ? 0 : v;
+const rmAmp = (): number => prefersReducedMotion() ? 0.2 : 1;
 
 export const TRANSITION_TAG = 'mode-transition';
 
@@ -37,8 +43,8 @@ function collapseBatteredPiece(mesh: any, delay: number, onDone: () => void): vo
   }
   cloneMaterialsForFade(mesh);
   const h = animator.add({
-    duration: MODE_TRANSITION.collapseDuration,
-    delay,
+    duration: rmDur(MODE_TRANSITION.collapseDuration),
+    delay: rmDelay(delay),
     easing: Easing.easeInOutCubic,
     lock: false,
     onUpdate: (t: number) => {
@@ -68,7 +74,7 @@ export function playPieceExit(pieces: any[], isEndgame: boolean, onComplete: () 
   const done = () => { if (--pending === 0) onComplete(); };
   for (const mesh of list) {
     // 起飞 / 崩解顺序随机，避免整排齐刷刷同时动作
-    const delay = Math.random() * (isEndgame ? MODE_TRANSITION.collapseDelayMax : MODE_TRANSITION.launchDelayMax);
+    const delay = rmDelay(Math.random() * (isEndgame ? MODE_TRANSITION.collapseDelayMax : MODE_TRANSITION.launchDelayMax));
     if (isEndgame) {
       collapseBatteredPiece(mesh, delay, done);
     } else {
@@ -76,12 +82,12 @@ export function playPieceExit(pieces: any[], isEndgame: boolean, onComplete: () 
       const baseY = mesh.position.y || 0;
       cloneMaterialsForFade(mesh);
       const h = animator.add({
-        duration: MODE_TRANSITION.launchDuration,
+        duration: rmDur(MODE_TRANSITION.launchDuration),
         delay,
         easing: Easing.easeInCubic,
         lock: false,
         onUpdate: (t: number) => {
-          mesh.position.y = baseY + MODE_TRANSITION.launchHeight * t;
+          mesh.position.y = baseY + MODE_TRANSITION.launchHeight * t * rmAmp();
           const fade = t <= 0.45 ? 1 : Math.max(0, 1 - (t - 0.45) / 0.55);
           setTreeOpacity(mesh, fade);
         },
@@ -96,7 +102,7 @@ export function playPieceExit(pieces: any[], isEndgame: boolean, onComplete: () 
 export function playSiloRowsDrop(batch: FlipSiloBatch | null, onComplete: () => void): void {
   if (!batch) { onComplete(); return; }
   // 折叠完成瞬间：全部 32 格隐藏 ⇒ 空棋盘
-  batch.setDropAll(MODE_TRANSITION.siloDropHeight);
+  batch.setDropAll(MODE_TRANSITION.siloDropHeight * rmAmp());
   const total = MODE_TRANSITION.siloRows * MODE_TRANSITION.siloCols;
   const cells = Array.from({ length: total }, (_, i) => i);
   // Fisher–Yates 洗牌：落盖顺序完全随机，但与棋子起飞一样保持均匀小步进
@@ -106,8 +112,8 @@ export function playSiloRowsDrop(batch: FlipSiloBatch | null, onComplete: () => 
   shuffled.forEach((cell, order) => {
     const file = cell % MODE_TRANSITION.siloCols;
     const rank = Math.floor(cell / MODE_TRANSITION.siloCols);
-    const delay = siloDropDelay(order, total, MODE_TRANSITION.siloDropSpread, MODE_TRANSITION.siloDropJitter);
-    const duration = MODE_TRANSITION.siloDropDuration + (Math.random() - 0.5) * 0.06;
+    const delay = rmDelay(siloDropDelay(order, total, MODE_TRANSITION.siloDropSpread, MODE_TRANSITION.siloDropJitter));
+    const duration = rmDur(MODE_TRANSITION.siloDropDuration + (Math.random() - 0.5) * 0.06);
     const h = animator.add({
       duration,
       delay,
@@ -115,7 +121,7 @@ export function playSiloRowsDrop(batch: FlipSiloBatch | null, onComplete: () => 
       lock: false,
       onUpdate: (t: number) => {
         // 首次调用 setDrop 即显现该格整座井，从高处顺滑落位
-        batch.setDrop(file, rank, MODE_TRANSITION.siloDropHeight * (1 - t));
+        batch.setDrop(file, rank, MODE_TRANSITION.siloDropHeight * (1 - t) * rmAmp());
       },
       onComplete: () => { batch.setDrop(file, rank, 0); done(); }
     });
@@ -162,17 +168,20 @@ function playFlipCoversExit(
     const file = cell % MODE_TRANSITION.siloCols;
     const rank = Math.floor(cell / MODE_TRANSITION.siloCols);
     const hasCover = closed.has(cell);
-    const delay = siloDropDelay(order, total, MODE_TRANSITION.siloLiftSpread, MODE_TRANSITION.siloDropJitter);
-    const duration = (hasCover ? MODE_TRANSITION.siloLiftDuration : 0.34)
-      + (Math.random() - 0.5) * 0.06;
+    const delay = rmDelay(siloDropDelay(order, total, MODE_TRANSITION.siloLiftSpread, MODE_TRANSITION.siloDropJitter));
+    const duration = rmDur((hasCover ? MODE_TRANSITION.siloLiftDuration : 0.34)
+      + (Math.random() - 0.5) * 0.06);
     const h = animator.add({
       duration,
       delay,
       easing: hasCover ? Easing.easeInCubic : Easing.easeOutCubic,
       lock: false,
       onUpdate: (t: number) => {
-        if (hasCover) batch.setDrop(file, rank, MODE_TRANSITION.siloLiftHeight * t);
-        else batch.setWellFade(file, rank, 1 - t);   // 已翻井盖：井口环渐隐收没
+        if (hasCover) {
+          // 减弱动效下仅收敛抬升幅度；常规路径保留原字面量（受三段转场门禁锁定）
+          if (prefersReducedMotion()) batch.setDrop(file, rank, MODE_TRANSITION.siloLiftHeight * t * 0.2);
+          else batch.setDrop(file, rank, MODE_TRANSITION.siloLiftHeight * t);
+        } else batch.setWellFade(file, rank, 1 - t);   // 已翻井盖：井口环渐隐收没
       },
       onComplete: () => { batch.hideSlot(file, rank); done(); }
     });
@@ -191,14 +200,15 @@ export function playPieceEnter(pieces: any[], onComplete: () => void): void {
     const backup = cloneMaterialsForFade(mesh);
     mesh.visible = true;
     setTreeOpacity(mesh, 0);
-    mesh.position.y = baseY + MODE_TRANSITION.enterHeight;
+    mesh.position.y = baseY + MODE_TRANSITION.enterHeight * rmAmp();
     const h = animator.add({
-      duration: MODE_TRANSITION.enterDuration,
-      delay: Math.random() * MODE_TRANSITION.enterDelayMax,
+      duration: rmDur(MODE_TRANSITION.enterDuration),
+      delay: rmDelay(Math.random() * MODE_TRANSITION.enterDelayMax),
       easing: Easing.easeOutCubic,
       lock: false,
       onUpdate: (t: number) => {
-        mesh.position.y = baseY + MODE_TRANSITION.enterHeight * (1 - t);
+        if (prefersReducedMotion()) mesh.position.y = baseY + MODE_TRANSITION.enterHeight * (1 - t) * 0.2;
+        else mesh.position.y = baseY + MODE_TRANSITION.enterHeight * (1 - t);
         setTreeOpacity(mesh, Math.min(1, t * 2.4));
       },
       onComplete: () => {
