@@ -19,6 +19,7 @@ import {
   micErrorCopy, shouldCaptureVoicePointer, negotiateVoiceRecorder,
   markVoiceCancel, consumeVoiceDiscard, type VoiceCancelState
 } from './voiceUiPolicy.ts';
+import { createChatMessageView } from './chat/chatMessageView.ts';
 
 const $ = (sel: string, root: Document = document): any => root.querySelector(sel);
 const $$ = (sel: string, root: Document = document): any[] => Array.from(root.querySelectorAll(sel));
@@ -439,6 +440,7 @@ export class HUD {
   _bubbleDragged: boolean;                      // 气泡刚被拖拽：抑制随后的 click 误展开
   _bubbleAnchor: { x: number; y: number } | null; // 气泡逻辑左上角坐标；脱离 display 状态，供面板锚定
   _imSeatMap: Record<string, 'red' | 'black' | 'spectator'>;  // from(role) → 绝对阵营
+  private readonly chatMessageView: ReturnType<typeof createChatMessageView>;
   _imDanmakuOn: boolean;
   _netPrimaryDisabledByPhase: boolean; // setNetBusy(false) 时据此恢复，不覆盖阶段禁用态
   /** T-005：码交互浮层（发码/贴码/复制全在此闭环，主面板只留昵称与交互入口） */
@@ -643,6 +645,19 @@ export class HUD {
     this._bubbleDragged = false;
     this._bubbleAnchor = null;
     this._imSeatMap = { host: 'red', guest: 'black', spectator: 'spectator' };
+    // T-36：聊天消息渲染视图；全部通过 getter/回调实时跟随 hud 可变局部，不快照 DOM。
+    this.chatMessageView = createChatMessageView({
+      getImChatList: () => this.imChatList,
+      getGameoverChatLog: () => this.gameoverChatLog,
+      getImSeatMap: () => this._imSeatMap,
+      getVoiceMsgs: () => this._voiceMsgs,
+      voiceKeyOf: (m) => this.voiceKeyOf(m),
+      playVoice: (m) => this.playVoice(m),
+      refreshChatBadge: () => this.refreshChatBadge(),
+      showDock: (show) => this.showDock(show),
+      incUnread: () => { this._imUnread++; },
+      clearUnread: () => { this._imUnread = 0; }
+    });
     // reduced-motion 时强制关弹幕，尊重系统无障碍设置。
     const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
     let saved: string | null = null;
@@ -2219,78 +2234,17 @@ export class HUD {
 
   /** 追加一条消息（纯 textContent）；语音消息渲染为「语音 N 秒 + 播放」并尝试自动播放。 */
   appendChatMessage(m: { from: string; uidShort: string; nick: string; text: string; mine?: boolean; seq?: number; voiceMs?: number; voiceData?: string }): void {
-    if (!this.imChatList) return;
-    const empty = this.imChatList.querySelector('.im-chat-empty');
-    if (empty) empty.remove();
-    const row = document.createElement('div');
-    const seat = this._imSeatMap[m.from] || 'spectator';
-    const isVoice = !!m.voiceMs;
-    row.className = `im-chat-row seat-${seat}` + (m.mine ? ' is-mine' : '') + (isVoice ? ' is-voice' : '');
-    if (typeof m.seq === 'number') row.dataset.seq = String(m.seq);
-    row.dataset.uid = String(m.uidShort);
-    const head = document.createElement('div');
-    head.className = 'im-chat-head';
-    const seatTag = seat === 'red' ? '红方' : seat === 'black' ? '黑方' : '观战';
-    head.textContent = `${m.nick} · #${m.uidShort} · ${seatTag}${m.mine ? ' · 我' : ''}`;
-    const body = document.createElement('div');
-    body.className = 'im-chat-text' + (isVoice ? ' is-voice' : '');
-    if (isVoice) {
-      const key = this.voiceKeyOf(m);
-      if (m.voiceData) this._voiceMsgs.set(key, m);
-      const label = document.createElement('span');
-      label.className = 'im-voice-label';
-      label.textContent = `语音 ${(m.voiceMs! / 1000).toFixed(1)}s` + (m.voiceData ? '' : '（仅保留记录）');
-      body.appendChild(label);
-      const play = document.createElement('button');
-      play.type = 'button';
-      play.className = 'voice-play-btn';
-      play.textContent = '播放';
-      play.disabled = !m.voiceData;
-      play.addEventListener('click', (ev) => { ev.stopPropagation(); void this.playVoice(m); });
-      body.appendChild(play);
-    } else {
-      body.textContent = m.text; // 纯文本，杜绝 HTML 注入
-    }
-    row.appendChild(head);
-    row.appendChild(body);
-    // 点击高亮：弹幕回溯时复用同一高亮类。
-    row.addEventListener('click', () => {
-      for (const r of this.imChatList.querySelectorAll('.im-chat-row.is-highlight')) r.classList.remove('is-highlight');
-      row.classList.add('is-highlight');
-    });
-    this.imChatList.appendChild(row);
-    this.imChatList.scrollTop = this.imChatList.scrollHeight;
-    this._imUnread++;
-    this.refreshChatBadge();
-    // 语音消息：收到对端语音自动播放（用户手势策略拦截时退化为点击播放）。
-    if (isVoice && !m.mine && m.voiceData) void this.playVoice(m);
+    this.chatMessageView.appendChatMessage(m);
   }
 
   /** 弹幕回溯：按 uidShort + seq 定位抽屉里的对应记录并高亮、打开联机会话。 */
   private highlightChatRecord(uidShort: string, seq: number | null): void {
-    if (!this.imChatList) return;
-    const rows = Array.from(this.imChatList.querySelectorAll('.im-chat-row')) as HTMLElement[];
-    let target: HTMLElement | null = null;
-    if (seq != null) target = rows.find(r => r.dataset.seq === String(seq) && r.dataset.uid === uidShort) || null;
-    if (!target) target = rows.slice().reverse().find(r => r.dataset.uid === uidShort) || null;
-    for (const r of rows) r.classList.remove('is-highlight');
-    if (target) {
-      target.classList.add('is-highlight');
-      target.scrollIntoView({ block: 'nearest' });
-    }
-    this.showDock(true);
-    this._imUnread = 0;
-    this.refreshChatBadge();
+    this.chatMessageView.highlightChatRecord(uidShort, seq);
   }
 
   /** 追加一条系统提示（SAS / 错误 / 门禁原因）。 */
   appendChatNotice(text: string): void {
-    if (!this.imChatList) return;
-    const row = document.createElement('div');
-    row.className = 'im-chat-notice';
-    row.textContent = text;
-    this.imChatList.appendChild(row);
-    this.imChatList.scrollTop = this.imChatList.scrollHeight;
+    this.chatMessageView.appendChatNotice(text);
   }
 
   /** SAS 展示（可选核验）：4×4 等宽分组 + 核验按钮；verified=true 时只显示已核验徽章。 */
@@ -2820,12 +2774,7 @@ export class HUD {
   }
 
   appendGameoverChatLine(text: string): void {
-    if (!this.gameoverChatLog) return;
-    const line = document.createElement('div');
-    line.className = 'im-chat-notice';
-    line.textContent = text;
-    this.gameoverChatLog.appendChild(line);
-    this.gameoverChatLog.scrollTop = this.gameoverChatLog.scrollHeight;
+    this.chatMessageView.appendGameoverChatLine(text);
   }
 
   private submitGameoverChat(): void {

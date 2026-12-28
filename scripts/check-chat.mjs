@@ -13,6 +13,7 @@ import { establishSession, acceptSession, sealChat, openChat } from '../src/chat
 import { deriveIdentity } from '../src/identity.ts';
 import { base64UrlToBytes, bytesToBase64Url } from '../src/net/bin.ts';
 import { createChatBridge } from '../src/chatBridge.ts';
+import { createChatMessageView } from '../src/ui/chat/chatMessageView.ts';
 
 let pass = 0;
 function ok(name, fn) {
@@ -462,6 +463,360 @@ ok('T-28 注入式负样本 4 · 坏 getHud / refreshChatGate deps 被派发判�
   assert.throws(
     () => assertBridgeContract(t28Harness({ refreshChatGate: () => {} })),
     /refreshChatGate 被调用/
+  );
+});
+
+console.log('── T-36 · chatMessageView 渲染行为门禁（正样本 / 注入式负样本） ──');
+
+/** 极简 DOM 桩：仅实现渲染组件使用的 API，纯 textContent 不解析 HTML，零浏览器/零网络。 */
+class T36El {
+  constructor(tag = 'div') {
+    this.tagName = tag.toUpperCase();
+    this._classes = new Set();
+    this.dataset = {};
+    this.children = [];
+    this.parentNode = null;
+    this.listeners = {};
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this._textContent = '';
+    this.disabled = false;
+    this.type = '';
+    this.scrolledIntoView = null;
+    const self = this;
+    this.classList = {
+      add: (...cs) => { for (const c of cs) self._classes.add(c); },
+      remove: (...cs) => { for (const c of cs) self._classes.delete(c); },
+      contains: (c) => self._classes.has(c)
+    };
+  }
+  get className() { return Array.from(this._classes).join(' '); }
+  set className(v) { this._classes = new Set(String(v).split(/\s+/).filter(Boolean)); }
+  get textContent() { return this._textContent; }
+  set textContent(v) { this._textContent = String(v); this.children = []; }
+  appendChild(c) { c.parentNode = this; this.children.push(c); this.scrollHeight = this.children.length * 10; return c; }
+  remove() {
+    if (!this.parentNode) return;
+    const i = this.parentNode.children.indexOf(this);
+    if (i >= 0) this.parentNode.children.splice(i, 1);
+    this.parentNode = null;
+  }
+  addEventListener(t, fn) { (this.listeners[t] ||= []).push(fn); }
+  dispatch(t, ev = {}) { for (const fn of this.listeners[t] || []) fn(ev); }
+  click() { this.dispatch('click', { stopPropagation() {} }); }
+  scrollIntoView(opts) { this.scrolledIntoView = opts; }
+  matches(sel) {
+    const parts = sel.split('.');
+    const tag = parts.shift();
+    if (tag && tag.toUpperCase() !== this.tagName) return false;
+    return parts.every(c => this._classes.has(c));
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (el) => {
+      for (const c of el.children) { if (c.matches(sel)) out.push(c); walk(c); }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const t36Doc = { createElement: (tag) => new T36El(tag) };
+function t36WithDom(fn) {
+  const prev = globalThis.document;
+  globalThis.document = t36Doc;
+  try { return fn(); } finally {
+    if (prev === undefined) delete globalThis.document;
+    else globalThis.document = prev;
+  }
+}
+
+/** 可录制、可注入坏 deps 的 harness；DOM 与可变局部按 getter 实时读取。 */
+function t36Harness(over = {}) {
+  const imChatList = new T36El('div');
+  const gameoverChatLog = new T36El('div');
+  const empty = new T36El('div');
+  empty.className = 'im-chat-empty';
+  imChatList.appendChild(empty);
+  let liveImChatList = imChatList;
+  let liveGameoverChatLog = gameoverChatLog;
+  const rec = {
+    plays: [], dockShows: [], badgeRefreshes: 0, unread: 0,
+    seatMap: { host: 'red', guest: 'black', spectator: 'spectator' },
+    voiceMsgs: new Map()
+  };
+  const base = {
+    getImChatList: () => liveImChatList,
+    getGameoverChatLog: () => liveGameoverChatLog,
+    getImSeatMap: () => rec.seatMap,
+    getVoiceMsgs: () => rec.voiceMsgs,
+    voiceKeyOf: (m) => `${m.uidShort || ''}:${typeof m.seq === 'number' ? m.seq : ''}`,
+    playVoice: (m) => { rec.plays.push(m); },
+    refreshChatBadge: () => { rec.badgeRefreshes++; },
+    showDock: (show) => { rec.dockShows.push(show); },
+    incUnread: () => { rec.unread++; },
+    clearUnread: () => { rec.unread = 0; }
+  };
+  const deps = { ...base, ...(over.deps || {}) };
+  return {
+    rec, deps, imChatList, gameoverChatLog,
+    view: createChatMessageView(deps),
+    setImChatList: (v) => { liveImChatList = v; },
+    setGameoverChatLog: (v) => { liveGameoverChatLog = v; }
+  };
+}
+
+const t36RowsOf = (el) => el.querySelectorAll('.im-chat-row');
+
+/**
+ * 同一判据函数：正样本喂好 deps 全项通过；注入式负样本喂坏 deps / 坏策略必须报警。
+ * 覆盖：空态移除、class/seat 映射、dataset、纯 textContent、点击高亮复用、
+ *       语音标签/按钮/缓存/自动播放、高亮 seq+uid 与 uid 回退、未读与 badge、
+ *       notice / 终局内嵌行、getter 跟随可变局部。
+ */
+function assertChatMessageViewContract(h) {
+  const { view, rec, imChatList, gameoverChatLog } = h;
+  const inject = '<img src=x onerror=alert(1)>好棋';
+  const hostMsg = { from: 'host', uidShort: 'aaaa1111', nick: '棋友甲', text: inject, seq: 3, mine: false };
+  view.appendChatMessage(hostMsg);
+  assert.equal(imChatList.querySelectorAll('.im-chat-empty').length, 0, 'T-36 空态 .im-chat-empty 必须被移除');
+  let rows = t36RowsOf(imChatList);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].className, 'im-chat-row seat-red', 'T-36 消息行 class 与 seat 映射');
+  assert.equal(rows[0].dataset.seq, '3', 'T-36 dataset.seq/uid');
+  assert.equal(rows[0].dataset.uid, 'aaaa1111', 'T-36 dataset.seq/uid');
+  assert.equal(rows[0].querySelector('.im-chat-head').textContent, '棋友甲 · #aaaa1111 · 红方');
+  const body = rows[0].querySelector('.im-chat-text');
+  assert.equal(body.textContent, inject, 'T-36 纯 textContent 不得解析 HTML');
+  assert.equal(body.children.length, 0, 'T-36 纯 textContent 不得解析 HTML');
+  assert.equal(imChatList.scrollTop, imChatList.scrollHeight, 'T-36 消息列表 scrollTop 滚到底');
+  assert.equal(rec.unread, 1, 'T-36 未读计数与 badge 刷新');
+  assert.equal(rec.badgeRefreshes, 1, 'T-36 未读计数与 badge 刷新');
+
+  const mineMsg = { from: 'guest', uidShort: 'bbbb2222', nick: '我', text: '已走', seq: 4, mine: true };
+  view.appendChatMessage(mineMsg);
+  const specMsg = { from: 'bot', uidShort: 'cccc3333', nick: '路人', text: '围观', seq: 5 };
+  view.appendChatMessage(specMsg);
+  rows = t36RowsOf(imChatList);
+  assert.equal(rows[1].className, 'im-chat-row seat-black is-mine', 'T-36 消息行 class 与 seat 映射');
+  assert.equal(rows[1].querySelector('.im-chat-head').textContent, '我 · #bbbb2222 · 黑方 · 我');
+  assert.equal(rows[2].className, 'im-chat-row seat-spectator', 'T-36 未知 from 回退观战席位');
+  assert.equal(rows[2].querySelector('.im-chat-head').textContent, '路人 · #cccc3333 · 观战');
+  assert.equal(rec.unread, 3, 'T-36 未读计数与 badge 刷新');
+  assert.equal(rec.badgeRefreshes, 3, 'T-36 未读计数与 badge 刷新');
+
+  rows[0].click();
+  assert.equal(rows[0].classList.contains('is-highlight'), true, 'T-36 点击高亮复用');
+  rows[1].click();
+  assert.equal(rows[0].classList.contains('is-highlight'), false, 'T-36 点击高亮复用');
+  assert.equal(rows[1].classList.contains('is-highlight'), true, 'T-36 点击高亮复用');
+
+  const voiceMsg = { from: 'guest', uidShort: 'bbbb2222', nick: '棋友乙', text: '', seq: 9, voiceMs: 1500, voiceData: 'AQID' };
+  view.appendChatMessage(voiceMsg);
+  rows = t36RowsOf(imChatList);
+  assert.ok(rows[3].className.includes('is-voice'), 'T-36 语音标签/按钮/缓存/自动播放');
+  assert.ok(rows[3].querySelector('.im-chat-text').className.includes('is-voice'));
+  assert.equal(rows[3].querySelector('.im-voice-label').textContent, '语音 1.5s', 'T-36 语音标签/按钮/缓存/自动播放');
+  const play = rows[3].querySelector('.voice-play-btn');
+  assert.equal(play.textContent, '播放', 'T-36 语音标签/按钮/缓存/自动播放');
+  assert.equal(play.type, 'button', 'T-36 语音标签/按钮/缓存/自动播放');
+  assert.equal(play.disabled, false, 'T-36 语音标签/按钮/缓存/自动播放');
+  assert.equal(rec.voiceMsgs.get('bbbb2222:9'), voiceMsg, 'T-36 语音标签/按钮/缓存/自动播放');
+  assert.deepEqual(rec.plays, [voiceMsg], 'T-36 语音标签/按钮/缓存/自动播放');
+  play.click();
+  assert.equal(rec.plays.length, 2, 'T-36 语音标签/按钮/缓存/自动播放');
+  assert.equal(rows[1].classList.contains('is-highlight'), true, 'T-36 播放按钮点击不冒泡触发行高亮');
+
+  const noDataVoice = { from: 'host', uidShort: 'aaaa1111', nick: '棋友甲', text: '', seq: 10, voiceMs: 2000 };
+  view.appendChatMessage(noDataVoice);
+  rows = t36RowsOf(imChatList);
+  assert.equal(rows[4].querySelector('.im-voice-label').textContent, '语音 2.0s（仅保留记录）', 'T-36 语音标签/按钮/缓存/自动播放');
+  assert.equal(rows[4].querySelector('.voice-play-btn').disabled, true, 'T-36 语音标签/按钮/缓存/自动播放');
+  assert.equal(rec.plays.length, 2, 'T-36 无 voiceData 不自动播放');
+  assert.equal(rec.voiceMsgs.has('aaaa1111:10'), false, 'T-36 无 voiceData 不写语音缓存');
+  assert.equal(rec.unread, 5, 'T-36 未读计数与 badge 刷新');
+  assert.equal(rec.badgeRefreshes, 5, 'T-36 未读计数与 badge 刷新');
+
+  view.highlightChatRecord('aaaa1111', 3);
+  rows = t36RowsOf(imChatList);
+  assert.equal(rows[0].classList.contains('is-highlight'), true, 'T-36 高亮按 seq+uid 定位');
+  assert.equal(rows[1].classList.contains('is-highlight'), false, 'T-36 高亮按 seq+uid 定位');
+  assert.deepEqual(rows[0].scrolledIntoView, { block: 'nearest' }, 'T-36 高亮按 seq+uid 定位');
+  assert.deepEqual(rec.dockShows, [true], 'T-36 高亮打开 dock 并清零未读');
+  assert.equal(rec.unread, 0, 'T-36 高亮打开 dock 并清零未读');
+  assert.equal(rec.badgeRefreshes, 6, 'T-36 未读计数与 badge 刷新');
+
+  view.highlightChatRecord('bbbb2222', 999);
+  rows = t36RowsOf(imChatList);
+  assert.equal(rows[3].classList.contains('is-highlight'), true, 'T-36 高亮回退到 uid 反向查找');
+  assert.equal(rows[1].classList.contains('is-highlight'), false, 'T-36 高亮回退到 uid 反向查找');
+  assert.equal(rec.dockShows.length, 2, 'T-36 高亮打开 dock 并清零未读');
+  assert.equal(rec.badgeRefreshes, 7, 'T-36 未读计数与 badge 刷新');
+
+  const notice = '<b>系统</b> · 门禁拒绝';
+  view.appendChatNotice(notice);
+  const notices = imChatList.querySelectorAll('.im-chat-notice');
+  assert.equal(notices.length, 1, 'T-36 系统提示 .im-chat-notice 与 scrollTop');
+  assert.equal(notices[0].textContent, notice, 'T-36 系统提示 .im-chat-notice 与 scrollTop');
+  assert.equal(notices[0].children.length, 0, 'T-36 纯 textContent 不得解析 HTML');
+  assert.equal(imChatList.scrollTop, imChatList.scrollHeight, 'T-36 系统提示 .im-chat-notice 与 scrollTop');
+  assert.equal(rec.unread, 0, 'T-36 notice 不增未读');
+
+  const line = '棋友乙（观战）：局间话';
+  view.appendGameoverChatLine(line);
+  const glines = gameoverChatLog.querySelectorAll('.im-chat-notice');
+  assert.equal(glines.length, 1, 'T-36 终局内嵌 .im-chat-notice 与 scrollTop');
+  assert.equal(glines[0].textContent, line, 'T-36 终局内嵌 .im-chat-notice 与 scrollTop');
+  assert.equal(gameoverChatLog.scrollTop, gameoverChatLog.scrollHeight, 'T-36 终局内嵌 .im-chat-notice 与 scrollTop');
+
+  // getter 跟随可变局部：替换 DOM 容器后所有渲染写入新容器，旧容器不被写入
+  const liveIm = new T36El('div');
+  const liveLog = new T36El('div');
+  h.setImChatList(liveIm);
+  h.setGameoverChatLog(liveLog);
+  view.appendChatMessage({ from: 'host', uidShort: 'dddd4444', nick: '新局', text: '切换后', seq: 11 });
+  view.appendChatNotice('切换后提示');
+  view.appendGameoverChatLine('切换后终局');
+  assert.equal(t36RowsOf(imChatList).length, 5, 'T-36 deps getter 跟随可变局部（无构造快照）');
+  assert.equal(gameoverChatLog.querySelectorAll('.im-chat-notice').length, 1, 'T-36 deps getter 跟随可变局部（无构造快照）');
+  assert.equal(t36RowsOf(liveIm).length, 1, 'T-36 deps getter 跟随可变局部（无构造快照）');
+  assert.equal(t36RowsOf(liveIm)[0].querySelector('.im-chat-text').textContent, '切换后', 'T-36 deps getter 跟随可变局部（无构造快照）');
+  assert.equal(liveIm.querySelectorAll('.im-chat-notice').length, 1, 'T-36 deps getter 跟随可变局部（无构造快照）');
+  assert.equal(liveLog.querySelectorAll('.im-chat-notice')[0].textContent, '切换后终局', 'T-36 deps getter 跟随可变局部（无构造快照）');
+  view.highlightChatRecord('dddd4444', 11);
+  assert.equal(t36RowsOf(liveIm)[0].classList.contains('is-highlight'), true, 'T-36 deps getter 跟随可变局部（无构造快照）');
+}
+
+ok('T-36 正样本 1 · 全项契约通过（席位/纯文本/空态/语音/高亮/未读/notice/终局/getter）', () => {
+  t36WithDom(() => assertChatMessageViewContract(t36Harness()));
+});
+
+ok('T-36 正样本 2 · 空列表与空终局日志降级为无副作用 no-op', () => {
+  t36WithDom(() => {
+    const empty = t36Harness();
+    empty.setImChatList(null);
+    empty.setGameoverChatLog(null);
+    empty.view.appendChatMessage({ from: 'host', uidShort: 'aaaa1111', nick: '甲', text: 'hi', seq: 1 });
+    empty.view.highlightChatRecord('aaaa1111', 1);
+    empty.view.appendChatNotice('提示');
+    empty.view.appendGameoverChatLine('终局');
+    assert.equal(empty.rec.unread, 0);
+    assert.equal(empty.rec.badgeRefreshes, 0);
+    assert.equal(empty.rec.dockShows.length, 0);
+    assert.equal(empty.rec.plays.length, 0);
+  });
+});
+
+ok('T-36 正样本 3 · seq 命中但 uid 不符 / seq=null 均回退 uid 反向查找', () => {
+  t36WithDom(() => {
+    const h = t36Harness();
+    const msg = (seq, uidShort) => ({ from: 'guest', uidShort, nick: '乙', text: 't' + seq, seq });
+    for (const [seq, uid] of [[1, 'u1'], [2, 'u2'], [3, 'u1']]) h.view.appendChatMessage(msg(seq, uid));
+    const rows = t36RowsOf(h.imChatList);
+    h.view.highlightChatRecord('u1', 3);
+    assert.equal(rows[2].classList.contains('is-highlight'), true, 'seq+uid 精确命中');
+    h.view.highlightChatRecord('u1', 999);
+    assert.equal(rows[2].classList.contains('is-highlight'), true, 'seq 未命中回退最新同 uid');
+    h.view.highlightChatRecord('u2', null);
+    assert.equal(rows[1].classList.contains('is-highlight'), true, 'seq=null 回退同 uid');
+    h.view.highlightChatRecord('unknown', null);
+    assert.equal(rows.some(r => r.classList.contains('is-highlight')), false, '无匹配不高亮但照常 showDock/清未读');
+    assert.equal(h.rec.dockShows.length, 4);
+    assert.equal(h.rec.unread, 0);
+  });
+});
+
+ok('T-36 正样本 4 · 自己语音不自动播放，但保留按钮/缓存与点击播放', () => {
+  t36WithDom(() => {
+    const h = t36Harness();
+    const m = { from: 'host', uidShort: 'aaaa1111', nick: '我', text: '', seq: 8, voiceMs: 2500, voiceData: 'AQID', mine: true };
+    h.view.appendChatMessage(m);
+    assert.equal(h.rec.plays.length, 0, '自己的语音不自动播放');
+    assert.equal(h.rec.voiceMsgs.get('aaaa1111:8'), m);
+    const row = t36RowsOf(h.imChatList)[0];
+    assert.equal(row.className.includes('is-mine') && row.className.includes('is-voice'), true);
+    assert.equal(row.querySelector('.im-voice-label').textContent, '语音 2.5s');
+    row.querySelector('.voice-play-btn').click();
+    assert.deepEqual(h.rec.plays, [m], '点播放按钮仍可重播');
+  });
+});
+
+ok('T-36 正样本 5 · 席位表替换后按新映射渲染（getter 不快照）', () => {
+  t36WithDom(() => {
+    const h = t36Harness();
+    h.view.appendChatMessage({ from: 'host', uidShort: 'u1', nick: '甲', text: 'a', seq: 1 });
+    assert.equal(t36RowsOf(h.imChatList)[0].className, 'im-chat-row seat-red');
+    h.rec.seatMap = { host: 'black', guest: 'red', spectator: 'spectator' };
+    h.view.appendChatMessage({ from: 'host', uidShort: 'u1', nick: '甲', text: 'b', seq: 2 });
+    assert.equal(t36RowsOf(h.imChatList)[1].className, 'im-chat-row seat-black', '跟随新席位表');
+    const custom = t36Harness({ deps: { getVoiceMsgs: () => new Map() } });
+    custom.view.appendChatMessage({ from: 'guest', uidShort: 'u2', nick: '乙', text: '', seq: 3, voiceMs: 1000, voiceData: 'AQ' });
+    assert.equal(custom.rec.voiceMsgs.size, 0, '注入的 getVoiceMsgs 生效');
+  });
+});
+
+ok('T-36 正样本 6 · 高亮清零未读并刷新 badge，notice/终局行不触碰未读与 dock', () => {
+  t36WithDom(() => {
+    const h = t36Harness();
+    h.view.appendChatMessage({ from: 'host', uidShort: 'u1', nick: '甲', text: 'a', seq: 1 });
+    h.view.appendChatNotice('系统提示');
+    h.view.appendGameoverChatLine('终局行');
+    assert.equal(h.rec.unread, 1, '仅消息增未读');
+    assert.equal(h.rec.badgeRefreshes, 1, '仅消息刷 badge');
+    assert.equal(h.rec.dockShows.length, 0, 'notice/终局行不开 dock');
+    h.view.highlightChatRecord('u1', 1);
+    assert.equal(h.rec.unread, 0);
+    assert.equal(h.rec.badgeRefreshes, 2);
+    assert.deepEqual(h.rec.dockShows, [true]);
+  });
+});
+
+// 注入式负样本：坏 deps / 坏策略注入同一个 assertChatMessageViewContract，证明判据会报警
+ok('T-36 注入式负样本 1 · 坏 getImSeatMap（恒空映射）被 seat 映射判据拒绝', () => {
+  assert.throws(
+    () => t36WithDom(() => assertChatMessageViewContract(t36Harness({ deps: { getImSeatMap: () => ({}) } }))),
+    /T-36 消息行 class 与 seat 映射/
+  );
+});
+
+ok('T-36 注入式负样本 2 · 坏 incUnread / refreshChatBadge 被未读判据拒绝', () => {
+  assert.throws(
+    () => t36WithDom(() => assertChatMessageViewContract(t36Harness({ deps: { incUnread: () => {} } }))),
+    /T-36 未读计数与 badge 刷新/
+  );
+  assert.throws(
+    () => t36WithDom(() => assertChatMessageViewContract(t36Harness({ deps: { refreshChatBadge: () => {} } }))),
+    /T-36 未读计数与 badge 刷新/
+  );
+});
+
+ok('T-36 注入式负样本 3 · 坏 playVoice / voiceKeyOf 策略被语音判据拒绝', () => {
+  assert.throws(
+    () => t36WithDom(() => assertChatMessageViewContract(t36Harness({ deps: { playVoice: () => {} } }))),
+    /T-36 语音标签\/按钮\/缓存\/自动播放/
+  );
+  assert.throws(
+    () => t36WithDom(() => assertChatMessageViewContract(t36Harness({ deps: { voiceKeyOf: () => 'bad-key' } }))),
+    /T-36 语音标签\/按钮\/缓存\/自动播放/
+  );
+});
+
+ok('T-36 注入式负样本 4 · 坏 clearUnread / showDock 被高亮判据拒绝', () => {
+  assert.throws(
+    () => t36WithDom(() => assertChatMessageViewContract(t36Harness({ deps: { showDock: () => {} } }))),
+    /T-36 高亮打开 dock 并清零未读/
+  );
+  assert.throws(
+    () => t36WithDom(() => assertChatMessageViewContract(t36Harness({ deps: { clearUnread: () => {} } }))),
+    /T-36 高亮打开 dock 并清零未读/
+  );
+});
+
+ok('T-36 注入式负样本 5 · 坏 getImChatList（恒 null）被空态与列表判据拒绝', () => {
+  assert.throws(
+    () => t36WithDom(() => assertChatMessageViewContract(t36Harness({ deps: { getImChatList: () => null } }))),
+    /T-36 空态 \.im-chat-empty 必须被移除/
   );
 });
 
