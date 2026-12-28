@@ -83,8 +83,7 @@ import {
 } from './net/room.ts';
 // 房间链接/扫码紧凑码：点开链接自动进入对应角色，二维码供手机互扫
 import {
-  decodeRoomLink, decodeRoomCode, encodeRoomLink,
-  encodeRoomShortLink, createRoomSecret, parseRoomQrText,
+  createRoomSecret, parseRoomQrText,
   type RoomLink, type RoomLinkRole
 } from './net/roomLink.ts';
 // 二维码渲染：紧凑码 → QR 矩阵 → SVG data URL（<img src>，不碰 innerHTML）
@@ -118,6 +117,11 @@ import { createMatchWireBridge } from './net/matchWireBridge.ts';
 import { planMatchWireRoute } from './net/matchWireRouter.ts';
 // T-33：对局复位纯决策外迁（副作用仍留在 resetBoardForMatch 薄壳）
 import { planMatchBoardReset, planMatchNetResetFields } from './core/matchResetPolicy.ts';
+// T-34：入房/QR/预检胶水纯决策外迁（副作用仍留在 main 同名薄壳）
+import {
+  parseHashRoomLink, planRoomLinkEntry, planScannedTextRoute, scanAttachReject,
+  buildRoomLinkPayload, planQuickRoomPanel, shouldApplyPreflightResult
+} from './net/roomEntryPolicy.ts';
 // 联机前置网络检测：后台隐性检测网络/STUN/信令，浮层展示进度与简洁结论
 import {
   runPreflight, analyzeIceCandidates, parseCloudflareTrace, type IceObservation
@@ -1609,18 +1613,7 @@ function identityForget(): void { identityBridge.forget(); }
 /** 从当前地址栏解析 RoomLink：支持完整链接(#qin=<json>)与扫码紧凑码(#qin=Q1<...>)。 */
 function currentRoomLink(): RoomLink | null {
   if (typeof window === 'undefined') return null;
-  const hash = window.location.hash || '';
-  const direct = decodeRoomLink(hash);
-  if (direct) return direct;
-  // 扫码紧凑码可能落在 #qin=Q1... 或 #code=Q1...
-  for (const part of hash.replace(/^#/, '').split('&')) {
-    const eq = part.indexOf('=');
-    if (eq < 0) continue;
-    const v = part.slice(eq + 1);
-    const code = decodeRoomCode(v);
-    if (code) return code;
-  }
-  return null;
+  return parseHashRoomLink(window.location.hash || '');
 }
 
 /**
@@ -1629,11 +1622,12 @@ function currentRoomLink(): RoomLink | null {
  * link.role 是「生成者期望接收方扮演的角色」：guest=对战、spectator=观战。
  */
 function enterFromRoomLink(link: RoomLink): void {
-  const role: RoomLinkRole = link.role === 'host' ? 'guest' : link.role; // 收到链接者不可能是 host
-  if (net.modeRole) {
-    hud.showToast('已在联机对局中，请先离开再点开新房间链接', 'warn', 4);
+  const plan = planRoomLinkEntry(link, net.modeRole);
+  if (plan.kind === 'reject-busy') {
+    hud.showToast(plan.toastText, 'warn', plan.life);
     return;
   }
+  const role = plan.role;
   netBegin(role);
   // 把链接里的房间号 / 局号 / 信令地址接入当前会话，供码校验与后续信令层使用。
   net.roomId = link.rid;
@@ -1642,16 +1636,15 @@ function enterFromRoomLink(link: RoomLink): void {
   net.signalUrl = link.sig ?? null;          // 公共信令地址（可选）
   if (link.mode) flipRuntime?.applyRoomMode(link.mode);  // 房间级玩法契约（缺省象棋）
   if (link.nick) hud.setNetNickname(link.nick);
-  const how = link.sig ? '公共信令房间' : '离线房间';
-  hud.showToast(`已按链接进入${role === 'spectator' ? '观战' : '对战'}（${how}）`, 'info', 4);
+  hud.showToast(plan.toastText, plan.toastKind, plan.life);
   // 有信令地址 → 启动公共信令，SDP 码自动送达，无需手动复制。
-  if (net.signalUrl) {
+  if (plan.startSignal) {
     // 🔴 信令模式全程不弹「待输入对局码」空浮层：握手由帧自动完成。
     // netBegin 默认落到 guest-await-input/spectator-await-invite，这里立即纠正。
     netRefreshPhase('signal-connecting', '', '');
     hud.setQuickRoom({ visible: false });
     startSignalTransport(role);
-  } else if (role === 'spectator') {
+  } else if (plan.joinReady) {
     // 离线观战链接：链接已带房间号，观众可直接生成「加入请求」发给房主（无需再要邀请码）。
     // 生成请求要等 ICE 收集（最长约 8s）：先切到 spectator-join-ready（贴回执框），
     // 避免这 8s 里停在「等待粘贴房间邀请码」的误导界面。
@@ -1697,11 +1690,15 @@ async function netSpectatorJoinRequest(): Promise<void> {
  */
 function netHandleScannedText(text: string): void {
   const link = parseRoomQrText(text);
-  if (!link) { hud.showToast('未识别到本游戏的房间二维码，请对准房主分享的二维码重试', 'warn', 3.4); return; }
-  const target: 'guest' | 'spectator' = link.role === 'spectator' ? 'spectator' : 'guest';
-  if (!net.modeRole) { enterFromRoomLink(link); return; }
-  if (attachRoomLinkToCurrent(link, target)) return;
-  hud.showToast('已在联机对局中，请先离开当前对局再扫码加入', 'warn', 3.6);
+  const route = planScannedTextRoute(text, net.modeRole, link);
+  if (route.kind === 'invalid' || route.kind === 'reject-busy') {
+    hud.showToast(route.toastText, 'warn', route.life);
+    return;
+  }
+  if (route.kind === 'enter-room') { enterFromRoomLink(route.link); return; }
+  if (attachRoomLinkToCurrent(route.link, route.target)) return;
+  const busy = scanAttachReject();
+  hud.showToast(busy.toastText, 'warn', busy.life);
 }
 
 /** 把扫到的房间坐标接到「已选角但未连接」的当前会话；不可接入返回 false。 */
@@ -2688,15 +2685,12 @@ async function netOffer(): Promise<void> {
 
 /** 房主构造自己的房间链接（含会话密钥与信令地址，放 #fragment，不上送服务器）。 */
 function buildMyRoomLink(role: RoomLinkRole): string | null {
-  if (!net.roomId || !net.roomSecret) return null;
-  try {
-    return encodeRoomLink(location.origin + location.pathname, {
-      v: 1, rid: net.roomId, sec: net.roomSecret,
-      g: net.matchSession?.gameIndex ?? 1, role,
-      ...(net.signalUrl ? { sig: net.signalUrl } : {}),
-      ...(flipRuntime?.requestedMode === 'flip' ? { mode: 'flip' as const } : {})
-    });
-  } catch (e) { return null; }
+  return buildRoomLinkPayload(location.origin + location.pathname, {
+    rid: net.roomId, sec: net.roomSecret,
+    g: net.matchSession?.gameIndex ?? 1, role,
+    sig: net.signalUrl,
+    mode: flipRuntime?.requestedMode === 'flip' ? 'flip' : undefined
+  });
 }
 
 /**
@@ -2728,30 +2722,22 @@ async function shareRoomLink(link: string): Promise<void> {
 function showQuickRoomPanel(role: RoomLinkRole, quick: boolean): void {
   net.roomShareRole = role === 'spectator' ? 'spectator' : 'guest';
   const link = buildMyRoomLink(role);
+  const plan = planQuickRoomPanel(role, quick, link, !!net.signalTransport);
   let qrDataUrl: string | null = null;
-  if (link) {
-    const linkObj: RoomLink | null = decodeRoomLink(link);
-    if (linkObj) {
-      const base = location.origin + location.pathname;
-      // 首选短链（可点开、约 105 字符、v6 内）；自定义 sig 压不成短码时降级完整链接。
-      const scanTarget = encodeRoomShortLink(base, linkObj) ?? link;
-      const qr = encodeQr(scanTarget);
-      if (qr) {
-        const svg = qrToSvg(qr);
-        qrDataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
-      }
+  if (plan.qrTarget) {
+    const qr = encodeQr(plan.qrTarget);
+    if (qr) {
+      const svg = qrToSvg(qr);
+      qrDataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
     }
   }
-  const isSpec = role === 'spectator';
   hud.setQuickRoom({
     visible: true,
     qrDataUrl,
     link,
-    role: isSpec ? 'spectator' : 'guest',
-    status: quick
-      ? (isSpec ? '观战链接已生成：对方扫码/点链接即自动进入只读观战' : '公共信令已开启：对方扫码/点链接即自动连接')
-      : (isSpec ? '离线观战链接：对方打开后把加入请求发给你，你贴回执即可观战' : '离线手动模式：对方扫码/点链接后仍需在浮层互贴对局码'),
-    quickEnabled: !net.signalTransport
+    role: plan.panelRole,
+    status: plan.statusText,
+    quickEnabled: plan.quickEnabled
   });
 }
 
@@ -2841,12 +2827,12 @@ function startPreflight(includeSignal: boolean): void {
     probeIce: probeIceForPreflight,
     probeSignal: includeSignal ? () => loadProbeResults() : undefined,
     onProgress: (checks) => {
-      if (round !== preflightRound) return;
+      if (!shouldApplyPreflightResult(round, preflightRound)) return;
       hud.setPreflight(checks, null);   // 逐项进度
     }
   });
   void report.then((r) => {
-    if (round !== preflightRound) return;
+    if (!shouldApplyPreflightResult(round, preflightRound)) return;
     hud.setPreflight(r.checks, { verdict: r.verdict, headline: r.headline, advice: r.advice });
     console.info(`[NET:preflight] ${r.verdict}：${r.headline}｜${r.checks.map(c => `${c.label}=${c.state}(${c.detail})`).join(' ')}`);
   });

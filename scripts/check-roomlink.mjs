@@ -12,6 +12,11 @@ import {
 } from '../src/net/roomLink.ts';
 import { encodeQr } from '../src/qr.ts';
 import { base64UrlToBytes } from '../src/net/bin.ts';
+import {
+  parseHashRoomLink, planRoomLinkEntry, planScannedTextRoute, scanAttachReject,
+  buildRoomLinkPayload, planQuickRoomPanel, shouldApplyPreflightResult,
+  planPreflightProgress
+} from '../src/net/roomEntryPolicy.ts';
 
 let pass = 0;
 function ok(name, fn) {
@@ -151,6 +156,169 @@ ok('扫码短链负样本：自定义 sig / 空 base → null', () => {
   const customSig = { v: ROOM_LINK_VERSION, rid, sec, g: 1, role: 'guest', sig: 'wss://custom.example/mqtt' };
   assert.equal(encodeRoomShortLink(base, customSig), null, '自定义信令地址压不成短码，应让调用方降级完整链接');
   assert.equal(encodeRoomShortLink('', { v: ROOM_LINK_VERSION, rid, sec, g: 1, role: 'guest' }), null);
+});
+
+// ── T-34：roomEntryPolicy 行为断言（≥5 正样本 + ≥4 注入式负样本）────────────
+// 判据口径：不扫描 main.ts 文本，直接对纯决策模块注入正/负输入与坏策略变体。
+const P = {
+  parseHashRoomLink, planRoomLinkEntry, planScannedTextRoute, scanAttachReject,
+  buildRoomLinkPayload, planQuickRoomPanel, shouldApplyPreflightResult, planPreflightProgress
+};
+const base = 'https://dev-chess.pages.dev/';
+const sig = SIGNAL_CODES.c;
+const hostLink = { v: ROOM_LINK_VERSION, rid, sec, g: 2, role: 'host', nick: '棋友', sig };
+const fullLink = encodeRoomLink(base, hostLink);
+const compact = encodeRoomCode(hostLink);
+const { nick: _compactNick, ...compactLink } = hostLink; // 紧凑码不含 nick
+const preventry = (role, modeRole) => P.planRoomLinkEntry({ ...hostLink, role }, modeRole);
+
+function assertHashParse(policy) {
+  const frag = fullLink.slice(fullLink.indexOf('#'));
+  assert.deepEqual(policy.parseHashRoomLink(frag), hostLink, 'direct #qin=<json> 必须解析');
+  assert.deepEqual(policy.parseHashRoomLink('#qin=' + compact), compactLink, '#qin=Q1 短链必须解析');
+  assert.deepEqual(policy.parseHashRoomLink('#code=' + compact), compactLink, '#code=Q1 紧凑码兜底必须解析');
+  assert.deepEqual(policy.parseHashRoomLink('#foo=1&code=' + compact), compactLink, '多段 fragment 兜底必须解析');
+  assert.deepEqual(policy.parseHashRoomLink('#foo&code=' + compact), compactLink, '无 = 段跳过，其余段仍可解析');
+  // 注入式坏输入：非法 fragment 一律 null，不静默放行
+  assert.equal(policy.parseHashRoomLink(''), null);
+  assert.equal(policy.parseHashRoomLink('#other=1'), null);
+  assert.equal(policy.parseHashRoomLink('#foo&bar=1'), null);
+  assert.equal(policy.parseHashRoomLink('#qin=notbase64!!'), null);
+  assert.equal(policy.parseHashRoomLink('#code=Q1garbage'), null);
+}
+
+function assertEntryPlan(policy) {
+  const signalEnter = policy.planRoomLinkEntry(hostLink, null);
+  assert.deepEqual(signalEnter, {
+    kind: 'enter', role: 'guest', how: '公共信令房间',
+    toastText: '已按链接进入对战（公共信令房间）', toastKind: 'info', life: 4,
+    startSignal: true, joinReady: false
+  }, '收到 host 链接必须派生 guest，有 sig 走公共信令');
+  const offlineSpec = policy.planRoomLinkEntry({ ...hostLink, role: 'spectator', sig: undefined }, null);
+  assert.deepEqual(offlineSpec, {
+    kind: 'enter', role: 'spectator', how: '离线房间',
+    toastText: '已按链接进入观战（离线房间）', toastKind: 'info', life: 4,
+    startSignal: false, joinReady: true
+  }, '无 sig 观战链接必须落 spectator-join-ready');
+  const offlineGuest = P.planRoomLinkEntry({ ...hostLink, role: 'guest', sig: undefined }, undefined);
+  assert.equal(offlineGuest.startSignal, false);
+  assert.equal(offlineGuest.joinReady, false);
+  assert.equal(offlineGuest.toastText, '已按链接进入对战（离线房间）');
+  // 注入式忙碌判据
+  assert.deepEqual(policy.planRoomLinkEntry(hostLink, 'guest'), {
+    kind: 'reject-busy', toastText: '已在联机对局中，请先离开再点开新房间链接', life: 4
+  });
+}
+
+function assertScanRoute(policy) {
+  assert.deepEqual(policy.planScannedTextRoute('不是二维码', null), {
+    kind: 'invalid', toastText: '未识别到本游戏的房间二维码，请对准房主分享的二维码重试', life: 3.4
+  });
+  assert.equal(policy.planScannedTextRoute('乱文本', null, null).kind, 'invalid', '注入坏解析结果必须判 invalid');
+  assert.deepEqual(policy.planScannedTextRoute(fullLink, null), { kind: 'enter-room', link: hostLink });
+  assert.deepEqual(policy.planScannedTextRoute(fullLink, 'guest'), {
+    kind: 'attach', link: hostLink, target: 'guest'
+  });
+  assert.deepEqual(policy.planScannedTextRoute(fullLink, 'spectator', { ...hostLink, role: 'spectator' }), {
+    kind: 'attach', link: { ...hostLink, role: 'spectator' }, target: 'spectator'
+  });
+  assert.deepEqual(policy.scanAttachReject(), {
+    kind: 'reject-busy', toastText: '已在联机对局中，请先离开当前对局再扫码加入', life: 3.6
+  });
+}
+
+function assertLinkPayload(policy) {
+  const withSig = policy.buildRoomLinkPayload(base, { rid, sec, g: 3, role: 'guest', sig, mode: 'flip' });
+  assert.ok(withSig);
+  assert.deepEqual(decodeRoomLink(withSig), { v: 1, rid, sec, g: 3, role: 'guest', sig, mode: 'flip' });
+  const offline = policy.buildRoomLinkPayload(base, { rid, sec, g: 1, role: 'spectator' });
+  assert.deepEqual(decodeRoomLink(offline), { v: 1, rid, sec, g: 1, role: 'spectator' });
+  // 注入式坏字段
+  assert.equal(policy.buildRoomLinkPayload(base, { rid: '', sec, g: 1, role: 'guest' }), null);
+  assert.equal(policy.buildRoomLinkPayload(base, { rid, sec: 'short', g: 1, role: 'guest' }), null);
+  const badSig = policy.buildRoomLinkPayload(base, { rid, sec, g: 1, role: 'guest', sig: 'http://insecure' });
+  assert.equal(decodeRoomLink(badSig)?.sig, undefined, '非 wss sig 不得落地');
+}
+
+function assertQuickPanel(policy) {
+  const quickGuest = policy.planQuickRoomPanel('guest', true, fullLink, true);
+  assert.equal(quickGuest.qrTarget, encodeRoomShortLink(base, hostLink), '首选短链供二维码');
+  assert.ok(quickGuest.qrTarget.startsWith(base + '#qin=Q1'));
+  assert.equal(quickGuest.statusText, '公共信令已开启：对方扫码/点链接即自动连接');
+  assert.equal(quickGuest.panelRole, 'guest');
+  assert.equal(quickGuest.quickEnabled, false, '已有信令 transport 时禁用快捷房间');
+  assert.equal(policy.planQuickRoomPanel('guest', true, fullLink, false).quickEnabled, true);
+  assert.equal(policy.planQuickRoomPanel('spectator', true, fullLink).statusText,
+    '观战链接已生成：对方扫码/点链接即自动进入只读观战');
+  assert.equal(policy.planQuickRoomPanel('spectator', false, fullLink).statusText,
+    '离线观战链接：对方打开后把加入请求发给你，你贴回执即可观战');
+  assert.equal(policy.planQuickRoomPanel('guest', false, fullLink).statusText,
+    '离线手动模式：对方扫码/点链接后仍需在浮层互贴对局码');
+  assert.equal(policy.planQuickRoomPanel('guest', false, fullLink).panelRole, 'guest');
+  assert.equal(policy.planQuickRoomPanel('spectator', false, fullLink).panelRole, 'spectator');
+  // 自定义 sig 压不成短码 → 降级完整链接；坏/空 link → null
+  const custom = encodeRoomLink(base, { ...hostLink, sig: 'wss://custom.example/mqtt' });
+  assert.equal(policy.planQuickRoomPanel('guest', true, custom).qrTarget, custom);
+  assert.equal(policy.planQuickRoomPanel('guest', true, null).qrTarget, null);
+  assert.equal(policy.planQuickRoomPanel('guest', true, 'https://x/#qin=bad').qrTarget, null);
+}
+
+function assertPreflightGuard(policy) {
+  const checks = [
+    { key: 'network', label: '网络', state: 'ok', detail: '原生 IPv6 就绪' },
+    { key: 'stun', label: 'STUN', state: 'ok', detail: '可达' }
+  ];
+  assert.equal(policy.shouldApplyPreflightResult(2, 2), true);
+  assert.equal(policy.shouldApplyPreflightResult(1, 2), false, '过期轮次必须丢弃');
+  assert.equal(policy.shouldApplyPreflightResult(3, 2), false);
+  assert.deepEqual(policy.planPreflightProgress(checks, 2, 2), checks);
+  assert.equal(policy.planPreflightProgress(checks, 1, 2), null, '过期进度回调必须丢弃');
+}
+
+function assertRoomEntryPolicy(policy) {
+  assertHashParse(policy);
+  assertEntryPlan(policy);
+  assertScanRoute(policy);
+  assertLinkPayload(policy);
+  assertQuickPanel(policy);
+  assertPreflightGuard(policy);
+}
+
+console.log('── T-34 roomEntryPolicy 纯决策门禁 ──');
+ok('T-34 正样本①：hash direct/#qin=/#code= 解析与非法 fragment 拒绝', () => assertHashParse(P));
+ok('T-34 正样本②：host 派生 guest、有 sig 信令 vs 无 sig 观战 join-ready、忙碌拒绝', () => assertEntryPlan(P));
+ok('T-34 正样本③：扫码 text 解析失败/新入房/已选角 attach/忙碌拒绝', () => assertScanRoute(P));
+ok('T-34 正样本④：房间链接 payload 字段录制等价与坏字段兜底', () => assertLinkPayload(P));
+ok('T-34 正样本⑤：quickRoom 短链与 4 条状态文案', () => assertQuickPanel(P));
+ok('T-34 正样本⑥：预检过期轮次守卫', () => assertPreflightGuard(P));
+ok('T-34 正样本⑦：完整判据集合通过', () => assertRoomEntryPolicy(P));
+
+// 注入式负样本：把坏策略塞进同一判据函数，证明门禁报警（而非漏放）
+ok('T-34 注入负样本①：坏策略忽略忙碌门禁必须报警', () => {
+  const bad = { ...P, planRoomLinkEntry: (link, role) => P.planRoomLinkEntry(link, role ? null : role) };
+  assert.throws(() => assertRoomEntryPolicy(bad), /reject-busy/);
+});
+ok('T-34 注入负样本②：坏策略把 host 链接保留 host 角色必须报警', () => {
+  const bad = { ...P, planRoomLinkEntry: (link, role) =>
+    role ? P.planRoomLinkEntry(link, role) : { ...P.planRoomLinkEntry(link, role), role: link.role } };
+  assert.throws(() => assertRoomEntryPolicy(bad), /guest/);
+});
+ok('T-34 注入负样本③：坏策略对非法扫码文本仍放行必须报警', () => {
+  const bad = { ...P, planScannedTextRoute: (text, role, parsed) =>
+    parsed ? P.planScannedTextRoute(text, role, parsed) : { kind: 'enter-room', link: hostLink } };
+  assert.throws(() => assertRoomEntryPolicy(bad), /invalid/);
+});
+ok('T-34 注入负样本④：坏策略 quickRoom 篡改状态文案必须报警', () => {
+  const bad = { ...P, planQuickRoomPanel: (...a) => ({ ...P.planQuickRoomPanel(...a), statusText: '错文案' }) };
+  assert.throws(() => assertRoomEntryPolicy(bad), /公共信令已开启/);
+});
+ok('T-34 注入负样本⑤：坏策略预检轮次守卫恒真必须报警', () => {
+  const bad = { ...P, shouldApplyPreflightResult: () => true, planPreflightProgress: (checks) => checks };
+  assert.throws(() => assertRoomEntryPolicy(bad), /false/);
+});
+ok('T-34 注入负样本⑥：坏策略 payload 补默认 rid 漏检空字段必须报警', () => {
+  const bad = { ...P, buildRoomLinkPayload: (b, f) => P.buildRoomLinkPayload(b, { ...f, rid: f.rid || rid }) };
+  assert.throws(() => assertRoomEntryPolicy(bad), /null/);
 });
 
 console.log(`\n✓ check-roomlink 通过：${pass} passed`);
