@@ -14,10 +14,20 @@ import {
 } from './quality.ts';
 import { allowWebgpuByDevice, allowWebgpuForRenderer } from './gpuPolicy.ts';
 import { prefersReducedMotion } from './motionPrefs.ts';
+import {
+  SHADOW_DIST_ON, SHADOW_DIST_OFF, SHADOW_ON_REF_FACTOR, SHADOW_OFF_REF_FACTOR,
+  SHADOW_DIST_INTERVAL, SHADOW_IDLE_HZ, SHADOW_LIGHT_KEYS,
+  shadowDistanceThresholds, decideShadowLod, isDistanceLodDue, planShadowUpdate,
+  initShadowAutoUpdatePolicy, shadowRecoveryPolicy, markShadowNeedsUpdatePolicy,
+  shouldAllowShadowEnable, shouldEvaluateLodAtBoot
+} from './shadowScheduler.ts';
 
 // 窄屏 fixed 视图自适应（QIN-UI-FIX-MOBILE-CAM）：
 // 方案与常量定义在 followCamera.js（相机 fit 逻辑同源、Node 可测），此处再导出以保持 API。
 export { FIXED_VIEW_FIT, computeFixedViewFitRadius };
+// 阴影调度常量再导出以保持 API；真源与纯判定见 ./shadowScheduler.ts（B9b + B7a）。
+export { SHADOW_DIST_ON, SHADOW_DIST_OFF, SHADOW_ON_REF_FACTOR, SHADOW_OFF_REF_FACTOR,
+         SHADOW_DIST_INTERVAL, SHADOW_IDLE_HZ };
 
 /** 视角预设（球坐标，相对 controls.target） */
 export const VIEW_PRESETS = {
@@ -98,63 +108,14 @@ function qualityOverride(): string | null {
 
 
 // ---------------------------------------------------------------------------
-// L4a · 距离阴影节流（相机距离 → 棋子 castShadow；L4b 几何 LOD 联动读 farView）
+// L4a / L6 · 阴影调度纯策略见 ./shadowScheduler.ts（B9b + B7a 抽离）
 // ---------------------------------------------------------------------------
-// 节流 0.25s；≤ onDist 近景开阴影、> offDist 远景关阴影，onDist~offDist 之间为迟滞带（防推拉抖动）。
-//
-// 🔴 P0 修复（默认视野零 caster / 棋子悬浮）：原稿把 ON/OFF 当**绝对世界距离**（ON=7.0 / OFF=12.0）。
-// 默认预设 radius=13.6（窄屏 fitted 更大，最高 FIXED_VIEW_FIT.maxR=30）恒 > 12 ⇒
-// _evaluateDistanceLod() 一律置 _pieceShadowsOn=false ⇒ 默认视野全盘无投影。
-// 仅把绝对 OFF 抬到 18 只能救桌面：390×844 竖屏 fitted≈28.79 仍 > 18 ⇒ 移动端同病复发。
-// 故阈值改为**相对「当前视角预设在当前 aspect/朝向下的 fitted 半径」**，绝对常量仅作兜底下限：
-//   rawOn   = max(SHADOW_DIST_ON,       ref × SHADOW_ON_REF_FACTOR)
-//   rawOff  = max(SHADOW_DIST_OFF, ref × SHADOW_OFF_REF_FACTOR, rawOn + 0.5)
-//   offDist = min(FIXED_VIEW_FIT.maxR - 0.5, rawOff)   // 先留迟滞带再封顶，远视角仍可关
-//   onDist  = min(rawOn, offDist - 0.1)
-// ⇒ 默认视野（含窄屏 fitted）必然 ≤ offDist ⇒ caster>0；仅主动拉远超出默认取景才关闭。
-// ON 绝对下限仍取 7.0：原稿 6.0 在 OrbitControls.minDistance=6.5 下永不可达（历史勘误留痕）。
-// 常量均导出，便于真机/美术调参；按需更新（ADR 66）三态策略完全不变。
-export const SHADOW_DIST_ON = 7.0;          // 绝对下限：onDist 的下界（近景开阴影）
-export const SHADOW_DIST_OFF = 12.0;        // 绝对下限：offDist 的下界（远景关阴影；非固定阈值）
-// ON 系数必须 >1：若 <1，从远视角回到**默认半径本身**会落进迟滞带而保持关闭 ——
-// 即「R 复位 / flipView 后默认视野又不投影」，正是本次 P0 缺陷的复现路径。+2% 兼作浮点容差。
-export const SHADOW_ON_REF_FACTOR = 1.02;   // ≤默认取景 102% 距离 → 重开阴影（迟滞下沿）
-export const SHADOW_OFF_REF_FACTOR = 1.25;  // >默认取景 125% 距离 → 关阴影（迟滞上沿）
-export const SHADOW_DIST_INTERVAL = 0.25;   // update 节流周期（秒）
-
-// ---------------------------------------------------------------------------
-// L6 · 阴影按需更新（双后端）—— ADR 见 docs/fight/66-阴影按需更新双后端ADR.md
-// ---------------------------------------------------------------------------
-// 三态策略（ADR §0.3）：
-//   ① 无 caster（全局阴影关 / 棋子全 castShadow=false / 无投射物）→ **完全跳过** shadow pass。
-//      P0 修复后默认视野 ref=13.6（窄屏更大）≤ offDist ⇒ caster=1（整盘哨兵）⇒ 不再走此态。
-//      本态只在**主动拉远**超过 offDist、或弱机 H5 初始关阴影时出现：boardMesh 全 false、
-//      effects 不投影 ⇒ 阴影贴图本就没有任何 caster，跳过它零视觉差异，仍是省带宽的主收益。
-//   ② 有 caster + 真实运动（走子/吃子/演出/投射物/质量档/resize/重建）→ 立即 invalidate。
-//   ③ 有 caster + 仅待机微动 → 按 SHADOW_IDLE_HZ 节流。
-//      ⚠ 前提勘误：本作棋子**每帧**都有待机微动（animator.ts:648/679，IDLE_BASE_GAIN=0.25），
-//      阴影几何每帧都在变 ⇒ 不能「只在离散事件更新」（会僵在旧位置）。但待机角速度极慢
-//      （≤0.078 rad/s），15Hz 间隔内位移 ≈0.18 texel @2048²，肉眼不可辨。
-//
-// 🔴 双后端控制面不同（r185 实测）：
-//   WebGL ：renderer.shadowMap.autoUpdate / .needsUpdate（three.module.js:9135/9137/9146/9418）
-//   WebGPU：**per-light** light.shadow.autoUpdate / .needsUpdate（three.webgpu.js:45484/45504）
-//           —— WebGPU 的 renderer.shadowMap 只是 `{enabled,transmitted,type}` 纯配置对象
-//           （three.webgpu.js:59884），写它的 autoUpdate 是**静默无效**的。
-// ---------------------------------------------------------------------------
-
-/**
- * 待机微动期间的阴影更新频率（Hz）。调 60 等价于「有 caster 时逐帧」。
- *
- * 🔴 15Hz 被**实测否决**：正弦振荡的峰值角速度是 A·2π/T（不是 A/T）。以最陡兵种
- * N（amp=0.175 rad，loop=4.0s）＋ 最保守力臂 0.6 计：
- *   ω = 0.175·2π/4.0 = 0.275 rad/s → 一个 66.7ms 间隔内角位移 0.0183 rad
- *   → 位移 0.0110 世界单位 → **1.25 texel @2048²**（> 1 texel，可能被看出）。
- * 取 30Hz：间隔 33.3ms → 同条件 **0.63 texel**（亚纹素，PCF radius=1.6 进一步柔化）。
- * 代价：待机期阴影 pass 由 60 次/秒降到 30 次/秒（省 50%），仍满足「无 caster 时省 100%」的主收益。
- */
-export const SHADOW_IDLE_HZ = 30;
-const SHADOW_IDLE_INTERVAL = 1 / SHADOW_IDLE_HZ;
+// P0 历史勘误留痕：原稿把 ON/OFF 当绝对世界距离（ON=7 / OFF=12），默认 radius=13.6
+// （窄屏 fitted≈28.79，封顶 maxR=30）恒 > 12 ⇒ 默认视野零 caster、棋子悬浮。
+// 现阈值相对「当前视角 fitted 半径」推导并受 maxR-0.5 封顶；按需更新三态与双后端
+// 控制面策略（ADR 66：无 caster 跳过 / dirty 立即更新 / 待机 30Hz 节流；
+// WebGL 全局 shadowMap vs WebGPU per-light）全部由 shadowScheduler.ts 单一真源承载，
+// 本文件只保留薄壳委托：THREE 状态写入、计数与调用时机。
 
 /** 是否为「按需更新」新路径（?shadowAuto=1 回滚为旧的逐帧更新）。 */
 function shadowOnDemandEnabled(): boolean {
@@ -471,7 +432,7 @@ export class SceneSystem {
     this._initShadowAutoUpdate();
     // P0：首帧即按默认视野落一次 LOD，不等 0.25s 节流窗口 ——
     // 否则 boot 后约 250ms 内 _pieceShadowsOn=null、caster=0，观众仍看到棋子悬浮。
-    this._evaluateDistanceLod();
+    if (shouldEvaluateLodAtBoot()) this._evaluateDistanceLod();
 
     // —— resize ——
     this._onResize = this.resize.bind(this);
@@ -486,34 +447,41 @@ export class SceneSystem {
   /** 当前真正 castShadow 的灯（WebGPU 的 per-light 控制面需要它）。 */
   _shadowCastingLights(): any[] {
     const out: any[] = [];
-    for (const k of ['keyLight', 'fillLight', 'headLight', 'rimLight', 'underLight', 'bottomLightR', 'bottomLightB']) {
+    for (const k of SHADOW_LIGHT_KEYS) {
       const l = (this as any)[k];
       if (l && l.castShadow && l.shadow) out.push(l);
     }
     return out;
   }
 
+  /** 统一关闭投影控制面（WebGPU 初态 / 自愈兜底共用）。 */
+  _disableShadowProjection(): void {
+    if (this.renderer && this.renderer.shadowMap) this.renderer.shadowMap.enabled = false;
+    for (const k of SHADOW_LIGHT_KEYS) {
+      const l = (this as any)[k];
+      if (l) {
+        l.castShadow = false;
+        if (l.shadow) { l.shadow.needsUpdate = false; l.shadow.autoUpdate = false; }
+      }
+    }
+  }
+
   /**
    * 初始化：把 autoUpdate 关成 false，进入「默认冻结 + 显式唤醒」基线。
    * 🔴 WebGPU 的 renderer.shadowMap 是纯配置对象（无 autoUpdate 语义），必须逐灯设。
+   * 后端判定委托 shadowScheduler.initShadowAutoUpdatePolicy。
    */
   _initShadowAutoUpdate(): void {
     if (!this._shadowOnDemand) return;   // 回滚模式：保留 three 默认 autoUpdate=true
     try {
-      if (this.backend === 'webgpu') {
+      const action = initShadowAutoUpdatePolicy(this.backend, this._shadowOnDemand);
+      if (action === 'disable-webgpu') {
         // 🔴 WebGPU r185 阴影目标在切档/切玩法/下一局后可能出现 depthTexture=null，
         //    每帧 updateShadow 抛异常 ⇒ 主循环跳过 render，DOM 正常而棋盘永久冻结。
         //    WebGPU 后端彻底禁用阴影（casters=0 ⇒ shadow pass 整体跳过），
         //    WebGL 仍保持完整阴影；保留 per-light 分支供策略与门禁校验。
-        if (this.renderer && this.renderer.shadowMap) this.renderer.shadowMap.enabled = false;
-        for (const k of ['keyLight', 'fillLight', 'headLight', 'rimLight', 'underLight', 'bottomLightR', 'bottomLightB']) {
-          const l = (this as any)[k];
-          if (l) {
-            l.castShadow = false;
-            if (l.shadow) { l.shadow.autoUpdate = false; l.shadow.needsUpdate = false; }
-          }
-        }
-      } else {
+        this._disableShadowProjection();
+      } else if (action === 'freeze-webgl') {
         this.renderer.shadowMap.autoUpdate = false;
         this.renderer.shadowMap.needsUpdate = true;
       }
@@ -535,14 +503,7 @@ export class SceneSystem {
     const first = !this._shadowRecoveryDone;
     this._shadowRecoveryDone = true;
     this._shadowOnDemand = false;
-    if (this.renderer && this.renderer.shadowMap) this.renderer.shadowMap.enabled = false;
-    for (const k of ['keyLight', 'fillLight', 'headLight', 'rimLight', 'underLight', 'bottomLightR', 'bottomLightB']) {
-      const l = (this as any)[k];
-      if (l) {
-        l.castShadow = false;
-        if (l.shadow) { l.shadow.needsUpdate = false; l.shadow.autoUpdate = false; }
-      }
-    }
+    if (shadowRecoveryPolicy() === 'disable-webgpu') this._disableShadowProjection();
     if (first) console.warn('[RENDER:scene] 阴影渲染目标失效，已关闭阴影投影以保住画面渲染');
   }
 
@@ -579,9 +540,9 @@ export class SceneSystem {
     return n;
   }
 
-  /** 把「需要更新」写进对应后端的控制面。唯一的后端分支点（ADR §1.2）。 */
+  /** 把「需要更新」写进对应后端的控制面。后端分支委托 shadowScheduler.markShadowNeedsUpdatePolicy。 */
   _markShadowNeedsUpdate(): void {
-    if (this.backend === 'webgpu') {
+    if (markShadowNeedsUpdatePolicy(this.backend) === 'per-light') {
       const lights = this._shadowCastingLights();
       for (let i = 0; i < lights.length; i++) {
         lights[i].shadow.autoUpdate = false;
@@ -595,7 +556,7 @@ export class SceneSystem {
 
   /**
    * 策略入口：每帧 render() 前调用一次（ADR §1.2）。
-   * 三态：无 caster → 跳过；有 caster 且 dirty/运动 → 更新；有 caster 仅待机 → 节流。
+   * 三态判定委托 shadowScheduler.planShadowUpdate；本薄壳只维护计数与 three 控制面写入。
    */
   _applyShadowPolicy(dt: number): void {
     if (!this._shadowOnDemand) return;   // 回滚：交给 three 默认 autoUpdate
@@ -610,24 +571,22 @@ export class SceneSystem {
       this._shadowInvalidations['caster-set-change'] = (this._shadowInvalidations['caster-set-change'] || 0) + 1;
     }
 
-    if (casters === 0) {
+    const plan = planShadowUpdate({
+      casters, dirty: this._shadowDirty, idleTimer: this._shadowIdleTimer, dt
+    });
+    this._shadowIdleTimer = plan.nextIdleTimer;
+
+    if (plan.action === 'skip-no-casters') {
       // ① 无 caster：跳过整趟 shadow pass（仅远视角 > offDist / 全局关阴影时出现，零视觉差异）
       this._shadowDirty = false;
       this._shadowSkips++;
       return;
     }
-
-    // ③ 待机节流：有 caster 时也至少按 SHADOW_IDLE_HZ 唤醒，兼作「漏触发」兜底
-    //    （即使某个离散事件忘了 invalidate，最迟 66.7ms 后阴影也会自行追上）
-    this._shadowIdleTimer += dt;
-    const idleDue = this._shadowIdleTimer >= SHADOW_IDLE_INTERVAL;
-
-    // ② 真实运动（动画/选中/复盘 seek）由 setInteractionBusy 触发 dirty，见该方法
-    if (this._shadowDirty || idleDue) {
+    if (plan.action === 'update') {
+      // ② dirty（真实运动）/ ③ 待机 30Hz 到期：写控制面并计数
       this._markShadowNeedsUpdate();
       this._shadowUpdates++;
       this._shadowDirty = false;
-      if (idleDue) this._shadowIdleTimer = 0;
     } else {
       this._shadowSkips++;
     }
@@ -1107,7 +1066,7 @@ export class SceneSystem {
     // 🔴 WebGPU 后端与已自愈会话永不重开投影：切档 / 重开 / 下一局 / 切玩法
     //    都会走这里，任何一次把 keyLight.castShadow 翻回 true 都会让 depthTexture
     //    异常复现并冻结房主端画面。
-    const allow = !!on && this.backend !== 'webgpu' && !this._shadowRecoveryDone;
+    const allow = shouldAllowShadowEnable(on, this.backend, this._shadowRecoveryDone);
     this.renderer.shadowMap.enabled = allow;
     this.keyLight.castShadow = allow;
     this.scene.traverse((o: any) => { if (o.isMesh && o.material) o.material.needsUpdate = true; });
@@ -1129,33 +1088,24 @@ export class SceneSystem {
   _updateDistanceLod(dt: number): void {
     if (!this._shadowDistEnabled || this._interactionBusy) return;
     this._shadowDistTimer += dt;
-    if (this._shadowDistTimer < SHADOW_DIST_INTERVAL) return;
+    if (!isDistanceLodDue(this._shadowDistTimer)) return;
     this._shadowDistTimer = 0;
     this._evaluateDistanceLod();
   }
 
   /**
-   * 当前视角的有效阴影距离阈值（P0 修复：默认视野必开，主动拉远才关）。
-   *
-   * ref = 当前视角预设（red/black/top/topBlack）在**当前 aspect / 相机朝向**下的 fitted 半径：
+   * 当前视角的有效阴影距离阈值：由当前视角 fitted 半径注入 shadowDistanceThresholds。
+   * ref = 当前视角预设在**当前 aspect / 相机朝向**下的 fitted 半径：
    * 桌面宽屏 = 预设 baseRadius；窄屏 = 全盘入框所需半径（≤ FIXED_VIEW_FIT.maxR）。
-   * 用 ref 做锚点而非写死绝对米数，才能让「默认视野」在桌面与 390×844 竖屏都产生 caster。
-   * offDist 额外封顶 maxR-0.5：即使窄屏 fitted 逼近 30，也保留一段可关闭区间。
    */
   _shadowDistanceThresholds(): { on: number; off: number } {
     const preset = (VIEW_PRESETS as Record<string, { radius: number }>)[this.currentView] || VIEW_PRESETS.red;
     const ref = this._fittedRadius(preset.radius);
-    const cap = FIXED_VIEW_FIT.maxR - 0.5;
-    const rawOn = Math.max(SHADOW_DIST_ON, ref * SHADOW_ON_REF_FACTOR);
-    const rawOff = Math.max(SHADOW_DIST_OFF, ref * SHADOW_OFF_REF_FACTOR, rawOn + 0.5);
-    // 先算迟滞带、后封顶：封顶不会被「至少 0.5 单位」反超，窄屏拉到 maxDistance 仍能关阴影
-    const off = Math.min(cap, rawOff);
-    const on = Math.min(rawOn, off - 0.1);
-    return { on, off };
+    return shadowDistanceThresholds(ref, FIXED_VIEW_FIT.maxR);
   }
 
   /**
-   * 按相机→target 距离评估（阈值由 _shadowDistanceThresholds 按当前视角 fitted 半径推导）：
+   * 按相机→target 距离评估（纯判定委托 shadowScheduler.decideShadowLod）：
    *   ≤ onDist  → 近景：棋子 castShadow=true、farView=false（高模）
    *   > offDist → 远景：棋子 castShadow=false、farView=true（低模）
    *   onDist~offDist 迟滞带 → 保持现状（防推拉抖动）。
@@ -1164,11 +1114,8 @@ export class SceneSystem {
    */
   _evaluateDistanceLod(): void {
     const dist = this.camera.position.distanceTo(this.controls.target);
-    const { on: onDist, off: offDist } = this._shadowDistanceThresholds();
-    let on = this._pieceShadowsOn;
-    if (dist <= onDist) on = true;
-    else if (dist > offDist) on = false;
-    if (on == null) on = true;   // 迟滞带首次评估兜底：按默认视野语义开
+    const th = this._shadowDistanceThresholds();
+    const on = decideShadowLod(dist, th, this._pieceShadowsOn);
     this._farView = !on;
     if (on !== this._pieceShadowsOn) {
       this._pieceShadowsOn = on;

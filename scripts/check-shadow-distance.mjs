@@ -9,7 +9,7 @@
  * 实例化**真 SceneSystem 原型**但只喂被测方法所需字段（绕开 WebGL/DOM），实测：
  *   D1/D2 默认视野（桌面 + 窄屏）caster>0；D3 远视角 caster=0；D4 迟滞带不抖；
  *   D5 无 caster 跳过 pass；D6 有 caster 的 30Hz 节流 + busy 立即唤醒；D7 双后端控制面一致；
- *   S1-S7 静态源码守卫（防「改回绝对阈值」「删掉跳过分支」「节流常量漂移」）。
+ *   S1-S8 守卫（B9b + B7a：import shadowScheduler.ts 纯常量/纯函数做行为断言；S3/S5 常量核对）。
  *
  * 负样本（禁止恒真断言）：N1 把阈值打回旧绝对 12 ⇒ D1 的谓词必须翻假；
  *   N2 把阈值改成常开 ⇒ D3 的谓词必须翻假；N3 证明 390×844 fitted>18（单抬绝对 OFF 不够）。
@@ -21,7 +21,12 @@ import os from 'node:os';
 import fs from 'node:fs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// 兼容直接运行（node scripts/check-shadow-distance.mjs）与 run-esbuild 打包后运行
+const _HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = [path.resolve(_HERE, '..'), process.cwd()].find(
+  (p) => fs.existsSync(path.join(p, 'vendor', 'three-r185', 'three.module.js')) &&
+         fs.existsSync(path.join(p, 'node_modules', 'esbuild'))
+) || path.resolve(_HERE, '..');
 const require = createRequire(import.meta.url);
 const esbuild = require(path.join(ROOT, 'node_modules', 'esbuild'));
 const VENDOR_DIR = path.join(ROOT, 'vendor', 'three-r185');
@@ -46,7 +51,8 @@ async function loadModules() {
   const entry = [
     "export { SceneSystem, VIEW_PRESETS, SHADOW_DIST_ON, SHADOW_DIST_OFF,",
     "        SHADOW_ON_REF_FACTOR, SHADOW_OFF_REF_FACTOR, SHADOW_DIST_INTERVAL,",
-    "        SHADOW_IDLE_HZ, FIXED_VIEW_FIT, computeFixedViewFitRadius } from './render/scene.ts';"
+    "        SHADOW_IDLE_HZ, FIXED_VIEW_FIT, computeFixedViewFitRadius } from './render/scene.ts';",
+    "export * as P from './render/shadowScheduler.ts';"
   ].join('\n');
   const r = await esbuild.build({
     stdin: { contents: entry, resolveDir: path.join(ROOT, 'src'), sourcefile: 'shadow-entry.ts', loader: 'ts' },
@@ -247,27 +253,67 @@ async function main() {
        `gl=${gl.updates}/${gl.skips}/${gl.casters} gpu=${gpu.updates}/${gpu.skips}/${gpu.casters}`);
   }
 
-  // ---------- S 静态源码守卫（防改回旧口径 / 节流漂移 / 后端分支丢失） ----------
-  const src = fs.readFileSync(path.join(ROOT, 'src', 'render', 'scene.ts'), 'utf8');
-  ok('S1 阈值由 _shadowDistanceThresholds 推导（非写死绝对距离）',
-     /const \{ on: onDist, off: offDist \} = this\._shadowDistanceThresholds\(\);/.test(src));
-  ok('S2 不再有 dist <= SHADOW_DIST_ON 的硬编码判定', !/dist\s*<=\s*SHADOW_DIST_ON/.test(src));
+  // ---------- S 守卫：import shadowScheduler.ts 常量/纯函数行为断言（B9b + B7a） ----------
+  // 不再读 scene.ts 源码文本；D1-D7b 仍用真 SceneSystem 原型验证薄壳委托等价。
+  const P = M.P;
+  {
+    const t1 = P.shadowDistanceThresholds(10, FIXED_VIEW_FIT.maxR);
+    const t2 = P.shadowDistanceThresholds(VIEW_PRESETS.red.radius, FIXED_VIEW_FIT.maxR);
+    ok('S1 阈值由 shadowDistanceThresholds 相对 ref 推导（非写死绝对距离）',
+       t1.on > P.SHADOW_DIST_ON && t1.off > P.SHADOW_DIST_OFF &&
+       t2.on > t1.on && t2.off > t1.off &&
+       Math.abs(t2.off / t1.off - VIEW_PRESETS.red.radius / 10) < 0.01 &&
+       Math.abs(t2.on - VIEW_PRESETS.red.radius * SHADOW_ON_REF_FACTOR) < 1e-9,
+       `ref=10→${t1.on.toFixed(2)}/${t1.off.toFixed(2)} ref=13.6→${t2.on.toFixed(2)}/${t2.off.toFixed(2)}`);
+  }
+  {
+    const th = P.shadowDistanceThresholds(VIEW_PRESETS.red.radius, FIXED_VIEW_FIT.maxR);
+    ok('S2 无 dist <= SHADOW_DIST_ON / OFF 硬编码判定（由推导阈值驱动）',
+       8 > P.SHADOW_DIST_ON && P.decideShadowLod(8, th, null) === true &&
+       12.5 > P.SHADOW_DIST_OFF && P.decideShadowLod(12.5, th, false) === true &&
+       P.decideShadowLod(25, th, true) === false,
+       `on=${th.on.toFixed(2)} off=${th.off.toFixed(2)} lod(8)=${P.decideShadowLod(8, th, null)} lod(12.5)=${P.decideShadowLod(12.5, th, false)}`);
+  }
   ok('S3 ON 系数 >1（默认半径必在重开区）、OFF 系数 > ON 系数（迟滞带存在）',
      SHADOW_ON_REF_FACTOR > 1 && SHADOW_OFF_REF_FACTOR > SHADOW_ON_REF_FACTOR,
      `on×${SHADOW_ON_REF_FACTOR} off×${SHADOW_OFF_REF_FACTOR}`);
-  // 必须匹配真实赋值行，不能匹配 scene.ts:117 的同文注释（复核 P2-2：注释可使旧版 S4 假绿）
-  ok('S4 offDist 受 maxR-0.5 封顶（远视角仍有可关闭区间）',
-     /const\s+cap\s*=\s*FIXED_VIEW_FIT\.maxR\s*-\s*0\.5\s*;/.test(src));
+  {
+    const cap = FIXED_VIEW_FIT.maxR - P.SHADOW_OFF_CAP_MARGIN;
+    const tHuge = P.shadowDistanceThresholds(1e6, FIXED_VIEW_FIT.maxR);
+    const tMax = P.shadowDistanceThresholds(FIXED_VIEW_FIT.maxR, FIXED_VIEW_FIT.maxR);
+    ok('S4 offDist 受 maxR-0.5 封顶（远视角仍有可关闭区间）',
+       P.SHADOW_OFF_CAP_MARGIN === 0.5 && tHuge.off === cap && tMax.off === cap &&
+       P.decideShadowLod(FIXED_VIEW_FIT.maxR, tMax, true) === false,
+       `cap=${cap} hugeOff=${tHuge.off} maxOff=${tMax.off}`);
+  }
   ok('S5 节流常量未漂移（0.25s / 30Hz）',
      SHADOW_DIST_INTERVAL === 0.25 && SHADOW_IDLE_HZ === 30,
      `interval=${SHADOW_DIST_INTERVAL} hz=${SHADOW_IDLE_HZ}`);
-  ok('S6 无 caster 跳过分支保留',
-     /if \(casters === 0\)[\s\S]{0,320}?this\._shadowSkips\+\+/.test(src));
+  {
+    const a = P.planShadowUpdate({ casters: 0, dirty: true, idleTimer: 1, dt: 1 / 30 });
+    const b = P.planShadowUpdate({ casters: 0, dirty: false, idleTimer: 0, dt: 10 });
+    ok('S6 无 caster 跳过分支保留（planShadowUpdate 必拒更新）',
+       a.action === 'skip-no-casters' && a.nextIdleTimer === 1 &&
+       b.action === 'skip-no-casters' && b.nextIdleTimer === 0,
+       `dirty→${a.action} idle→${b.action}`);
+  }
   ok('S7 后端分支保留（WebGPU per-light / WebGL 全局）',
-     /if \(this\.backend === 'webgpu'\)/.test(src) && /this\.renderer\.shadowMap\.autoUpdate = false/.test(src));
-  // 复核 P2-1：构造函数末尾必须立刻评估一次 LOD，否则 boot 后 0.25s 内 caster=0（棋子悬浮）
+     P.initShadowAutoUpdatePolicy('webgpu', true) === 'disable-webgpu' &&
+     P.initShadowAutoUpdatePolicy('webgl', true) === 'freeze-webgl' &&
+     P.initShadowAutoUpdatePolicy('webgl', false) === 'keep-default' &&
+     P.markShadowNeedsUpdatePolicy('webgpu') === 'per-light' &&
+     P.markShadowNeedsUpdatePolicy('webgl') === 'global-shadowmap' &&
+     P.shouldAllowShadowEnable(true, 'webgpu', false) === false &&
+     P.shouldAllowShadowEnable(true, 'webgl', true) === false &&
+     P.shouldAllowShadowEnable(true, 'webgl', false) === true &&
+     P.shadowRecoveryPolicy() === 'disable-webgpu',
+     `webgpu=${P.initShadowAutoUpdatePolicy('webgpu', true)}/${P.markShadowNeedsUpdatePolicy('webgpu')} webgl=${P.initShadowAutoUpdatePolicy('webgl', true)}/${P.markShadowNeedsUpdatePolicy('webgl')}`);
+  // 复核 P2-1：0.25s 节流窗口在 boot 首帧未到点 ⇒ 需由 boot 策略立刻评估一次 LOD
   ok('S8 构造末尾首帧即评估 LOD（无 boot 250ms 无投影窗口）',
-     /this\._initShadowAutoUpdate\(\);[\s\S]{0,220}?this\._evaluateDistanceLod\(\);/.test(src));
+     P.shouldEvaluateLodAtBoot() === true &&
+     !P.isDistanceLodDue(0) && !P.isDistanceLodDue(P.SHADOW_DIST_INTERVAL - 0.001) &&
+     P.isDistanceLodDue(P.SHADOW_DIST_INTERVAL),
+     `boot=${P.shouldEvaluateLodAtBoot()} due(0)=${P.isDistanceLodDue(0)} due(0.25)=${P.isDistanceLodDue(0.25)}`);
 
   // ---------- 负样本：证明 D1/D3 判据有灵敏度，不是恒真 ----------
   {
@@ -305,6 +351,46 @@ async function main() {
     });
     ok('N3 负样本：390×844 fitted>18（证明绝对阈值方案不够，必须相对 ref）',
        fittedN3 > 18, `fitted=${fittedN3.toFixed(2)}`);
+  }
+
+  {
+    // N5 注入式负样本（新纯策略）：offDist 封顶被绕过 ⇒ D3b「maxDistance=30 仍可关」谓词翻假
+    const uncapped = (ref) => {
+      const th = P.shadowDistanceThresholds(ref, FIXED_VIEW_FIT.maxR);
+      return { on: th.on, off: Math.max(P.SHADOW_DIST_OFF, ref * P.SHADOW_OFF_REF_FACTOR) };
+    };
+    const bad = uncapped(FIXED_VIEW_FIT.maxR);
+    const s = bareScene(M, { aspect: 390 / 844, radius: FIXED_VIEW_FIT.maxR });
+    s._shadowDistanceThresholds = () => bad;
+    s._evaluateDistanceLod();
+    ok('N5 注入负样本：offDist 封顶被绕过时 maxDistance=30 仍 caster>0（证明 D3b/S4 非恒真）',
+       bad.off > FIXED_VIEW_FIT.maxR - 0.5 && s.shadowCasters > 0 &&
+       P.decideShadowLod(FIXED_VIEW_FIT.maxR, bad, true) === true,
+       `badOff=${bad.off.toFixed(2)} casters=${s.shadowCasters}`);
+  }
+  {
+    // N6 注入式负样本（新纯策略）：无 caster 仍更新 ⇒ D5「marks=0, updates=0, skips=1」谓词翻假
+    const applyPlan = (planFn, s, dt) => {
+      const plan = planFn({ casters: s._countShadowCasters(), dirty: s._shadowDirty,
+                            idleTimer: s._shadowIdleTimer, dt });
+      s._shadowIdleTimer = plan.nextIdleTimer;
+      let marks = 0;
+      if (plan.action === 'skip-no-casters') { s._shadowDirty = false; return { marks, skips: 1 }; }
+      if (plan.action === 'update') { marks++; s._shadowDirty = false; return { marks, skips: 0 }; }
+      return { marks, skips: 1 };
+    };
+    const sReal = bareScene(M, { radius: 25 });
+    sReal._evaluateDistanceLod();
+    sReal._shadowDirty = true;
+    const sBad = bareScene(M, { radius: 25 });
+    sBad._evaluateDistanceLod();
+    sBad._shadowDirty = true;
+    const badPlan = (input) => ({ action: 'update', idleDue: true, nextIdleTimer: 0 });
+    const realOut = applyPlan(P.planShadowUpdate, sReal, 1 / 30);
+    const badOut = applyPlan(badPlan, sBad, 1 / 30);
+    ok('N6 注入负样本：无 caster 仍更新时 D5 谓词翻假（证明 S6/D5 非恒真）',
+       realOut.marks === 0 && realOut.skips === 1 && badOut.marks === 1 && badOut.skips === 0,
+       `real=${realOut.marks}/${realOut.skips} injected=${badOut.marks}/${badOut.skips}`);
   }
 
   console.log(errs.length ? `\nRESULT: FAIL (${errs.length})` : '\nRESULT: ALL PASS');
