@@ -27,7 +27,9 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToBase64Url, base64UrlToBytes, concatBytes, utf8Encode, utf8Decode } from '../net/bin.js';
 import { isValidMnemonic, normalizeMnemonic } from './identity.js';
 
-export const VAULT_STORAGE_KEY = 'qin-identity-vault-v1';
+import { STORAGE_KEYS } from '../core/storageKeys.ts';
+
+export const VAULT_STORAGE_KEY = STORAGE_KEYS.vault;
 export const VAULT_VERSION = 1;
 export const PIN_MIN_LEN = 6;
 export const PIN_MAX_LEN = 32;

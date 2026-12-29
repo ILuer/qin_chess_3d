@@ -26,6 +26,7 @@ import { createVaultPanel } from './hud/vaultPanel.ts';
 import { createNetDiagnosticsView } from './hud/netDiagnosticsView.ts';
 import { createQuickRoomView } from './hud/quickRoomView.ts';
 import { $, $$, isMobileLayout, prefersReducedMotion } from './dom.ts';
+import { STORAGE_KEYS } from '../core/storageKeys.ts';
 
 /** 规则速查（Windex：一句话说清每个子怎么走） */
 export const RULE_CHEATSHEET = [
@@ -529,7 +530,7 @@ export class HUD {
     // reduced-motion 时强制关弹幕，尊重系统无障碍设置。
     const reduced = prefersReducedMotion();
     let saved: string | null = null;
-    try { saved = typeof localStorage !== 'undefined' ? localStorage.getItem('qin-danmaku-on') : null; } catch (e) { /* 隐私模式降级 */ }
+    try { saved = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEYS.danmakuOn) : null; } catch (e) { /* 隐私模式降级 */ }
     this._imDanmakuOn = reduced ? false : saved !== '0';
     if (this.danmakuToggle) {
       this.danmakuToggle.textContent = this._imDanmakuOn ? '弹幕 开' : '弹幕 关';
@@ -1975,7 +1976,7 @@ export class HUD {
     // —— 弹幕开关（持久化，不涉私钥）——
     if (this.danmakuToggle) this.danmakuToggle.addEventListener('click', () => {
       this._imDanmakuOn = !this._imDanmakuOn;
-      try { localStorage.setItem('qin-danmaku-on', this._imDanmakuOn ? '1' : '0'); } catch (e) { /* 降级 */ }
+      try { localStorage.setItem(STORAGE_KEYS.danmakuOn, this._imDanmakuOn ? '1' : '0'); } catch (e) { /* 降级 */ }
       this.danmakuToggle.textContent = this._imDanmakuOn ? '弹幕 开' : '弹幕 关';
       this.danmakuToggle.setAttribute('aria-pressed', this._imDanmakuOn ? 'true' : 'false');
       if (!this._imDanmakuOn && this.danmakuLayer) {
@@ -2193,7 +2194,7 @@ export class HUD {
   private restoreBubblePos(): void {
     if (!this.imBubble) return;
     let raw: string | null = null;
-    try { raw = typeof localStorage !== 'undefined' ? localStorage.getItem('qin-im-bubble-pos') : null; } catch (e) { /* 隐私模式降级 */ }
+    try { raw = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEYS.imBubblePos) : null; } catch (e) { /* 隐私模式降级 */ }
     if (!raw) return;
     try {
       const p = JSON.parse(raw) as { x?: number, y?: number };
@@ -2207,7 +2208,7 @@ export class HUD {
   private saveBubblePos(): void {
     if (!this.imBubble) return;
     const r = this.imBubble.getBoundingClientRect();
-    try { localStorage.setItem('qin-im-bubble-pos', JSON.stringify({ x: Math.round(r.left), y: Math.round(r.top) })); } catch (e) { /* 降级 */ }
+    try { localStorage.setItem(STORAGE_KEYS.imBubblePos, JSON.stringify({ x: Math.round(r.left), y: Math.round(r.top) })); } catch (e) { /* 降级 */ }
   }
 
   /** 把气泡放到视口内的指定左上角（clamp 边界）。 */

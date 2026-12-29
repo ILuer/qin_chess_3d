@@ -22,12 +22,13 @@ import {
 } from './recipes.ts';
 import { getSample, bindSampleContext, preloadSamples, preloadCoreSamples, sampleStats, SAMPLE_MANIFEST } from './sampleBank.ts';
 import { clamp } from '../shared/math.ts';
+import { STORAGE_KEYS } from '../shared/storageKeys.ts';
 
 /* --------------------------------------------------------------------------
  * 0. 常量与模块级状态
  * ------------------------------------------------------------------------ */
 
-const LS_KEY = 'qin-chess-audio';
+const LS_KEY = STORAGE_KEYS.audio;
 const THROTTLE_MS = 30;
 const HEADROOM = 0.9;
 const IR_SECONDS = 1.5;

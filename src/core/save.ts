@@ -27,7 +27,9 @@
  * 本模块不依赖 Three.js；可在 node 直接加载（storage 用注入或空实现）。
  */
 
-export const SAVE_KEY = 'qin-chess-save-v1';
+import { STORAGE_KEYS } from './storageKeys.ts';
+
+export const SAVE_KEY = STORAGE_KEYS.save;
 export const SAVE_VERSION = 1;
 
 /** 取 localStorage；不可用时返回 null（调用方再各自兜底） */

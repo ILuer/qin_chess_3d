@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import {
   encodeChatWire, decodeChatWire, sanitizeChat, canChat, chatDisabledReason,
-  ChatStore, CHAT_MAX_TEXT, CHAT_QUICK_PHRASES, CHAT_STORE_LIMIT
+  ChatStore, CHAT_MAX_TEXT, CHAT_QUICK_PHRASES, CHAT_STORE_LIMIT, CHAT_STORE_KEY
 } from '../src/net/chat.ts';
 import { establishSession, acceptSession, sealChat, openChat } from '../src/im/chatCrypto.ts';
 import { deriveIdentity } from '../src/im/identity.ts';
@@ -106,18 +106,18 @@ ok('C3 存储加密：无 key 绝不落明文；错 key 解不开；坏 blob 降
   const s = new MemStore();
   const a = new ChatStore(s, storeKeyA);
   a.add({ from: 'host', uid, uidShort: uid.slice(0, 8), nick, text: '机密内容', seq: 1, gameIndex: 1, ts: 1, mine: false });
-  const blob = s.getItem('qin-chat-history-v1');
+  const blob = s.getItem(CHAT_STORE_KEY);
   assert.ok(blob);
   assert.notEqual(blob.includes('机密内容'), true, '明文不落盘');
   assert.notEqual(blob.includes('host'), true, '结构不落盘');
   // 无 key：不落盘（写一条后 blob 不变）
   const nokey = new ChatStore(s);
   nokey.add({ from: 'guest', uid, uidShort: uid.slice(0, 8), nick, text: '再次写入', seq: 2, gameIndex: 1, ts: 2, mine: false });
-  assert.equal(s.getItem('qin-chat-history-v1'), blob, '无 key 不写盘');
+  assert.equal(s.getItem(CHAT_STORE_KEY), blob, '无 key 不写盘');
   // 错 key 解不开 → 空
   assert.equal(new ChatStore(s, storeKeyB).list().length, 0);
   // 坏 blob → 空
-  s.setItem('qin-chat-history-v1', '{bad json');
+  s.setItem(CHAT_STORE_KEY, '{bad json');
   assert.equal(new ChatStore(s, storeKeyA).list().length, 0);
 });
 
@@ -130,7 +130,7 @@ ok('换身份 setStorageKey：先清空内存历史，绝不串到新身份视�
   // 换到身份 B（不同 key + 不同 uid）→ 内存必须清空，且读不到 A 的密文
   store.setStorageKey(storeKeyB, uidB);
   assert.equal(store.list().length, 0, '换身份不串历史');
-  assert.equal(s.getItem('qin-chat-history-v1:' + uidA.slice(0, 8)) != null, true, 'A 的历史独立分片保留');
+  assert.equal(s.getItem(CHAT_STORE_KEY + ':' + uidA.slice(0, 8)) != null, true, 'A 的历史独立分片保留');
   // 切回 A 能读回自己的历史
   store.setStorageKey(storeKeyA, uidA);
   assert.equal(store.list().length, 1, '切回身份 A 历史仍在');

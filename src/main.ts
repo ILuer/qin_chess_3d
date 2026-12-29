@@ -165,6 +165,7 @@ import { CombatDirector } from './render/combat/CombatDirector.ts';
 // 🔴 59 §7.1：终局 GroupBeat（溃散/弃械待缚/双方同退），与主循环 dt 拆通道接线。
 import { RoutSequence } from './render/combat/routSequence.ts';
 import { trackEvent, trackError, flush as flushTelemetry, tickFps, elapsedMs, telemetryDebugEnabled } from './platform/telemetry.ts';
+import { STORAGE_KEYS } from './core/storageKeys.ts';
 
 // ---------------------------------------------------------------------------
 // 全局状态
@@ -291,7 +292,7 @@ function imStorage(): Storage | null {
     return window.localStorage;
   } catch (e) { return null; }
 }
-const TRUSTED_UIDS_KEY = 'qin-chat-trusted-v1';
+const TRUSTED_UIDS_KEY = STORAGE_KEYS.trustedUids;
 function loadTrustedUids(): Set<string> {
   const out = new Set<string>();
   try {

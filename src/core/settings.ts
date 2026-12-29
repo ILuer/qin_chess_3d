@@ -14,7 +14,9 @@
  */
 
 /** 独立 storage key，与音频 LS_KEY / 对局存档 SAVE_KEY 三者互不干扰 */
-export const SETTINGS_KEY = 'qin-chess-settings-v1';
+import { STORAGE_KEYS } from './storageKeys.ts';
+
+export const SETTINGS_KEY = STORAGE_KEYS.settings;
 export const SETTINGS_VERSION = 1;
 
 /** 复盘自动播放间隔合法值（ms）；与 index.html #rv-interval 的三个选项严格一致 */

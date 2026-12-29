@@ -15,7 +15,9 @@ import { VOICE_MAX_MS, VOICE_MAX_BYTES } from '../core/voiceLimits.js';
 
 export const CHAT_VERSION = 1;
 export const CHAT_MAX_TEXT = 280;                 // 单条文本上限，防刷屏
-export const CHAT_STORE_KEY = 'qin-chat-history-v1';
+import { STORAGE_KEYS } from '../core/storageKeys.ts';
+
+export const CHAT_STORE_KEY = STORAGE_KEYS.chatHistory;
 export const CHAT_STORE_LIMIT = 300;              // 环形缓冲上限
 export const CHAT_BLOCKLIST: ReadonlyArray<string> = ['广告', '赌博', '外挂'];
 

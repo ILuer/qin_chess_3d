@@ -14,6 +14,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SRC = path.join(ROOT, 'src');
@@ -402,6 +403,187 @@ ok('注入式负样本：src/shared/* 注入 core/net 依赖、three 或 DOM 全
   assert.throws(() => { const v = neg(base); assert.deepEqual(v, []); }, /three/);
   base[0].text = 'export const f = () => document.title;\n';
   assert.throws(() => { const v = neg(base); assert.deepEqual(v, []); }, /document/);
+});
+
+// ── T-53 / A-06：localStorage 键单一真源登记（core/storageKeys.ts）───────────
+const REGISTRY_FILES = new Set(['src/shared/storageKeys.ts', 'src/core/storageKeys.ts']);
+const CANONICAL_REGISTRY = 'src/shared/storageKeys.ts';
+/** 2026-12-29 迁移前实查快照：8 个 localStorage 业务键，逐字锚定，零漂移 */
+const EXPECTED_STORAGE_KEYS = Object.freeze({
+  audio: 'qin-chess-audio',
+  save: 'qin-chess-save-v1',
+  settings: 'qin-chess-settings-v1',
+  vault: 'qin-identity-vault-v1',
+  trustedUids: 'qin-chat-trusted-v1',
+  chatHistory: 'qin-chat-history-v1',
+  danmakuOn: 'qin-danmaku-on',
+  imBubblePos: 'qin-im-bubble-pos'
+});
+const STORAGE_CONSUMERS = [
+  'src/audio/sfx.ts', 'src/core/save.ts', 'src/core/settings.ts',
+  'src/im/identityVault.ts', 'src/main.ts', 'src/net/chat.ts', 'src/ui/hud.ts'
+];
+const CORE_FACADE = [
+  "import { STORAGE_KEYS, STORAGE_KEY_VALUES } from '../shared/storageKeys.ts';",
+  'export { STORAGE_KEYS, STORAGE_KEY_VALUES };',
+  'export function isKnownStorageKey(key) { return STORAGE_KEY_VALUES.includes(key); }',
+  'export function assertUniqueStorageKeys() {}'
+].join('\n');
+
+function parseRegistryPairs(text) {
+  const m = text.match(/export const STORAGE_KEYS\s*=\s*Object\.freeze\(\{([\s\S]*?)\}\s*as const\)/);
+  if (!m) return null;
+  const pairs = [];
+  const re = /^\s*([A-Za-z_$][\w$]*)\s*:\s*'(qin-[^']+)'/gm;
+  let mm;
+  while ((mm = re.exec(m[1]))) pairs.push([mm[1], mm[2]]);
+  return pairs;
+}
+
+/** 同一判据：真实回归与注入式负样本共用（纯文本分析，不写盘） */
+function analyzeStorageKeys(files) {
+  const byRel = new Map(files.map((f) => [f.rel, f.text]));
+  const violations = [];
+  const canonical = byRel.get(CANONICAL_REGISTRY);
+  if (!canonical) { violations.push(`缺少 ${CANONICAL_REGISTRY} 单一真源`); return { violations, pairs: [] }; }
+  const pairs = parseRegistryPairs(canonical);
+  if (!pairs) { violations.push(`${CANONICAL_REGISTRY} 缺少 Object.freeze 的 STORAGE_KEYS 字面量登记`); return { violations, pairs: [] }; }
+  // 1) 键名唯一
+  const seen = new Map();
+  for (const [name, value] of pairs) {
+    if (seen.has(value)) violations.push(`STORAGE_KEYS 键值重复：${name} 与 ${seen.get(value)} 同为 ${value}`);
+    seen.set(value, name);
+  }
+  // 2) 既有 8 键逐字一致、零未登记（含 probe / sessionStorage 混入）
+  const expected = Object.entries(EXPECTED_STORAGE_KEYS);
+  const actual = new Map(pairs);
+  for (const [name, value] of expected) {
+    if (!actual.has(name)) violations.push(`STORAGE_KEYS 缺少既有键 ${name}`);
+    else if (actual.get(name) !== value) violations.push(`STORAGE_KEYS.${name} 键名漂移：${actual.get(name)} != ${value}`);
+  }
+  for (const [name, value] of pairs) {
+    if (!Object.prototype.hasOwnProperty.call(EXPECTED_STORAGE_KEYS, name)) {
+      violations.push(`STORAGE_KEYS 含未登记项 ${name}=${value}`);
+    }
+    if (value.includes('__qin_im_probe__') || value === 'qin-flip-chain-seed-v1') {
+      violations.push(`STORAGE_KEYS 禁止混入探针或 sessionStorage 键 ${value}`);
+    }
+  }
+  // 3) core 门面导出校验函数并接线真源
+  const core = byRel.get('src/core/storageKeys.ts');
+  if (!core) violations.push('缺少 src/core/storageKeys.ts');
+  else {
+    const fromShared = /from\s*'\.\.\/shared\/storageKeys\.ts'/.test(core);
+    const exportsCanonical = /export\s*\{[^}]*\bSTORAGE_KEYS\b[^}]*\}/.test(core);
+    if (!fromShared || !exportsCanonical) {
+      violations.push('src/core/storageKeys.ts 未从 shared 单一真源导出 STORAGE_KEYS');
+    }
+    for (const fn of ['isKnownStorageKey', 'assertUniqueStorageKeys']) {
+      if (!new RegExp(`export function ${fn}\\b`).test(core)) {
+        violations.push(`src/core/storageKeys.ts 缺少 ${fn}`);
+      }
+    }
+  }
+  // 4) 跨文件无重复字面量 / 存储调用无未登记 qin- 键
+  const expectedValues = expected.map(([, v]) => v);
+  for (const f of files) {
+    if (REGISTRY_FILES.has(f.rel)) continue;
+    const code = stripComments(f.text);
+    for (const v of expectedValues) {
+      if (code.includes(`'${v}'`) || code.includes(`"${v}"`)) {
+        violations.push(`${f.rel} 散落既有键字面量 ${v}（应 import STORAGE_KEYS）`);
+      }
+    }
+    const call = /\b(?:getItem|setItem|removeItem)\s*\(\s*['"](qin-[^'"]+)['"]/g;
+    let cm;
+    while ((cm = call.exec(code))) violations.push(`${f.rel} 存储调用含未登记键字面量 ${cm[1]}`);
+  }
+  return { violations, pairs };
+}
+
+/** 用 esbuild 加载真实 core/storageKeys.ts，校验运行时行为与冻结性 */
+const require = createRequire(import.meta.url);
+const esbuild = require(path.join(ROOT, 'node_modules', 'esbuild'));
+const keyBundle = esbuild.buildSync({
+  entryPoints: [path.join(SRC, 'core', 'storageKeys.ts')],
+  bundle: true, format: 'esm', write: false, platform: 'node', target: 'es2022', logLevel: 'silent'
+});
+const LIVE = await import('data:text/javascript;base64,' + Buffer.from(keyBundle.outputFiles[0].text).toString('base64'));
+
+function assertStorageKeyContract(files) {
+  assert.deepEqual(analyzeStorageKeys(files).violations, []);
+}
+function storageRegistrySource(pairs) {
+  return 'export const STORAGE_KEYS = Object.freeze({\n' +
+    pairs.map(([n, v]) => `  ${n}: '${v}'`).join(',\n') + '\n} as const);\n';
+}
+
+ok('T-53 正样本 1 · STORAGE_KEYS 8 键逐字一致、只读冻结、唯一且校验函数真实生效', () => {
+  assert.deepEqual({ ...LIVE.STORAGE_KEYS }, EXPECTED_STORAGE_KEYS);
+  assert.equal(Object.isFrozen(LIVE.STORAGE_KEYS), true);
+  assert.equal(Object.isFrozen(LIVE.STORAGE_KEY_VALUES), true);
+  assert.equal(LIVE.STORAGE_KEY_VALUES.length, 8);
+  assert.doesNotThrow(() => LIVE.assertUniqueStorageKeys(LIVE.STORAGE_KEYS));
+  assert.throws(() => LIVE.assertUniqueStorageKeys({ a: 'qin-chess-audio', b: 'qin-chess-audio' }), /重复 localStorage 键名/);
+});
+ok('T-53 正样本 2 · 真实源码 8 键全量登记、跨文件零散落字面量、7 个消费文件全部接线', () => {
+  assertStorageKeyContract(real);
+  const byRel = new Map(real.map((f) => [f.rel, f.text]));
+  for (const rel of STORAGE_CONSUMERS) {
+    assert.match(byRel.get(rel), /import \{ STORAGE_KEYS \} from/, `${rel} 未接线 STORAGE_KEYS`);
+  }
+  assert.equal(analyzeStorageKeys(real).pairs.length, 8);
+});
+ok('T-53 正样本 3 · isKnownStorageKey 接受既有 8 键并拒绝探针/sessionStorage/分片/通道标签', () => {
+  for (const v of Object.values(EXPECTED_STORAGE_KEYS)) assert.equal(LIVE.isKnownStorageKey(v), true, v);
+  for (const bad of ['__qin_im_probe__', 'qin-flip-chain-seed-v1', 'qin-flip-chain-seed-v1:1',
+                     'qin-chat-history-v1:deadbeef', 'qin-move', 'qin-chat', 'qin-nonexistent-v1', '']) {
+    assert.equal(LIVE.isKnownStorageKey(bad), false, bad);
+  }
+});
+ok('T-53 注入式负样本 1 · 消费文件注入散落既有键字面量被同一判据拒绝', () => {
+  const files = [
+    { rel: CANONICAL_REGISTRY, text: storageRegistrySource(Object.entries(EXPECTED_STORAGE_KEYS)) },
+    { rel: 'src/core/storageKeys.ts', text: CORE_FACADE },
+    { rel: 'src/main.ts', text: "import { STORAGE_KEYS } from './core/storageKeys.ts';\nconst k = STORAGE_KEYS.trustedUids;\n" }
+  ];
+  assertStorageKeyContract(files);
+  files[2].text += "localStorage.setItem('qin-chess-save-v1', '{}');\n";
+  assert.throws(() => assertStorageKeyContract(files), /散落既有键字面量/);
+});
+ok('T-53 注入式负样本 2 · 真源注入重复键值被唯一性判据拒绝', () => {
+  const pairs = Object.entries(EXPECTED_STORAGE_KEYS);
+  const files = [
+    { rel: CANONICAL_REGISTRY, text: storageRegistrySource(pairs) },
+    { rel: 'src/core/storageKeys.ts', text: CORE_FACADE }
+  ];
+  assertStorageKeyContract(files);
+  files[0].text = storageRegistrySource([...pairs, ['dup', 'qin-chess-audio']]);
+  assert.throws(() => assertStorageKeyContract(files), /键值重复/);
+});
+ok('T-53 注入式负样本 3 · 真源注入探针/sessionStorage 键、删减既有键或键名漂移被拒绝', () => {
+  const pairs = Object.entries(EXPECTED_STORAGE_KEYS);
+  const files = [
+    { rel: CANONICAL_REGISTRY, text: storageRegistrySource(pairs) },
+    { rel: 'src/core/storageKeys.ts', text: CORE_FACADE }
+  ];
+  assertStorageKeyContract(files);
+  files[0].text = storageRegistrySource([...pairs, ['probe', '__qin_im_probe__'], ['flipSeed', 'qin-flip-chain-seed-v1']]);
+  assert.throws(() => assertStorageKeyContract(files), /禁止混入探针或 sessionStorage 键/);
+  files[0].text = storageRegistrySource(pairs.filter(([n]) => n !== 'danmakuOn'));
+  assert.throws(() => assertStorageKeyContract(files), /缺少既有键 danmakuOn/);
+  files[0].text = storageRegistrySource([...pairs.filter(([n]) => n !== 'audio'), ['audio', 'qin-chess-audio-v2']]);
+  assert.throws(() => assertStorageKeyContract(files), /键名漂移/);
+});
+ok('T-53 注入式负样本 4 · 消费文件存储调用注入未登记 qin- 键被同一判据拒绝', () => {
+  const files = [
+    { rel: CANONICAL_REGISTRY, text: storageRegistrySource(Object.entries(EXPECTED_STORAGE_KEYS)) },
+    { rel: 'src/core/storageKeys.ts', text: CORE_FACADE },
+    { rel: 'src/ui/hud.ts', text: "import { STORAGE_KEYS } from '../core/storageKeys.ts';\n" }
+  ];
+  assertStorageKeyContract(files);
+  files[2].text += "localStorage.getItem('qin-new-unregistered-v1');\n";
+  assert.throws(() => assertStorageKeyContract(files), /未登记键字面量/);
 });
 
 console.log(`\nLAYERING: ${pass} passed${process.exitCode ? ' / FAIL' : ' / 0 failed'} | 违规 ${res.violations.length} | 白名单命中 ${res.whitelistHits.length}`);
