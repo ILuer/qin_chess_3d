@@ -6,8 +6,15 @@
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { PALETTE, RED, BLACK, TIMING } from '../core/constants.ts';
+import { PALETTE, RED, TIMING } from '../core/constants.ts';
 import { FIXED_VIEW_FIT, computeFixedViewFitRadius } from './followCamera.ts';
+import {
+  VIEW_PRESETS, configureOrbitControls,
+  currentSpherical, applyPreset, applyFinalPreset, fittedRadius, baseRadiusForView,
+  startViewTween, stepViewTween, isViewAnimating,
+  resetView, flipView, toggleTopView, fitViewOnResize,
+  screenShake, updateShake, cameraPush, updateCameraPush
+} from './cameraRig.ts';
 import {
   QUALITY_LEVELS, FPS_WINDOW_MIN, FPS_FRAME_CLAMP,
   decideQualityWindow, cooldownForQualityChange
@@ -25,20 +32,11 @@ import {
 // 窄屏 fixed 视图自适应（QIN-UI-FIX-MOBILE-CAM）：
 // 方案与常量定义在 followCamera.js（相机 fit 逻辑同源、Node 可测），此处再导出以保持 API。
 export { FIXED_VIEW_FIT, computeFixedViewFitRadius };
+// 视角预设与相机/视角控制纯策略见 ./cameraRig.ts（B7b），此处再导出以保持 API。
+export { VIEW_PRESETS } from './cameraRig.ts';
 // 阴影调度常量再导出以保持 API；真源与纯判定见 ./shadowScheduler.ts（B9b + B7a）。
 export { SHADOW_DIST_ON, SHADOW_DIST_OFF, SHADOW_ON_REF_FACTOR, SHADOW_OFF_REF_FACTOR,
          SHADOW_DIST_INTERVAL, SHADOW_IDLE_HZ };
-
-/** 视角预设（球坐标，相对 controls.target） */
-export const VIEW_PRESETS = {
-  red: { radius: 13.6, phi: 0.64, theta: 0.0 },
-  black: { radius: 13.6, phi: 0.64, theta: Math.PI },
-  top: { radius: 12.4, phi: 0.17, theta: 0.0 },
-  topBlack: { radius: 12.4, phi: 0.17, theta: Math.PI }
-};
-
-const MIN_POLAR = 0.15;
-const MAX_POLAR = 1.35;
 
 /**
  * 场景底色 / 雾色：PALETTE.bg 已提至 0x1a1f2a，此处再抬一档。
@@ -55,19 +53,6 @@ const FOG_COLOR = 0x353d4e;
  * 上限取「略高于 L5 峰值」的整值，正常演出不触发，仅防未来回归。
  */
 const COMBAT_LIGHT_CAP = { fill: 2.0, rim: 30, under: 20 };
-
-/** easeInOutCubic */
-function easeInOutCubic(t: number): number {
-  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-}
-
-/** 角度插值：走最短弧 */
-function lerpAngle(a: number, b: number, t: number): number {
-  let d = b - a;
-  while (d > Math.PI) d -= Math.PI * 2;
-  while (d < -Math.PI) d += Math.PI * 2;
-  return a + d * t;
-}
 
 // ---------------------------------------------------------------------------
 // H5 · 能力探测与分级帧率状态机
@@ -372,18 +357,9 @@ export class SceneSystem {
     const camera = new THREE.PerspectiveCamera(46, aspect, 0.1, 200);
     this.camera = camera;
 
-    // —— 轨道控制 ——
+    // —— 轨道控制（参数单一真源见 ./cameraRig.ts）——
     const controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
-    controls.dampingFactor = 0.075;
-    controls.rotateSpeed = 0.62;
-    controls.zoomSpeed = 0.85;
-    controls.minPolarAngle = MIN_POLAR;     // 防止翻到棋盘上方奇怪角度
-    controls.maxPolarAngle = MAX_POLAR;     // 防止转到棋盘下面
-    controls.minDistance = 6.5;
-    controls.maxDistance = FIXED_VIEW_FIT.maxR;   // 30：仅窄屏 fitted 视图需要（桌面默认视野远小于此）
-    controls.enablePan = false;             // 禁用平移，避免棋盘跑出视野
-    controls.target.set(0, 0.2, 0);
+    configureOrbitControls(controls);
     this.controls = controls;
 
     // —— 窄屏 fixed 视图自适应开关（main.js 在跟随模式激活时置 false，避免与 fitRadius 打架）——
@@ -708,66 +684,32 @@ export class SceneSystem {
   }
 
   // -------------------------------------------------------------------------
-  // 视角
+  // 视角（B7b：纯策略见 ./cameraRig.ts，本文件仅保留入口与字段薄壳委托）
   // -------------------------------------------------------------------------
 
   /** 当前球坐标 */
   _currentSpherical(): { radius: number, phi: number, theta: number } {
-    const off = new THREE.Vector3().subVectors(this.camera.position, this.controls.target);
-    const s = new THREE.Spherical().setFromVector3(off);
-    return { radius: s.radius, phi: s.phi, theta: s.theta };
+    return currentSpherical(this);
   }
 
   /** 立即应用一个球坐标预设（raw：tween 中间帧用，不放大距离） */
   _applyPreset(p: { radius: number, phi: number, theta: number }): void {
-    const s = new THREE.Spherical(p.radius, p.phi, p.theta);
-    const v = new THREE.Vector3().setFromSpherical(s).add(this.controls.target);
-    this.camera.position.copy(v);
-    this.camera.lookAt(this.controls.target);
+    applyPreset(this, p);
   }
 
-  /**
-   * 应用一个「最终」球坐标预设（含窄屏全棋盘入框适配）。
-   * @param {{radius:number, phi:number, theta:number}} p
-   */
+  /** 应用一个「最终」球坐标预设（含窄屏全棋盘入框适配） */
   _applyFinalPreset(p: { radius: number, phi: number, theta: number }): void {
-    const dir = new THREE.Vector3().setFromSpherical(new THREE.Spherical(1, p.phi, p.theta)).normalize();
-    const radius = this._fittedRadius(p.radius, dir);
-    this._applyPreset({ ...p, radius });
+    applyFinalPreset(this, p);
   }
 
-  /**
-   * 计算窄屏 fitted 半径（方向优先显式传入；缺省用当前相机→target 方向）。
-   * 桌面宽屏（aspect ≥ 阈值）返回 baseRadius 本身 → 零回归。
-   */
+  /** 计算窄屏 fitted 半径（方向优先显式传入；缺省用当前相机→target 方向） */
   _fittedRadius(baseRadius: number, dir?: any): number {
-    if (!dir) {
-      dir = new THREE.Vector3().subVectors(this.camera.position, this.controls.target);
-      if (dir.lengthSq() < 1e-9) dir.set(0, 1, 0);
-      dir.normalize();
-    }
-    return computeFixedViewFitRadius({
-      fov: this.camera.fov,
-      aspect: this.camera.aspect,
-      dir,
-      target: this.controls.target,
-      baseRadius
-    });
+    return fittedRadius(this, baseRadius, dir);
   }
 
-  /**
-   * 当前球坐标中，与某个视角预设最接近时返回其基础半径（未 fitted），否则回退 fallback。
-   * 用于 resize 后判断「该恢复到哪个预设距离」（用户自由旋转/缩放的视角则保持其缩放）。
-   */
+  /** 当前球坐标最接近的视角预设基础半径（未 fitted），否则回退 fallback */
   _baseRadiusForView(phi: number, theta: number, fallback: number): number {
-    let best = null, bestD = Infinity;
-    for (const p of Object.values(VIEW_PRESETS)) {
-      const dPhi = Math.abs(phi - p.phi);
-      const dTheta = Math.min(Math.abs(theta - p.theta), Math.PI * 2 - Math.abs(theta - p.theta));
-      const d = dPhi + dTheta;
-      if (d < bestD) { bestD = d; best = p; }
-    }
-    return (best && bestD < 0.2) ? best.radius : fallback;
+    return baseRadiusForView(phi, theta, fallback);
   }
 
   /**
@@ -776,23 +718,12 @@ export class SceneSystem {
    * @param {number} [duration] 秒
    */
   tweenToView(to: { radius: number, phi: number, theta: number }, duration: number = TIMING.viewTween): void {
-    const from = this._currentSpherical();
-    // 目标半径做窄屏 fitted（方向取目标预设方向）；baseRadius 记住未 fitted 值，
-    // 供 resize 中途切换视口时正确回退到桌面预设距离
-    const dir = new THREE.Vector3().setFromSpherical(new THREE.Spherical(1, to.phi, to.theta)).normalize();
-    const radius = this._fittedRadius(to.radius, dir);
-    // T-51 ④：减弱动效下视角切换瞬移（保留目标姿态与 controls 解锁时序）
-    const dur = prefersReducedMotion() ? 0.001 : Math.max(0.001, duration);
-    this._viewTween = { from, to: { ...to, radius }, baseRadius: to.radius, t: 0, dur };
-    this.controls.enabled = false;
+    startViewTween(this, to, duration);
   }
 
   /** 复位到当前执棋方的默认视角 */
   resetView(animate = true): void {
-    this.isTopView = false;
-    const p = this.viewSide === BLACK ? VIEW_PRESETS.black : VIEW_PRESETS.red;
-    if (animate) this.tweenToView(p); else { this._applyFinalPreset(p); this.controls.update(); }
-    this.currentView = this.viewSide === BLACK ? 'black' : 'red';
+    resetView(this, animate);
   }
 
   /**
@@ -800,31 +731,19 @@ export class SceneSystem {
    * @param {'r'|'b'} [side]
    */
   flipView(side?: string): string {
-    this.viewSide = side || (this.viewSide === RED ? BLACK : RED);
-    const key = this.isTopView
-      ? (this.viewSide === BLACK ? 'topBlack' : 'top')
-      : (this.viewSide === BLACK ? 'black' : 'red');
-    this.tweenToView(VIEW_PRESETS[key]);
-    this.currentView = key;
-    return this.viewSide;
+    return flipView(this, side);
   }
 
   /** 俯视 / 斜视切换 */
   toggleTopView(): boolean {
-    this.isTopView = !this.isTopView;
-    const key = this.isTopView
-      ? (this.viewSide === BLACK ? 'topBlack' : 'top')
-      : (this.viewSide === BLACK ? 'black' : 'red');
-    this.tweenToView(VIEW_PRESETS[key], 0.6);
-    this.currentView = key;
-    return this.isTopView;
+    return toggleTopView(this);
   }
 
   /** 视角插值是否进行中（用于锁输入） */
-  get isViewAnimating(): boolean { return !!this._viewTween; }
+  get isViewAnimating(): boolean { return isViewAnimating(this); }
 
   // -------------------------------------------------------------------------
-  // 屏幕震动
+  // 屏幕震动 / 镜头微推（委托 ./cameraRig.ts）
   // -------------------------------------------------------------------------
 
   /**
@@ -833,27 +752,11 @@ export class SceneSystem {
    * @param {number} duration 秒
    */
   screenShake(intensity = 0.08, duration = 0.28): void {
-    // T-51 ④：场景层也收敛屏震（effects 已缩一次，直接调用 sceneSys 同样受控）
-    if (prefersReducedMotion()) { intensity *= 0.25; duration *= 0.5; }
-    // 取较强的一次，避免叠加过头
-    if (intensity >= this._shake.intensity || this._shake.t >= this._shake.dur) {
-      this._shake.intensity = intensity;
-      this._shake.dur = duration;
-      this._shake.t = 0;
-    }
+    screenShake(this, intensity, duration);
   }
 
   _updateShake(dt: number): void {
-    const s = this._shake;
-    if (s.t >= s.dur) { this._shakeOffset.set(0, 0, 0); return; }
-    s.t += dt;
-    const k = Math.max(0, 1 - s.t / s.dur);
-    const amp = s.intensity * k * k;
-    this._shakeOffset.set(
-      (Math.random() * 2 - 1) * amp,
-      (Math.random() * 2 - 1) * amp * 0.7,
-      (Math.random() * 2 - 1) * amp
-    );
+    updateShake(this, dt);
   }
 
   /**
@@ -862,31 +765,11 @@ export class SceneSystem {
    * @param {number} duration  秒
    */
   cameraPush(strength = 0.6, duration = 0.3): void {
-    const dir = new THREE.Vector3();
-    dir.subVectors(this.controls.target, this.camera.position).normalize();
-    if (dir.lengthSq() < 1e-6) return;
-    // T-51 ④：减弱动效下镜头微推收敛幅度与时长（信号保留）
-    if (prefersReducedMotion()) { strength *= 0.25; duration *= 0.5; }
-
-    this._cameraPush = {
-      t: 0,
-      dur: duration,
-      strength,
-      startPos: this.camera.position.clone(),
-      pushPos: this.camera.position.clone().add(dir.multiplyScalar(strength))
-    };
+    cameraPush(this, strength, duration);
   }
 
   _updateCameraPush(dt: number): void {
-    const p = this._cameraPush;
-    if (!p || p.t >= p.dur) { this._cameraPush = null; return; }
-    p.t += dt;
-    const k = Math.min(1, p.t / p.dur);
-    // easeOutQuad：推过去 → 回稳
-    const ease = k < 0.5
-      ? 2 * k * k
-      : 1 - Math.pow(-2 * k + 2, 2) / 2;
-    this.camera.position.lerpVectors(p.pushPos, p.startPos, ease);
+    updateCameraPush(this, dt);
   }
 
   /**
@@ -953,24 +836,8 @@ export class SceneSystem {
   update(worldDt: number, rawDt: number = worldDt): void {
    this._lastDt = worldDt;   // L6：render() 里节流阴影要用到本次帧间隔
    try {
-    // 视角插值
-    if (this._viewTween) {
-      const tw = this._viewTween;
-      tw.t += worldDt;
-      const k = Math.min(1, tw.t / tw.dur);
-      const e = easeInOutCubic(k);
-      const radius = tw.from.radius + (tw.to.radius - tw.from.radius) * e;
-      const phi = tw.from.phi + (tw.to.phi - tw.from.phi) * e;
-      const theta = lerpAngle(tw.from.theta, tw.to.theta, e);
-      this._applyPreset({ radius, phi, theta });
-      if (k >= 1) {
-        this._viewTween = null;
-        this.controls.enabled = true;
-        this.controls.update();
-      }
-    } else {
-      this.controls.update();
-    }
+    // 视角插值（纯策略见 ./cameraRig.ts）
+    stepViewTween(this, worldDt);
 
     this._updateHeadLight();   // 补光跟随相机，保证当前视角的受光面始终可读
     this._updateShake(rawDt);       // 屏震是过程量：定格=静态歪镜头=卡顿；走墙钟
@@ -1171,27 +1038,7 @@ export class SceneSystem {
 
     // 窄屏 fixed 视图：视口变化后重新保证全棋盘入框（方向不变、按需拉近/拉远）。
     // 跟随模式（main.js 置 viewAutoFit=false）由 FollowCamera 接管，不在此干预。
-    if (!this.viewAutoFit) return;
-    if (this._viewTween) {
-      // 补间进行中：只更新目标半径（方向沿用目标预设方向），当前帧照常插值
-      const to = this._viewTween.to;
-      const dir = new THREE.Vector3().setFromSpherical(new THREE.Spherical(1, to.phi, to.theta)).normalize();
-      to.radius = this._fittedRadius(this._viewTween.baseRadius, dir);
-    } else {
-      const cur = this._currentSpherical();
-      const dir = new THREE.Vector3().subVectors(this.camera.position, this.controls.target);
-      if (dir.lengthSq() < 1e-9) dir.set(0, 1, 0);
-      dir.normalize();
-      // 基础距离：当前方向若匹配某个预设则用其预设距离（桌面恢复默认视野），
-      // 否则保留用户当前缩放（仅做「放不下就拉远」的兜底）。
-      const base = this._baseRadiusForView(cur.phi, cur.theta, cur.radius);
-      const fitted = this._fittedRadius(base, dir);
-      if (Math.abs(fitted - cur.radius) > 0.01) {
-        this.camera.position.copy(this.controls.target).addScaledVector(dir, fitted);
-        this.camera.lookAt(this.controls.target);
-        this.controls.update();
-      }
-    }
+    fitViewOnResize(this, this.viewAutoFit);
   }
 
   dispose(): void {

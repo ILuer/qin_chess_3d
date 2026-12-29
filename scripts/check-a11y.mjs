@@ -305,6 +305,7 @@ const t51 = {
   ...real,
   consent: read('src/ui/consentDialog.ts'),
   scene: read('src/render/scene.ts'),
+  rig: read('src/render/cameraRig.ts'),   // B7b：相机/视角 reduced-motion 下沉真源
   trans: read('src/render/modeTransition.ts'),
   main: read('src/main.ts')
 };
@@ -317,8 +318,11 @@ function evaluateT51(f) {
   if (!/announce\(`轮到/.test(f.hud) || !/announce\(`联机状态/.test(f.hud) || !/announce\(`收到新消息/.test(f.hud)) {
     v.push('T51-② live region 未覆盖回合指示/联机状态/未读角标');
   }
-  if ((f.scene.match(/prefersReducedMotion\(\)/g) || []).length < 4 || !/from '\.\/motionPrefs\.ts'/.test(f.scene)) {
-    v.push('T51-④ scene 缺 reduced-motion 下沉');
+  // B7b 等价同步：原 scene.ts 4 处调用（tween/screenShake/cameraPush/combatLight）随相机职责
+  // 拆到 cameraRig.ts（3 处）与 scene.ts（1 处），总量阈值仍为 >=4，且两侧均须接 motionPrefs 真源。
+  const reducedCalls = ((f.scene + '\n' + f.rig).match(/prefersReducedMotion\(\)/g) || []).length;
+  if (reducedCalls < 4 || !/from '\.\/motionPrefs\.ts'/.test(f.scene) || !/from '\.\/motionPrefs\.ts'/.test(f.rig)) {
+    v.push('T51-④ scene/cameraRig 缺 reduced-motion 下沉');
   }
   if ((f.trans.match(/prefersReducedMotion\(\)/g) || []).length < 4 || !/from '\.\/motionPrefs\.ts'/.test(f.trans)) {
     v.push('T51-④ modeTransition 缺 reduced-motion 下沉');
@@ -432,8 +436,9 @@ ok('T-51 注入负样本 1 · viewport 恢复禁缩放 / live region 撤掉一�
   assert.ok(evaluateT51({ ...t51, html: t51.html.replace('width=device-width, initial-scale=1.0', 'width=device-width, initial-scale=1.0, user-scalable=no') }).some(x => x.includes('①')));
   assert.ok(evaluateT51({ ...t51, hud: t51.hud.replace('announce(`收到新消息', 'void `收到新消息') }).some(x => x.includes('②')));
 });
-ok('T-51 注入负样本 2 · scene/modeTransition 撤掉 reduced-motion 必须被拒', () => {
+ok('T-51 注入负样本 2 · scene/cameraRig/modeTransition 撤掉 reduced-motion 必须被拒', () => {
   assert.ok(evaluateT51({ ...t51, scene: t51.scene.replace(/prefersReducedMotion\(\)/g, 'false') }).some(x => x.includes('④')));
+  assert.ok(evaluateT51({ ...t51, rig: t51.rig.replace(/prefersReducedMotion\(\)/g, 'false') }).some(x => x.includes('④')));
   assert.ok(evaluateT51({ ...t51, trans: t51.trans.replace(/prefersReducedMotion\(\)/g, 'false') }).some(x => x.includes('④')));
 });
 ok('T-51 注入负样本 3 · 折叠诊断 / 等待反馈撤掉必须被拒', () => {

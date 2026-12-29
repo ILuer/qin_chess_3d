@@ -47,8 +47,12 @@ const EXPECT = {
   ROUT_TIMING: 'src/render/combat/routSequence.ts',
   FOLD_TIMING: 'src/render/boardFold.ts',
   FOLLOW_CONFIG: 'src/render/followCamera.ts',
-  VIEW_PRESETS: 'src/render/scene.ts'
+  // B7b：视角预设真源随相机职责迁至 cameraRig.ts；scene.ts 仅保兼容再导出
+  VIEW_PRESETS: 'src/render/cameraRig.ts'
 };
+/** 兼容再导出唯一豁免：scene.ts 从 cameraRig.ts 再导出 VIEW_PRESETS（外部 import 路径零改动） */
+const REEXPORT_COMPAT = /export\s*\{\s*VIEW_PRESETS\s*\}\s*from\s*'\.\/cameraRig\.ts';/;
+const REEXPORT_COMPAT_REL = 'src/render/scene.ts';
 
 /** 白名单已清空（T-27）：src 下任何悬空门禁引用一律判失败，不得再新增白名单 */
 const GATE_REF_ALLOWLIST = Object.freeze({});
@@ -89,7 +93,9 @@ function exportsName(text, name) {
 function analyze(files, gateExists) {
   const exportViolations = [];
   for (const [name, expected] of Object.entries(EXPECT)) {
-    const hits = files.filter((f) => exportsName(f.text, name)).map((f) => f.rel);
+    const hits = files.filter((f) => exportsName(f.text, name) &&
+      !(name === 'VIEW_PRESETS' && f.rel === REEXPORT_COMPAT_REL && REEXPORT_COMPAT.test(f.text))
+    ).map((f) => f.rel);
     if (expected === null) {
       if (hits.length) exportViolations.push(`${name} 应已删除（D3=A），但仍在：${hits.join(', ')}`);
     } else if (hits.length !== 1 || hits[0] !== expected) {
@@ -123,8 +129,10 @@ function ok(name, fn) {
 
 console.log('── 演出常量单一真源 + 门禁引用完整性（T-02） ──');
 
-ok('A · 演出常量各仅一处定义（节拍表只在 CombatConstants；张力常量已删）', () => {
+ok('A · 演出常量各仅一处定义（节拍表只在 CombatConstants；张力常量已删；VIEW_PRESETS 真源在 cameraRig 且 scene 保兼容再导出）', () => {
   assert.deepEqual(result.exportViolations, []);
+  const scene = real.find((f) => f.rel === REEXPORT_COMPAT_REL);
+  assert.ok(scene && REEXPORT_COMPAT.test(scene.text), 'VIEW_PRESETS 仍须由 scene.ts 再导出以保外部 import 兼容');
 });
 
 ok('B · src 内 check-*.mjs 引用无悬空（零白名单）', () => {
