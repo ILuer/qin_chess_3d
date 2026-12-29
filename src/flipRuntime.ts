@@ -554,6 +554,10 @@ export class FlipRuntime implements GameModeRuntime {
         const silo = batch.get(c.file, c.rank);
         if (cell.k === 'stack') silo.setPressed(true);
         this.silos.set(i, silo);
+      } else if (cell.k === 'open') {
+        // 🔴 batch.reset() 把 32 槽全部恢复可见；已翻开格必须显式隐藏，
+        //    否则悔棋/重开重建场景时所有井盖会错误地重新盖回明棋上（L3 悔棋反馈）
+        batch.hideSlot(c.file, c.rank);
       }
       if (cell.k === 'open' || cell.k === 'stack') {
         const mesh = createPieceMesh(cell.p.type, cell.p.side);
