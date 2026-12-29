@@ -8,6 +8,8 @@
  * 所有数值集中在 ROUT_TIMING / 常量，来源为规格号，不在注释里复述预算。
  */
 
+import { clampLoose } from '../../shared/math.ts';
+
 export const RED = 'r';
 export const BLACK = 'b';
 
@@ -72,9 +74,8 @@ export interface Verdict {
   detail: string;
 }
 
-const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
-const ease = (v: number) => { const t = clamp(v, 0, 1); return t * t * (3 - 2 * t); };
-const easeHard = (v: number) => { const t = clamp(v, 0, 1); return 1 - (1 - t) * (1 - t) * (1 - t); };
+const ease = (v: number) => { const t = clampLoose(v, 0, 1); return t * t * (3 - 2 * t); };
+const easeHard = (v: number) => { const t = clampLoose(v, 0, 1); return 1 - (1 - t) * (1 - t) * (1 - t); };
 const rad = (deg: number) => deg * Math.PI / 180;
 const chebyshev = (a: { file: number; rank: number }, b: { file: number; rank: number }) =>
   Math.max(Math.abs(a.file - b.file), Math.abs(a.rank - b.rank));
@@ -480,7 +481,7 @@ export class RoutSequence {
 
   private applyFrame(elapsedMs: number): void {
     if (!this.plan) return;
-    const p = clamp(elapsedMs / ROUT_TIMING.totalMs, 0, 1);
+    const p = clampLoose(elapsedMs / ROUT_TIMING.totalMs, 0, 1);
     this.applyKingAndFlags(p);
     if (this.plan.kind === 'rout' && !this.dustSpawned && elapsedMs >= ROUT_TIMING.b1EndMs) {
       this.dustSpawned = true;
@@ -488,7 +489,7 @@ export class RoutSequence {
     }
     for (let i = 0; i < this.plan.members.length; i++) {
       const m = this.plan.members[i]!;
-      const local = clamp((elapsedMs - m.startMs) / Math.max(1, m.endMs - m.startMs), 0, 1);
+      const local = clampLoose((elapsedMs - m.startMs) / Math.max(1, m.endMs - m.startMs), 0, 1);
       const k = m.type === 'A' ? easeHard(local) : ease(local);
       const saved = this.saved[i];
       if (!saved) continue;
@@ -498,8 +499,8 @@ export class RoutSequence {
 
   private applyKingAndFlags(p: number): void {
     const plan = this.plan!;
-    const bp = clamp(p / (ROUT_TIMING.b0EndMs / ROUT_TIMING.totalMs), 0, 1);
-    const rp = clamp((p * ROUT_TIMING.totalMs - ROUT_TIMING.b3StartMs) / (ROUT_TIMING.totalMs - ROUT_TIMING.b3StartMs), 0, 1);
+    const bp = clampLoose(p / (ROUT_TIMING.b0EndMs / ROUT_TIMING.totalMs), 0, 1);
+    const rp = clampLoose((p * ROUT_TIMING.totalMs - ROUT_TIMING.b3StartMs) / (ROUT_TIMING.totalMs - ROUT_TIMING.b3StartMs), 0, 1);
     // 🔴 不再从 deps.getPieces() 动态抓 king：切玩法后该数组可能仍指向已摘下的缓存棋子，
     //    会把终局歪倒姿态写进非当前玩法的将/帅。只写 play() 时锁定的本场 king。
     const king = this.kingPiece;
@@ -569,7 +570,7 @@ export class RoutSequence {
           break;
         case 'N': {
           // 59 §4.3：无镫甩落 + 马先脱缰奔逃。
-          const bail = clamp(k * 1.3, 0, 1);
+          const bail = clampLoose(k * 1.3, 0, 1);
           writeBone('bodyHorse', 0, 0, rad(8 * bail), m.awayX * 0.55 * bail, 0, m.awayZ * 0.55 * bail);
           writeBone('rider', rad(20 * bail), 0, rad(68 * bail), 0, -0.18 * bail, 0);
           writeBone('legL', rad(52 * bail), 0, 0); writeBone('legR', rad(-34 * bail), 0, 0);
@@ -612,7 +613,7 @@ export class RoutSequence {
       }
     }
     if (m.layer === 'far-dust') {
-      const f = clamp((elapsedMs - m.startMs) / 240, 0, 1);
+      const f = clampLoose((elapsedMs - m.startMs) / 240, 0, 1);
       for (const item of s.materials) {
         if (!item.mat.userData?.__routDesat) {
           const clone = item.mat.clone();

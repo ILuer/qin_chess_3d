@@ -52,6 +52,8 @@ const WL = {
 export function layerOf(rel) {
   if (rel === 'src/main.ts' || rel === 'src/flipRuntime.ts') return 'entry';
   if (rel.startsWith('src/core/')) return 'core';
+  // T-52：src/shared/ 为独立纯逻辑公共工具层（零 src 依赖、禁 three/DOM），非白名单例外
+  if (rel.startsWith('src/shared/')) return 'shared';
   if (rel.startsWith('src/ai/')) return 'ai';
   if (rel.startsWith('src/im/')) return 'im';
   if (rel.startsWith('src/render/')) return 'render';
@@ -63,17 +65,18 @@ export function layerOf(rel) {
 }
 
 const ALLOW = {
-  core: ['core'],
-  ai: ['ai', 'core'],
-  render: ['render', 'core'],
-  audio: ['audio'],
-  net: ['net', 'core'],
-  ui: ['ui', 'core', 'im'], // ui 可用 im 纯逻辑（如 voiceClip 编解码），不得直连 root
-  im: ['im', 'core', 'net'],
+  core: ['core', 'shared'],
+  ai: ['ai', 'core', 'shared'],
+  render: ['render', 'core', 'shared'],
+  audio: ['audio', 'shared'],
+  net: ['net', 'core', 'shared'],
+  ui: ['ui', 'core', 'im', 'shared'], // ui 可用 im 纯逻辑（如 voiceClip 编解码），不得直连 root
+  im: ['im', 'core', 'net', 'shared'],
   root: WL.rootTargets,
-  types: []
+  types: [],
+  shared: [] // T-52：公共工具层零 src 依赖
 };
-const THREE_BAN = new Set(['core', 'ai', 'audio', 'net', 'im', 'root']); // 不得 import three / three/*
+const THREE_BAN = new Set(['core', 'ai', 'audio', 'net', 'im', 'root', 'shared']); // 不得 import three / three/*
 
 /** 去掉行注释与块注释的粗略近似（只为减少 JSDoc `import('...')` 噪声；不动字符串行） */
 function stripComments(text) {
@@ -146,7 +149,7 @@ export function analyze(files) {
     }
 
     // core / ai 禁 browser 全局（document./window.）
-    if (fromLayer === 'core' || fromLayer === 'ai') {
+    if (fromLayer === 'core' || fromLayer === 'ai' || fromLayer === 'shared') {
       if (WL.coreDom.includes(f.rel)) { /* 白名单 */ }
       else {
         const code = stripComments(f.text);
@@ -372,6 +375,33 @@ ok('归位核对：src/im/ 七文件与 core/voiceLimits.ts 存在，七个旧�
   assert.match(byRel.get('src/net/chat.ts'), /from '\.\.\/core\/voiceLimits\.js'/);
   assert.match(byRel.get('src/ui/hud.ts'), /from '\.\.\/core\/voiceLimits\.ts'/);
   assert.match(byRel.get('src/ui/hud.ts'), /from '\.\.\/im\/voiceClip\.ts'/);
+});
+
+// ── T-52：src/shared/ 纯逻辑公共工具层（独立层，非白名单例外）───────────────
+ok('T-52 正样本：audio/render/ui/net/core → src/shared/* 零违规，shared 零 src 依赖', () => {
+  assert.deepEqual(neg([
+    { rel: 'src/shared/math.ts', text: 'export const clamp = (v, lo, hi) => (v < lo ? lo : (v > hi ? hi : v));\n' },
+    { rel: 'src/shared/bytes.ts', text: 'export const bytesToHex = (b) => b.length.toString(16);\n' },
+    { rel: 'src/audio/ambience.ts', text: "import { clamp } from '../shared/math.ts';\n" },
+    { rel: 'src/render/combat/horseRig.ts', text: "import { clamp01 } from '../../shared/math.ts';\n" },
+    { rel: 'src/ui/controls.ts', text: "import { clamp } from '../shared/math.ts';\n" },
+    { rel: 'src/net/bin.ts', text: "import { bytesToHex } from '../shared/bytes.ts';\n" },
+    { rel: 'src/core/reviewController.ts', text: "import { clampLoose } from '../shared/math.ts';\n" }
+  ]), []);
+});
+ok('注入式负样本：src/shared/* 注入 core/net 依赖、three 或 DOM 全局必须被拒', () => {
+  const base = [
+    { rel: 'src/shared/math.ts', text: 'export const clamp = (v) => v;\n' },
+    { rel: 'src/core/x.ts', text: 'export const x = 1;\n' },
+    { rel: 'src/net/bin.ts', text: 'export const y = 1;\n' }
+  ];
+  assert.deepEqual(neg(base), []);
+  base[0].text += "import { x } from '../core/x.ts';\n";
+  assert.throws(() => { const v = neg(base); assert.deepEqual(v, []); }, /src\/shared\/math\.ts/);
+  base[0].text = "import * as THREE from 'three';\n";
+  assert.throws(() => { const v = neg(base); assert.deepEqual(v, []); }, /three/);
+  base[0].text = 'export const f = () => document.title;\n';
+  assert.throws(() => { const v = neg(base); assert.deepEqual(v, []); }, /document/);
 });
 
 console.log(`\nLAYERING: ${pass} passed${process.exitCode ? ' / FAIL' : ' / 0 failed'} | 违规 ${res.violations.length} | 白名单命中 ${res.whitelistHits.length}`);

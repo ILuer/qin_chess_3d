@@ -8,9 +8,15 @@
  * 运行：node scripts/run-esbuild.mjs scripts/check-flip-chain.mjs
  */
 import { createHash, randomBytes } from 'node:crypto';
+import assert from 'node:assert/strict';
 import {
   createFlipChain, restoreFlipChain, chainTipHex, bytesToHex, hexToBytes, ChainVerifier
 } from '../src/net/flipChain.ts';
+import { clamp, clampLoose, clamp01 } from '../src/shared/math.ts';
+import {
+  bytesToHex as sharedBytesToHex, hexToBytes as sharedHexToBytes, hexToBytesStrict
+} from '../src/shared/bytes.ts';
+import { bytesToHex as binBytesToHex, hexToBytes as binHexToBytes } from '../src/net/bin.ts';
 import { drawIndexChain } from '../src/core/flip/draw.ts';
 import { encodeFlipWire, decodeFlipWire, isFlipWireText } from '../src/net/flipWire.ts';
 import { FLIP_CHAIN_LEN, FLIP_DECK } from '../src/core/flip/constants.ts';
@@ -181,6 +187,93 @@ console.log('=== L1 哈希链（双源预检 canVerify 非破坏性）===');
   ok('canVerify 拒绝伪造/跳节', !v.canVerify(1, randomBytes(32)) && !v.canVerify(2, chainA.nodeAt(2)));
   ok('预检通过后 verify 正常推进且重放被拒', v.verify(1, n1) && v.verifiedCount === 1 && !v.verify(1, n1));
 }
+
+console.log('=== T-52 共享工具单一真源（clamp / hex）===');
+/** 同一判据：正向行为契约 + 非法输入拒绝契约（注入式负样本复用同一断言体） */
+function assertSharedToolContract(U) {
+  // clamp 两族与 clamp01 的 NaN / 越界 lo>hi / Infinity 语义
+  assert.equal(U.clamp(0.5, 0, 1), 0.5);
+  assert.equal(U.clamp(-2, 0, 1), 0);
+  assert.equal(U.clamp(3, 0, 1), 1);
+  assert.ok(Number.isNaN(U.clamp(NaN, 0, 1)), 'clamp 比较式 NaN 传播（非 hi）');
+  assert.equal(U.clamp(0.5, 5, 2), 5, 'lo>hi 比较式返回 lo');
+  assert.equal(U.clampLoose(0.5, 5, 2), 5, 'lo>hi Math 式返回 lo');
+  assert.equal(U.clampLoose(Infinity, 0, 1), 1);
+  assert.equal(U.clampLoose(-Infinity, 0, 1), 0);
+  assert.ok(Number.isNaN(U.clampLoose(NaN, 0, 1)), 'clampLoose NaN 传播');
+  assert.ok(Object.is(U.clamp(-0, 0, 1), -0), 'clamp 比较式保留 -0');
+  assert.ok(Object.is(U.clampLoose(-0, 0, 1), 0), 'clampLoose Math 式 -0→+0');
+  assert.equal(U.clamp01(0.25), 0.25);
+  assert.equal(U.clamp01(Infinity), 1);
+  assert.equal(U.clamp01(-Infinity), 0);
+  assert.ok(Object.is(U.clamp01(-0), 0), 'clamp01 Math 式 -0→+0');
+  assert.ok(Number.isNaN(U.clamp01(NaN)), 'clamp01 NaN 传播');
+  // bytesToHex / hexToBytesStrict / hexToBytes 往返与双语义
+  const sample = new Uint8Array([0x00, 0x0a, 0xab, 0xff]);
+  assert.equal(U.bytesToHex(sample), '000aabff');
+  assert.equal(U.bytesToHex(new Uint8Array(0)), '');
+  assert.deepEqual(U.hexToBytesStrict('000aABff'), sample);
+  assert.deepEqual(U.hexToBytes('000aabff'), sample);
+  assert.deepEqual(U.hexToBytes(''), new Uint8Array(0));
+  // 严格 null 语义：空串 / 奇数长度 / 非 hex 字符 / 非字符串
+  for (const bad of ['', 'a', 'abc', 'zz', '0g', '0x12', ' 00', null, undefined, 123]) {
+    assert.equal(U.hexToBytesStrict(bad), null, `hexToBytesStrict 应拒绝 ${String(bad)}`);
+  }
+  // 抛错语义（net/bin.ts 错误路径）：非法字符 / 奇数长度必须抛 Error('hex 非法')
+  for (const bad of ['a', 'abc', 'zz', '0g', '0x12', ' 00']) {
+    assert.throws(() => U.hexToBytes(bad), /hex 非法/, `hexToBytes 应对 ${bad} 抛错`);
+  }
+  // bytesToHex 类型守卫：非 Uint8Array 显式抛 TypeError
+  for (const bad of ['00', null, 123, []]) {
+    assert.throws(() => U.bytesToHex(bad), TypeError, `bytesToHex 应对 ${String(bad)} 抛 TypeError`);
+  }
+}
+const SHARED = {
+  clamp, clampLoose, clamp01,
+  bytesToHex: sharedBytesToHex, hexToBytes: sharedHexToBytes, hexToBytesStrict
+};
+function okGuard(name, fn) {
+  try { fn(); ok(name, true); } catch (e) { ok(name, false, e.message); }
+}
+function okInjected(name, fn) {
+  let threw = false;
+  try { fn(); } catch (e) { threw = true; }
+  ok(name, threw, threw ? '注入坏实现被同一判据拒绝' : '注入坏实现未被拒绝');
+}
+
+okGuard('T-52 正样本 1 · 共享 clamp/clampLoose/clamp01 与 hex 双语义行为契约全通过（含 NaN/Infinity/lo>hi/非法输入）',
+  () => assertSharedToolContract(SHARED));
+okGuard('T-52 正样本 2 · flipChain / net/bin 与共享单一真源接线一致（严格校验不放宽）', () => {
+  assert.equal(hexToBytes, hexToBytesStrict, 'flipChain.hexToBytes 必须复用 hexToBytesStrict');
+  assert.equal(bytesToHex, sharedBytesToHex, 'flipChain.bytesToHex 必须复用共享真源');
+  assert.equal(binHexToBytes, sharedHexToBytes, 'bin.hexToBytes 必须复用共享真源');
+  assert.equal(binBytesToHex, sharedBytesToHex, 'bin.bytesToHex 必须复用共享真源');
+  assertSharedToolContract({ ...SHARED, bytesToHex, hexToBytes: binHexToBytes, hexToBytesStrict: hexToBytes });
+});
+okGuard('T-52 正样本 3 · 真实链尖/种子经单一真源往返且严格校验拒绝非法链节', () => {
+  assert.equal(bytesToHex(hexToBytesStrict(tipA)), tipA);
+  assert.equal(binBytesToHex(binHexToBytes(tipA)), tipA);
+  assert.equal(hexToBytesStrict(''), null);
+  assert.equal(hexToBytesStrict(tipA.slice(0, -1)), null);
+  assert.equal(hexToBytesStrict(tipA.replace(/^[0-9a-f]/, 'g')), null);
+  assert.equal(hexToBytesStrict(null), null);
+});
+okInjected('T-52 注入式负样本 1 · clamp 注入「NaN→hi」错误实现（NaN 语义漂移）被同一判据拒绝',
+  () => assertSharedToolContract({ ...SHARED, clamp: (v, lo, hi) => (Number.isNaN(v) ? hi : (v < lo ? lo : (v > hi ? hi : v))) }));
+okInjected('T-52 注入式负样本 2 · clamp01 注入比较式实现（-0 与 NaN 语义漂移）被同一判据拒绝',
+  () => assertSharedToolContract({ ...SHARED, clamp01: (v) => (v < 0 ? 0 : (v > 1 ? 1 : v)) }));
+okInjected('T-52 注入式负样本 3 · hexToBytesStrict 注入容错 parseInt（放宽空串/奇数/非 hex）被同一判据拒绝',
+  () => assertSharedToolContract({
+    ...SHARED,
+    hexToBytesStrict: (s) => { try { return sharedHexToBytes(String(s)); } catch { return null; } }
+  }));
+okInjected('T-52 注入式负样本 4 · hexToBytes 注入返回 null 不抛错（bin 错误路径漂移）被同一判据拒绝',
+  () => assertSharedToolContract({ ...SHARED, hexToBytes: hexToBytesStrict }));
+okInjected('T-52 注入式负样本 5 · bytesToHex 注入去掉类型守卫（字符串静默转码）被同一判据拒绝',
+  () => assertSharedToolContract({
+    ...SHARED,
+    bytesToHex: (b) => { let s = ''; for (const x of b) s += x.toString(16).padStart(2, '0'); return s; }
+  }));
 
 console.log(`\n[check-flip-chain] PASS ${pass} / FAIL ${fail}`);
 process.exit(fail ? 1 : 0);

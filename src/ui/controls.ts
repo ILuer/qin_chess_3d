@@ -10,11 +10,10 @@
 
 import { trapFocus, type FocusTrapHandle } from './a11y.ts';
 import { $ } from './dom.ts';
+import { clamp } from '../shared/math.ts';
 
 /** 二次确认的等待时长（毫秒） */
 const CONFIRM_WINDOW = 3200;
-
-const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : (v > hi ? hi : v));
 
 export class Controls {
   actions: Record<string, any>;

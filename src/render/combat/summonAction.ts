@@ -10,6 +10,8 @@
  * 🔴 禁止：法阵/光柱/符文/战中文本（53 奇幻禁区）；侍卫=甲士自夯土升起，陨石=天时借势测算标记。
  */
 
+import { clamp01 } from '../../shared/math.ts';
+
 export type SummonStage = 'S0' | 'S1' | 'S2' | 'S3' | 'S4' | 'done';
 
 export interface SummonState {
@@ -55,7 +57,6 @@ import { applyGuardVisibility, applyMeteorVisibility } from '../procRig.ts';
 // 🔴 动作链复用：只把 A 的击杀姿态函数作用在侍卫骨上；不改 advisor.ts，不新增 subGroups 别名。
 import { applyAdvisorKill } from './advisor.ts';
 
-const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 const smooth = (x: number) => { const q = clamp01(x); return q * q * (3 - 2 * q); };
 /** 单峰包络：0→1→0，用于"蓄→发→收"的单拍脉冲（峰在 t=peak）。 */
 const pulse = (t: number, peak: number) => t <= peak

@@ -19,8 +19,9 @@ export const HORSE_LEG_Z = 0.55;
 /** 击杀马前扑峰值（≤−0.12 且带 bob≥0.02，避免旧 −0.35 穿地 76mm） */
 export const HORSE_LUNGE = { rotX: -0.12, bob: 0.02 };
 
+import { clamp01 } from '../../shared/math.ts';
+
 const TAU = Math.PI * 2;
-const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 
 /**
  * 行军 trot：每格 1 周期，φ = dist/stride（raw 位移驱动）。

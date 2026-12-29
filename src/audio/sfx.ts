@@ -21,6 +21,7 @@ import {
   PENTA, BEAT_RECIPES, SEQUENCES
 } from './recipes.ts';
 import { getSample, bindSampleContext, preloadSamples, preloadCoreSamples, sampleStats, SAMPLE_MANIFEST } from './sampleBank.ts';
+import { clamp } from '../shared/math.ts';
 
 /* --------------------------------------------------------------------------
  * 0. 常量与模块级状态
@@ -114,7 +115,6 @@ let degradation = 'full';    // 'full' | 'lean' | 'off'
  * 1. 小工具
  * ------------------------------------------------------------------------ */
 
-const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
 const rand = (a: number, b: number) => a + Math.random() * (b - a);
 const t0 = () => ctx.currentTime + 0.002;
 

@@ -18,6 +18,7 @@ import { SFX } from './sfx.ts';
 import { AMBIENT_LAYERS, TENSION_WEIGHTS, TENSION_MAP, AMBIENT_BEDS } from './recipes.ts';
 import { getSample, loadSample } from './sampleBank.ts';
 import { decideAmbientStart } from './ambientPolicy.ts';
+import { clamp } from '../shared/math.ts';
 
 /* --------------------------------------------------------------------------
  * 0. 常量
@@ -49,7 +50,6 @@ export const EVENT_PULSE = {
  * 1. 小工具
  * ------------------------------------------------------------------------ */
 
-const clamp = (v: number, lo: number, hi: number) => ((v < lo) ? lo : (v > hi ? hi : v));
 const rand = (a: number, b: number) => a + Math.random() * (b - a);
 const _int = (): any => SFX._internals || {};
 

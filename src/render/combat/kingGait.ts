@@ -16,7 +16,7 @@
  *   在起身/坐下包络之上叠加 -0.146*stepDown；席位本体不动（D-Z2），只是 K 人下台。
  */
 
-const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+import { clamp01 } from '../../shared/math.ts';
 
 export function applyKingGait(sub: any, phi: number, rise: number, hipsBaseY: number, sitPhase = false, stepDown = 0): void {
   if (!sub) return;

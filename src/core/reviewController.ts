@@ -20,6 +20,8 @@
  */
 
 /** 复盘子状态 */
+import { clampLoose } from '../shared/math.ts';
+
 export type ReviewSub = 'idle' | 'playing';
 
 /** 定时器注入形态（便于单测假定时器） */
@@ -73,7 +75,7 @@ export class ReviewController {
     if (this.len <= 0) return false;          // 空历史不可进入
     this.active = true;
     this.sub = 'idle';
-    this.cursor = clamp(entryIndex == null ? this.len : entryIndex, 0, this.len);
+    this.cursor = clampLoose(entryIndex == null ? this.len : entryIndex, 0, this.len);
     this._notify();
     return true;
   }
@@ -106,7 +108,7 @@ export class ReviewController {
   /** 直接定位（move-log 单击/双击导航），游标键语义：停自动播放、越界钳制 */
   seek(cursor: number): void {
     if (!this.active) return;
-    this._pauseAndSeek(clamp(cursor, 0, this.len));
+    this._pauseAndSeek(clampLoose(cursor, 0, this.len));
   }
 
   /** E6：开始自动播放（前置 cursor<len；末尾不可播） */
@@ -153,7 +155,7 @@ export class ReviewController {
   _pauseAndSeek(target: number): void {
     this._stopTimer();
     this.sub = 'idle';
-    this.cursor = clamp(target, 0, this.len);
+    this.cursor = clampLoose(target, 0, this.len);
     this._notify();
   }
 
@@ -169,10 +171,6 @@ export class ReviewController {
   _notify(): void {
     this._onChange(this.cursor, this.len, this.sub, this.active);
   }
-}
-
-function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
 }
 
 export default ReviewController;

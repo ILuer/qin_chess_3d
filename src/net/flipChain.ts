@@ -8,6 +8,10 @@
  * 依赖红线：禁 three / DOM；仅用 @noble/hashes/sha2.js 与全局 crypto.getRandomValues。
  */
 import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex, hexToBytesStrict } from '../shared/bytes.ts';
+export { bytesToHex };
+/** 严格十六进制解析（单一真源 hexToBytesStrict）：非法返回 null，链哈希安全门禁依赖。 */
+export const hexToBytes = hexToBytesStrict;
 
 /** 默认链长 N = 64（一局最多 32 次翻牌，留余量）。 */
 export const FLIP_DEFAULT_CHAIN_LEN = 64;
@@ -78,22 +82,6 @@ export function createFlipChain(seed?: Uint8Array, length: number = FLIP_DEFAULT
 export function restoreFlipChain(seed: Uint8Array, length: number = FLIP_DEFAULT_CHAIN_LEN): FlipChain {
   if (!(seed instanceof Uint8Array)) throw new TypeError('restoreFlipChain 需要 Uint8Array 种子');
   return buildChain(seed, length);
-}
-
-export function bytesToHex(b: Uint8Array): string {
-  if (!(b instanceof Uint8Array)) throw new TypeError('bytesToHex 需要 Uint8Array');
-  let s = '';
-  for (let i = 0; i < b.length; i++) s += b[i]!.toString(16).padStart(2, '0');
-  return s;
-}
-
-/** 严格十六进制解析；非法字符 / 奇数长度返回 null。 */
-export function hexToBytes(s: string): Uint8Array | null {
-  if (typeof s !== 'string' || s.length === 0 || (s.length & 1) !== 0) return null;
-  if (!/^[0-9a-fA-F]+$/.test(s)) return null;
-  const out = new Uint8Array(s.length >> 1);
-  for (let i = 0; i < out.length; i++) out[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16);
-  return out;
 }
 
 export function chainTipHex(chain: FlipChain): string {

@@ -34,20 +34,9 @@ export function base64UrlToBytes(text: string): Uint8Array {
   return out;
 }
 
-export function bytesToHex(bytes: Uint8Array): string {
-  let s = '';
-  for (const b of bytes) s += b.toString(16).padStart(2, '0');
-  return s;
-}
-
-export function hexToBytes(hex: string): Uint8Array {
-  if (!/^[0-9a-fA-F]*$/.test(hex) || hex.length % 2 !== 0) {
-    throw new Error('hex 非法');
-  }
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  return out;
-}
+// T-52：hex 单一真源迁至 src/shared/bytes.ts，保留本模块导出口径（零行为变化）
+import { bytesToHex, hexToBytes } from '../shared/bytes.ts';
+export { bytesToHex, hexToBytes };
 
 export function concatBytes(...parts: Uint8Array[]): Uint8Array {
   let n = 0;
