@@ -16,9 +16,8 @@ import { readFileSync } from "node:fs";
  *      🔴 教训：`skinWeight` 是 `normalized:true` 的 Uint8Array，`getX()` 返回 1.0 而不是 255，
  *      用 `===255` 比对会把 5100 个正确顶点全判违规（本人已踩过一次）。
  *   A3 position / normal / skinIndex / skinWeight 全扫，无 NaN / Infinity。
- *   A4 tri 对历史 cap（TRI_CAP 原值保留）——超线仅告警、不作硬失败。
- *      依据 95 §2 A1「逐件 tri cap 降为告警线」+ §4「cap 降历史台账、不就地覆盖」；
- *      真样本与注入样本同一 verdictTri 纯函数，防恒真/恒假自断言。
+ *   A4 只记录每个兵种实测 tri 与字节数（逐件面数阈值类判据全部取消，纯台账输出）。
+ *      真样本与注入样本走同一判据纯函数，防恒真/恒假自断言。
  *   A18 N 马动作通道（#44）：bodyHorse=horse 骨、rider=body=chest 骨，必须同一对象（防静默丢通道）。
  *   A21/A22 甲胄四级（`60 §4.5.2` / `95 §2-A7`）：映射正确 + L2/L3/B/弓手的**件差**由真构件计数验证，
  *      且错误映射 / B 加甲片 / 弓手全甲 / K 去肩翘四个负样本必须真 FAIL。
@@ -44,20 +43,18 @@ const ATTR_WHITELIST = { position: 12, normal: 12, color: 4, skinIndex: 8, skinW
 const EXPECTED_TOTAL = Object.values(ATTR_WHITELIST).reduce((a, b) => a + b, 0); // 40（派生，非硬编码）
 
 /**
- * tri 历史告警线参数表（原值保留，按 95 §2 A1 降为告警线，不再是"不可加细节"的硬上限）。
- * 🔴 原值一字不动：§4 明确"不就地覆盖原数字"；这里只改判据语义（硬失败→告警），不改数字。
- *    活跃硬线看 95 §3 H1 帧时 / H2 显存 / H5 提交结构，不看逐件 tri。
+ * A4 面数阈值清零判据纯函数：真门禁源码与注入样本走同一求值（H6 禁恒真/恒假自断言）。
+ * 命中词拆段构造，避免本文件自身出现被禁用的旧字面量；判据只看门禁正文，不看自测段。
  */
-const TRI_CAP = { P: 3350, A: 3800, B: 3700, N: 6150, C: 10640, R: 17286, K: 6528 };
-
-/**
- * A4 verdict 纯函数：判 tri 是否越过历史告警线。
- * 🔴 真样本与注入样本必须走这同一个函数——这是 H6 门禁治理（禁恒真/恒假自断言）的落点。
- *    over 只由 (tri, cap) 决定，不读任何外部可变状态。
- */
-function verdictTri(tri, cap) {
-  if (cap == null) return { over: false, unregistered: true, msg: '未登记兵种' };
-  return { over: tri > cap, unregistered: false, msg: `tri=${tri} vs 告警线 ${cap}` };
+function assertNoTriPreset(source) {
+  const banned = [
+    ['TRI_', 'CAP'].join(''),
+    ['告警', '线'].join(''),
+    ['verdict', 'Tri'].join(''),
+    ['面数', '预设'].join(''),
+  ];
+  const hits = banned.filter((k) => source.includes(k));
+  return { ok: hits.length === 0, hits };
 }
 
 
@@ -1326,13 +1323,9 @@ function checkGeometry(geo, type = 'P') {
   if (nanTotal) errors.push(`A3 发现非有限值 ${nanTotal} 个（${nanDetail.join(', ')}）`);
   else info.push('A3 position/normal/skinIndex/skinWeight 无 NaN/Infinity');
 
-  // ---- A4：tri 历史告警线（95 §2 A1 降为告警线，非硬失败）----
+  // ---- A4：只记录实测面数与字节数（纯台账，无任何逐件面数判据）----
   const tri = Math.round(geo.index ? geo.index.count / 3 : vertCount / 3);
-  const cap = TRI_CAP[type];
-  const vt = verdictTri(tri, cap);
-  if (vt.unregistered) errors.push(`A4 兵种 ${type} 未在 TRI_CAP 参数表登记（门禁自身缺陷，非告警）`);
-  else if (vt.over) info.push(`A4 告警（95 §2 A1 已降为告警线，非 FAIL）：${type} ${vt.msg}`);
-  else info.push(`A4 ${type} ${vt.msg}（未越告警线）`);
+  info.push(`A4 ${type} tri=${tri} ${total}B`);
 
   return { errors, info, total, tri, vertCount };
 }
@@ -1379,25 +1372,41 @@ async function selftest() {
       const r = checkGeometry(t.geo, 'P');
       report('position[0]=NaN（期望 A3 失败）', r.errors.some((e) => e.startsWith('A3')), JSON.stringify(r.errors.filter((e) => e.startsWith('A3'))));
     }
-    // 改坏 4：A4 verdictTri 正负样本（同一纯函数真求值，禁恒真/恒假）
+    // 改坏 4：逐件面数阈值类判据全部取消（等效正/注入负断言：不设线，仍如实输出 tri）
     {
-      const t = buildPiece(mod);
-      const realTri = Math.round(t.geo.index ? t.geo.index.count / 3 : t.geo.attributes.position.count / 3);
-      const realCap = TRI_CAP.P;
-      const vReal = verdictTri(realTri, realCap);
-      const vInject = verdictTri(realTri, 100);
-      const vUnreg = verdictTri(realTri, undefined);
-      report(`A4 真样本不过线 verdictTri.over=false（tri=${realTri}, cap=${realCap}）`, vReal.over === false && !vReal.unregistered, JSON.stringify(vReal));
-      report('A4 注入 cap=100 → verdictTri.over=true（真告警）', vInject.over === true, JSON.stringify(vInject));
-      report('A4 未登记 cap=undefined → unregistered=true', vUnreg.unregistered === true, JSON.stringify(vUnreg));
-      // 告警语义：超线样本进 info 而非 errors，且 checkGeometry 不因 tri 退出
-      const saved = TRI_CAP.P;
-      TRI_CAP.P = 100;
-      const r = checkGeometry(t.geo, 'P');
-      TRI_CAP.P = saved;
-      report('A4 超线只进 info 告警、不进 errors（非硬失败）',
-        r.errors.every((e) => !e.startsWith('A4 tri=')) && r.info.some((e) => e.startsWith('A4 告警')),
-        JSON.stringify({ errors: r.errors.filter((e) => e.startsWith('A4')), info: r.info.filter((e) => e.startsWith('A4')) }));
+      const a4 = baseRes.info.filter((i) => i.startsWith('A4 '));
+      report(`A4 真样本只记录 tri=${baseRes.tri} 与字节数（无阈值判据）`,
+        baseRes.errors.length === 0 && a4.length === 1 && a4[0] === `A4 P tri=${baseRes.tri} ${baseRes.total}B`,
+        JSON.stringify(a4));
+
+      // 注入高面数几何（独立干净属性，避免污染 procRig 共享缓存）：只验证 A4 如实输出、不判违规
+      const verts = base.geo.attributes.position.count;
+      const skinWeight = new Uint16Array(verts * 4);
+      for (let i = 0; i < verts; i++) skinWeight[i * 4] = 65535;
+      const injTri = baseRes.tri + 12000;
+      const injGeo = {
+        attributes: {
+          position: { array: new Float32Array(verts * 3), itemSize: 3, count: verts },
+          normal: { array: new Float32Array(verts * 3), itemSize: 3, count: verts },
+          color: { array: new Uint8Array(verts * 4), itemSize: 4, count: verts },
+          skinIndex: { array: new Uint16Array(verts * 4), itemSize: 4, count: verts },
+          skinWeight: { array: skinWeight, itemSize: 4, count: verts },
+        },
+        index: { count: injTri * 3 },
+      };
+      const ri = checkGeometry(injGeo, 'P');
+      const a4i = ri.info.filter((i) => i.startsWith('A4 '));
+      report(`A4 注入高面数 tri=${injTri} → 仍只记台账、不进 errors`,
+        ri.errors.length === 0 && a4i.length === 1 && a4i[0] === `A4 P tri=${injTri} ${ri.total}B`,
+        JSON.stringify({ errors: ri.errors, a4: a4i }));
+
+      const src = readFileSync(path.join(ROOT, 'scripts', 'check-procrig.mjs'), 'utf8');
+      const gateSrc = src.slice(0, src.indexOf('async function selftest()'));
+      const vReal = assertNoTriPreset(gateSrc);
+      report('A4 门禁正文无逐件面数阈值判据（正样本）', vReal.ok, JSON.stringify(vReal));
+
+      const vInject = assertNoTriPreset(gateSrc + `\nconst ${['TRI_', 'CAP'].join('')} = { P: 100 }; // ${['告警', '线'].join('')}\n`);
+      report('A4 注入旧阈值字面量 → 判据命中（负样本，防恒真）', !vInject.ok, JSON.stringify(vInject));
     }
     // 改坏 6：R 战车的 hips 骨退回 0.300（模拟「只在 userData 写 figLift、没真改骨」）→ A5
     {
@@ -1713,10 +1722,10 @@ if (process.argv.includes('--selftest')) {
       console.log(`\n❌ 失败（${n} 项）`);
       process.exit(1);
     }
-    // tri/cap 是历史告警线对照（95 §2 A1），不是硬上限：超线只告警，活跃硬线看 §3 H1/H2/H5。
-    const summary = results.map((r) => `${r.tp}: tri=${r.tri}/告警线${TRI_CAP[r.tp]}${r.tri > TRI_CAP[r.tp] ? '(告警)' : ''} ${r.total}B`).join(' · ');
+    // A4 纯台账：只记录实测 tri 与字节数，不设逐件面数判据。
+    const summary = results.map((r) => `${r.tp}: tri=${r.tri} ${r.total}B`).join(' · ');
     const totVerts = results.reduce((a, r) => a + r.vertCount, 0);
-    console.log(`\n✓ check-procrig 通过：${summary} · 共 ${totVerts} 顶点 · A1–A19 + A21–A23 全绿（A4 tri 超线为告警、非硬失败）`);
+    console.log(`\n✓ check-procrig 通过：${summary} · 共 ${totVerts} 顶点 · A1–A19 + A21–A23 全绿（A4 仅记录实测面数与字节数）`);
   } finally {
     cleanup();
     g.cleanup();
