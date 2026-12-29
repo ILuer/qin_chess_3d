@@ -222,6 +222,11 @@ let difficulty = _bootSettings.difficulty;
 
 let aiBusy = false;       // AI 思考中
 let gameOver = false;
+// 🔴 终局判定与浮层呈现的唯一幂等令牌（按对局实例绑定）：
+//    胜负判定 / 认输 / 对端 resign 帧 / 溃散演出 onBeat·onComplete 都汇聚到同一 token，
+//    杜绝「判定弹一次、演出又弹一次」的同族回归；新局复位时置 null。
+let gameOverSettledToken: symbol | null = null;
+let gameOverPanelShownToken: symbol | null = null;
 let hoverMesh: any = null;     // 当前悬停浮起的棋子
 let started = false;
 let combatDirector: any = null; // CombatDirector 战场演出总调度
@@ -803,6 +808,8 @@ function restoreToMove(idx: number): void {
   aiBusy = false;
   // 终局残留：status 由 undo 内 refreshStatus 重算；这里只清 UI / 单机残留标志
   gameOver = false;
+  gameOverSettledToken = null;
+  gameOverPanelShownToken = null;
   hud.hideGameOver();
   net.gameRecorded = false;
   if (followCam) followCam.clearTarget();
@@ -839,6 +846,8 @@ function doResetLocalXiangqi(): void {
   sceneSys.resetView(false);
   saveSettings({ topView: false });   // T-009：复位会关俯视，同步设置避免刷新后回弹
   rebuildPieces();
+  gameOverSettledToken = null;
+  gameOverPanelShownToken = null;
   hud.hideGameOver();
   hud.syncAll(gs, {});
   updateCheckRing();
@@ -1181,6 +1190,11 @@ function openingAnimation(): void {
 
 /** 结束面板 */
 function onGameOver(): void {
+  // 根因收敛：终局判定与浮层呈现均以本局唯一 token 幂等；
+  // 胜负判定、认输、对端帧、溃散演出 onBeat/onComplete 共享同一出口，杜绝重复弹出。
+  if (gameOverSettledToken) return;
+  const token = Symbol('xiangqi-game-over');
+  gameOverSettledToken = token;
   gameOver = true;
   netUndoAbortOnGameOver();   // 终局时不能留着挂起态锁盘
   controls.setUndoEnabled(false);
@@ -1222,10 +1236,9 @@ function onGameOver(): void {
     nextText: nextRedSeat ? `下一局由${seatOwnerName(nextRedSeat)}执红先走` : '',
     canNext: !!(netMode() && net.modeRole === 'host' && !net.halted)
   };
-  let panelShown = false;
   const showPanel = () => {
-    if (panelShown) return;
-    panelShown = true;
+    if (gameOverPanelShownToken === token) return;   // 唯一呈现出口：本局只弹一次
+    gameOverPanelShownToken = token;
     hud.showGameOver(lastGameOverInfo);
     refreshChatGate();   // 面板显示后再判定局间聊天条（观战可发言）
   };
@@ -2359,6 +2372,8 @@ function resetBoardForMatch(side: string, ms: MatchSession): void {
   net.halted = netReset.halted;
   // mySeat 与弹幕阵营色均由 matchSession 实时派生，不另存缓存
   rebuildPieces();
+  gameOverSettledToken = null;
+  gameOverPanelShownToken = null;
   hud.hideGameOver();
   hud.syncAll(gs, {});
   updateCheckRing();
