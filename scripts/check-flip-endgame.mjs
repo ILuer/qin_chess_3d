@@ -22,6 +22,7 @@ import {
 } from '../src/core/flip/endgameFlow.ts';
 // G-03a / T-G03a：终局动作工厂 + 面板呈现薄壳（导出/注入断言取代窄源码文本锚点）
 import { createFlipEndgameActions, presentFlipGameOver } from '../src/core/flip/endgameRuntime.ts';
+import { isSpectatorReadOnly } from '../src/core/flip/spectatorPolicy.ts';
 // 阶段 2 / T-23：FlipRuntime hooks 工厂行为断言（取代 main.ts hooks 字典文本扫描）
 import {
   createFlipRuntimeHooks, playCombatMoveOnStage, playRoutEndOnStage, resolveMySeat
@@ -1559,6 +1560,34 @@ okNegative('负样本（注入）：activeRuntime 不跟随激活态必须被拒
     const reg = new ModeRegistry();
     return Object.assign(reg, { activeRuntime: () => null });
   }), /activeRuntime 须跟随/);
+});
+
+// —— L3 翻棋故障修复：观众只读判据单一真源（离线单机不得误判为观战） ——
+function assertOfflineVsSpectator(policy = isSpectatorReadOnly) {
+  assert.equal(policy(false, null), false, '离线单机不得判观众');
+  assert.equal(policy(true, null), true, '联机无座位必须判观众');
+  assert.equal(policy(true, 'host'), false, '联机有座位不得判观众');
+  const base = makeEndgameEnv();
+  const offline = makeEndgameEnv('playing', {
+    isNet: () => false,
+    hooks: { ...base.hooks, getMySeat: () => null }
+  });
+  createFlipEndgameActions(offline.deps).resetLocalGame();
+  check(offline.deps.getState() !== null && offline.log.some(c => c[0] === 'rebuildScene'),
+    '离线单机重开必须建立 FlipState');
+  const spectator = makeEndgameEnv('playing', {
+    isNet: () => true,
+    hooks: { ...base.hooks, getMySeat: () => null }
+  });
+  createFlipEndgameActions(spectator.deps).resetLocalGame();
+  check(spectator.deps.getState() === null, '联机观众重开不得建私有 FlipState');
+}
+okPositive('L3 离线单机陷棋：观众只读判据与重开均建立 FlipState', () => assertOfflineVsSpectator());
+okNegative('负样本（注入）：观众判据忽略 isNet 必须被拒', () => {
+  assert.throws(() => assertOfflineVsSpectator(() => true), /离线单机不得判观众/);
+});
+okNegative('负样本（注入）：观众判据忽略座位必须被拒', () => {
+  assert.throws(() => assertOfflineVsSpectator(() => false), /联机无座位必须判观众/);
 });
 
 console.log(`── 迷阵终局门禁：正样本 ${pos} / 负样本 ${neg} ──`);

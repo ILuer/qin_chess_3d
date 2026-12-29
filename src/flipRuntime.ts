@@ -38,6 +38,7 @@ import { drawIndexChain, drawIndexLocal } from './core/flip/draw.ts';
 import { projectPublicView, publicViewHash, assertPublicView, serializePublicView, type FlipPublicView } from './core/flip/publicView.ts';
 import { computePreMoveHash, matchesPreMoveHash } from './core/flip/moveHash.ts';
 import { canFlipDarkCell, explainIllegalFlip, generateFlipMoves, type FlipMove } from './core/flip/rules.ts';
+import { isSpectatorReadOnly } from './core/flip/spectatorPolicy.ts';
 import { FlipState, type FlipAction } from './core/flip/state.ts';
 import { checkUndoFloor, maxUndoSteps } from './core/flip/undo.ts';
 import { DEFAULT_MODE_ID, normalizeMode, type GameModeId } from './core/defaultMode.ts';
@@ -458,7 +459,8 @@ export class FlipRuntime implements GameModeRuntime {
     this.endReason = null;
     this.gameOverReported = false;
     this.hooks.onGameReset();
-    if (this.hooks.getMySeat() === null) {
+    // 🔴 仅「联机且无座位」才是观众；离线单机 getMySeat() 恒 null，不得误判为观战而拒建 FlipState（L3 翻棋故障根因）
+    if (isSpectatorReadOnly(this.isNet(), this.hooks.getMySeat())) {
       // 观众只读：不建私有 FlipState / 链状态，全部画面由 flip-public-state 驱动（P2-1）
       this.state = null;
       this.spectatorView = null;

@@ -13,6 +13,7 @@ import {
   planGameOverPresentation,
   type FlipEndReason, type FlipGameOverInfo, type FlipPublicViewLike
 } from './endgameFlow.ts';
+import { isSpectatorReadOnly } from './spectatorPolicy.ts';
 
 export interface FlipEndgameHooks {
   getNet(): any;
@@ -187,7 +188,8 @@ export function createFlipEndgameActions(deps: FlipEndgameDeps): FlipEndgameActi
     deps.setGameOverReported(false);
     deps.setFlipUndoPending(null);
     deps.clearNetTransient();
-    if (deps.hooks.getMySeat() === null) {
+    // 🔴 仅「联机且无座位」才是观众；离线单机 getMySeat() 恒 null，重开必须重建 FlipState（L3 翻棋故障连带修复）
+    if (isSpectatorReadOnly(deps.isNet(), deps.hooks.getMySeat())) {
       deps.setState(null);
       deps.setSpectatorView(null);
       deps.clearSelection();
