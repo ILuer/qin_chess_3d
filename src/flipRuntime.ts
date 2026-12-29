@@ -425,16 +425,35 @@ export class FlipRuntime implements GameModeRuntime {
       }
       const oldBoards = holder.children.slice();
       const sourceBoard = this.xiangqiCache?.boards?.[0] || createBoard();
+      let enteringPieces: any[] = [];
+      let enterStarted = false;
+      let expandDone = false;
+      let enterDone = false;
+      // A2-1：阶段②与阶段③重叠交接，二者都落定才共用终态收尾（finishTransition 不变）
+      const settle = () => { if (expandDone && enterDone) finishTransition(); };
+      const beginEnter = () => {
+        if (enterStarted) return;
+        enterStarted = true;
+        playPieceEnter(enteringPieces, () => { enterDone = true; settle(); });
+      };
       playBoardExpandTransition({
         holder,
         sourceBoard,
         onMidpoint: () => {
           const b = swapAtMidpoint(oldBoards, true, false);
-          // 延伸期间先隐藏在场棋子（可能由缓存复挂或全量重建），待阶段③随机错峰回落
-          for (const p of sceneSys.piecesGroup.children) p.visible = false;
+          enteringPieces = sceneSys.piecesGroup.children.slice();
+          // 换盘点先隐藏复挂棋子，延伸首帧即同帧起落，杜绝「空盘等展开」
+          for (const p of enteringPieces) p.visible = false;
           return b;
         },
-        onComplete: () => playPieceEnter(sceneSys.piecesGroup.children.slice(), finishTransition)
+        onProgress: (t: number) => {
+          if (t >= MODE_TRANSITION.enterOverlapAt) beginEnter();
+        },
+        onComplete: () => {
+          expandDone = true;
+          beginEnter();
+          settle();
+        }
       });
     };
 

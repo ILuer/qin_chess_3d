@@ -5,6 +5,8 @@
  *      ② 棋盘整体收缩 / 延伸（9.70×10.70 → 4.70×8.70），盘面格子/纹样渐隐渐显，
  *         红边随整体缩放自然过渡 →
  *      ③ 空棋盘上 32 枚井盖（含井口环）随机错峰、细腻顺滑盖落。
+ * A2-1 陷棋→象棋：阶段②延伸首帧即接棒阶段③棋子回落（零空盘前置等待、零入场前置延迟），
+ * 二者重叠并行且都落定后共用 finishTransition 收尾。
  * 正负样本复用同一判据函数，负样本必须触发对应拒绝。
  */
 import assert from 'node:assert/strict';
@@ -161,8 +163,9 @@ const assertSequence = rt => {
   assert.ok(rt.includes('onComplete: () => playSiloRowsDrop(this.siloBatch, finishTransition)'),
     '阶段②收缩完成后才进入阶段③井盖盖落');
   assert.ok(rt.includes('playFlipExit(this.siloBatch, closedCells, exitPieces, isEndgame, startFold)')
-    && rt.includes('onComplete: () => playPieceEnter(sceneSys.piecesGroup.children.slice(), finishTransition)'),
-    '陷棋→象棋须按当下棋子/井盖状态退场、再延伸、最后棋子随机回落入场');
+    && rt.includes('playBoardExpandTransition({')
+    && !rt.includes('onComplete: () => playPieceEnter(sceneSys.piecesGroup.children.slice(), finishTransition)'),
+    '陷棋→象棋须按当下棋子/井盖状态退场、再延伸，且不得等延伸完全结束才起落棋子');
   assert.ok(rt.indexOf('this.hooks.abortRout?.();') > rt.indexOf('const swapAtMidpoint'),
     '溃散演出回滚须延到换盘中点（退场棋子已摘下）');
 };
@@ -189,11 +192,38 @@ const assertReverseAnim = (t, b) => {
     && b.includes('// 已翻开格被重建句柄（如悔棋回退到暗格）时，恢复完整可见盖板'),
     '已翻开井盖释放句柄时须保持消隐，重建暗格句柄时才恢复可见');
   assert.ok(t.includes('export function playPieceEnter(') && MODE_TRANSITION.enterDuration === 0.62
-    && MODE_TRANSITION.enterHeight === 3.2 && MODE_TRANSITION.enterDelayMax === 0.52
+    && MODE_TRANSITION.enterHeight === 3.2 && MODE_TRANSITION.enterLeadDelay === 0
+    && MODE_TRANSITION.enterDelayMax === 0.16
+    && t.includes('delay: rmDelay(MODE_TRANSITION.enterLeadDelay + Math.random() * MODE_TRANSITION.enterDelayMax)')
     && t.includes('mesh.position.y = baseY + MODE_TRANSITION.enterHeight * (1 - t)')
     && t.includes('restoreMaterials(backup)')
     && !/playPieceEnter[\s\S]*?mesh\.scale/.test(t.slice(t.indexOf('export function playPieceEnter'))),
-    '棋子入场须随机错峰从高处回落淡入，保持原尺寸不缩小');
+    '棋子入场须零前置延迟随机错峰从高处回落淡入，保持原尺寸不缩小');
+};
+/** A2-1：阶段②延伸首帧即接棒阶段③，零空盘前置等待（延伸全程都有棋子起落） */
+const assertOverlapHandoff = (rt, fold, cfg = MODE_TRANSITION) => {
+  assert.ok(cfg.enterOverlapAt === 0,
+    '棋子回落须与延伸同帧启动（不得留任何空盘前置等待）');
+  assert.ok(cfg.enterLeadDelay === 0 && cfg.enterDelayMax > 0 && cfg.enterDelayMax <= 0.16,
+    '首批入场须零前置延迟且错峰窗收紧');
+  assert.ok(fold.includes('onProgress?: (t: number) => void') && fold.includes('onProgress?.(t)'),
+    '棋盘延伸须暴露进度回调供阶段③接棒');
+  assert.ok(rt.includes('onProgress: (t: number) =>')
+    && rt.includes('if (t >= MODE_TRANSITION.enterOverlapAt) beginEnter();')
+    && rt.includes('let enterStarted = false;') && rt.includes('if (enterStarted) return;'),
+    '延伸达 overlapAt 即幂等启动棋子回落，杜绝空盘等待与重复入场');
+  assert.ok(rt.includes('for (const p of enteringPieces) p.visible = false;')
+    && rt.includes('playPieceEnter(enteringPieces,'),
+    '换盘点隐藏复挂棋子后由同一批棋子接续回落，终态可见度/材质还原不变');
+};
+/** A2-1：延伸与入场共用 finishTransition 单次收尾 */
+const assertSharedFinalization = rt => {
+  assert.ok(rt.includes('const settle = () => { if (expandDone && enterDone) finishTransition(); };'),
+    '阶段②/③须都落定才共用 finishTransition 单次收尾');
+  assert.ok(rt.includes('onComplete: () => {\n          expandDone = true;\n          beginEnter();\n          settle();\n        }'),
+    '延伸完成时须兜底启动入场并经 settle 汇合，不得提前结算');
+  assert.ok(rt.includes('playPieceEnter(enteringPieces, () => { enterDone = true; settle(); });'),
+    '入场完成须经 settle 汇合后才解锁输入');
 };
 const all = (o = {}) => ({ ...SRC, ...o });
 
@@ -230,7 +260,11 @@ const assertGameOverOnce = (main, rt, playRout = playRoutEndOnStage) => {
 };
 ok('终局浮层只上报一次（快关不再被演出收尾弹回）', () =>
   assertGameOverOnce(SRC.main, SRC.rt));
-ok('三段严格串行且终局回滚延后', () => assertSequence(SRC.rt));
+ok('三段顺序与终局回滚延后（陷阱向无串行空盘等待）', () => assertSequence(SRC.rt));
+ok('陷棋→象棋阶段②/③重叠交接：延伸首帧即起落、零空盘前置等待', () =>
+  assertOverlapHandoff(SRC.rt, SRC.fold));
+ok('重叠交接共用 finishTransition 单次收尾且幂等防重入', () =>
+  assertSharedFinalization(SRC.rt));
 
 okNegative('负样本：普通态起飞高度失守/缩小棋子必须被拒', () => {
   assertLaunchExit(SRC.trans, { ...MODE_TRANSITION, launchHeight: 1 });
@@ -337,6 +371,29 @@ okNegative('负样本：棋子入场缩小或固定排队必须被拒', () => {
   const s = all({ trans: SRC.trans.replace('mesh.position.y = baseY + MODE_TRANSITION.enterHeight * (1 - t);',
     'mesh.position.y = baseY + MODE_TRANSITION.enterHeight * (1 - t); mesh.scale.multiplyScalar(0.9);') });
   assertReverseAnim(s.trans, SRC.batch);
+});
+
+okNegative('负样本（注入）：恢复「等延伸完全结束才下落」串行空盘必须被拒', () => {
+  const s = all({ rt: SRC.rt.replace('if (t >= MODE_TRANSITION.enterOverlapAt) beginEnter();', '') });
+  assertOverlapHandoff(s.rt, s.fold);
+});
+
+okNegative('负样本（注入）：延伸后延接棒留下空盘前置等待必须被拒', () => {
+  assertOverlapHandoff(SRC.rt, SRC.fold, { ...MODE_TRANSITION, enterOverlapAt: 0.08 });
+});
+
+okNegative('负样本（注入）：首批入场恢复前置延迟必须被拒', () => {
+  assertOverlapHandoff(SRC.rt, SRC.fold, { ...MODE_TRANSITION, enterLeadDelay: 0.3 });
+});
+
+okNegative('负样本（注入）：入场错峰窗放宽回串行长窗必须被拒', () => {
+  assertOverlapHandoff(SRC.rt, SRC.fold, { ...MODE_TRANSITION, enterDelayMax: 0.52 });
+});
+
+okNegative('负样本（注入）：延伸/入场各自提前结算而非共用收尾必须被拒', () => {
+  const s = all({ rt: SRC.rt.replace('const settle = () => { if (expandDone && enterDone) finishTransition(); };',
+    'const settle = () => { finishTransition(); };') });
+  assertSharedFinalization(s.rt);
 });
 
 console.log(`── 三段转场门禁：正 ${pos} / 负 ${neg} ──`);

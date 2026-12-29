@@ -198,9 +198,11 @@ export function playBoardExpandTransition(opts: {
   holder: any;
   sourceBoard: any;
   onMidpoint: () => any;
+  /** 延伸进度回调（A2-1）：供阶段③与延伸同帧接棒起落 */
+  onProgress?: (t: number) => void;
   onComplete: () => void;
 }): void {
-  const { holder, onMidpoint, onComplete } = opts;
+  const { holder, onMidpoint, onProgress, onComplete } = opts;
   abortBoardFold();
   const oldBoard = holder.children.find((c: any) => c.name === 'flipBoard') || holder.children[0];
   const hiddenOldFrame = hideFrame(oldBoard);
@@ -229,6 +231,7 @@ export function playBoardExpandTransition(opts: {
       setFade(newGrid, t);
       flipGrid.root.scale.set(sx / SHRINK_SX, 1, sz / SHRINK_SZ);
       setFade(flipGrid.meshes, 1 - t);
+      onProgress?.(t);
     },
     onComplete: () => {
       restoreMaterials(ob);

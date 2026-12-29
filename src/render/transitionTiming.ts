@@ -20,8 +20,11 @@ export const MODE_TRANSITION = Object.freeze({
   siloLiftDuration: 0.42,
   siloLiftSpread: 0.55,
   siloLiftHeight: 3.2,
-  /** 陷棋→象棋：棋子随机回落入场 */
+  /** 陷棋→象棋：棋子随机回落入场（首批零前置延迟，压缩错峰窗） */
   enterDuration: 0.62,
   enterHeight: 3.2,
-  enterDelayMax: 0.52
+  enterLeadDelay: 0,
+  enterDelayMax: 0.16,
+  /** 阶段②延伸首帧即接棒阶段③（零空盘前置等待；延伸 0.82s 与入场错峰窗+0.62s 同步落定） */
+  enterOverlapAt: 0
 });

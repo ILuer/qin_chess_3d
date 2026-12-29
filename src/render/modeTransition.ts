@@ -5,8 +5,9 @@
  *  ① 棋子退场：普通态原地高飞随机错峰淡出 / 终局破败就地部件级崩解；
  *  ② 棋盘收缩：boardFold.playBoardContractTransition（红框连续形变 + 格子同步渐变）；
  *  ③ 井盖盖落：32 枚井盖随机错峰从高处顺滑落到井口。
- * 陷棋 → 象棋（对称逆序）：
- *  ① 井盖随机错峰高飞消隐 → ② 棋盘向外延伸 → ③ 象棋棋子随机错峰高飞回落入场。
+ * 陷棋 → 象棋（对称逆序，A2-1 重叠交接）：
+ *  ① 井盖随机错峰高飞消隐 → ② 棋盘向外延伸（首帧即接棒阶段③）→ ③ 象棋棋子零前置延迟随机错峰高飞回落入场；
+ *  延伸与棋子回落重叠，消除空盘空白期，两者都落定后共用 finishTransition 收尾。
  *
  * 本模块只编排共享补间，不碰玩法状态 / 棋盘容器 / 网络帧。
  */
@@ -203,7 +204,7 @@ export function playPieceEnter(pieces: any[], onComplete: () => void): void {
     mesh.position.y = baseY + MODE_TRANSITION.enterHeight * rmAmp();
     const h = animator.add({
       duration: rmDur(MODE_TRANSITION.enterDuration),
-      delay: rmDelay(Math.random() * MODE_TRANSITION.enterDelayMax),
+      delay: rmDelay(MODE_TRANSITION.enterLeadDelay + Math.random() * MODE_TRANSITION.enterDelayMax),
       easing: Easing.easeOutCubic,
       lock: false,
       onUpdate: (t: number) => {
