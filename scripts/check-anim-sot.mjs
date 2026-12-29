@@ -31,7 +31,23 @@ const EXPECT = {
   CAPTURE_BEAT: 'src/render/combat/CombatConstants.ts',
   HITSTOP: 'src/render/combat/CombatConstants.ts',
   TENSION_TIMESCALE: null,
-  TENSION_HITSTOP_MUL: null
+  TENSION_HITSTOP_MUL: null,
+  // AN-12《物理标尺》：现行节拍/速度/位移/镜头参数逐项锚定唯一定义点（同名常量禁止第二处定义）
+  MOVE_TOTAL: 'src/render/combat/CombatConstants.ts',
+  CAPTURE_TOTAL: 'src/render/combat/CombatConstants.ts',
+  SUMMON_S1: 'src/render/combat/CombatConstants.ts',
+  A4_COLLAPSE: 'src/render/combat/CombatConstants.ts',
+  HITSTOP_RAMP: 'src/render/combat/CombatConstants.ts',
+  VFX_INTERVAL: 'src/render/combat/CombatConstants.ts',
+  AI_SPEED_MUL: 'src/render/combat/CombatConstants.ts',
+  PACING_MUL: 'src/render/combat/gait.ts',
+  PAWN_GAIT: 'src/render/combat/gait.ts',
+  CAMERA_BEAT_DUR: 'src/render/combat/summonCamera.ts',
+  MAX_PUSH: 'src/render/combat/summonCamera.ts',
+  ROUT_TIMING: 'src/render/combat/routSequence.ts',
+  FOLD_TIMING: 'src/render/boardFold.ts',
+  FOLLOW_CONFIG: 'src/render/followCamera.ts',
+  VIEW_PRESETS: 'src/render/scene.ts'
 };
 
 /** 白名单已清空（T-27）：src 下任何悬空门禁引用一律判失败，不得再新增白名单 */
@@ -160,6 +176,31 @@ ok('正样本：引用存在的门禁不误报', () => {
   const r = analyze(fake, fakeExists);
   assert.equal(r.gateRefViolations.length, 0);
   assert.equal(r.allowedGateRefs.length, 0);
+});
+
+ok('AN-12 正样本：《物理标尺》登记的 15 项现行节拍/速度/镜头参数各自仅一处定义', () => {
+  assert.deepEqual(result.exportViolations, []);
+  const an12 = Object.entries(EXPECT).slice(6);
+  assert.equal(an12.length, 15);
+  for (const [name, expected] of an12) {
+    assert.ok(expected && expected.startsWith('src/'));
+  }
+});
+
+ok('AN-12 注入式负样本：向任意文件注入同名节拍常量必须被同一判据拒绝', () => {
+  // 纯内存替身覆盖全部 EXPECT 锚点（不写盘），先证正、再注入证负
+  const full = [{ rel: 'src/render/combat/CombatConstants.ts', text: Object.entries(EXPECT)
+    .filter(([, v]) => v === 'src/render/combat/CombatConstants.ts')
+    .map(([k]) => `export const ${k} = {};`).join('\n') + '\n' }];
+  for (const [name, expected] of Object.entries(EXPECT)) {
+    if (!expected || expected === 'src/render/combat/CombatConstants.ts') continue;
+    full.push({ rel: expected, text: `export const ${name} = {};\n` });
+  }
+  assert.deepEqual(analyze(full, fakeExists).exportViolations, []);
+  const r1 = analyze([...full, { rel: 'src/render/combat/rogue.ts', text: 'export const MOVE_TOTAL = { P: 0.99 };\n' }], fakeExists);
+  assert.ok(r1.exportViolations.some((v) => v.includes('MOVE_TOTAL')));
+  const r2 = analyze([...full, { rel: 'src/core/constants/timing.ts', text: 'export const PACING_MUL = { light: 9 };\n' }], fakeExists);
+  assert.ok(r2.exportViolations.some((v) => v.includes('PACING_MUL')));
 });
 
 console.log(`\nANIM-SOT: ${pass} passed${process.exitCode ? ' / FAIL' : ' / 0 failed'}`);
