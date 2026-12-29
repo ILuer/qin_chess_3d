@@ -94,6 +94,11 @@
       font-size: 34px; font-weight: 800; letter-spacing: .5em; color: #ff3b2d; text-shadow:
       0 0 18px rgba(255,43,29,.8); opacity: 0; pointer-events: none; transition: opacity .2s ease; }
     .check-banner.is-visible { opacity: 1; }
+    /* A2-2 / D2=A：转场跳过轻量提示（仅文字，不新增面板、不拦触控） */
+    .transition-skip-hint { position: fixed; top: 14%; left: 50%; transform: translateX(-50%);
+      z-index: var(--z-check-banner); pointer-events: none; padding: 5px 12px; border-radius: 99px;
+      font-size: 12px; letter-spacing: .08em; color: var(--qin-ink);
+      background: rgba(16,17,21,.72); border: 1px solid rgba(201,162,39,.35); }
 
     #move-log { position: fixed; top: 14px; right: 14px; z-index: var(--z-hud); width: 220px; max-height: 70vh;
       display: flex; flex-direction: column; background: rgba(16,17,21,.82);

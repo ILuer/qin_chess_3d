@@ -12,6 +12,8 @@
  * 本模块只编排共享补间，不碰玩法状态 / 棋盘容器 / 网络帧。
  */
 import { animator, Easing, cloneMaterialsForFade, restoreMaterials, setTreeOpacity } from './animator.ts';
+import { FOLD_TAG } from './boardFold.ts';
+import { finishTaggedTweens } from '../core/flip/transitionSkipPolicy.ts';
 import type { FlipSiloBatch } from './flipSiloBatch.ts';
 import { shuffleCells, siloDropDelay } from './transitionRandom.ts';
 import { MODE_TRANSITION } from './transitionTiming.ts';
@@ -27,6 +29,20 @@ export const TRANSITION_TAG = 'mode-transition';
 
 export function tagTransitionTween(handle: any): void {
   if (handle) handle.tag = TRANSITION_TAG;
+}
+
+/**
+ * D2=A：把当前转场补间链快进到终态（跳过播放，而非另起终态路径）。
+ * 只沿 animator.finish 跑原有 onUpdate(1) / onComplete 回调链：
+ *   阶段①退场 → 阶段②收缩/延伸 → 阶段③盖落/入场 → 原 settle → 原 finishTransition。
+ * 因此跳过后棋子位置 / 可见度 / 材质还原、finishTransition 次数与完整播逐项一致。
+ * 分轮推进：onComplete 里会派生下一阶段补间，直到无带转场标签的活跃补间。
+ */
+export function finishModeTransitionTweens(
+  anim: typeof animator = animator,
+  maxRounds = 12
+): number {
+  return finishTaggedTweens(anim, [TRANSITION_TAG, FOLD_TAG], maxRounds);
 }
 
 /** 终局破败棋子就地崩解：以当前破败姿态为起点做增量部件散架，绝不复位/位移 root/缩小 */

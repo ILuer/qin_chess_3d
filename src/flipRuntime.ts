@@ -23,7 +23,10 @@ import { createFlipBoard } from './render/flipBoardMesh.ts';
 import { createFlipSiloBatch, type FlipSiloBatch, type FlipSiloHandle } from './render/flipSiloBatch.ts';
 import { playBoardFlip, isBoardFlipping, isBoardFlippingAlive, abortBoardFlip } from './render/boardFlip.ts';
 import { playBoardContractTransition, playBoardExpandTransition, abortBoardFold, isBoardFoldAlive } from './render/boardFold.ts';
-import { playPieceExit, playSiloRowsDrop, playFlipExit, playPieceEnter, MODE_TRANSITION } from './render/modeTransition.ts';
+import {
+  playPieceExit, playSiloRowsDrop, playFlipExit, playPieceEnter,
+  finishModeTransitionTweens, MODE_TRANSITION
+} from './render/modeTransition.ts';
 import { decideFlipAction } from './ai/flipEngine.ts';
 import { createFlipChain, chainTipHex, hexToBytes, bytesToHex, ChainVerifier, type FlipChain } from './net/flipChain.ts';
 import { encodeFlipWire, decodeFlipWire, isFlipWireText, type FlipWire } from './net/flipWire.ts';
@@ -44,6 +47,8 @@ import { checkUndoFloor, maxUndoSteps } from './core/flip/undo.ts';
 import { DEFAULT_MODE_ID, normalizeMode, type GameModeId } from './core/defaultMode.ts';
 // 阶段 2d / T-47：联机玩法协商浮层 DOM 归位 ui 层
 import { createConsentDialog, type ConsentDialog } from './ui/consentDialog.ts';
+// A2-2 / D2=A：转场期间「按 Space 或点击跳过」轻量提示与监听
+import { attachTransitionSkip } from './ui/transitionSkip.ts';
 // 阶段 2d / T-48：统一玩法运行时 5 端口契约
 import type { StagePort, CombatPort, NetPort, AiPort, UiPort, GameModeRuntime } from './core/gameModeRuntime.ts';
 // G-03 / T-21：终局/认输/重开/第二回合纯策略（行为断言取代源码文本扫描）
@@ -95,6 +100,8 @@ export class FlipRuntime implements GameModeRuntime {
   private selected: { file: number; rank: number; side: FlipSide; mesh: any; moves: any[] } | null = null;
   /** 棋盘翻转转场中；ModeSession.isBusy() 依赖它做全局菜单重入守卫 */
   transitioning = false;
+  /** A2-2 / D2=A：当前转场跳过监听的幂等卸载句柄（转场结束即清） */
+  private detachTransitionSkip: (() => void) | null = null;
   private aiCooldown = 0;
   private aiBusy = false;
   private flipBusy = false;
@@ -235,11 +242,12 @@ export class FlipRuntime implements GameModeRuntime {
 
   /** 补间被 killAll / 终局 worldDt=0 冻结后，_flipping / transitioning 残留 ⇒ 自愈 */
   private recoverStuckTransition(): void {
-    runStuckTransitionRecovery(this, {
+    const plan = runStuckTransitionRecovery(this, {
       boardFlipping: isBoardFlipping(),
       boardFlippingAlive: isBoardFlippingAlive(),
       boardFoldAlive: isBoardFoldAlive()
     }, { abortBoardFlip });
+    if (plan.clearTransitioning) { this.detachTransitionSkip?.(); this.detachTransitionSkip = null; }
   }
 
   /** 32 枚井盖 InstancedMesh 合批：整批一次挂载，32 枚共享 10 个 draw call */
@@ -318,6 +326,9 @@ export class FlipRuntime implements GameModeRuntime {
     // 🔴 终局溃散演出期间 worldDt=0 会冻结棋盘转场补间；先走共享舞台单一复位契约，
     //    keepRoutPose 让终局只交还世界时间但保住破败姿态（abort 延到换盘中点）。
     this.hooks.resetSharedStage('mode-switch', { forceKillBoardFlip: true, keepRoutPose: isEndgame });
+    // 上一次转场若被强杀/自愈中断，先清残留跳过监听与提示
+    this.detachTransitionSkip?.();
+    this.detachTransitionSkip = null;
     this.recoverStuckTransition();
     if (!shouldReenterSwitch(this.transitioning)) return;   // 真转场进行中，防重入
     const holder = this.hooks.getBoardGroup();
@@ -354,6 +365,8 @@ export class FlipRuntime implements GameModeRuntime {
 
     this.transitioning = true;
     this.hooks.getInput()?.setEnabled?.(false);
+    // D2=A：默认完整播；仅转场期间挂 Space / 点击画布跳过，快进同一补间链汇入同一 settle
+    this.detachTransitionSkip = attachTransitionSkip(() => { finishModeTransitionTweens(animator); });
     this.clearSelection();
     this.requestedMode = target;
     if (this.btnMode) this.btnMode.textContent = wantFlip ? '玩法：陷棋' : '玩法：象棋';
@@ -362,6 +375,8 @@ export class FlipRuntime implements GameModeRuntime {
     if (remainRow) remainRow.hidden = !wantFlip;
 
     const finishTransition = () => {
+      this.detachTransitionSkip?.();
+      this.detachTransitionSkip = null;
       this.transitioning = false;
       this.hideModeNegotiate();
       this.hooks.getInput()?.setEnabled?.(true);

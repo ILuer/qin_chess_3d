@@ -17,6 +17,11 @@ import { MODE_TRANSITION } from '../src/render/transitionTiming.ts';
 import { shuffleCells, siloDropDelay } from '../src/render/transitionRandom.ts';
 // 阶段 2 / T-23：溃散终局单次结算行为断言（取代 main.ts 字面量扫描）
 import { playRoutEndOnStage } from '../src/core/flip/runtimeHooks.ts';
+// A2-2 / D2=A：跳过快进器纯策略行为断言（与完整播逐项对比终态）
+import { finishTaggedTweens } from '../src/core/flip/transitionSkipPolicy.ts';
+
+const TRANSITION_TAG = 'mode-transition';
+const FOLD_TAG = 'board-fold';
 
 const ROOT = [path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), process.cwd()]
   .find(d => fs.existsSync(path.join(d, 'src', 'main.ts'))) ?? process.cwd();
@@ -31,7 +36,10 @@ const SRC = {
   rout: read('src/render/combat/routSequence.ts'),
   boardMesh: read('src/render/boardMesh.ts'),
   flipMesh: read('src/render/flipBoardMesh.ts'),
-  stage: read('src/render/stageReset.ts')
+  stage: read('src/render/stageReset.ts'),
+  skipUi: read('src/ui/transitionSkip.ts'),
+  skipPolicy: read('src/core/flip/transitionSkipPolicy.ts'),
+  html: read('index.html')
 };
 
 let pos = 0, neg = 0, fail = 0;
@@ -225,6 +233,128 @@ const assertSharedFinalization = rt => {
   assert.ok(rt.includes('playPieceEnter(enteringPieces, () => { enterDone = true; settle(); });'),
     '入场完成须经 settle 汇合后才解锁输入');
 };
+/** A2-2 / D2=A：默认完整播 + Space/点击跳过，跳过仅快进同一补间链并汇入同一 settle */
+const makeSkipChain = (opts = {}) => {
+  const S = {
+    piece: { visible: true, y: 0, opacity: 1, material: 'orig' },
+    board: { scale: 0.5 },
+    finishCalls: 0, settleCalls: 0, expandDone: false, enterDone: false,
+    transitioning: true, inputEnabled: false, detachCalls: 0,
+    tweens: []
+  };
+  const finishTransition = () => {
+    S.detachCalls++;
+    S.transitioning = false;
+    S.inputEnabled = true;
+    S.finishCalls++;
+  };
+  const settle = () => {
+    S.settleCalls++;
+    if (opts.bypassSettle) { finishTransition(); return; }
+    if (S.expandDone && S.enterDone) finishTransition();
+  };
+  const add = tw => { S.tweens.push(tw); return tw; };
+  let enterStarted = false;
+  const beginEnter = () => {
+    if (enterStarted) return;
+    enterStarted = true;
+    add({
+      tag: TRANSITION_TAG, duration: 0.62, delay: 0.05, elapsed: 0, started: false, dead: false,
+      easing: t => t,
+      onUpdate: t => {
+        S.piece.visible = true;
+        S.piece.y = 3.2 * (1 - t);
+        S.piece.opacity = Math.min(1, t * 2.4);
+      },
+      onComplete: () => {
+        S.piece.y = 0; S.piece.opacity = 1; S.piece.material = 'restored';
+        S.enterDone = true; settle();
+      }
+    });
+  };
+  // 阶段① 退场 → 阶段② 延伸（onProgress 首帧接棒阶段③）→ 阶段③ 入场 → settle
+  add({
+    tag: TRANSITION_TAG, duration: 0.2, delay: 0.1, elapsed: 0, started: false, dead: false,
+    easing: t => t,
+    onUpdate: t => { S.piece.opacity = 1 - t; },
+    onComplete: () => {
+      S.piece.visible = false; S.piece.opacity = 0;
+      add({
+        tag: FOLD_TAG, duration: 0.82, delay: 0, elapsed: 0, started: false, dead: false,
+        easing: t => t,
+        onUpdate: t => { S.board.scale = 0.5 + 0.5 * t; if (t >= 0) beginEnter(); },
+        onComplete: () => { S.expandDone = true; beginEnter(); settle(); }
+      });
+    }
+  });
+  const anim = {
+    tweens: S.tweens,
+    finish(tw) {
+      if (!tw || tw.dead) return;
+      tw.elapsed = tw.duration; tw.delay = 0;
+      if (!opts.skipOnUpdate && tw.onUpdate) tw.onUpdate(tw.easing(1), 1);
+      tw.dead = true;
+      if (tw.onComplete) tw.onComplete();
+    },
+    update(dt) {
+      for (const tw of S.tweens.slice()) {
+        if (tw.dead) continue;
+        if (tw.delay > 0) { tw.delay -= dt; if (tw.delay > 0) continue; }
+        tw.elapsed += dt;
+        const raw = Math.min(1, tw.elapsed / tw.duration);
+        if (tw.onUpdate) tw.onUpdate(tw.easing(raw), raw);
+        if (raw >= 1) { tw.dead = true; if (tw.onComplete) tw.onComplete(); }
+      }
+      for (let i = S.tweens.length - 1; i >= 0; i--) if (S.tweens[i].dead) S.tweens.splice(i, 1);
+    }
+  };
+  S.snapshot = () => ({
+    ...S.piece, boardScale: S.board.scale, finishCalls: S.finishCalls,
+    settleCalls: S.settleCalls, transitioning: S.transitioning,
+    inputEnabled: S.inputEnabled, detachCalls: S.detachCalls
+  });
+  return { S, anim };
+};
+const fastForwardTagged = anim => finishTaggedTweens(anim, [TRANSITION_TAG, FOLD_TAG]);
+const assertSkipEquivalence = (chainOpts = {}, fastForward = fastForwardTagged) => {
+  const full = makeSkipChain(chainOpts);
+  for (let i = 0; i < 300 && full.S.transitioning; i++) full.anim.update(0.016);
+  const skipped = makeSkipChain(chainOpts);
+  const finished = fastForward(skipped.anim);
+  assert.equal(finished, 3, '跳过须按阶段①②③依次快进全部转场补间');
+  assert.deepEqual(skipped.S.snapshot(), full.S.snapshot(),
+    '跳过终态（可见度/位置/材质/finishTransition 次数/输入恢复）须与完整播逐项一致');
+  assert.equal(skipped.S.finishCalls, 1, 'finishTransition 须只调 1 次');
+  assert.equal(skipped.S.detachCalls, 1, '跳过也须走同一终态收尾并卸载监听');
+  assert.equal(skipped.S.transitioning, false, 'transitioning 须归零');
+  assert.equal(skipped.S.inputEnabled, true, '输入须恢复');
+  assert.equal(fastForward(skipped.anim), 0, '终态后快进器幂等，不得重复收尾');
+};
+const assertSkipWiring = (rt, ui, html, trans = SRC.trans, policy = SRC.skipPolicy) => {
+  assert.ok(trans.includes('export function finishModeTransitionTweens(')
+    && trans.includes('finishTaggedTweens(anim, [TRANSITION_TAG, FOLD_TAG]')
+    && policy.includes('anim.finish(tw)')
+    && policy.includes('if (!active.length) break;'),
+    '跳过须沿原有转场补间标签快进到终态，不另起终态路径');
+  const skipCall = rt.slice(rt.indexOf('attachTransitionSkip('), rt.indexOf('attachTransitionSkip(') + 110);
+  assert.ok(skipCall.includes('finishModeTransitionTweens(animator)')
+    && !skipCall.includes('finishTransition') && !skipCall.includes('transitioning = false'),
+    '跳过回调只能快进同一补间链，不得直接另起终态路径');
+  assert.ok(rt.includes('const finishTransition = () => {\n      this.detachTransitionSkip?.();')
+    && rt.includes('this.detachTransitionSkip = null;'),
+    '终态收尾须同步卸载跳过监听与提示');
+  assert.ok(ui.includes("window.addEventListener('keydown', onKey, true)")
+    && ui.includes("window.addEventListener('pointerdown', onPointer, true)")
+    && ui.includes('ev.stopImmediatePropagation()')
+    && ui.includes('hint.remove()')
+    && ui.includes("target.closest('#canvas-container')"),
+    'Space 捕获拦截 + 画布点击跳过，转场结束移除监听与提示');
+  assert.ok(html.includes('.transition-skip-hint')
+    && html.includes('pointer-events: none;')
+    && html.includes('z-index: var(--z-check-banner);'),
+    '提示须轻量且 pointer-events:none，不新增面板、不挡触控');
+  assertSharedFinalization(rt);
+};
 const all = (o = {}) => ({ ...SRC, ...o });
 
 console.log('── 象棋→陷棋三段式转场门禁 ──');
@@ -265,6 +395,10 @@ ok('陷棋→象棋阶段②/③重叠交接：延伸首帧即起落、零空盘
   assertOverlapHandoff(SRC.rt, SRC.fold));
 ok('重叠交接共用 finishTransition 单次收尾且幂等防重入', () =>
   assertSharedFinalization(SRC.rt));
+ok('D2=A 默认完整播 + 跳过与完整播终态逐项一致（行为断言）', () =>
+  assertSkipEquivalence());
+ok('D2=A 跳过接线：Space/点击捕获、提示清理、只汇入同一 settle', () =>
+  assertSkipWiring(SRC.rt, SRC.skipUi, SRC.html, SRC.trans));
 
 okNegative('负样本：普通态起飞高度失守/缩小棋子必须被拒', () => {
   assertLaunchExit(SRC.trans, { ...MODE_TRANSITION, launchHeight: 1 });
@@ -394,6 +528,33 @@ okNegative('负样本（注入）：延伸/入场各自提前结算而非共用�
   const s = all({ rt: SRC.rt.replace('const settle = () => { if (expandDone && enterDone) finishTransition(); };',
     'const settle = () => { finishTransition(); };') });
   assertSharedFinalization(s.rt);
+});
+
+okNegative('负样本（注入）：跳过另起终态路径（直改 transitioning/输入）必须被拒', () => {
+  const rt = SRC.rt.replace('attachTransitionSkip(() => { finishModeTransitionTweens(animator); })',
+    'attachTransitionSkip(() => { this.transitioning = false; this.hooks.getInput()?.setEnabled?.(true); });');
+  assertSkipWiring(rt, SRC.skipUi, SRC.html);
+});
+
+okNegative('负样本（注入）：跳过漏调 settle / 重复收尾必须被拒', () => {
+  assertSkipEquivalence({ bypassSettle: true });
+});
+
+okNegative('负样本（注入）：跳过只走 onComplete 不还原位置/材质必须被拒', () => {
+  assertSkipEquivalence({}, anim => {
+    for (const tw of anim.tweens.slice()) {
+      if (tw.dead) continue;
+      tw.dead = true;
+      if (tw.onComplete) tw.onComplete();
+    }
+    return 3;
+  });
+});
+
+okNegative('负样本（注入）：finishTransition 漏卸跳过监听/提示必须被拒', () => {
+  const rt = SRC.rt.replace('const finishTransition = () => {\n      this.detachTransitionSkip?.();',
+    'const finishTransition = () => {');
+  assertSkipWiring(rt, SRC.skipUi, SRC.html);
 });
 
 console.log(`── 三段转场门禁：正 ${pos} / 负 ${neg} ──`);
