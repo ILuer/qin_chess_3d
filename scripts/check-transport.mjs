@@ -122,6 +122,8 @@ ok('默认 broker 列表含 cn 优先且均为 wss', () => {
 });
 
 ok('CSP connect-src 白名单覆盖全部 DEFAULT_BROKERS（否则线上全被拦截）', () => {
+  // G-13 分类保留（与 G-12 同类）：_headers 是 CF Pages 部署拓扑配置，非业务源码文本可导出的运行时常量；
+  // 运行时 JS 无法自证 CDN CSP 覆盖，故本条对部署配置的文本对账属合理保留，不强行迁移。
   // 读根目录 _headers（CF Pages 原生集成部署时读取此文件）。
   // 经 run-esbuild 打包后 import.meta.url 指向临时目录，故用 cwd（runner 从仓库根启动）。
   const headers = readFileSync(process.cwd() + '/_headers', 'utf8');

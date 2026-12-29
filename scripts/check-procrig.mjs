@@ -45,6 +45,8 @@ const EXPECTED_TOTAL = Object.values(ATTR_WHITELIST).reduce((a, b) => a + b, 0);
 /**
  * A4 面数阈值清零判据纯函数：真门禁源码与注入样本走同一求值（H6 禁恒真/恒假自断言）。
  * 命中词拆段构造，避免本文件自身出现被禁用的旧字面量；判据只看门禁正文，不看自测段。
+ * G-10 分类保留（门禁自身正文自检，非业务源码文本读取）：守「A4 只记台账不设逐件面数线」
+ * 不回退，配注入式负样本防恒真。
  */
 function assertNoTriPreset(source) {
   const banned = [
@@ -60,7 +62,7 @@ function assertNoTriPreset(source) {
 
 // ---------------------------------------------------------------------------
 // 几何完整性断言（P4-PROC-DESIGN · 替代视觉截图的核心检测）
-//   设计成纯函数：入参是「分件 bbox + 骨表 + 源码文本」，便于 --selftest 喂坏数据。
+//   设计成纯函数：入参是「分件 bbox + 骨表 + 几何规格文本 / 导入模块行为」，便于 --selftest 喂坏数据。
 // ---------------------------------------------------------------------------
 
 /** G1 · 垂直覆盖连续性：按骨合并 y 区间并集，相邻 gap > EPS 即报警。 */
@@ -89,7 +91,12 @@ function assertVerticalCoverage(parts, EPS = 0.002) {
   return { errors, info };
 }
 
-/** G2 · 筒类必须封盖：源码内 cyl( 调用的第 5 参不得为 true。 */
+/**
+ * G2 · 筒类必须封盖：源码内 cyl( 调用的第 5 参不得为 true。
+ * G-10 分类保留（守几何规格文本）：cyl 是 procRig.ts 私有构造器，合并后的 procParts 不保留
+ *   单次构造的 openEnded 元数据；逐调用点扫描是「所有圆筒封盖」这条几何规格的唯一判据，
+ *   不为清零文本而放宽，并配 selftestGeo 注入式负样本防恒真。
+ */
 function assertCapped(srcText) {
   const errors = [], info = [];
   const lines = srcText.split("\n");
@@ -202,12 +209,13 @@ function assertBSummonHeight(mod) {
 }
 
 
-/** G5 · 防回归：skinWeight 不得用 Uint8Array（WebGPU 会报 slot 4 未绑定）。 */
-function assertSkinWeightDtype(srcText) {
+/**
+ * G5 · 防回归：真几何 skinWeight 数组不得为 Uint8Array（WebGPU 会报 slot 4 未绑定）。
+ * G-10 行为化：直接量测构建出的 BufferAttribute.array 类型，不再扫描 procRig.ts 声明文本。
+ */
+function assertSkinWeightDtype(swArray) {
   const errors = [], info = [];
-  const m = srcText.match(/const\s+sw\w*\s*=\s*new\s+(\w+Array)/);
-  if (!m) { errors.push("G5 找不到 skinWeight 的数组声明（源码结构变了，断言失效）"); return { errors, info }; }
-  const dtype = m[1];
+  const dtype = swArray && swArray.constructor ? swArray.constructor.name : 'unknown';
   if (dtype === "Uint8Array") {
     errors.push("G5 skinWeight 用了 Uint8Array —— WebGPU 会报「Vertex buffer slot 4 (skinWeight) was not set」GPUValidationError（WebGL 不报）。请用 Uint16Array+normalized 或 Float32Array。");
   } else {
@@ -432,22 +440,57 @@ function assertSeatVisibility(mod) {
 
 
 /**
- * G7 · 跨模块静态回归（P4-FIX-LODSKIN）：setPieceLod 必须跳过 procRig 棋子，
- *      且几何交换处必须有「非蒙皮几何禁止塞进 SkinnedMesh」的防御断言。
- * Node 侧无法直接跑 setPieceLod（pieceFactory 依赖交互式 three 别名 + 浏览器环境），
- * 故退化为静态断言——虽弱于运行时，但能挡住"有人把判据删了"这类回退。
+ * G7 · 跨模块行为回归（P4-FIX-LODSKIN）：setPieceLod 必须跳过 procRig 棋子，
+ *      且几何交换处必须拒绝「非蒙皮几何塞进 SkinnedMesh」并回滚。
+ * G-10 迁移：不再读 pieceFactory.ts 源码文本，改为 import esbuild 打包后的真 setPieceLod
+ *      做行为断言 + 注入式坏依赖/坏几何负样本（Node 侧仅最小 canvas mock 供纹理库初始化）。
  */
-function assertLodGuard(pfSrc) {
+function assertLodGuard(pfMod, THREE) {
   const errors = [], info = [];
-  const i = pfSrc.indexOf("export function setPieceLod");
-  if (i < 0) { errors.push("G7 找不到 export function setPieceLod（源码结构变了，断言失效）"); return { errors, info }; }
-  const body = pfSrc.slice(i, i + 4000);
-  if (!body.includes("procRigDriven")) {
-    errors.push("G7 setPieceLod 内缺少 procRigDriven 早退判据 —— procRig 棋子会被程序化低模几何污染（WebGPU slot 4 报错）");
-  } else info.push("G7 setPieceLod 含 procRigDriven 早退判据 ✅");
-  if (!body.includes("skinWeight")) {
-    errors.push("G7 几何交换处缺少 skinWeight 防御断言 —— 再犯同类错将只能等 WebGPU 报错");
-  } else info.push("G7 几何交换处含 skinWeight 防御断言 ✅");
+  const fn = pfMod && pfMod.setPieceLod;
+  if (typeof fn !== 'function') { errors.push('G7 找不到导出的 setPieceLod（源码结构变了，断言失效）'); return { errors, info }; }
+
+  // 正样本 1：procRigDriven 必须早退。故意传无 getObjectByName 的裸对象：
+  // 若早退判据被删，会进入 _getTemplate → _collectSubgroupMeshes 并抛错 ⇒ 真 FAIL。
+  const driven = { userData: { pieceType: 'R', pieceSide: 'r', lodLevel: 0, procRigDriven: true } };
+  try {
+    const changed = fn(driven, 1);
+    if (changed === false && driven.userData.lodLevel === 0) info.push('G7 setPieceLod 对 procRigDriven 早退（不进模板构建）✅');
+    else errors.push(`G7 setPieceLod 未对 procRigDriven 早退（changed=${changed}）`);
+  } catch (e) {
+    errors.push(`G7 setPieceLod 未对 procRigDriven 早退（进入模板构建：${e.message}）`);
+  }
+  if (!THREE || typeof THREE.Group !== 'function') { errors.push('G7 缺少 THREE 注入构造器，几何交换断言失效'); return { errors, info }; }
+
+  // 构造与 R lod1 模板 _base 同构的最小交换场景（模板 _base 恰 1 个 mesh）
+  const mkGroup = (skinned) => {
+    const root = new THREE.Group();
+    const idle = new THREE.Group(); idle.name = 'idleGroup'; root.add(idle);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0], 3));
+    const mesh = skinned ? new THREE.SkinnedMesh(geo, null) : new THREE.Mesh(geo, null);
+    idle.add(mesh);
+    root.userData = { pieceType: 'R', pieceSide: 'r', lodLevel: 0, _tpl: null };
+    return { root, mesh };
+  };
+  // 正样本 2：普通 Mesh 的 LOD 交换仍正常放行（防防御判据过度拦截）
+  const normal = mkGroup(false);
+  try {
+    const changed = fn(normal.root, 1);
+    if (changed === true && normal.root.userData.lodLevel === 1) info.push('G7 普通 Mesh 的 LOD 几何交换放行 ✅');
+    else errors.push(`G7 普通 Mesh 的 LOD 几何交换被误拒（changed=${changed}）`);
+  } catch (e) { errors.push('G7 普通 Mesh 的 LOD 几何交换抛错：' + e.message); }
+
+  // 注入负样本：把非蒙皮几何塞进 SkinnedMesh 必须当场抛错并回滚
+  const bad = mkGroup(true);
+  const prevGeo = bad.mesh.geometry;
+  let threw = null;
+  try { fn(bad.root, 1); } catch (e) { threw = e; }
+  if (threw && /拒绝把非蒙皮几何塞进 SkinnedMesh/.test(threw.message) && /缺 skinWeight/.test(threw.message) && bad.mesh.geometry === prevGeo) {
+    info.push('G7n 注入缺 skinWeight 目标几何 → 抛错并回滚 ✅');
+  } else {
+    errors.push(`G7n 注入缺 skinWeight 目标几何未真 FAIL（threw=${threw ? threw.message : 'none'}，回滚=${bad.mesh.geometry === prevGeo}）`);
+  }
   return { errors, info };
 }
 
@@ -1204,8 +1247,9 @@ function checkIntegrity(root, srcText) {
   const bones = root.userData.procBones || [];
   const out = { errors: [], info: [] };
   if (!parts.length) { out.errors.push("G0 未拿到 procParts 元数据（procRig 未暴露）"); return out; }
-  const pfSrc = readFileSync(new URL("../src/render/pieceFactory.ts", import.meta.url), "utf8");
-  for (const r of [assertVerticalCoverage(parts), assertCapped(srcText), assertNoFloating(parts, bones), assertOverallBBox(parts, undefined, undefined, root.userData.pieceType), assertSkinWeightDtype(srcText), assertLodGuard(pfSrc), assertFigLift(root), assertCrewRoles(root), assertLimbDirection(parts), assertWeaponInHand(root)]) {
+  // G-10：pieceFactory.ts 源码读取（原 G7）已迁至 import 行为断言；
+  // 此处仅保留 procRig.ts 几何规格文本 G2，G5 已迁至真几何 dtype 量测。
+  for (const r of [assertVerticalCoverage(parts), assertCapped(srcText), assertNoFloating(parts, bones), assertOverallBBox(parts, undefined, undefined, root.userData.pieceType), assertFigLift(root), assertCrewRoles(root), assertLimbDirection(parts), assertWeaponInHand(root)]) {
     out.errors.push(...r.errors); out.info.push(...r.info);
   }
   return out;
@@ -1241,6 +1285,58 @@ async function loadProcRig() {
     return { mod, cleanup: () => { try { fs.unlinkSync(tmp); } catch (e) {} } };
   } catch (e) {
     try { fs.unlinkSync(tmp); } catch (x) {}
+    throw e;
+  }
+}
+
+/**
+ * G-10 行为化依赖打包：以 esbuild 把 pieceFactory.ts 打成临时 ESM 供 G7 直接调用
+ * setPieceLod（零业务源码文本扫描、零 src 改动）。Node 侧仅补最小 canvas mock 供纹理库
+ * 初始化；返回 cleanup 恢复全局 document，避免污染同进程其它门禁。
+ */
+async function loadPieceFactory() {
+  const threePlugin = {
+    name: 'three-vendor-pf',
+    setup(build) {
+      build.onResolve({ filter: /^three$/ }, () => ({ path: path.join(VENDOR, 'three.module.js') }));
+      build.onResolve({ filter: /^three\/addons\// }, (a) => {
+        const p = path.join(VENDOR, 'addons', a.path.slice('three/addons/'.length));
+        return { path: fs.existsSync(p) ? p : p + '.js' };
+      });
+    }
+  };
+  const r = await esbuild.build({
+    entryPoints: [path.join(ROOT, 'src', 'render', 'pieceFactory.ts')],
+    bundle: true, format: 'esm', write: false, platform: 'node', target: 'es2022',
+    logLevel: 'silent', plugins: [threePlugin]
+  });
+  const tmp = path.join(os.tmpdir(), `piecefactory-bundle-${process.pid}-${Date.now()}.mjs`);
+  fs.writeFileSync(tmp, r.outputFiles[0].text, 'utf8');
+  const prevDoc = globalThis.document;
+  const ctx = new Proxy({}, {
+    get(t, k) {
+      if (k === 'getImageData') return (x, y, w, h) => ({ data: new Uint8ClampedArray(Math.max(1, w * h * 4)) });
+      if (k === 'createLinearGradient' || k === 'createRadialGradient') return () => ({ addColorStop() {} });
+      if (k in t) return t[k];
+      return () => {};
+    },
+    set(t, k, v) { t[k] = v; return true; }
+  });
+  if (!globalThis.document) {
+    globalThis.document = { createElement: () => ({ width: 0, height: 0, getContext: () => ctx }) };
+  }
+  const cleanup = () => {
+    try { fs.unlinkSync(tmp); } catch (e) {}
+    globalThis.document = prevDoc;
+  };
+  try {
+    const [mod, THREE] = await Promise.all([
+      import(pathToFileURL(tmp).href),
+      import(pathToFileURL(path.join(VENDOR, 'three.module.js')).href)
+    ]);
+    return { mod, THREE, cleanup };
+  } catch (e) {
+    cleanup();
     throw e;
   }
 }
@@ -1304,6 +1400,8 @@ function checkGeometry(geo, type = 'P') {
     }
     if (bad) errors.push(`A2 ${bad}/${vertCount} 个顶点 skinWeight ≠ (${FULL},0,0,0)（首个 idx=${firstBad}）`);
     else info.push(`A2 skinWeight 全 (${FULL},0,0,0)（${vertCount} 顶点，读原始字节，dtype=${A.constructor.name}）`);
+    const g5 = assertSkinWeightDtype(A);
+    errors.push(...g5.errors); info.push(...g5.info);
   }
 
   // ---- A3：无 NaN / Infinity ----
@@ -1407,6 +1505,16 @@ async function selftest() {
 
       const vInject = assertNoTriPreset(gateSrc + `\nconst ${['TRI_', 'CAP'].join('')} = { P: 100 }; // ${['告警', '线'].join('')}\n`);
       report('A4 注入旧阈值字面量 → 判据命中（负样本，防恒真）', !vInject.ok, JSON.stringify(vInject));
+    }
+    // 改坏 5：注入 skinWeight=Uint8Array（G5 行为化后的配对负样本，防恒真）
+    {
+      const t = buildPiece(mod);
+      const old = t.geo.attributes.skinWeight;
+      const u8 = new Uint8Array(old.array.length);
+      for (let i = 0; i < u8.length; i++) u8[i] = old.array[i] > 0 ? 255 : 0;
+      t.geo.setAttribute('skinWeight', { array: u8, itemSize: 4, normalized: false, count: old.count });
+      const r = checkGeometry(t.geo, 'P');
+      report('注入 skinWeight=Uint8Array（期望 G5 真 FAIL）', r.errors.some((e) => e.startsWith('G5')), JSON.stringify(r.errors.filter((e) => e.startsWith('G5'))));
     }
     // 改坏 6：R 战车的 hips 骨退回 0.300（模拟「只在 userData 写 figLift、没真改骨」）→ A5
     {
@@ -1535,7 +1643,7 @@ async function loadGait() {
 // ---------------------------------------------------------------------------
 
 /** --selftest-geo：证明 4 条几何断言**真能失败**（喂坏数据，源码不动）。 */
-function selftestGeo() {
+async function selftestGeo() {
   const ok = (name, cond, detail) => {
     console.log((cond ? "  PASS " : "  FAIL ") + name + (detail ? " | " + detail : ""));
     if (!cond) process.exitCode = 1;
@@ -1602,11 +1710,18 @@ function selftestGeo() {
       r.errors.every((e) => !e.startsWith('G4 总宽')),
       JSON.stringify(r.errors.filter((e) => e.startsWith('G4 总宽'))));
   }
-  // G7：喂一份"没有 procRigDriven 判据"的假源码，必须报错
-  {
-    const fake = "export function setPieceLod(group, lodLevel) { return true; }";
-    const r = assertLodGuard(fake);
-    ok("G7 能报缺失 procRigDriven 判据", r.errors.some((e) => e.startsWith("G7")), r.errors[0] || "(无报错=断言失效)");
+  // G7：注入「缺 procRigDriven 早退 / 缺 skinWeight 防御」的坏依赖，必须报错
+  const pf = await loadPieceFactory();
+  try {
+    const badDep = assertLodGuard({ setPieceLod() { return true; } }, pf.THREE);
+    ok("G7 能报坏依赖缺失早退与 skinWeight 防御", badDep.errors.some((e) => e.startsWith("G7")), badDep.errors.join(' | ') || "(无报错=断言失效)");
+    // G7 真模块正/注入负样本：三条行为判据全过（含缺 skinWeight 几何真 FAIL）
+    const real = assertLodGuard(pf.mod, pf.THREE);
+    ok("G7 真 setPieceLod 早退 + 正常交换 + 注入缺 skinWeight 真 FAIL",
+      real.errors.length === 0 && real.info.length === 3,
+      real.errors.join(' | ') || real.info.join(' | '));
+  } finally {
+    pf.cleanup();
   }
   // A7：喂「上段重心在后」的假马颈（= rotateX(−0.52) 的现状），必须报错；正向不得误报
   {
@@ -1620,18 +1735,23 @@ function selftestGeo() {
 }
 if (process.argv.includes('--selftest')) {
   console.log('── P4-PROC-GUARD selftest（内存改坏，源码不动）──');
-  selftestGeo();
+  await selftestGeo();
   await selftest();
 } else {
   const { mod, cleanup } = await loadProcRig();
   const g = await loadGait();
+  let pf = null;
   try {
     // 逐兵种检查（P4-PROC-A-02：新增 A 侍卫；后续 B/N/C/R/K 扩表时在此追加）
     const TYPES = ['P', 'A', 'B', 'N', 'C', 'R', 'K'];
     const results = [];
     let anyErr = false;
     const hipHead = {};
+    // G-10 保留：procRig.ts 源码仅用于 G2「逐 cyl 调用封盖」几何规格文本断言；
+    // G5（真几何 dtype）与 G7（setPieceLod 行为）已迁出文本扫描。
     const SRC = readFileSync(new URL("../src/render/procRig.ts", import.meta.url), "utf8");
+    pf = await loadPieceFactory();
+    const lodGuard = assertLodGuard(pf.mod, pf.THREE);
     for (const tp of TYPES) {
       const { geo, root } = buildPiece(mod, tp);
       const r = checkGeometry(geo, tp);
@@ -1672,8 +1792,8 @@ if (process.argv.includes('--selftest')) {
     {
       const ar = assertArmorLevels(mod);
       const iP = results.findIndex((r) => r.tp === 'P');
-      if (iP >= 0) { results[iP].errors.push(...ar.errors); results[iP].info.push(...ar.info); }
-      if (ar.errors.length) anyErr = true;
+      if (iP >= 0) { results[iP].errors.push(...ar.errors, ...lodGuard.errors); results[iP].info.push(...ar.info, ...lodGuard.info); }
+      if (ar.errors.length || lodGuard.errors.length) anyErr = true;
     }
     // A9 · 帅的躯干必须最大（hips→head 骨间距，纯缩放驱动）
     if (hipHead.K && Object.keys(hipHead).length > 1) {
@@ -1727,6 +1847,7 @@ if (process.argv.includes('--selftest')) {
     const totVerts = results.reduce((a, r) => a + r.vertCount, 0);
     console.log(`\n✓ check-procrig 通过：${summary} · 共 ${totVerts} 顶点 · A1–A19 + A21–A23 全绿（A4 仅记录实测面数与字节数）`);
   } finally {
+    if (pf) { try { pf.cleanup(); } catch (e) {} }
     cleanup();
     g.cleanup();
   }
