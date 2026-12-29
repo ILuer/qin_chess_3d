@@ -8,6 +8,8 @@ import assert from 'node:assert/strict';
 import { ChatSession } from '../src/im/chatSession.ts';
 import { deriveIdentity } from '../src/im/identity.ts';
 import { ChatStore, decodeChatWire, encodeChatWire } from '../src/net/chat.ts';
+import { Outbox, outboxKeyOf, outboxBackoffMs, DELIVERY_STATES } from '../src/im/outbox.ts';
+import { directConversationId, makeDirectConversation } from '../src/im/conversationModel.ts';
 
 class MemStore {
   constructor() { this.m = new Map(); }
@@ -274,6 +276,175 @@ ok('回归：帧内 uid/nick 与 hello 验签身份不符 → 拒收并提示', 
   const out = host.onWire(encodeChatWire(fake));
   assert.equal(out.messages.length, 0, '身份不符必须丢弃');
   assert.ok(out.events.some(e => e.text.includes('身份')), '给出提示');
+});
+
+console.log('── A-09 / B3 · outbox 与会话/联系人视图结构预留门禁（正样本 / 注入式负样本） ──');
+
+const B3_KEY = 'im-outbox-b3-test-v1';
+const b3UidA = 'a'.repeat(32);
+const b3UidB = 'b'.repeat(32);
+const b3Draft = (over = {}) => ({
+  uid: b3UidA, from: 'host', seq: 1, ts: 1000,
+  conversationId: directConversationId(b3UidB), peerUid: b3UidB,
+  payloadSummary: '好棋', ...over
+});
+const b3Storage = (mem) => ({
+  getItem: (k) => mem.getItem(k),
+  setItem: (k, v) => mem.setItem(k, v),
+  removeItem: (k) => mem.removeItem(k)
+});
+
+/** 同一判据：注入好实现全项通过；注入坏实现 / 坏持久化必须报警（不写盘、不改既有 ChatSession）。 */
+function assertOutboxContract(make) {
+  const mem = new MemStore();
+  const storage = b3Storage(mem);
+  const box = make(storage, B3_KEY);
+
+  // ① 去重口径 = ChatStore.key；同键重投被拒，跨会话 seq 复用但 ts 不同放行
+  const e1 = box.enqueue(b3Draft(), 1000);
+  assert.equal(outboxKeyOf(e1), `${b3UidA}:host:1:1000`, '去重键与 ChatStore.key 口径一致');
+  assert.equal(box.enqueue(b3Draft(), 1001), null, '重复入队必须被去重');
+  assert.equal(box.size(), 1);
+  assert.ok(box.enqueue(b3Draft({ seq: 0, ts: 2000, payloadSummary: '新会话' }), 2000), '跨会话 seq 复用不被旧键误杀');
+  assert.equal(box.size(), 2);
+
+  // ② pending → sent → delivered；非法跃迁被拒；注入持久化跨实例恢复
+  assert.throws(() => box.markDelivered(e1), /非法状态跃迁/, 'pending 不得直接 delivered');
+  assert.equal(box.markSent(e1, 1100), true);
+  assert.equal(box.list('sent').length, 1, 'list(state) 按状态过滤');
+  assert.equal(box.list('pending').length, 1);
+  assert.throws(() => box.markSent(e1, 1150), /非法状态跃迁/, 'sent 不得重复 markSent');
+  assert.equal(box.markDelivered(e1, 1200), true, 'sent → delivered');
+  assert.throws(() => box.markFailed(e1, '迟到的失败', 1250), /非法状态跃迁/, 'delivered 终态不得回退');
+  assert.deepEqual([...DELIVERY_STATES], ['pending', 'sent', 'delivered', 'failed']);
+  const reloaded = make(storage, B3_KEY);
+  assert.equal(reloaded.size(), 2, '注入式持久化跨实例恢复');
+  assert.equal(reloaded.list('delivered').length, 1);
+
+  // ③ 失败重试退避 + maxAttempts 上限
+  const e2 = reloaded.list('pending')[0];
+  assert.equal(reloaded.markFailed(e2, '通道未就绪', 2100), true);
+  assert.equal(reloaded.list('failed')[0].lastError, '通道未就绪');
+  assert.deepEqual(reloaded.retryDue(2100, 2), [], '退避未到期不得重试');
+  const due1 = reloaded.retryDue(2100 + outboxBackoffMs(0), 2);
+  assert.equal(due1.length, 1, '退避到期回到 pending');
+  assert.equal(due1[0].state, 'pending');
+  assert.equal(due1[0].attempts, 0);
+  assert.equal(reloaded.markSent(due1[0], 3200), true);
+  assert.equal(reloaded.markFailed(due1[0], '超时', 3300), true);
+  const due2 = reloaded.retryDue(3300 + outboxBackoffMs(1), 2);
+  assert.equal(due2.length, 1, '第二次重试仍放行');
+  assert.equal(reloaded.markSent(due2[0], 5600), true);
+  assert.equal(reloaded.markFailed(due2[0], '仍超时', 5700), true);
+  assert.equal(reloaded.list('failed')[0].attempts, 2);
+  assert.deepEqual(reloaded.retryDue(5700 + outboxBackoffMs(2), 2), [], '超重试上限必须拒绝重投');
+  assert.equal(reloaded.list('failed')[0].state, 'failed', '超上限条目保持 failed');
+
+  // ④ prune 上限：优先剔除已送达，保留未完成，并释放去重键
+  assert.equal(reloaded.prune(1), 1, 'prune 应剔除超上限条目');
+  assert.equal(reloaded.size(), 1);
+  assert.equal(reloaded.list()[0].state, 'failed', '优先剔除已送达条目，保留未完成');
+  assert.ok(reloaded.enqueue(b3Draft(), 9800), '被 prune 剔除的去重键可重新入队');
+}
+
+ok('B3 正样本 1 · Outbox 全项契约通过（去重 / pending→sent→delivered / 重试上限 / prune / 持久化）', () => {
+  assertOutboxContract((s, k) => new Outbox(s, k));
+});
+
+ok('B3 正样本 2 · 零注入纯内存模式：去重、状态流转、prune 与 list(state) 不触持久化', () => {
+  const box = new Outbox(null);
+  const e = box.enqueue(b3Draft(), 1000);
+  assert.equal(e.state, 'pending');
+  assert.equal(box.enqueue(b3Draft()), null);
+  assert.equal(box.markSent(e, 1100), true);
+  assert.equal(box.markDelivered(e, 1200), true);
+  assert.equal(box.list('delivered').length, 1);
+  assert.equal(box.prune(0), 1);
+  assert.equal(box.size(), 0);
+});
+
+ok('B3 正样本 3 · 与 ChatStore.key 跨模块口径一致（同键同去重、跨会话 seq 复用不误杀）', () => {
+  const chatStore = new ChatStore(null);
+  const box = new Outbox(null);
+  const msg = (seq, ts) => ({
+    from: 'host', uid: b3UidA, uidShort: b3UidA.slice(0, 8), nick: '棋友甲',
+    text: '消息', seq, gameIndex: 1, ts, mine: true
+  });
+  assert.equal(chatStore.add(msg(1, 1000)), true);
+  assert.equal(chatStore.add(msg(1, 1000)), false);
+  assert.equal(box.enqueue({ ...b3Draft(), seq: 1, ts: 1000 }) !== null, true);
+  assert.equal(box.enqueue({ ...b3Draft(), seq: 1, ts: 1000 }), null);
+  assert.equal(chatStore.add(msg(0, 2000)), true, 'ChatStore 跨会话 seq 复用放行');
+  assert.ok(box.enqueue({ ...b3Draft(), seq: 0, ts: 2000 }), 'Outbox 跨会话 seq 复用放行');
+  assert.equal(box.size(), chatStore.size());
+});
+
+ok('B3 正样本 4 · conversationModel 以 uid 为主键、与 gameIndex 解耦，可直接作为 outbox 目标', () => {
+  const conv = makeDirectConversation(b3UidB, { uid: b3UidB, nick: '棋友乙' });
+  assert.equal(conv.id, `direct:${b3UidB}`);
+  assert.equal(conv.kind, 'direct');
+  assert.equal(conv.peerUid, b3UidB);
+  assert.equal(conv.contact.uid, b3UidB);
+  assert.equal('gameIndex' in conv, false, '会话视图不绑定对局编号');
+  const entry = new Outbox(null).enqueue({ ...b3Draft(), conversationId: conv.id, peerUid: conv.peerUid }, 1000);
+  assert.equal(entry.conversationId, conv.id);
+  assert.equal(entry.peerUid, conv.peerUid);
+  assert.throws(() => directConversationId(''), /合法 peerUid/);
+});
+
+ok('B3 正样本 5 · 换注入式持久化适配器仍守同一判据（无全局 localStorage 依赖）', () => {
+  assertOutboxContract((s, k) => new Outbox({
+    getItem: (x) => s.getItem(x),
+    setItem: (x, v) => s.setItem(x, String(v)),
+    removeItem: (x) => s.removeItem(x)
+  }, k));
+});
+
+ok('B3 注入式负样本 1 · 重复入队不去重的实现被同一判据拒绝', () => {
+  class NoDedupeOutbox extends Outbox {
+    enqueue(draft, now = 0) { this.seen.clear(); return super.enqueue(draft, now); }
+  }
+  assert.throws(() => assertOutboxContract((s, k) => new NoDedupeOutbox(s, k)), /重复入队必须被去重/);
+});
+
+ok('B3 注入式负样本 2 · 允许非法状态跃迁的实现被同一判据拒绝', () => {
+  class PermissiveOutbox extends Outbox {
+    markDelivered(target, now = 0) {
+      const k = typeof target === 'string' ? target : outboxKeyOf(target);
+      const next = this.entries.map((e) => outboxKeyOf(e) === k ? { ...e, state: 'delivered', updatedAt: now } : e);
+      this.commit(next, new Set(this.seen));
+      return true;
+    }
+  }
+  assert.throws(() => assertOutboxContract((s, k) => new PermissiveOutbox(s, k)), /pending 不得直接 delivered/);
+});
+
+ok('B3 注入式负样本 3 · 忽略 maxAttempts 重试上限的实现被同一判据拒绝', () => {
+  class NoCapOutbox extends Outbox {
+    retryDue(now) { return super.retryDue(now, Number.MAX_SAFE_INTEGER); }
+  }
+  assert.throws(() => assertOutboxContract((s, k) => new NoCapOutbox(s, k)), /超重试上限必须拒绝重投/);
+});
+
+ok('B3 注入式负样本 4 · 坏持久化注入（接口不全 / 坏 JSON / 非法条目 / 重复键 / 写失败 / 静默不写）必须被拒', () => {
+  assert.throws(() => new Outbox({}), /持久化注入非法/);
+  const badJson = { getItem: () => '{bad', setItem() {}, removeItem() {} };
+  assert.throws(() => new Outbox(badJson, B3_KEY), /JSON 损坏/);
+  const badEntry = { getItem: () => JSON.stringify([{ uid: 'x' }]), setItem() {}, removeItem() {} };
+  assert.throws(() => new Outbox(badEntry, B3_KEY), /条目字段不合法/);
+  const good = new Outbox(null);
+  const e = good.enqueue(b3Draft(), 1000);
+  const dupBlob = JSON.stringify([e, e]);
+  assert.throws(() => new Outbox({ getItem: () => dupBlob, setItem() {}, removeItem() {} }, B3_KEY), /重复去重键/);
+  const mem = new MemStore();
+  const thrower = { ...b3Storage(mem), setItem: () => { throw new Error('quota'); } };
+  const box = new Outbox(thrower, B3_KEY);
+  assert.throws(() => box.enqueue(b3Draft()), /持久化写入失败/);
+  assert.equal(box.size(), 0, '写入失败内存态回滚');
+  assert.throws(
+    () => assertOutboxContract((s, k) => new Outbox({ ...s, setItem: () => {} }, k)),
+    /注入式持久化跨实例恢复/
+  );
 });
 
 console.log(`\nCHATSESSION: ${pass} passed`);
