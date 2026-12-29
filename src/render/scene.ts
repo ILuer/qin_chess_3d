@@ -6,7 +6,7 @@
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { PALETTE, RED, TIMING } from '../core/constants.ts';
+import { RED, TIMING } from '../core/constants.ts';
 import { FIXED_VIEW_FIT, computeFixedViewFitRadius } from './followCamera.ts';
 import {
   VIEW_PRESETS, configureOrbitControls,
@@ -16,11 +16,13 @@ import {
   screenShake, updateShake, cameraPush, updateCameraPush
 } from './cameraRig.ts';
 import {
-  QUALITY_LEVELS, FPS_WINDOW_MIN, FPS_FRAME_CLAMP,
-  decideQualityWindow, cooldownForQualityChange
-} from './quality.ts';
+  setupLights, updateHeadLight, pulseCombatLight as pulseCombatLightRig,
+  updateCombatLight, clearCombatLight as clearCombatLightRig, setDecorativeLights
+} from './lightingRig.ts';
+import {
+  trackFps, setQualityLevel, resolveQualityPlan
+} from './qualityController.ts';
 import { allowWebgpuByDevice, allowWebgpuForRenderer } from './gpuPolicy.ts';
-import { prefersReducedMotion } from './motionPrefs.ts';
 import {
   SHADOW_DIST_ON, SHADOW_DIST_OFF, SHADOW_ON_REF_FACTOR, SHADOW_OFF_REF_FACTOR,
   SHADOW_DIST_INTERVAL, SHADOW_IDLE_HZ, SHADOW_LIGHT_KEYS,
@@ -46,13 +48,6 @@ export { SHADOW_DIST_ON, SHADOW_DIST_OFF, SHADOW_ON_REF_FACTOR, SHADOW_OFF_REF_F
  */
 const BG_COLOR = 0x2b3140;
 const FOG_COLOR = 0x353d4e;
-
-/**
- * 战斗灯光脉冲强度上限（方案 B 防御性 clamp，任何路径都无法把灯打到离谱值）。
- * 基线 fill 0.95 / rim 18 / under 12；L5 boost 1.8 → 峰值 fill 1.71 / rim 32.4 / under 21.6，
- * 上限取「略高于 L5 峰值」的整值，正常演出不触发，仅防未来回归。
- */
-const COMBAT_LIGHT_CAP = { fill: 2.0, rim: 30, under: 20 };
 
 // ---------------------------------------------------------------------------
 // H5 · 能力探测与分级帧率状态机
@@ -577,110 +572,16 @@ export class SceneSystem {
   get shadowIdleHz(): number { return SHADOW_IDLE_HZ; }
 
   // -------------------------------------------------------------------------
-  // 灯光
+  // 灯光（B7c：真源见 ./lightingRig.ts，本文件仅保留入口与字段薄壳委托）
   // -------------------------------------------------------------------------
 
   _setupLights(): void {
-    const scene = this.scene;
-
-    // 主平行光（投影）
-    // 强度自 2.35 下调：环境光与新增的相机补光already 抬高了基础亮度，
-    // 主光若不退让，鎏金与甲片高光会直接打爆。
-    const key = new THREE.DirectionalLight(PALETTE.keyLight, 1.95);
-    key.position.set(6.5, 13.5, 7.5);
-    key.castShadow = this._initial.shadows;   // H5：弱机初始关阴影
-    key.shadow.mapSize.set(this._initial.shadowSize, this._initial.shadowSize);   // 移动 1024² / 桌面 2048²
-    const cam = key.shadow.camera;
-    cam.left = -9; cam.right = 9; cam.top = 9; cam.bottom = -9;   // 完整包住 8×9 的棋盘
-    cam.near = 1; cam.far = 42;
-    key.shadow.bias = -0.0006;
-    key.shadow.normalBias = 0.022;
-    key.shadow.radius = 1.6;
-    key.target.position.set(0, 0, 0);
-    scene.add(key, key.target);
-    this.keyLight = key;
-
-    // 半球光：天空冷、地面中性（art-bible-v3-pieceless §7.2：
-    // 原暖调地面反射会对红方棋子"红光洗色"，改中性 0x8a7a6a 保剪影）。
-    const hemi = new THREE.HemisphereLight(0x8da0b8, 0x8a7a6a, 0.98);
-    hemi.position.set(0, 12, 0);
-    scene.add(hemi);
-    this.hemiLight = hemi;
-
-    // 环境光兜底。原值 0.16 太低，棋子背光面直接掉进死黑、
-    // 甲胄与人物轮廓全部糊成一坨；抬到 0.52 保住暗部细节，
-    // 同时让雾化地面不再与背景糊成一片死黑。
-    const amb = new THREE.AmbientLight(0xffffff, 0.52);
-    scene.add(amb);
-    this.ambientLight = amb;
-
-    // 冷色补光（黑方一侧）
-    const fill = new THREE.DirectionalLight(PALETTE.fillLight, 0.95);
-    fill.position.set(-8, 6.5, -8);
-    scene.add(fill);
-    this.fillLight = fill;
-
-    /**
-     * 相机跟随补光 —— 「任意视角下清晰可辨」的关键。
-     *
-     * 主光方向固定在红方右后上方，一旦用户把镜头转到对侧，
-     * 看到的全是背光面，再高的主光强度也救不回来。
-     * 这盏灯每帧跟着相机走，保证「你正在看的那一面」永远有光。
-     *
-     * 两点克制：
-     *  - 强度只给 0.62，够提亮但不夺主光的造型感；
-     *  - 位置在相机基础上抬高 2.8（去基座后降 0.7，避免与视线完全重合——
-     *    正面平打会消掉所有明暗交界，画面会变得像贴纸一样扁）。
-     */
-    const head = new THREE.DirectionalLight(0xfff4e2, 0.62);
-    head.position.set(0, 10, 14);
-    scene.add(head, head.target);
-    this.headLight = head;
-    this._headDir = new THREE.Vector3();
-
-    // 暖色轮廓光，营造秦式青铜氛围（去基座后降高降强，更好包裹矮棋子）
-    const rim = new THREE.PointLight(PALETTE.rimLight, 18, 30, 2);
-    rim.position.set(0, 2.2, -8.5);
-    scene.add(rim);
-    this.rimLight = rim;
-
-    // 红方侧微弱地灯（降高，从更平的角度打亮棋子脚部）
-    const under = new THREE.PointLight(PALETTE.chiHong, 12, 22, 2);
-    under.position.set(0, 1.8, 8.5);
-    scene.add(under);
-    this.underLight = under;
-
-    // 底部微补光 ×2（art-bible §7.3 可选）：低矮棋子脚部轮廓补光，红暖 / 黑冷
-    // H5：移动端不挂这两盏装饰点光（省片元开销），桌面保留
-    if (!this.isMobile) {
-      const bottomR = new THREE.PointLight(0xffe4d0, 4, 10, 2);
-      bottomR.position.set(0, 0.5, 7.0);
-      scene.add(bottomR);
-      this.bottomLightR = bottomR;
-      const bottomB = new THREE.PointLight(0xd0d8e4, 4, 10, 2);
-      bottomB.position.set(0, 0.5, -7.0);
-      scene.add(bottomB);
-      this.bottomLightB = bottomB;
-    } else {
-      this.bottomLightR = null;
-      this.bottomLightB = null;
-    }
-
-    this._updateHeadLight();
+    setupLights(this);
   }
 
   /** 把跟随补光挪到相机同侧（每帧调用） */
   _updateHeadLight(): void {
-    const head = this.headLight;
-    if (!head) return;
-    const t = this.controls.target;
-    this._headDir.subVectors(this.camera.position, t);
-    if (this._headDir.lengthSq() < 1e-6) return;
-    this._headDir.normalize();
-    head.position.copy(t).addScaledVector(this._headDir, 15);
-    head.position.y += 2.8;   // 去基座后降 0.7，更平角度照亮棋子正面
-    head.target.position.copy(t);
-    head.target.updateMatrixWorld();
+    updateHeadLight(this);
   }
 
   // -------------------------------------------------------------------------
@@ -785,47 +686,18 @@ export class SceneSystem {
    *      （reset/abort 清理，防未来复发）。
    */
   pulseCombatLight(level: string = 'L3'): void {
-    let boost = { L2: 1.15, L3: 1.35, L4: 1.55, L5: 1.8 }[level] || 1.35;
-    let dur = 0.3;
-    // T-51 ④：减弱动效下战斗灯光脉冲降幅（不闪白、不取消信号）
-    if (prefersReducedMotion()) { boost = 1 + (boost - 1) * 0.35; dur *= 0.5; }
-    this._combatLight = {
-      t: 0, dur, boost,
-      fillBase: this.fillLight ? this.fillLight.intensity : 0,
-      rimBase:  this.rimLight  ? this.rimLight.intensity  : 0,
-      underBase:this.underLight? this.underLight.intensity : 0
-    };
+    pulseCombatLightRig(this, level);
   }
 
   _updateCombatLight(dt: number): void {
-    const cl = this._combatLight;
-    if (!cl) return;
-    cl.t += dt;                       // hitstop 时 dt=0 → 不前进；写的是绝对值，不会漂移
-    const k = Math.min(1, cl.t / cl.dur);
-    const decay = Math.max(0, 1 - k * k);
-    const mul = 1 + (cl.boost - 1) * decay;
-    if (this.fillLight)  this.fillLight.intensity  = Math.min(cl.fillBase  * mul, COMBAT_LIGHT_CAP.fill);
-    if (this.rimLight)   this.rimLight.intensity   = Math.min(cl.rimBase   * mul, COMBAT_LIGHT_CAP.rim);
-    if (this.underLight) this.underLight.intensity = Math.min(cl.underBase * mul, COMBAT_LIGHT_CAP.under);
-    if (k >= 1) {
-      // 显式复位基线（不依赖衰减趋零）
-      if (this.fillLight)  this.fillLight.intensity  = cl.fillBase;
-      if (this.rimLight)   this.rimLight.intensity   = cl.rimBase;
-      if (this.underLight) this.underLight.intensity = cl.underBase;
-      this._combatLight = null;
-    }
+    updateCombatLight(this, dt);
   }
 
   /**
    * 强制清理灯光脉冲（重开局 / abort 时调用，防「脉冲中途重开 → 灯光停在非基线」）。
    */
   clearCombatLight(): void {
-    const cl = this._combatLight;
-    if (!cl) return;
-    if (this.fillLight)  this.fillLight.intensity  = cl.fillBase;
-    if (this.rimLight)   this.rimLight.intensity   = cl.rimBase;
-    if (this.underLight) this.underLight.intensity = cl.underBase;
-    this._combatLight = null;
+    clearCombatLightRig(this);
   }
 
   // -------------------------------------------------------------------------
@@ -870,19 +742,11 @@ export class SceneSystem {
   }
 
   // -------------------------------------------------------------------------
-  // 帧率自适应
+  // 帧率自适应（B7c：纯策略见 ./qualityController.ts，本文件仅保留薄壳与副作用顺序）
   // -------------------------------------------------------------------------
 
   _trackFps(dt: number): void {
-    if (this._qualityLocked || dt <= 0) return;
-    // 档位切换冷却期：不采样不判定（防来回抖动）
-    if (this._qualityCooldown > 0) { this._qualityCooldown -= dt; return; }
-    const w = this._fpsWindow;
-    w.push(Math.min(dt, FPS_FRAME_CLAMP));
-    if (w.length < FPS_WINDOW_MIN) return;
-    const d = decideQualityWindow(w, this._qualityLevel);
-    w.length = 0;
-    if (d.action !== 'hold') this._setQualityLevel(d.level, d.avgFps);
+    trackFps(this, dt, (r) => this._applyQualityChange(r));
   }
 
   /**
@@ -891,30 +755,24 @@ export class SceneSystem {
    * @param {number} [avgFps]
    */
   _setQualityLevel(level: number, avgFps = 0): void {
-    if (this._qualityLocked) return;
-    const clamped = Math.max(0, Math.min(3, level));
-    if (clamped === this._qualityLevel) return;
-    const dropping = clamped < this._qualityLevel;
-    this._qualityLevel = clamped;
-    // 升档后加长冷却：杜绝抖动（判据在 quality.ts，G-15）
-    this._qualityCooldown = cooldownForQualityChange(dropping ? 1 : 0, dropping ? 0 : 1);
+    setQualityLevel(this, level, avgFps, (r) => this._applyQualityChange(r));
+  }
+
+  /** 档位状态写入后的副作用顺序：_applyQualityLevel → onQualityDrop（与原实现逐字等价） */
+  private _applyQualityChange(r: { level: number; avgFps: number; notifyDrop: boolean }): void {
     this._applyQualityLevel();
-    if (dropping && typeof this.opts.onQualityDrop === 'function') {
-      this.opts.onQualityDrop(Math.round(avgFps), clamped);
+    if (r.notifyDrop && typeof this.opts.onQualityDrop === 'function') {
+      this.opts.onQualityDrop(Math.round(r.avgFps), r.level);
     }
   }
 
   /** 应用当前档位（像素比 / 阴影 / 装饰灯；lowMesh 供 L4 LOD 消费） */
   _applyQualityLevel(): void {
-    const L = QUALITY_LEVELS[this._qualityLevel]!;
-    let pr = L.pixelRatio == null ? this._initial.pixelRatio : L.pixelRatio;
-    pr = Math.min(pr, this._initial.pixelRatio);   // 不高于初始档（弱机初始 1 不会更低）
-    this.renderer.setPixelRatio(pr);
-    let shadows = L.shadows == null ? this._initial.shadows : L.shadows;
-    shadows = shadows && this._initial.shadows;    // 初始关阴影的弱机不会再开
-    this.setShadowsEnabled(shadows);
-    this._setDecorativeLights(L.deco !== false);
-    this.lowMesh = !!L.lowMesh;
+    const plan = resolveQualityPlan(this._qualityLevel, this._initial);
+    this.renderer.setPixelRatio(plan.pixelRatio);
+    this.setShadowsEnabled(plan.shadows);
+    this._setDecorativeLights(plan.deco);
+    this.lowMesh = plan.lowMesh;
     this.resize();
     // L6 · T4：档位切换（PR/阴影/低模）必须重算一次（setShadowsEnabled/resize 已各自 invalidate，
     // 此处再显式记一次 'quality'，便于 L2 探针把「切档」与「resize」两类原因分开统计）
@@ -923,10 +781,7 @@ export class SceneSystem {
 
   /** 装饰点灯开关（rim/under/bottomR/bottomB；L0 关灯） */
   _setDecorativeLights(on: boolean): void {
-    for (const k of ['rimLight', 'underLight', 'bottomLightR', 'bottomLightB']) {
-      const l = (this as any)[k];
-      if (l) l.visible = !!on;
-    }
+    setDecorativeLights(this, on);
   }
 
   setShadowsEnabled(on: boolean): void {
