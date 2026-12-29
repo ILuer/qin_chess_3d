@@ -51,11 +51,16 @@ import { planChainTipReply } from './core/flip/endgameFlow.ts';
 import {
   createFlipEndgameActions, type FlipEndgameActions, type FlipEndgameDeps
 } from './core/flip/endgameRuntime.ts';
-// 阶段 2 / T-26：玩法切换 / 卡死转场自愈 / 联机协商前置门禁纯决策
+// 阶段 2 / T-26 + G-03b：玩法切换 / 卡死转场自愈 / 联机协商前置门禁纯决策
 import {
   nextModeFromActive, planTransitionRecovery, isSameModeRestart,
-  canProposeModeSwitch, shouldReenterSwitch
+  canProposeModeSwitch, shouldReenterSwitch,
+  planSwitchMode, runStuckTransitionRecovery, canAcceptModeProposal, applyEnterFlipWiring
 } from './core/flip/modeSwitchPolicy.ts';
+// G-03b：落子前哈希 / 走法帧 / 选中接线纯策略
+import { planCommitPreHash, planCommitWire, applyFlipSelection } from './core/flip/commitPolicy.ts';
+// G-03b：chain-tip 验证器与复位保留纯策略
+import { planChainTipVerifier, planStartNetChainVerifiers } from './core/flip/wiringPolicy.ts';
 
 // 阶段 2d / T-48：27 hook 按职责收为 5 端口（结构兼容，调用点零改动）
 export interface FlipRuntimeHooks extends StagePort, CombatPort, NetPort, AiPort, UiPort {}
@@ -229,17 +234,11 @@ export class FlipRuntime implements GameModeRuntime {
 
   /** 补间被 killAll / 终局 worldDt=0 冻结后，_flipping / transitioning 残留 ⇒ 自愈 */
   private recoverStuckTransition(): void {
-    const plan = planTransitionRecovery({
-      transitioning: this.transitioning,
+    runStuckTransitionRecovery(this, {
       boardFlipping: isBoardFlipping(),
       boardFlippingAlive: isBoardFlippingAlive(),
       boardFoldAlive: isBoardFoldAlive()
-    });
-    if (plan.abortBoardFlip) abortBoardFlip();
-    if (plan.clearTransitioning) {
-      this.transitioning = false;
-      this.hooks.getInput()?.setEnabled?.(true);
-    }
+    }, { abortBoardFlip });
   }
 
   /** 32 枚井盖 InstancedMesh 合批：整批一次挂载，32 枚共享 10 个 draw call */
@@ -294,6 +293,15 @@ export class FlipRuntime implements GameModeRuntime {
 
   async switchMode(target: GameModeId): Promise<void> {
     const wantFlip = target === 'flip';
+    // G-03b：切玩法接线决策走纯策略（转场文本与原字面保持不变，供 G-07/G-08 共用锚点）
+    const switchPlan = planSwitchMode({
+      transitioning: this.transitioning,
+      boardFlipping: isBoardFlipping(),
+      boardFlippingAlive: isBoardFlippingAlive(),
+      boardFoldAlive: isBoardFoldAlive(),
+      wantFlip,
+      active: this.active
+    });
     // 先捕获离场棋子、仍盖着的井盖格与终局态：终局须保留破败姿态做「原地崩解」，绝不先 abort 回滚
     const leavingXiangqi = wantFlip && !this.active;
     const leavingFlip = !wantFlip && this.active;
@@ -323,7 +331,7 @@ export class FlipRuntime implements GameModeRuntime {
     this.hooks.getHud()?.hideGameOver?.();
 
     // 同玩法再点「玩法」＝重新开局（不静默无响应）
-    if (isSameModeRestart(wantFlip, this.active)) {
+    if (switchPlan.sameModeRestart) {
       this.requestedMode = target;
       this.hooks.onModeSwitchNetReset?.();
       if (wantFlip) this.resetLocalGame();
@@ -438,10 +446,13 @@ export class FlipRuntime implements GameModeRuntime {
 
   /** 进入陷棋：建立 32 暗格初始态并布置井盖 */
   enterFlipState(): void {
-    this.hooks.getHud()?.setRuleMode?.('flip');   // 帮助面板规则随玩法切换
-    setCoordMapper(flipToWorld);   // 棋子演出 / 落点提示 / 阻塞叉 / 声像全走 4×8 坐标
-    // 落点/击杀提示抬到井盖之上（0.0605）、明棋之下（靠深度测试被明棋遮挡）
-    this.hooks.getEffects()?.setHintLayer?.(0.068, 4);
+    // G-03b：规则 / 4×8 坐标覆写 / 提示层抬升三件套走纯策略（依赖全注入）
+    applyEnterFlipWiring({
+      setRuleMode: mode => this.hooks.getHud()?.setRuleMode?.(mode),
+      setCoordMapper,
+      flipToWorld,
+      setHintLayer: (lift, order) => this.hooks.getEffects()?.setHintLayer?.(lift, order)
+    });
     this.active = true;
     this.snapshots = [];
     this.endReason = null;
@@ -587,11 +598,13 @@ export class FlipRuntime implements GameModeRuntime {
       onSelect: (sel: any) => {
         // 🔴 严禁调用 clearSelection()：其 input.reset() 会抹掉 InputSystem 刚设置的 selected，
         //    导致下一击永远走「尚未选中」分支（吃子/走子判定异常）。此处只清旧井盖高亮。
-        if (this.selected) this.silos.get(this.selected.rank * 4 + this.selected.file)?.setSelected(false);
-        this.selected = { file: sel.file, rank: sel.rank, side: sel.side, mesh: sel.mesh, moves: sel.moves };
-        this.hooks.getEffects()?.highlightSelected?.(sel.mesh);
-        this.hooks.getEffects()?.showMoveHints?.(sel.moves);
-        this.silos.get(sel.rank * 4 + sel.file)?.setSelected(true);
+        this.selected = applyFlipSelection({
+          selected: this.selected,
+          sel,
+          getSilo: idx => this.silos.get(idx),
+          highlightSelected: mesh => this.hooks.getEffects()?.highlightSelected?.(mesh),
+          showMoveHints: moves => this.hooks.getEffects()?.showMoveHints?.(moves)
+        });
       },
       onDeselect: () => this.clearSelection(),
       onMove: (from: FlipCoord, to: FlipCoord) => this.requestMove(from, to),
@@ -701,8 +714,10 @@ export class FlipRuntime implements GameModeRuntime {
     if (!this.state) return false;
     // 🔴 联机走法哈希取「落子前」公开视图：接收端在 commitMove 前用同一视图校验。
     //    此前在 applyMove 之后算 hash，导致接收端每次走子/吃子必报「局面哈希分叉」。
-    const preHash = !fromRemote && this.isNet()
-      ? computePreMoveHash(this.state) : null;
+    const state = this.state;
+    const preHash = planCommitPreHash({
+      fromRemote, isNet: this.isNet(), computeHash: () => computePreMoveHash(state)
+    });
     if (!this.state.applyMove(move)) return false;
     this.clearSelection();
     this.checkpoint();
@@ -727,7 +742,7 @@ export class FlipRuntime implements GameModeRuntime {
     // 走子演出沿用象棋 CombatDirector：接近 / 击打 / 吃子消散 / 冲击等级；
     // 待机 / 步态 / 朝向与 _busy 死手保险由 tick() 共用 animatePieceFrame 提供（T-50 / D1=A）
     this.hooks.playCombatMove(move, mesh, victim, finish);
-    if (!fromRemote && this.isNet() && preHash) this.sendFlipMove(move, preHash);
+    planCommitWire({ fromRemote, isNet: this.isNet(), preHash, move, sendFlipMove: (m, h) => this.sendFlipMove(m, h) });
     return true;
   }
 
@@ -856,22 +871,17 @@ export class FlipRuntime implements GameModeRuntime {
     this.reveals.clear();
     this.pendingIntents.clear();
     // 🔴 转场途中可能已先收到对端 chain-tip：保留对端链尖/验证器，不随本次 startNetChain 清空
-    const savedTips = this.tips;
-    const savedVerifiers = this.verifiers;
-    this.verifiers = { host: null, guest: null };
-    this.tips = { host: null, guest: null };
-    {
-      this.tips[seat] = chainTipHex(this.myChain);
-      // 🔴 本机也必须建自己的 ChainVerifier：tryResolveFlip 双源校验要求 host/guest 两个验证器齐备，
-      //    仅靠 chain-tip 只会填对端槽，己方槽恒 null ⇒ 双端必报「链节校验失败」。
-      this.verifiers[seat] = new ChainVerifier(this.myChain.tip);
-      const peer = seat === 'host' ? 'guest' : 'host';
-      if (savedTips[peer] && savedVerifiers[peer]) {
-        this.tips[peer] = savedTips[peer];
-        this.verifiers[peer] = savedVerifiers[peer];
-      }
-      this.send({ t: 'chain-tip', gameIndex: gi, tip: chainTipHex(this.myChain), from: seat });
-    }
+    const plan = planStartNetChainVerifiers({
+      seat,
+      selfTip: chainTipHex(this.myChain),
+      savedTips: this.tips,
+      savedVerifiers: this.verifiers,
+      createVerifier: bytes => new ChainVerifier(bytes),
+      selfBytes: this.myChain.tip
+    });
+    this.tips = plan.tips;
+    this.verifiers = plan.verifiers;
+    this.send({ t: 'chain-tip', gameIndex: gi, tip: chainTipHex(this.myChain), from: seat });
   }
 
   private send(w: FlipWire): void {
@@ -984,7 +994,7 @@ export class FlipRuntime implements GameModeRuntime {
       case 'mode-propose': {
         // 仅「对局进行中」拒绝；终局 / 局间 / 未开局都允许协商切玩法
         // （此前额外判 isGameOver() 会把终局态误拒，导致陷棋分出胜负后无法切回象棋）
-        if (this.hooks.isNetGameInProgress?.()) {
+        if (!canAcceptModeProposal({ isNetGameInProgress: !!this.hooks.isNetGameInProgress?.() })) {
           this.send({ t: 'mode-reject', mode: w.mode, from: this.mySeatOf() || 'guest', reason: '对局进行中不能切换玩法' });
           this.toast('对局中不可切换玩法', 'warn');
           return;
@@ -1017,11 +1027,12 @@ export class FlipRuntime implements GameModeRuntime {
         // 🔴 按发件座位存自己的链尖（startNetChain 亦以自身 seat 存自己的 tip）；
         //    反转为 peer 会用对方链尖验己方链节，导致双端同时报「链节校验失败」。
         const seat = w.from;
-        if (this.tips[seat] === w.tip) return;
-        const tipBytes = hexToBytes(w.tip);
-        if (!tipBytes) return;
+        const tipPlan = planChainTipVerifier({
+          seat, tip: w.tip, knownTip: this.tips[seat], hexToBytes
+        });
+        if (!tipPlan) return;
         this.tips[seat] = w.tip;
-        this.verifiers[seat] = new ChainVerifier(tipBytes);
+        this.verifiers[seat] = new ChainVerifier(tipPlan.bytes);
         // 🔴 回发本机 chain-tip 促成双向补齐：抵御 flip-next / chain-tip 乱序或丢帧。
         //    对端收到相同 tip 时会在开头 return，不构成消息风暴。
         const self = this.mySeatOf();

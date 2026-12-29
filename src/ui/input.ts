@@ -13,6 +13,8 @@
 
 import * as THREE from 'three';
 import { fromWorld, toWorld } from '../core/constants.ts';
+// G-03b：迷阵 pickRadius 覆写纯策略
+import { resolvePickRadius } from '../core/flip/wiringPolicy.ts';
 
 /** 判定为"拖拽转视角"的像素阈值 */
 const DRAG_THRESHOLD = 5;
@@ -154,10 +156,7 @@ export class InputSystem {
         root.position.z
       );
       // 半径：默认 0.7；迷阵 4×8 可由 game.pickRadius 覆写（避免跨格误拾）
-      const base = this.game.pickRadius ?? PICK_COARSE_RADIUS;
-      this._sphere.radius = (this.game.pickRadius != null
-        ? Math.max(base, topY * 0.45)
-        : Math.max(base, topY * 0.62)) * s;
+      this._sphere.radius = resolvePickRadius(this.game.pickRadius, PICK_COARSE_RADIUS, topY, s);
       if (ray.intersectSphere(this._sphere, this._tmpVec)) candidates.push(root);
     }
 

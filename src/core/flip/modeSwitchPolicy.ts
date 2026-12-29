@@ -49,3 +49,77 @@ export function canProposeModeSwitch(input: {
 export function shouldReenterSwitch(transitioning: boolean): boolean {
   return !transitioning;
 }
+
+/** 收到 mode-propose 帧：仅「对局进行中」拒绝，终局 / 局间 / 未开局允许协商 */
+export function canAcceptModeProposal(input: { isNetGameInProgress: boolean }): boolean {
+  return !input.isNetGameInProgress;
+}
+
+/** G-03b：切玩法接线组的可注入纯决策（组合自愈 / 防重入 / 同玩法重开 / 坐标与提示层 / 规则） */
+export interface SwitchModeInput {
+  transitioning: boolean;
+  boardFlipping: boolean;
+  boardFlippingAlive: boolean;
+  boardFoldAlive: boolean;
+  wantFlip: boolean;
+  active: boolean;
+}
+
+export interface SwitchModePlan {
+  recover: { abortBoardFlip: boolean; clearTransitioning: boolean };
+  allowEnter: boolean;
+  sameModeRestart: boolean;
+  clearBusy: boolean;
+  resetCoordMapper: boolean;
+  hintLayer: { lift: number; order: number } | null;
+  ruleMode: 'flip' | 'xiangqi';
+  reuseXiangqiCache: boolean;
+  restartTarget: 'resetLocalGame' | 'resetXiangqiBoard';
+}
+
+export function planSwitchMode(input: SwitchModeInput): SwitchModePlan {
+  const recover = planTransitionRecovery(input);
+  // recoverStuckTransition 先清 transitioning，随后 switchMode 才做防重入判定
+  const allowEnter = shouldReenterSwitch(input.transitioning && !recover.clearTransitioning);
+  const sameModeRestart = isSameModeRestart(input.wantFlip, input.active);
+  const restartTarget = input.wantFlip ? 'resetLocalGame' : 'resetXiangqiBoard';
+  return {
+    recover,
+    allowEnter,
+    sameModeRestart,
+    clearBusy: true,
+    resetCoordMapper: !input.wantFlip,
+    hintLayer: input.wantFlip ? { lift: 0.068, order: 4 } : null,
+    ruleMode: input.wantFlip ? 'flip' : 'xiangqi',
+    reuseXiangqiCache: !input.wantFlip,
+    restartTarget
+  };
+}
+
+/** G-03b：卡死转场自愈的薄执行壳（abortBoardFlip 注入，供门禁以坏依赖验证） */
+export function runStuckTransitionRecovery(
+  rt: { transitioning: boolean; hooks?: any },
+  input: { boardFlipping: boolean; boardFlippingAlive: boolean; boardFoldAlive: boolean },
+  deps: { abortBoardFlip(): void }
+): { abortBoardFlip: boolean; clearTransitioning: boolean } {
+  const plan = planTransitionRecovery({ transitioning: rt.transitioning, ...input });
+  if (plan.abortBoardFlip) deps.abortBoardFlip();
+  if (plan.clearTransitioning) {
+    rt.transitioning = false;
+    rt.hooks?.getInput()?.setEnabled?.(true);
+  }
+  return plan;
+}
+
+/** G-03b：进入陷棋的接线三件套（规则 / 4×8 坐标覆写 / 提示层抬升），依赖全注入 */
+export function applyEnterFlipWiring(deps: {
+  setRuleMode(mode: 'flip'): void;
+  setCoordMapper(fn: (file: number, rank: number) => { x: number; z: number }): void;
+  flipToWorld(file: number, rank: number): { x: number; z: number };
+  setHintLayer(lift: number, order: number): void;
+}): { lift: number; order: number } {
+  deps.setRuleMode('flip');
+  deps.setCoordMapper(deps.flipToWorld);
+  deps.setHintLayer(0.068, 4);
+  return { lift: 0.068, order: 4 };
+}

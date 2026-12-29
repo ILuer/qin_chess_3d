@@ -6,6 +6,9 @@
  * 井盖文字非「秦风陷棋」或随视角倒读。
  * 判据口径变更：文本断言 → 导出/注入断言（2026-12-29/T-G03a）
  *            同源自指清理 + HUD 规则表/协商接线行为化（2026-12-29/T-G03c）
+ *            源码接线组导出/注入断言（2026-12-29/T-G03b）：
+ *            main/RT/CONSTANTS/INPUT/EFFECTS/SCENE 窄锚点迁至纯策略 + 坏依赖注入；
+ *            G-07/G-08 转场字面与 G-12 DOM/井盖/演出/AI 契约文本按理由保留。
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -49,6 +52,22 @@ import { HUD, FLIP_RULE_CHEATSHEET, RULE_CHEATSHEET } from '../src/ui/hud.ts';
 import { FlipState } from '../src/core/flip/state.ts';
 import { projectPublicView } from '../src/core/flip/publicView.ts';
 import { maxUndoSteps } from '../src/core/flip/undo.ts';
+// G-03b：源码接线组纯策略 / 注入边界（取代 main/RT/CONSTANTS/INPUT/EFFECTS/SCENE 窄文本锚点）
+import {
+  planSwitchMode, runStuckTransitionRecovery, canAcceptModeProposal, applyEnterFlipWiring
+} from '../src/core/flip/modeSwitchPolicy.ts';
+import {
+  planCommitPreHash, planCommitWire, applyFlipSelection, clearOrphanPieces
+} from '../src/core/flip/commitPolicy.ts';
+import {
+  resolvePickRadius, isXiangqiNetGameInProgress, planChainTipVerifier, planStartNetChainVerifiers
+} from '../src/core/flip/wiringPolicy.ts';
+import { cellWorld, setCoordMapper } from '../src/core/constants.ts';
+import { planHintLayer, applyHintLayerToRoot } from '../src/render/hintLayerPolicy.ts';
+import {
+  SHADOW_LIGHT_KEYS, planShadowInit, applyShadowRecovery, planShadowsEnabled, applyShadowsEnabled
+} from '../src/render/shadowRecoveryPolicy.ts';
+import { createFlipChain, chainTipHex, hexToBytes, ChainVerifier } from '../src/net/flipChain.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = [path.resolve(here, '..'), process.cwd()]
@@ -60,12 +79,8 @@ const RT = read('src', 'flipRuntime.ts');
 const SILO = read('src', 'render', 'flipSilo.ts');
 const BATCH = read('src', 'render', 'flipSiloBatch.ts');
 const FLIP_ANIM = read('src', 'render', 'boardFlip.ts');
-const INPUT = read('src', 'ui', 'input.ts');
-const CONSTANTS = read('src', 'core', 'constants.ts');
 const MOVE_ACTION = read('src', 'render', 'combat', 'MoveAction.ts');
 const CAPTURE_ACTION = read('src', 'render', 'combat', 'CaptureAction.ts');
-const SCENE = read('src', 'render', 'scene.ts');
-const EFFECTS = read('src', 'render', 'effects.ts');
 const HTML = read('index.html');
 const AI = read('src', 'ai', 'flipEngine.ts');
 
@@ -676,62 +691,49 @@ function assertModeSwitchPolicy(impl = {
     '真转场进行中须防重入');
 }
 
-/** ⑧ 切换玩法必须重新开局：同玩法点击也重置、下拉非联机即切盘、转场标志可强制解锁 */
+/** ⑧ 切换玩法必须重新开局：同玩法点击也重置、转场标志可强制解锁（G-03b 导出/注入断言） */
 function assertSwitchResets(rt, main, anim) {
   check(/export function abortBoardFlip\(\): void \{\s*_flipping = false;/.test(anim),
     'boardFlip 必须提供 abortBoardFlip() 清除 _flipping');
   assertModeSwitchPolicy();
+  assertSwitchModePlan();
+  assertStuckTransitionRecovery();
+  assertInitUINoButtonBinding(rt);
+  // G-07/G-08 共用转场字面锚点：保留原字面，行为判据见上述纯策略与 G-07/G-08
   const sw = fnBody(rt, 'switchMode');
-  check(/if \(isBoardFlipping\(\)\) abortBoardFlip\(\)/.test(sw), 'switchMode 必须先 if (isBoardFlipping()) abortBoardFlip() 解锁残留转场');
-  const rec = fnBody(rt, 'recoverStuckTransition');
-  check(rec.includes('planTransitionRecovery('), 'recoverStuckTransition 必须走自愈策略');
   check(sw.includes("this.hooks.resetSharedStage('mode-switch'")
     && fnBody(main, 'resetSharedStage').includes('resetSharedStageOnStage('),
     'switchMode 必须走共享舞台单一复位契约（killAll 行为判据见 G-07 check-mode-stage）');
-  check(sw.includes('this.flipBusy = false') && sw.includes('this.aiBusy = false'),
-    'switchMode 必须显式清 flipBusy / aiBusy（killAll 跳过 onComplete）');
-  check(sw.includes('isSameModeRestart(wantFlip, this.active)'), 'switchMode 必须走同玩法重新开局策略');
-  check(sw.includes('this.resetLocalGame()') && sw.includes('this.hooks.resetXiangqiBoard()'),
-    'switchMode 同玩法分支必须重建目标玩法棋盘');
-  const init = fnBody(rt, 'initUI');
-  check(init.includes("document.getElementById('btn-mode')") && !init.includes('flip-mode-select'),
-    '玩法切换唯一入口为功能菜单按钮，联机面板下拉已删除');
-  check(fnBody(rt, 'requestModeSwitch').includes('this.recoverStuckTransition()')
-    && rt.includes('canProposeModeSwitch(') && rt.includes('shouldReenterSwitch('),
-    'requestModeSwitch 必须调用 recoverStuckTransition 与联机协商前置门禁');
-  check(!rt.includes("this.btnMode.addEventListener('click'"),
-    '玩法按钮必须由全局菜单统一接线，玩法运行时不得自行抢绑');
+  check(sw.includes('planSwitchMode('),
+    'switchMode 必须走 planSwitchMode 纯决策（自愈/防重入/同玩法重开）');
+  check(fnBody(rt, 'requestModeSwitch').includes('this.recoverStuckTransition()'),
+    'requestModeSwitch 必须先调用 recoverStuckTransition');
   check(fnBody(main, 'doReset').includes('abortBoardFlip()'), 'doReset 必须解锁残留转场');
 }
 
-/** ⑨ 全面沿用象棋动作演出 + 4×8 坐标映射 + 井盖几何共享（性能） */
-function assertCombatReuse(rt, main, silo, input, constants, moveAction, captureAction) {
-  const onSelect = rt.slice(rt.indexOf('onSelect: (sel: any)'), rt.indexOf('onDeselect: ()'));
-  check(!onSelect.includes('this.clearSelection()'), 'onSelect 严禁调用 clearSelection()（会抹掉 input.selected）');
-  check(fnBody(rt, 'commitMove').includes('this.hooks.playCombatMove('),
-    'commitMove 必须委托 CombatDirector 演出，不得另写简易位移');
+/** ⑨ 全面沿用象棋动作演出 + 4×8 坐标映射 + 井盖几何共享（性能；G-03b 接线 spy） */
+function assertCombatReuse(rt, main, silo, moveAction, captureAction) {
+  assertFlipSelectionWiring();
+  assertCommitMoveWiring(null, rt);
   assertCombatDelegation();
-  check(rt.includes('setCoordMapper(flipToWorld)'), '迷阵态必须覆写全局格→世界映射');
+  assertEnterFlipWiring();
+  assertCoordAndPickPolicies();
   // 已联机状态下玩法协商：对方提议必须有「同意/拒绝」UI，仅对局进行中拒绝
   const gateEnv = makeModeSessionEnv();
   const [gateFlip] = createModeSessionDescriptors(gateEnv.deps);
   gateEnv.flipRuntime.state.actions.length = 0;
-  check(rt.includes('this.hooks.isNetGameInProgress?.()')
-    && gateFlip.isNetGameInProgress() === false,
+  check(gateFlip.isNetGameInProgress() === false,
     '联机切玩法仅对局进行中拒绝，未开局/局间允许协商');
   const abortEnv = makeHookShell();
   abortEnv.routSequence.active = true;
   const abortHooks = createFlipRuntimeHooks(abortEnv.shell);
   abortHooks.abortRout();
-  check(FLIP_ANIM.includes('isBoardFlippingAlive') && rt.includes('isBoardFlippingAlive()')
-    && rt.includes('this.hooks.abortRout?.()')
+  check(FLIP_ANIM.includes('isBoardFlippingAlive')
     && abortEnv.calls.some(c => c[0] === 'routAbort'),
     '终局切玩法必须中止溃散演出并用存活判据自愈假 flipping');
-  check(constants.includes('export function cellWorld(') && constants.includes('export function setCoordMapper('),
-    'constants 必须提供可覆写 cellWorld 映射');
+  // G-12 保留：MOVE_ACTION / CAPTURE_ACTION / 井盖几何共享渲染契约文本
   check(moveAction.includes('cellWorld(') && captureAction.includes('cellWorld('),
     '动作演出必须使用可覆写 cellWorld');
-  check(input.includes('this.game.pickRadius'), '拾取必须支持迷阵 pickRadius 防跨格误拾');
   check(silo.includes('function siloGeos()') && !silo.includes('for (const g of geos) g.dispose()'),
     '井盖几何必须 32 枚共享缓存且 dispose 不误删共享几何');
 }
@@ -784,6 +786,275 @@ function runRtMethod(rt, name, self, env = {}) {
   return new Function(...Object.keys(env), body).apply(self, Object.values(env));
 }
 
+/** G-03b：切玩法接线组纯决策（自愈 / 防重入 / 同玩法重开 / 坐标与提示层 / 规则） */
+function assertSwitchModePlan(input = {
+  transitioning: true, boardFlipping: true, boardFlippingAlive: false,
+  boardFoldAlive: false, wantFlip: true, active: false
+}, impl = planSwitchMode) {
+  const stuck = impl(input);
+  check(stuck.recover.abortBoardFlip === true && stuck.recover.clearTransitioning === true
+    && stuck.allowEnter === true && stuck.sameModeRestart === false
+    && stuck.clearBusy === true && stuck.hintLayer?.lift === 0.068 && stuck.hintLayer?.order === 4
+    && stuck.ruleMode === 'flip' && stuck.reuseXiangqiCache === false
+    && stuck.restartTarget === 'resetLocalGame',
+    '卡死转场切陷棋必须自愈 _flipping/transitioning、解锁 flipBusy/aiBusy 并覆写提示层/规则');
+  const alive = impl({ ...input, boardFlippingAlive: true });
+  check(alive.recover.abortBoardFlip === false && alive.recover.clearTransitioning === false
+    && alive.allowEnter === false, '存活转场不得误杀 _flipping / transitioning 且须防重入');
+  const same = impl({ ...input, transitioning: false, boardFlipping: false, active: true });
+  check(same.sameModeRestart === true && same.restartTarget === 'resetLocalGame',
+    '同玩法点击必须重新开局');
+  const toXiangqi = impl({ ...input, transitioning: false, boardFlipping: false, wantFlip: false, active: true });
+  check(toXiangqi.ruleMode === 'xiangqi' && toXiangqi.resetCoordMapper === true
+    && toXiangqi.reuseXiangqiCache === true && toXiangqi.hintLayer === null
+    && toXiangqi.restartTarget === 'resetXiangqiBoard',
+    '切回象棋须复位坐标/提示层、切换规则并复挂缓存');
+  return stuck;
+}
+
+/** G-03b：卡死转场自愈可被坏 abortBoardFlip 注入验证 */
+function assertStuckTransitionRecovery(abortBoardFlip = null, impl = runStuckTransitionRecovery) {
+  let flipping = true, enabled = 0, calls = 0;
+  const rt = { transitioning: true, hooks: { getInput: () => ({ setEnabled: () => enabled++ }) } };
+  const plan = impl(rt, { boardFlipping: true, boardFlippingAlive: false, boardFoldAlive: false }, {
+    abortBoardFlip: () => { calls++; if (abortBoardFlip) abortBoardFlip(); else flipping = false; }
+  });
+  check(plan.abortBoardFlip === true && plan.clearTransitioning === true
+    && calls === 1 && flipping === false && rt.transitioning === false && enabled === 1,
+    'recoverStuckTransition 必须走自愈策略并解锁 _flipping / transitioning');
+}
+
+/** G-03b：进入陷棋的规则 / 坐标覆写 / 提示层三件套（依赖全注入） */
+function assertEnterFlipWiring(impl = applyEnterFlipWiring, overrides = {}) {
+  const calls = [];
+  const layer = impl({
+    setRuleMode: m => calls.push(['rule', m]),
+    setCoordMapper: fn => calls.push(['mapper', fn]),
+    flipToWorld: (f, r) => ({ x: f, z: r }),
+    setHintLayer: (l, o) => calls.push(['hint', l, o]),
+    ...overrides
+  });
+  check(calls.some(c => c[0] === 'rule' && c[1] === 'flip')
+    && calls.some(c => c[0] === 'mapper' && typeof c[1] === 'function')
+    && calls.some(c => c[0] === 'hint' && c[1] === 0.068 && c[2] === 4)
+    && layer?.lift === 0.068 && layer?.order === 4,
+    'enterFlipState 必须切陷棋规则、覆写 4×8 坐标并抬高提示层（0.068 / order 4）');
+}
+
+/** G-03b：onSelect 接线 spy（clearSelection 必须 0 次；注入坏实现时守卫 spy 调用次数） */
+function assertFlipSelectionWiring(badApply = null, impl = applyFlipSelection, stats = { clearCalls: 0 }) {
+  const calls = [];
+  const deps = {
+    selected: { file: 1, rank: 2 },
+    sel: { file: 3, rank: 4, side: 'r', mesh: {}, moves: [{ file: 3, rank: 5 }] },
+    getSilo: idx => ({ setSelected: v => calls.push(['silo', idx, v]) }),
+    highlightSelected: mesh => calls.push(['highlight', mesh]),
+    showMoveHints: moves => calls.push(['hints', moves]),
+    clearSelection: () => { stats.clearCalls++; calls.push(['clearSelection']); }
+  };
+  const selected = (badApply || impl)(deps);
+  check(selected.file === 3 && selected.rank === 4
+    && calls.some(c => c[0] === 'silo' && c[1] === 9 && c[2] === false)
+    && calls.some(c => c[0] === 'silo' && c[1] === 19 && c[2] === true)
+    && calls.some(c => c[0] === 'highlight') && calls.some(c => c[0] === 'hints')
+    && stats.clearCalls === 0,
+    'onSelect 严禁调用 clearSelection()（会抹掉 input.selected）');
+}
+
+/** G-03b：落子前哈希接线（哈希源必须在 applyMove 之前求值，落子后哈希必变） */
+function assertCommitPreHash(badDeps = null, impl = planCommitPreHash) {
+  let hashCalls = 0, sent = null;
+  const state = { hash: 'pre-view' };
+  const deps = badDeps || {
+    fromRemote: false, isNet: true,
+    computeHash: () => { hashCalls++; return state.hash; }
+  };
+  const preHash = impl(deps);
+  check(preHash === 'pre-view' && hashCalls === 1,
+    '联机走法哈希须取落子前公开视图（防接收端必报局面分叉）');
+  state.hash = 'post-view';   // 模拟 applyMove 改变视图
+  const delivered = planCommitWire({ fromRemote: false, isNet: true, preHash, move: { from: 1 }, sendFlipMove: (m, h) => { sent = [m, h]; } });
+  check(delivered === true && sent?.[1] === 'pre-view'
+    && planCommitWire({ fromRemote: true, isNet: true, preHash, move: {}, sendFlipMove: () => { throw new Error('remote 不应发帧'); } }) === false,
+    'preHash 必须通过 sendFlipMove 发出，且远端帧不得回发');
+}
+
+/** G-03b：RT.commitMove 接线 spy（playCombatMove 缺席必须被拒） */
+function assertCommitMoveWiring(playImpl = null, rt = RT) {
+  const calls = [];
+  const move = { from: { file: 1, rank: 2 }, to: { file: 2, rank: 3 }, captured: false };
+  const self = {
+    state: { applyMove: () => true },
+    isNet: () => true,
+    clearSelection: () => calls.push(['clearSelection']),
+    checkpoint: () => calls.push(['checkpoint']),
+    flipBusy: false,
+    pieceMeshes: new Map([[2 * 4 + 1, { userData: {} }]]),
+    refreshCell: () => {}, updateHud: () => {}, afterAction: () => {},
+    sendFlipMove: (m, h) => calls.push(['sendFlipMove', h]),
+    hooks: {
+      playCombatMove: playImpl ?? ((m, mesh, victim, finish) => {
+        calls.push(['playCombatMove', m, mesh, victim]);
+        finish();
+      })
+    }
+  };
+  const ok = runRtMethod(rt, 'commitMove', self, {
+    move, fromRemote: false, planCommitPreHash, planCommitWire, computePreMoveHash: () => 'pre-view'
+  });
+  check(ok === true && calls.some(c => c[0] === 'playCombatMove')
+    && calls.some(c => c[0] === 'sendFlipMove' && c[1] === 'pre-view')
+    && calls.some(c => c[0] === 'clearSelection'),
+    'commitMove 必须委托 CombatDirector 演出并发送落子前哈希');
+}
+
+/** G-03b：RT.initUI 不抢绑玩法按钮（唯一接线归全局菜单 installModeSessions） */
+function assertInitUINoButtonBinding(rt = RT) {
+  const bound = [];
+  const doc = {
+    getElementById: id => ({
+      textContent: '',
+      addEventListener: ev => bound.push([id, ev])
+    })
+  };
+  const self = { consentDialog: { init() {} } };
+  runRtMethod(rt, 'initUI', self, { document: doc });
+  check(bound.length === 0, '玩法按钮必须由全局菜单统一接线，玩法运行时不得自行抢绑');
+}
+
+/** G-03b：rebuildPieces 孤儿网格清理（已 dispose 的只摘除，绝不重复减引用计数） */
+function assertOrphanCleanup(impl = clearOrphanPieces) {
+  let disposed = 0, removed = 0;
+  const settled = { userData: { dispose: () => { disposed++; } } };
+  const orphan = { userData: { dispose: () => { disposed++; } } };
+  const children = [settled, orphan];
+  const set = new Set([settled]);
+  const cleared = impl({
+    children,
+    remove: c => { removed++; const i = children.indexOf(c); if (i >= 0) children.splice(i, 1); },
+    disposed: set
+  });
+  check(cleared === 2 && removed === 2 && children.length === 0 && disposed === 1,
+    'rebuildPieces 必须兜底清空 piecesGroup 孤儿网格且不重复 dispose');
+}
+
+/** G-03b：CONSTANTS cellWorld / setCoordMapper 可覆写与 INPUT pickRadius 覆写 */
+function assertCoordAndPickPolicies(pickImpl = resolvePickRadius, coordImpl = setCoordMapper) {
+  const base = cellWorld(0, 0);
+  check(typeof base.x === 'number' && typeof base.z === 'number', 'cellWorld 默认 9×10 映射');
+  const flip = (f, r) => ({ x: f * 1.15, z: r * 1.15 });
+  coordImpl(flip);
+  const overridden = cellWorld(2, 3);
+  coordImpl();
+  const restored = cellWorld(2, 3);
+  check(overridden.x === 2 * 1.15 && overridden.z === 3 * 1.15
+    && restored.x !== overridden.x && restored.z !== overridden.z,
+    'setCoordMapper 必须可覆写 cellWorld 且可恢复默认 9×10 映射');
+  check(pickImpl(undefined, 0.7, 0.9, 1) === 0.7
+    && pickImpl(0.45, 0.7, 0.9, 1) === 0.45
+    && pickImpl(0.45, 0.7, 0.9, 2) === 0.9,
+    '拾取必须支持迷阵 pickRadius 覆写与缩放自适应');
+}
+
+/** G-03b：EFFECTS 提示层覆写纯策略（默认早退，覆写后抬升并设 renderOrder） */
+function assertHintLayerPolicy(impl = { planHintLayer, applyHintLayerToRoot }) {
+  const mesh = () => ({ isMesh: true, position: { y: 0 }, renderOrder: 0 });
+  const root = { traverse(fn) { for (const m of meshes) fn(m); } };
+  const meshes = [mesh(), mesh()];
+  check(impl.planHintLayer().lift === 0 && impl.planHintLayer().order === 3
+    && impl.applyHintLayerToRoot(root, impl.planHintLayer()) === 0,
+    '默认提示层不得改动 mesh');
+  const layer = impl.planHintLayer(0.068, 4);
+  check(impl.applyHintLayerToRoot(root, layer) === 2
+    && meshes.every(m => m.position.y === 0.068 && m.renderOrder === 4),
+    'setHintLayer / _applyHintLayer 必须把落点/击杀提示抬到井盖之上、明棋之下');
+}
+
+/** G-03b：SCENE 阴影自愈 / 幂等 / setShadowsEnabled / _initShadowAutoUpdate 纯策略 */
+function assertShadowRecovery(impl = {
+  planShadowInit, applyShadowRecovery, planShadowsEnabled, applyShadowsEnabled
+}) {
+  const lights = () => SHADOW_LIGHT_KEYS.map(() => ({ castShadow: true, shadow: { autoUpdate: true, needsUpdate: true } }));
+  const renderer = { shadowMap: { enabled: true, autoUpdate: true } };
+  const initLights = lights();
+  const init = impl.planShadowInit({ backend: 'webgpu', shadowOnDemand: true, renderer, lights: initLights });
+  check(init.disabled === true && renderer.shadowMap.enabled === false
+    && initLights.every(l => l.castShadow === false && l.shadow.autoUpdate === false),
+    '_initShadowAutoUpdate 在 WebGPU 初始化必须关闭全部灯投影与 shadowMap');
+  const r2 = { shadowMap: { enabled: true } }, l2 = lights();
+  const rec1 = impl.applyShadowRecovery({ renderer: r2, lights: l2, recovered: false });
+  const rec2 = impl.applyShadowRecovery({ renderer: r2, lights: l2, recovered: rec1.first });
+  check(rec1.first === true && rec2.first === false
+    && r2.shadowMap.enabled === false && l2.every(l => l.castShadow === false && l.shadow.autoUpdate === false)
+    && rec2.disabled === SHADOW_LIGHT_KEYS.length,
+    'recoverFromShadowError 必须关闭阴影按需更新、全灯投影与 shadowMap 且幂等');
+  check(impl.planShadowsEnabled(true, 'webgpu', false) === false
+    && impl.planShadowsEnabled(true, 'webgl', true) === false
+    && impl.planShadowsEnabled(true, 'webgl', false) === true,
+    'setShadowsEnabled 必须禁止 WebGPU 与已自愈会话重开投影（防切档/下一局复现 depthTexture）');
+  impl.applyShadowsEnabled(impl.planShadowsEnabled(true, 'webgpu', false), r2, l2);
+  check(r2.shadowMap.enabled === false && l2.every(l => l.castShadow === false),
+    'setShadowsEnabled 禁用路径不得把投影翻回 true');
+}
+
+/** G-03b：chain-tip 按发件座位存验证器 + startNetChain 保留对端链尖 + 双源非破坏性预检 */
+function assertChainVerifierWiring(impl = { planChainTipVerifier, planStartNetChainVerifiers }) {
+  const chainA = createFlipChain(new Uint8Array(32).fill(7));
+  const chainB = createFlipChain(new Uint8Array(32).fill(7));
+  const tipA = chainTipHex(chainA);
+  const plan = impl.planChainTipVerifier({ seat: 'guest', tip: tipA, knownTip: null, hexToBytes });
+  check(plan?.seat === 'guest' && plan?.bytes instanceof Uint8Array,
+    'chain-tip 须按发件座位存验证器');
+  check(impl.planChainTipVerifier({ seat: 'guest', tip: tipA, knownTip: tipA, hexToBytes }) === null
+    && impl.planChainTipVerifier({ seat: 'spectator', tip: tipA, knownTip: null, hexToBytes }) === null,
+    'chain-tip 同 tip 幂等且拒绝观众座位');
+  const vA = new ChainVerifier(tipA ? hexToBytes(tipA) : plan.bytes);
+  const vB = new ChainVerifier(chainB.tip);
+  const nodeA = chainA.nodeAt(1), nodeB = chainB.nodeAt(1);
+  check(vA.canVerify(1, nodeA) && vB.canVerify(1, nodeB)
+    && vA.verifiedCount === 0 && vB.verifiedCount === 0,
+    '双源验证器须非破坏性预检');
+  const saved = { tips: { host: tipA, guest: null }, verifiers: { host: vA, guest: null } };
+  const started = impl.planStartNetChainVerifiers({
+    seat: 'guest', selfTip: chainTipHex(chainB),
+    savedTips: saved.tips, savedVerifiers: saved.verifiers,
+    createVerifier: b => new ChainVerifier(b), selfBytes: chainB.tip
+  });
+  check(started.verifiers.guest instanceof ChainVerifier && started.tips.guest === chainTipHex(chainB)
+    && started.tips.host === tipA && started.verifiers.host === vA,
+    'startNetChain 须为自身座位建 ChainVerifier 并保留转场途中已收到的对端链尖/验证器');
+}
+
+/** G-03b：四函数禁玩法硬编码（ModeRegistry 分流 + 会话能力判定，纯注入无源码扫描） */
+function assertMenuDispatchNoHardcode() {
+  const env = makeModeSessionEnv({
+    netMode: () => false,
+    getFlipRuntime: () => ({
+      active: false,
+      requestResign() { throw new Error('全局菜单不得硬编码玩法分流'); },
+      resetLocalGame() { throw new Error('全局菜单不得硬编码玩法分流'); }
+    })
+  });
+  const [, xiangqi] = createModeSessionDescriptors(env.deps);
+  const menu = { getModeRegistry: () => ({ active: () => xiangqi }), getHud: () => env.hud };
+  dispatchModeResign(menu);
+  dispatchModeRestart(menu);
+  check(env.calls.some(c => c[0] === 'doResignXiangqi') && env.calls.some(c => c[0] === 'doResetLocalXiangqi'),
+    'doResign / doReset 必须经 ModeRegistry 分流，禁止玩法硬编码');
+  const panel = makePanelDeps();
+  presentFlipGameOver({
+    title: '红方胜', tone: 'win', detail: '陷棋终局', stats: [], canNext: true, nextText: ''
+  }, panel);
+  check(panel.calls.some(c => c[0] === 'showGameOver'), 'onFlipGameOver 必须走统一面板呈现导出');
+  check(isXiangqiNetGameInProgress({ historyLength: 3, historyBaseline: 3, gameOver: false }) === false
+    && isXiangqiNetGameInProgress({ historyLength: 4, historyBaseline: 3, gameOver: false }) === true
+    && isXiangqiNetGameInProgress({ historyLength: 4, historyBaseline: 3, gameOver: true }) === false,
+    '对局进行中判定须排除恢复的本地存档（historyBaseline）');
+  check(canAcceptModeProposal({ isNetGameInProgress: false }) === true
+    && canAcceptModeProposal({ isNetGameInProgress: true }) === false,
+    'mode-propose 不得以 isGameOver() 拒绝终局态切玩法（须仅由 isNetGameInProgress 判定）');
+}
+
 /** G-03c：FlipRuntime updateHud 刷新 + 发起协商的一次性接线 spy（不重复 T-47 DOM 判据） */
 function assertRuntimeHudAndNegotiation(rt = RT) {
   const calls = [];
@@ -827,41 +1098,25 @@ function assertRuntimeHudAndNegotiation(rt = RT) {
     '功能菜单玩法按钮在联机态须直接发起协商并显示浮层');
 }
 
-/** ⑩ WebGPU 阴影失效自愈 + 提示层（暗棋上/明棋下）+ 三类棋子状态展示 */
-function assertLivePlayFixes(rt, main, scene, effects, html) {
-  const rec = fnBody(scene, 'recoverFromShadowError');
-  check(rec.includes('this._shadowOnDemand = false') && rec.includes('l.castShadow = false')
-    && rec.includes('this.renderer.shadowMap.enabled = false'),
-    'recoverFromShadowError 必须关闭阴影按需更新、全灯投影与 shadowMap');
-  check(!rec.includes('if (this._shadowRecoveryDone) return;'),
-    'recoverFromShadowError 必须幂等（禁止一次早退导致二次失效无法自愈）');
-  const enable = fnBody(scene, 'setShadowsEnabled');
-  check(enable.includes("this.backend !== 'webgpu'") && enable.includes('!this._shadowRecoveryDone'),
-    'setShadowsEnabled 必须禁止 WebGPU 与已自愈会话重开投影（防切档/下一局复现 depthTexture）');
+/** ⑩ WebGPU 阴影失效自愈 + 提示层（暗棋上/明棋下）+ 三类棋子状态展示（G-03b 注入断言） */
+function assertLivePlayFixes(rt, main, html) {
+  // G-03b：阴影自愈 / 幂等 / setShadowsEnabled / _initShadowAutoUpdate 走注入 renderer/lights 的纯策略
+  assertShadowRecovery();
   assertWiringPolicies();
   check(main.includes('shouldRecoverShadowOnLoopError(msg)') && main.includes('recoverFromShadowError'),
     '主循环捕获 depthTexture 异常必须调用阴影自愈');
-  check(effects.includes('setHintLayer(') && effects.includes('_applyHintLayer('),
-    'Effects 必须支持落点/击杀提示层级覆写');
-  check(rt.includes('setHintLayer?.(0.068, 4)'),
-    '迷阵态必须把落点/击杀提示抬到井盖之上、明棋之下（0.068 / order 4）');
+  assertHintLayerPolicy();
+  assertEnterFlipWiring();
   for (const id of ['cap-label-kill', 'cap-label-alive', 'flip-remain-row', 'flip-remain-chips']) {
     check(html.includes('id="' + id + '"'), 'HUD 必须含 #' + id);
   }
   check(!html.includes('id="flip-piece-states"'), '禁止另起纯文字状态面板，须复用象棋 chip UI');
   assertHudRuleAndStates();
-  // WebGPU 侧根治：初始化即关主光投影，杜绝 updateShadow 读 null.depthTexture
-  const initShadow = fnBody(scene, '_initShadowAutoUpdate');
-  check(initShadow.includes('l.castShadow = false') && initShadow.includes('this.renderer.shadowMap.enabled = false'),
-    'WebGPU 后端初始化必须关闭全部灯投影与 shadowMap（防 depthTexture=null 崩溃）');
-  // 玩法规则随切换：应用名「列棋」/ 玩法名「象棋」「陷棋」/ 帮助规则双套
+  // 玩法规则随切换：应用名「列棋」/ 玩法名「象棋」「陷棋」/ 帮助规则双套（G-12 DOM 结构文本）
   check(html.includes('<title>秦风·列棋 3D</title>') && html.includes('>玩法：象棋</button>')
     && html.includes('陷棋（暗棋）'), '页面标题用列棋、玩法按钮用当前玩法名象棋/陷棋');
-  check(rt.includes("setRuleMode?.('flip')") && rt.includes("setRuleMode?.('xiangqi')"),
-    '切换玩法必须同步切换帮助规则');
-  // 切回象棋复挂缓存棋子，避免 rebuildPieces 全量重建卡顿
-  check(rt.includes('xiangqiCache') && rt.includes('this.hooks.resetXiangqiBoard(this.xiangqiCache?.pieces)'),
-    '切回象棋必须复挂缓存棋子，禁止全量重建');
+  check(assertSwitchModePlan().ruleMode === 'flip', '切换玩法必须同步切换帮助规则');
+  // 切回象棋复挂缓存棋子，避免 rebuildPieces 全量重建卡顿（hooks 注入 spy）
   const hookEnv = makeHookShell();
   const initialMeshes = [];
   hookEnv.sceneSys.piecesGroup.children.length = 0;
@@ -872,8 +1127,7 @@ function assertLivePlayFixes(rt, main, scene, effects, html) {
   }
   hookEnv.shell.getPieceMeshes = () => initialMeshes;
   const hooksForInit = createFlipRuntimeHooks(hookEnv.shell);
-  check(rt.includes('if (!this.hooks.isXiangqiInitial()) this.hooks.resetXiangqiBoard();')
-    && hooksForInit.isXiangqiInitial() === true,
+  check(hooksForInit.isXiangqiInitial() === true,
     '首次离开残局象棋必须先归位初始 32 子再缓存，防切回缺子');
   // 阶段 2 / T-22 + G-03c：缓存复挂逻辑的 isXiangqiCacheValid / resetPiecePresentation 同源自指文本断言已删，
   // 行为判据见 G-07 check-mode-stage L302-325；此处仅守 hooks 注入 spy（poseResets === 90 && rebuilds === 1）
@@ -890,34 +1144,19 @@ function assertLivePlayFixes(rt, main, scene, effects, html) {
   restoreHooks.resetXiangqiBoard([{ userData: { cell: { file: 0, rank: 0 }, __poseBaseline: true } }]);
   check(poseResets === 90 && rebuilds === 1,
     'resetXiangqiBoard 必须校验缓存并恢复出厂表现基线');
-  check(html.includes('id="btn-mode-negotiate-accept"') && html.includes('id="btn-mode-negotiate-reject"')
-    && rt.includes('respondModeProposal(true)') && rt.includes('respondModeProposal(false)'),
-    '联机玩法协商浮层必须有同意/拒绝按钮并绑定 respondModeProposal');
-  check(!html.includes('id="flip-net-mode"') && !html.includes('id="btn-flip-mode-propose"')
-    && !rt.includes('refreshNetUI'),
+  // G-12 保留：联机玩法协商浮层 DOM 结构文本（T-47 行为判据见 assertConsentDialog）
+  check(html.includes('id="btn-mode-negotiate-accept"') && html.includes('id="btn-mode-negotiate-reject"'),
+    '联机玩法协商浮层必须有同意/拒绝按钮');
+  check(!html.includes('id="flip-net-mode"') && !html.includes('id="btn-flip-mode-propose"'),
     '联机浮层内玩法提议设计须删除，唯一入口为功能菜单玩法按钮');
-  check(rt.includes('const seat = w.from;') && rt.includes('this.verifiers[seat] = new ChainVerifier(tipBytes);')
-    && rt.includes('vA.canVerify(flipNo, nodeA)'),
-    'chain-tip 须按发件座位存验证器，且双源非破坏性预检');
-  check(rt.includes('savedTips[peer] && savedVerifiers[peer]'),
-    'startNetChain 须保留转场途中已收到的对端链尖/验证器');
-  check(rt.includes('this.verifiers[seat] = new ChainVerifier(this.myChain.tip)'),
-    'startNetChain 须为自身座位建 ChainVerifier（双源校验要求 host/guest 均存在）');
-  check(main.includes('shouldRouteFlipWire(') && main.includes('shouldRejectXiangqiWireInFlip(')
-    && !main.includes("fw.t === 'mode-propose' || fw.t === 'mode-accept'"),
-    'onNetWire 不得按 active 过滤 chain-tip（转场途中到达须放行）');
-  // G-03c：T-47 已行为覆盖协商浮层 DOM id/文案，此处仅保留 RT 发起协商的一次性接线 spy
+  assertChainVerifierWiring();
   assertRuntimeHudAndNegotiation();
-  check(main.includes('historyBaseline') && main.includes('net.historyBaseline = gs.history.length'),
-    '对局进行中判定须排除恢复的本地存档（historyBaseline）');
-  check(main.includes('runNetResignSync('),
-    'netResign 必须先发 resign 再发 score，防对端战绩分叉停局');
+  assertMenuDispatchNoHardcode();
 }
 
 /** ⑪ L3 三项修复 + AI 品质（拾取回退 / 终局切玩法 / 规则准确 / AI 难度与反全知） */
 function assertL3Fixes(main, html, aiSrc, rt, pickWorld = resolveBoardPickWorld) {
-  check(main.includes('resolveBoardPickWorld(')
-    && pickWorld(1, 2, false, () => 'flip', () => 'xiangqi') === 'xiangqi',
+  check(pickWorld(1, 2, false, () => 'flip', () => 'xiangqi') === 'xiangqi',
     'inputGame.fromWorld 非迷阵态必须回退 9×10 fromWorld（防象棋无法走子）');
   check(/#game-over\s*\{[^}]*pointer-events:\s*none/.test(html)
     && /\.game-over-panel\s*\{[^}]*pointer-events:\s*auto/s.test(html),
@@ -932,33 +1171,25 @@ function assertL3Fixes(main, html, aiSrc, rt, pickWorld = resolveBoardPickWorld)
     '陷棋 AI 必须按难度接线 determinizations');
 }
 
-/** ⑫ 全局菜单 ↔ ModeSession 解耦 + 陷棋联机走子/终局协议 */
+/** ⑫ 全局菜单 ↔ ModeSession 解耦 + 陷棋联机走子/终局协议（G-03b 导出/注入断言） */
 function assertModeSessionDecoupling(main, rt, descFn = createModeSessionDescriptors) {
   assertSessionInstall();
   assertSessionDescriptors(descFn);
-  for (const fn of ['doReset', 'doResign', 'netNextGame', 'onFlipGameOver']) {
-    check(!fnBody(main, fn).includes('flipRuntime?.active'), fn + ' 不得硬编码玩法分流');
-  }
+  // G-03b：doReset / doResign / netNextGame / onFlipGameOver 四函数禁玩法硬编码 → ModeRegistry 分流行为断言
+  assertMenuDispatchNoHardcode();
   assertHooksNetGate();
   const overEnv = makeModeSessionEnv({ getGameOver: () => true });
   const [overFlip] = descFn(overEnv.deps);
   overEnv.flipRuntime.isGameOver = () => true;
   check(overFlip.isNetGameInProgress() === false,
     '陷棋对局进行中判定须排除认输/溃散终局（允许终局切玩法）');
-  const commit = fnBody(rt, 'commitMove');
-  // 2026-12-27 G-04 迁移：落子前哈希计算已抽到 core/flip/moveHash.ts（computePreMoveHash），
-  // 行为断言见 check-flip-move-hash.mjs；此处仍守「commitMove 走导出函数 + 把 preHash 发出」的接线。
-  check(commit.includes('computePreMoveHash(this.state)')
-    && commit.includes('preHash') && commit.includes('this.sendFlipMove(move, preHash)'),
-    '陷棋联机走法哈希须取落子前公开视图（防接收端必报局面分叉）');
-  // 2026-12-29 / T-G03c：canNext 同源自指文本断言已删，行为判据见 assertGameOverInfoFlow（L488-492）
-  const wire = fnBody(rt, 'handleWire');
-  const propose = wire.slice(wire.indexOf("case 'mode-propose'"), wire.indexOf("case 'mode-accept'"));
-  check(!propose.includes('this.isGameOver()'),
-    'mode-propose 不得以 isGameOver() 拒绝终局态切玩法（须仅由 isNetGameInProgress 判定）');
+  // 2026-12-27 G-04 + G-03b：落子前哈希走 commitPolicy.planCommitPreHash / planCommitWire，
+  // 行为判据见 check-flip-move-hash.mjs 与 assertCommitPreHash / assertCommitMoveWiring。
+  assertCommitPreHash();
+  assertCommitMoveWiring(null, rt);
+  // 2026-12-29 / T-G03c：canNext 同源自指文本断言已删，行为判据见 assertGameOverInfoFlow
   // 阶段 2 / T-22 + G-03c：先手派生 / replaceGame / isXiangqiCacheValid 判据见 G-07 check-mode-stage L302-325 行为断言
-  check(fnBody(main, 'rebuildPieces').includes('while (sceneSys.piecesGroup.children.length)'),
-    'rebuildPieces 必须兜底清空 piecesGroup 孤儿网格（防房主开下一局棋子重复）');
+  assertOrphanCleanup();
 }
 
 console.log('── T8/L1 · 迷阵终局 / 重开 / 井盖文字门禁 ──');
@@ -973,18 +1204,19 @@ okPositive('第二回合：matchSession 局号递增 + flip-next 广播', () => 
 okPositive('井盖「秦风陷棋」竖排 + 视角正向可读', () => assertSiloText(SILO, RT, BATCH));
 okPositive('切换玩法即重新开局（含同玩法与转场中断自愈）', () => assertSwitchResets(RT, MAIN, FLIP_ANIM));
 okPositive('全面沿用象棋动作演出 + 4×8 坐标映射 + 井盖几何共享', () =>
-  assertCombatReuse(RT, MAIN, SILO, INPUT, CONSTANTS, MOVE_ACTION, CAPTURE_ACTION));
+  assertCombatReuse(RT, MAIN, SILO, MOVE_ACTION, CAPTURE_ACTION));
 okPositive('WebGPU 阴影自愈 + 提示层 + 三类棋子状态 + 规则随玩法切换', () =>
-  assertLivePlayFixes(RT, MAIN, SCENE, EFFECTS, HTML));
+  assertLivePlayFixes(RT, MAIN, HTML));
 okPositive('L3 拾取回退 / 终局切玩法 / 规则准确 / AI 难度与反全知', () =>
   assertL3Fixes(MAIN, HTML, AI, RT));
 okPositive('全局菜单 ↔ ModeSession 解耦 + 联机走子哈希 / 终局下一局协议', () =>
   assertModeSessionDecoupling(MAIN, RT));
 
-okNegative('负样本：陷棋走法哈希取落子后视图（必报局面分叉）必须被拒', () => {
-  const r = RT.replace('      ? computePreMoveHash(this.state) : null;', '      ? null : null;');
-  assert.notEqual(r, RT);
-  assert.throws(() => assertModeSessionDecoupling(MAIN, r), /落子前公开视图|preHash/);
+okNegative('负样本（注入）：commit 落子前哈希源失效（必报局面分叉）必须被拒', () => {
+  let hashCalls = 0;
+  const bad = { fromRemote: false, isNet: true, computeHash: () => { hashCalls++; return null; } };
+  assert.throws(() => assertCommitPreHash(bad), /落子前公开视图|preHash/);
+  check(hashCalls > 0, '注入的坏哈希源必须实际生效');
 });
 okNegative('负样本（注入）：认输退回玩法硬编码分流（坏 modeRegistry）必须被拒', () => {
   const env = makeMenuDispatchEnv();
@@ -1054,11 +1286,11 @@ okNegative('负样本：井盖只剩「陷棋」二字必须被拒', () => {
   assert.notEqual(s, SILO);
   assert.throws(() => assertSiloText(s, RT, BATCH), /秦/);
 });
-okNegative('负样本：切换玩法不解锁残留转场（永久无响应）必须被拒', () => {
-  const sw = fnBody(RT, 'switchMode');
-  const r = RT.replace(sw, sw.replace('if (isBoardFlipping()) abortBoardFlip();', 'void isBoardFlipping();'));
-  assert.notEqual(r, RT);
-  assert.throws(() => assertSwitchResets(r, MAIN, FLIP_ANIM), /abortBoardFlip/);
+okNegative('负样本（注入）：坏 abortBoardFlip 不解锁残留转场（永久无响应）必须被拒', () => {
+  let abortCalls = 0;
+  const badAbort = () => { abortCalls++; };   // 不清 _flipping ⇒ 后续切换永久无响应
+  assert.throws(() => assertStuckTransitionRecovery(badAbort), /自愈|_flipping/);
+  check(abortCalls > 0, '注入的坏 abortBoardFlip 必须实际生效');
 });
 okNegative('负样本（注入）：同玩法点击不重新开局必须被拒', () => {
   assert.throws(() => assertModeSwitchPolicy({
@@ -1079,16 +1311,18 @@ okNegative('负样本（注入）：观战席/断链可发起玩法协商必须�
   }), /观战席/);
 });
 
-okNegative('负样本：onSelect 调用 clearSelection 抹掉 input.selected 必须被拒', () => {
-  const r = RT.replace('        if (this.selected) this.silos.get(this.selected.rank * 4 + this.selected.file)?.setSelected(false);',
-    '        this.clearSelection();');
-  assert.notEqual(r, RT);
-  assert.throws(() => assertCombatReuse(r, MAIN, SILO, INPUT, CONSTANTS, MOVE_ACTION, CAPTURE_ACTION), /onSelect/);
+okNegative('负样本（注入）：onSelect 误调 clearSelection 抹掉 input.selected 必须被拒', () => {
+  const stats = { clearCalls: 0 };
+  const badApply = deps => { deps.clearSelection(); return applyFlipSelection(deps); };
+  assert.throws(() => assertFlipSelectionWiring(badApply, applyFlipSelection, stats), /onSelect|clearSelection/);
+  check(stats.clearCalls === 1, '注入的坏 clearSelection spy 必须实际被调用一次');
 });
-okNegative('负样本：迷阵走子退回简易位移（不沿用 CombatDirector）必须被拒', () => {
-  const r = RT.replace('this.hooks.playCombatMove(move, mesh, victim, finish);', 'finish();');
-  assert.notEqual(r, RT);
-  assert.throws(() => assertCombatReuse(r, MAIN, SILO, INPUT, CONSTANTS, MOVE_ACTION, CAPTURE_ACTION), /commitMove|playCombatMove/);
+okNegative('负样本（注入）：commitMove 缺席 playCombatMove 退回简易位移必须被拒', () => {
+  let playCalls = 0;
+  const badRt = RT.replace('this.hooks.playCombatMove(move, mesh, victim, finish);', 'finish();');
+  assert.notEqual(badRt, RT);
+  assert.throws(() => assertCommitMoveWiring(() => { playCalls++; }, badRt), /playCombatMove|commitMove/);
+  check(playCalls === 0, '注入的 playCombatMove spy 缺席（零调用）守卫');
 });
 
 okNegative('负样本（注入）：主循环不处理 depthTexture 阴影异常必须被拒', () => {
@@ -1096,21 +1330,32 @@ okNegative('负样本（注入）：主循环不处理 depthTexture 阴影异常
     resolveBoardPickWorld, shouldRouteFlipWire, shouldRejectXiangqiWireInFlip, runNetResignSync
   }, shouldRecoverShadowOnLoopError: () => false }), /depthTexture/);
 });
-okNegative('负样本：setShadowsEnabled 允许 WebGPU 重开投影必须被拒', () => {
-  const s = SCENE.replace("this.backend !== 'webgpu' && !this._shadowRecoveryDone", 'true');
-  assert.notEqual(s, SCENE);
-  assert.throws(() => assertLivePlayFixes(RT, MAIN, s, EFFECTS, HTML), /setShadowsEnabled/);
+okNegative('负样本（注入）：坏 shadowPolicy 允许 WebGPU 重开投影必须被拒', () => {
+  let policyCalls = 0;
+  const badPolicy = {
+    planShadowInit, applyShadowRecovery, applyShadowsEnabled,
+    planShadowsEnabled: (on, backend, recovered) => { policyCalls++; return true; }
+  };
+  assert.throws(() => assertShadowRecovery(badPolicy), /setShadowsEnabled|WebGPU/);
+  check(policyCalls > 0, '注入的坏 shadowPolicy 输入必须实际生效');
 });
-okNegative('负样本：阴影自愈一次早退（二次失效无法恢复）必须被拒', () => {
-  const s = SCENE.replace('    const first = !this._shadowRecoveryDone;',
-    '    if (this._shadowRecoveryDone) return;\n    const first = true;');
-  assert.notEqual(s, SCENE);
-  assert.throws(() => assertLivePlayFixes(RT, MAIN, s, EFFECTS, HTML), /幂等/);
+okNegative('负样本（注入）：坏 shadowPolicy 一次早退（二次失效无法恢复）必须被拒', () => {
+  let policyCalls = 0;
+  const badPolicy = {
+    planShadowInit, planShadowsEnabled, applyShadowsEnabled,
+    applyShadowRecovery: input => {
+      policyCalls++;
+      if (input.recovered) return { first: false, disabled: 0 };
+      return applyShadowRecovery(input);
+    }
+  };
+  assert.throws(() => assertShadowRecovery(badPolicy), /幂等/);
+  check(policyCalls > 0, '注入的坏 shadowPolicy 输入必须实际生效');
 });
 okNegative('负样本：剩余牌池改用纯文字面板必须被拒', () => {
   const h = HTML.replace('id="flip-remain-row"', 'id="flip-piece-states"');
   assert.notEqual(h, HTML);
-  assert.throws(() => assertLivePlayFixes(RT, MAIN, SCENE, EFFECTS, h), /flip-remain-row|flip-piece-states/);
+  assert.throws(() => assertLivePlayFixes(RT, MAIN, h), /flip-remain-row|flip-piece-states/);
 });
 
 okNegative('负样本（注入）：inputGame.fromWorld 非迷阵态返回 null 必须被拒', () => {

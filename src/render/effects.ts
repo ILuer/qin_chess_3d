@@ -15,6 +15,8 @@ import * as THREE from 'three';
 import { PALETTE, toWorld, cellWorld } from '../core/constants.ts';
 import { VFX_INTERVAL } from './combat/CombatConstants.ts';
 import { prefersReducedMotion } from './motionPrefs.ts';
+// G-03b：落点/击杀提示层级覆写纯策略
+import { planHintLayer, applyHintLayerToRoot } from './hintLayerPolicy.ts';
 
 /**
  * 地面灰尘雾档位（2026-12-02 治本重做：L3 反馈「还是雾墙」后收口）。
@@ -586,18 +588,13 @@ export class Effects {
 
   /** 设置落点/击杀提示的抬升高度与 renderOrder（迷阵态：暗棋之上、明棋之下） */
   setHintLayer(lift = 0, order = 3): void {
-    this._hintLift = lift;
-    this._hintOrder = order;
+    const layer = planHintLayer(lift, order);
+    this._hintLift = layer.lift;
+    this._hintOrder = layer.order;
   }
 
   _applyHintLayer(root: any): void {
-    if (!this._hintLift && this._hintOrder === 3) return;
-    root.traverse((o: any) => {
-      if (o.isMesh) {
-        o.position.y += this._hintLift;
-        o.renderOrder = this._hintOrder;
-      }
-    });
+    applyHintLayerToRoot(root, { lift: this._hintLift, order: this._hintOrder });
   }
 
   /**

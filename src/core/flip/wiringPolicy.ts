@@ -56,3 +56,60 @@ export function runNetResignSync(deps: NetResignSyncDeps): { text: string; deliv
 export function shouldRecoverShadowOnLoopError(msg: string): boolean {
   return msg.includes('depthTexture') || msg.includes('updateShadow');
 }
+
+/** G-03b：拾取半径覆写（迷阵 4×8 由 game.pickRadius 覆写，防跨格误拾） */
+export function resolvePickRadius(
+  pickRadius: number | null | undefined,
+  coarseRadius: number,
+  topY: number,
+  scale = 1
+): number {
+  return Math.max(pickRadius ?? coarseRadius, topY * (pickRadius != null ? 0.45 : 0.62)) * (scale || 1);
+}
+
+/** G-03b：象棋对局进行中判定须排除恢复的本地存档（historyBaseline）与终局 */
+export function isXiangqiNetGameInProgress(input: {
+  historyLength: number;
+  historyBaseline: number;
+  gameOver: boolean;
+}): boolean {
+  return input.historyLength > input.historyBaseline && !input.gameOver;
+}
+
+/** G-03b：chain-tip 须按发件座位（host/guest）存验证器，且同 tip 幂等忽略 */
+export function planChainTipVerifier(input: {
+  seat: string;
+  tip: string;
+  knownTip: string | null;
+  hexToBytes(tip: string): Uint8Array | null;
+}): { seat: string; bytes: Uint8Array } | null {
+  if (input.seat !== 'host' && input.seat !== 'guest') return null;
+  if (input.knownTip === input.tip) return null;
+  const bytes = input.hexToBytes(input.tip);
+  return bytes ? { seat: input.seat, bytes } : null;
+}
+
+/** G-03b：startNetChain 保留转场途中到的对端链尖/验证器，且为自身座位建验证器 */
+export function planStartNetChainVerifiers(input: {
+  seat: string;
+  selfTip: string;
+  savedTips: { host: string | null; guest: string | null };
+  savedVerifiers: { host: any; guest: any };
+  createVerifier(tip: Uint8Array): any;
+  selfBytes: Uint8Array;
+}): {
+  tips: { host: string | null; guest: string | null };
+  verifiers: { host: any; guest: any };
+} {
+  const seat = input.seat === 'host' ? 'host' : 'guest';
+  const peer = seat === 'host' ? 'guest' : 'host';
+  const tips = { host: null, guest: null } as { host: string | null; guest: string | null };
+  const verifiers = { host: null, guest: null } as { host: any; guest: any };
+  tips[seat] = input.selfTip;
+  verifiers[seat] = input.createVerifier(input.selfBytes);
+  if (input.savedTips[peer] && input.savedVerifiers[peer]) {
+    tips[peer] = input.savedTips[peer];
+    verifiers[peer] = input.savedVerifiers[peer];
+  }
+  return { tips, verifiers };
+}

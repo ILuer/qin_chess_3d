@@ -65,6 +65,8 @@ import {
   resolveBoardPickWorld, shouldRouteFlipWire, shouldRejectXiangqiWireInFlip,
   runNetResignSync, shouldRecoverShadowOnLoopError
 } from './core/flip/wiringPolicy.ts';
+// G-03b：重建前孤儿网格清理纯策略
+import { clearOrphanPieces } from './core/flip/commitPolicy.ts';
 import { preloadGlbPieces, glbAssemblyEnabled } from './render/glbAssembly.ts';
 import { createBoard, createEnvironment } from './render/boardMesh.ts';
 import { getMaterials, disposeMaterials } from './render/materials.ts';
@@ -393,11 +395,11 @@ function rebuildPieces() {
     // 🔴 兜底：pieceMeshes 与 piecesGroup 可能因终局演出/切玩法缓存复挂/异步回调脱节，
     //    只按 pieceMeshes 释放会漏掉孤儿网格 ⇒ 房主每开一局多一重棋子。
     //    重建前强制容器归零；已 dispose 的只摘除，绝不重复减模板引用计数。
-    while (sceneSys.piecesGroup.children.length) {
-      const orphan: any = sceneSys.piecesGroup.children[0];
-      sceneSys.piecesGroup.remove(orphan);
-      if (!disposed.has(orphan) && typeof orphan.userData?.dispose === 'function') orphan.userData.dispose();
-    }
+    clearOrphanPieces({
+      children: sceneSys.piecesGroup.children,
+      remove: c => sceneSys.piecesGroup.remove(c),
+      disposed
+    });
   }
   pieceMeshes = [];
   for (let f = 0; f < FILES; f++) pieceMeshes[f] = new Array(RANKS).fill(null);
