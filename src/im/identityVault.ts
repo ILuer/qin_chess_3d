@@ -24,8 +24,8 @@ import { gcm } from '@noble/ciphers/aes.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { pbkdf2 } from '@noble/hashes/pbkdf2.js';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { bytesToBase64Url, base64UrlToBytes, concatBytes, utf8Encode, utf8Decode } from '../net/bin.js';
-import { isValidMnemonic, normalizeMnemonic } from './identity.js';
+import { bytesToBase64Url, base64UrlToBytes, concatBytes, utf8Encode, utf8Decode } from '../net/bin.ts';
+import { isValidMnemonic, normalizeMnemonic } from './identity.ts';
 
 import { STORAGE_KEYS } from '../core/storageKeys.ts';
 

@@ -307,7 +307,7 @@ function assertImLayering(files) {
 
 ok('正样本：net/ui → core/voiceLimits 常量真源 + ui → im/voiceClip 编解码均合法', () => {
   assertImLayering([
-    { rel: 'src/net/chat.ts', text: "import { VOICE_MAX_MS, VOICE_MAX_BYTES } from '../core/voiceLimits.js';\n" },
+    { rel: 'src/net/chat.ts', text: "import { VOICE_MAX_MS, VOICE_MAX_BYTES } from '../core/voiceLimits.ts';\n" },
     { rel: 'src/ui/hud.ts', text: "import { encodeMuLawPcm } from '../im/voiceClip.ts';\nimport { VOICE_SAMPLE_RATE, VOICE_MAX_MS } from '../core/voiceLimits.ts';\nimport { base64UrlToBytes } from '../net/bin.ts';\n" },
     { rel: 'src/im/voiceClip.ts', text: "export { VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES } from '../core/voiceLimits.ts';\n" },
     { rel: VL, text: 'export const VOICE_SAMPLE_RATE = 8000;\n' },
@@ -317,11 +317,11 @@ ok('正样本：net/ui → core/voiceLimits 常量真源 + ui → im/voiceClip �
 ok('正样本：src/im/ 七文件归位后的内部 net/core 依赖全部合法', () => {
   assertImLayering([
     { rel: 'src/im/chatBridge.ts', text: "import { canChat } from '../net/chat.ts';\nimport type { Role } from '../net/signaling.ts';\nimport type { ChatSessionOut } from './chatSession.ts';\n" },
-    { rel: 'src/im/chatCrypto.ts', text: "import { concatBytes } from '../net/bin.js';\n" },
-    { rel: 'src/im/chatSession.ts', text: "import { signMessage } from './identity.js';\nimport { utf8Encode } from '../net/bin.js';\nimport { VOICE_MAX_MS } from '../core/voiceLimits.js';\n" },
-    { rel: 'src/im/identity.ts', text: "import { concatBytes } from '../net/bin.js';\n" },
+    { rel: 'src/im/chatCrypto.ts', text: "import { concatBytes } from '../net/bin.ts';\n" },
+    { rel: 'src/im/chatSession.ts', text: "import { signMessage } from './identity.ts';\nimport { utf8Encode } from '../net/bin.ts';\nimport { VOICE_MAX_MS } from '../core/voiceLimits.ts';\n" },
+    { rel: 'src/im/identity.ts', text: "import { concatBytes } from '../net/bin.ts';\n" },
     { rel: 'src/im/identityBridge.ts', text: "import { deriveIdentity } from './identity.ts';\nimport { openVault } from './identityVault.ts';\n" },
-    { rel: 'src/im/identityVault.ts', text: "import { isValidMnemonic } from './identity.js';\nimport { concatBytes } from '../net/bin.js';\n" },
+    { rel: 'src/im/identityVault.ts', text: "import { isValidMnemonic } from './identity.ts';\nimport { concatBytes } from '../net/bin.ts';\n" },
     { rel: 'src/im/voiceClip.ts', text: "export { VOICE_SAMPLE_RATE } from '../core/voiceLimits.ts';\n" },
     { rel: VL, text: 'export const VOICE_SAMPLE_RATE = 8000;\n' },
     { rel: 'src/net/chat.ts', text: 'export const canChat = () => true;\n' },
@@ -337,7 +337,7 @@ ok('正样本：core/voiceLimits.ts 零外依且入口直连 im/* 不违规', ()
 });
 ok('注入式负样本 1：net/chat.ts 注入旧 im/voiceClip 直连被同一判据拒绝', () => {
   const files = [
-    { rel: 'src/net/chat.ts', text: "import { VOICE_MAX_MS } from '../core/voiceLimits.js';\n" },
+    { rel: 'src/net/chat.ts', text: "import { VOICE_MAX_MS } from '../core/voiceLimits.ts';\n" },
     { rel: 'src/im/voiceClip.ts', text: "export { VOICE_MAX_MS } from '../core/voiceLimits.ts';\n" },
     { rel: VL, text: 'export const VOICE_MAX_MS = 15000;\n' }
   ];
@@ -348,7 +348,7 @@ ok('注入式负样本 1：net/chat.ts 注入旧 im/voiceClip 直连被同一判
 ok('注入式负样本 2：core/voiceLimits.ts 注入 net 依赖或 DOM 全局被同一判据拒绝', () => {
   const files = [{ rel: VL, text: 'export const VOICE_SAMPLE_RATE = 8000;\n' }, { rel: 'src/net/bin.ts', text: 'export const x = 1;\n' }];
   assertImLayering(files);
-  files[0].text += "import { x } from '../net/bin.js';\n";
+  files[0].text += "import { x } from '../net/bin.ts';\n";
   assert.throws(() => assertImLayering(files), /src\/core\/voiceLimits\.ts（core）禁止 import src\/net\/bin\.ts（net）/);
   files[0].text = 'export const x = document.title;\n';
   assert.throws(() => assertImLayering(files), /document/);
@@ -373,7 +373,7 @@ ok('归位核对：src/im/ 七文件与 core/voiceLimits.ts 存在，七个旧�
   assert.match(byRel.get(VL), /export const VOICE_MAX_BYTES = \(VOICE_SAMPLE_RATE \* VOICE_MAX_MS\) \/ 1000; \/\/ 120000/);
   assert.match(byRel.get('src/im/voiceClip.ts'), /import \{ VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES \} from '\.\.\/core\/voiceLimits\.ts';/);
   assert.match(byRel.get('src/im/voiceClip.ts'), /export \{ VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES \};/);
-  assert.match(byRel.get('src/net/chat.ts'), /from '\.\.\/core\/voiceLimits\.js'/);
+  assert.match(byRel.get('src/net/chat.ts'), /from '\.\.\/core\/voiceLimits\.ts'/);
   assert.match(byRel.get('src/ui/hud.ts'), /from '\.\.\/core\/voiceLimits\.ts'/);
   assert.match(byRel.get('src/ui/hud.ts'), /from '\.\.\/im\/voiceClip\.ts'/);
 });
@@ -584,6 +584,73 @@ ok('T-53 注入式负样本 4 · 消费文件存储调用注入未登记 qin- �
   assertStorageKeyContract(files);
   files[2].text += "localStorage.getItem('qin-new-unregistered-v1');\n";
   assert.throws(() => assertStorageKeyContract(files), /未登记键字面量/);
+});
+
+// ── T-54：src/ 相对导入说明符统一为 .ts（零相对 .js 说明符）──────────────────
+/** 同一判据：复用 extractSpecifiers（静态 import / export-from / 动态 import），仅约束相对说明符 */
+function analyzeSpecifiers(files) {
+  const violations = [];
+  for (const f of files) {
+    for (const spec of extractSpecifiers(f.text)) {
+      if (spec.startsWith('.') && spec.endsWith('.js')) {
+        violations.push(`${f.rel} 相对导入说明符必须使用 .ts：${spec}`);
+      }
+    }
+  }
+  return violations;
+}
+function assertSpecifiers(files) {
+  assert.deepEqual(analyzeSpecifiers(files), []);
+}
+
+ok('T-54 正样本 1 · 真实 src/ 全量相对导入说明符统一 .ts、零 .js 相对说明符，裸包 .js 不受影响', () => {
+  assertSpecifiers(real);
+  let tsRel = 0;
+  for (const f of real) for (const spec of extractSpecifiers(f.text)) if (spec.startsWith('.') && spec.endsWith('.ts')) tsRel++;
+  assert.ok(tsRel >= 200, `相对 .ts 说明符数量异常偏少：${tsRel}`);
+  const byRel = new Map(real.map((f) => [f.rel, f.text]));
+  assert.match(byRel.get('src/im/chatCrypto.ts'), /from '\.\.\/net\/bin\.ts'/);
+  assert.match(byRel.get('src/net/chat.ts'), /from '\.\.\/core\/voiceLimits\.ts'/);
+  assert.match(byRel.get('src/im/chatCrypto.ts'), /from '@noble\/hashes\/sha2\.js'/);
+  assert.match(byRel.get('src/render/boardMesh.ts'), /from 'three\/addons\/utils\/BufferGeometryUtils\.js'/);
+});
+ok('T-54 正样本 2 · 静态 / 再导出 / 动态 .ts 相对说明符与裸包 .js import、运行时 worker 字符串均不误报', () => {
+  assertSpecifiers([
+    { rel: 'src/im/a.ts', text: [
+      "import { concatBytes } from '../net/bin.ts';",
+      "export { utf8Encode } from '../net/bin.ts';",
+      "import { sha256 } from '@noble/hashes/sha2.js';",
+      "import jsQR from 'jsqr';",
+      "const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });",
+      "export const f = () => import('./identity.ts');",
+      "// 注释中的 './legacy.js' 非模块说明符"
+    ].join('\n') }
+  ]);
+});
+ok('T-54 注入式负样本 1 · 假模块注入 .js 相对 import / 再导出 / 动态 import 被同一判据拒绝', () => {
+  const files = [
+    { rel: 'src/im/a.ts', text: "import { concatBytes } from '../net/bin.ts';\nexport const f = () => import('./identity.ts');\n" },
+    { rel: 'src/im/b.ts', text: "import { sha256 } from '@noble/hashes/sha2.js';\n" }
+  ];
+  assertSpecifiers(files);
+  files[0].text += "import { x } from '../net/bin.js';\n";
+  assert.throws(() => assertSpecifiers(files), /src\/im\/a\.ts.*\.\.\/net\/bin\.js/);
+  files[0].text = "export { x } from './identity.js';\n";
+  assert.throws(() => assertSpecifiers(files), /src\/im\/a\.ts.*\.\/identity\.js/);
+  files[0].text = "export const f = () => import('./identity.js');\n";
+  assert.throws(() => assertSpecifiers(files), /src\/im\/a\.ts.*\.\/identity\.js/);
+  files[0].text = "import { sha256 } from '@noble/hashes/sha2.js';\n";
+  assertSpecifiers(files); // 裸包 .js 不得误报
+});
+ok('T-54 注入式负样本 2 · 真实源码注入 .js 相对说明符被同一判据拒绝（裸包 import 不误报）', () => {
+  const src = real.map((f) => ({ ...f }));
+  assertSpecifiers(src);
+  const chat = src.find((f) => f.rel === 'src/net/chat.ts');
+  assert.ok(chat && chat.text.includes("from './bin.ts'"));
+  chat.text = chat.text.replace("from './bin.ts'", "from './bin.js'");
+  assert.throws(() => assertSpecifiers(src), /src\/net\/chat\.ts.*\.\/bin\.js/);
+  chat.text = chat.text.replace("from './bin.js'", "from '@noble/ciphers/aes.js'");
+  assertSpecifiers(src);
 });
 
 console.log(`\nLAYERING: ${pass} passed${process.exitCode ? ' / FAIL' : ' / 0 failed'} | 违规 ${res.violations.length} | 白名单命中 ${res.whitelistHits.length}`);

@@ -8,7 +8,7 @@
  * 帧内容由上层（signalTransport）用房间密钥加密后传入——broker 只见密文。
  */
 
-import { utf8Encode, utf8Decode, concatBytes } from './bin.js';
+import { utf8Encode, utf8Decode, concatBytes } from './bin.ts';
 
 export const MQTT_VERSION = 4; // 3.1.1
 

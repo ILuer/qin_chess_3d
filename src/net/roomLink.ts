@@ -13,7 +13,7 @@
  * 纪律：不 import three、不碰 DOM（base url 由调用方传入）；node 可直接断言。
  */
 
-import { bytesToBase64Url, base64UrlToBytes, hexToBytes, concatBytes } from './bin.js';
+import { bytesToBase64Url, base64UrlToBytes, hexToBytes, concatBytes } from './bin.ts';
 
 export const ROOM_LINK_VERSION = 1;
 /** fragment 参数名，避免与其它 hash 路由冲突。 */

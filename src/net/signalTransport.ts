@@ -17,8 +17,8 @@ import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import {
   utf8Encode, utf8Decode, base64UrlToBytes, bytesToBase64Url, concatBytes, equalBytes
-} from './bin.js';
-import { MqttClient, type MqttSocket } from './mqtt.js';
+} from './bin.ts';
+import { MqttClient, type MqttSocket } from './mqtt.ts';
 
 /**
  * 公共 broker 候选目录（国内优先；全部 WSS + 匿名 + 无第三方运行时依赖）。

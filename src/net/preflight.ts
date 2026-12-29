@@ -22,8 +22,8 @@
  *      main 注入 probeIce / probeSignal，本模块只做归并、分级、文案。
  */
 
-import { isGlobalIpv6 } from './ipv6.js';
-import type { BrokerProbe } from './serviceProbe.js';
+import { isGlobalIpv6 } from './ipv6.ts';
+import type { BrokerProbe } from './serviceProbe.ts';
 
 export type CheckKey = 'network' | 'stun' | 'signal';
 export type CheckState = 'checking' | 'ok' | 'warn' | 'fail';

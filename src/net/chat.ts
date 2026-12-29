@@ -8,10 +8,10 @@
  * 纪律：不 import three、不碰 DOM（存储层用可注入 Storage 接口）、node 可直接断言。
  */
 
-import type { Role } from './signaling.js';
+import type { Role } from './signaling.ts';
 import { gcm } from '@noble/ciphers/aes.js';
-import { bytesToBase64Url, base64UrlToBytes, concatBytes, equalBytes } from './bin.js';
-import { VOICE_MAX_MS, VOICE_MAX_BYTES } from '../core/voiceLimits.js';
+import { bytesToBase64Url, base64UrlToBytes, concatBytes, equalBytes } from './bin.ts';
+import { VOICE_MAX_MS, VOICE_MAX_BYTES } from '../core/voiceLimits.ts';
 
 export const CHAT_VERSION = 1;
 export const CHAT_MAX_TEXT = 280;                 // 单条文本上限，防刷屏

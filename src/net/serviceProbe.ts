@@ -18,7 +18,7 @@
  * 不直接读写 localStorage。
  */
 
-import { encodeConnect, decodePacket, type MqttSocket } from './mqtt.js';
+import { encodeConnect, decodePacket, type MqttSocket } from './mqtt.ts';
 
 export interface BrokerProbe {
   url: string;

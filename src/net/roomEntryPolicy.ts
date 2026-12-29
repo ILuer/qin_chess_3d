@@ -14,8 +14,8 @@ import {
   decodeRoomLink, decodeRoomCode, encodeRoomLink, encodeRoomShortLink,
   parseRoomQrText,
   type RoomLink, type RoomLinkRole
-} from './roomLink.js';
-import type { PreflightCheck } from './preflight.js';
+} from './roomLink.ts';
+import type { PreflightCheck } from './preflight.ts';
 
 // ── 1) 地址栏 hash → RoomLink ─────────────────────────────────────────────
 
