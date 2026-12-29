@@ -50,6 +50,18 @@ const WL = {
   rootTargets: ['core', 'net', 'root']
 };
 
+/** A5：audio 子目录职责分层（data ← core ← {sfx, ambience}；sfx 与 ambience 互不依赖） */
+const AUDIO_LEVEL = { data: 0, core: 1, sfx: 2, ambience: 2, root: 1 };
+export function audioGroupOf(rel) {
+  if (!rel.startsWith('src/audio/')) return null;
+  const sub = rel.slice('src/audio/'.length);
+  if (sub.startsWith('core/') || sub === 'ambientPolicy.ts') return 'core';
+  if (sub.startsWith('data/') || sub === 'recipes.ts' || sub === 'sampleBank.ts') return 'data';
+  if (sub.startsWith('sfx/') || sub === 'sfx.ts') return 'sfx';
+  if (sub.startsWith('ambience/') || sub === 'ambience.ts') return 'ambience';
+  return 'root';
+}
+
 export function layerOf(rel) {
   if (rel === 'src/main.ts' || rel === 'src/flipRuntime.ts') return 'entry';
   if (rel.startsWith('src/core/')) return 'core';
@@ -124,6 +136,7 @@ export function analyze(files) {
   const violations = [];
   const whitelistHits = [];
   const note = (msg) => violations.push(msg);
+  const audioEdges = [];
 
   for (const f of files) {
     const fromLayer = layerOf(f.rel);
@@ -138,6 +151,15 @@ export function analyze(files) {
       }
       if (r.unresolved) continue; // 非源码说明符（如 css? 无）
       const tgt = r.target;
+      // A5：audio 内部子目录单向依赖（与跨层规则共用同一 analyze 判据）
+      const fromGroup = audioGroupOf(f.rel);
+      const toGroup = audioGroupOf(tgt);
+      if (fromGroup && toGroup && fromGroup !== 'root' && toGroup !== 'root') {
+        audioEdges.push([f.rel, tgt]);
+        if (fromGroup !== toGroup && AUDIO_LEVEL[fromGroup] <= AUDIO_LEVEL[toGroup]) {
+          note(`${f.rel}（audio/${fromGroup}）禁止依赖 ${tgt}（audio/${toGroup}）`);
+        }
+      }
       const toLayer = layerOf(tgt);
       const okBase = (ALLOW[fromLayer] || []).includes(toLayer);
       if (okBase) continue;
@@ -158,6 +180,25 @@ export function analyze(files) {
       }
     }
   }
+  // A5：audio 内部有向图不得出现循环依赖
+  const adj = new Map();
+  for (const [from, to] of audioEdges) {
+    if (!adj.has(from)) adj.set(from, []);
+    adj.get(from).push(to);
+  }
+  const state = new Map();
+  const stack = [];
+  const visit = (n) => {
+    state.set(n, 1); stack.push(n);
+    for (const nxt of adj.get(n) || []) {
+      if (state.get(nxt) === 1) {
+        note(`${[...stack.slice(stack.indexOf(nxt)), nxt].join(' → ')}（audio 内部循环依赖）`);
+      } else if (!state.get(nxt)) visit(nxt);
+    }
+    stack.pop(); state.set(n, 2);
+  };
+  for (const n of adj.keys()) if (!state.get(n)) visit(n);
+
   for (const f of files) {
     if (WL.coreDom.includes(f.rel)) whitelistHits.push(`${f.rel}（coreDom 白名单：本地存储适配待抽离）`);
   }
@@ -420,7 +461,7 @@ const EXPECTED_STORAGE_KEYS = Object.freeze({
   imBubblePos: 'qin-im-bubble-pos'
 });
 const STORAGE_CONSUMERS = [
-  'src/audio/sfx.ts', 'src/core/save.ts', 'src/core/settings.ts',
+  'src/audio/core/audioBus.ts', 'src/core/save.ts', 'src/core/settings.ts',
   'src/im/identityVault.ts', 'src/main.ts', 'src/net/chat.ts', 'src/ui/hud.ts'
 ];
 const CORE_FACADE = [
@@ -651,6 +692,84 @@ ok('T-54 注入式负样本 2 · 真实源码注入 .js 相对说明符被同一
   assert.throws(() => assertSpecifiers(src), /src\/net\/chat\.ts.*\.\/bin\.js/);
   chat.text = chat.text.replace("from './bin.js'", "from '@noble/ciphers/aes.js'");
   assertSpecifiers(src);
+});
+
+// ── A5：audio 子目录化 + ambience 不依赖 sfx / audio 内部无循环依赖 ─────────
+const A5_BASE = [
+  { rel: 'src/audio/data/recipes.ts', text: 'export const FACTION_SHIFT = { r: 1.06, b: 0.94 };\n' },
+  { rel: 'src/audio/data/sampleBank.ts', text: 'export const SAMPLE_MANIFEST = {};\n' },
+  { rel: 'src/audio/core/audioBus.ts', text: [
+    "import { clamp } from '../../shared/math.ts';",
+    "import { FACTION_SHIFT } from '../data/recipes.ts';",
+    'export const settings = { sfxVol: 1.0, ambientVol: 0.34 };',
+    'export const AUDIO_INTERNALS = {};',
+    'export function getSFXVolume() { return settings.sfxVol; }',
+    'export function getAmbientVolume() { return settings.ambientVol; }',
+    'export function playSfxEvent() { return false; }'
+  ].join('\n') + '\n' },
+  { rel: 'src/audio/core/ambientPolicy.ts', text: 'export const decideAmbientStart = () => "start";\n' },
+  { rel: 'src/audio/sfx/engine.ts', text: [
+    "import { AUDIO_INTERNALS } from '../core/audioBus.ts';",
+    "import { FACTION_SHIFT } from '../data/recipes.ts';",
+    'export const SFX = { _internals: AUDIO_INTERNALS, getSFXVolume: () => 1.0 };'
+  ].join('\n') + '\n' },
+  { rel: 'src/audio/ambience/ambience.ts', text: [
+    "import { AUDIO_INTERNALS, getAmbientVolume, getSFXVolume, playSfxEvent } from '../core/audioBus.ts';",
+    "import { decideAmbientStart } from '../core/ambientPolicy.ts';",
+    "import { FACTION_SHIFT } from '../data/recipes.ts';",
+    'export class AmbienceSystem { start() { return decideAmbientStart(); } }'
+  ].join('\n') + '\n' },
+  { rel: 'src/audio/sfx.ts', text: "export { SFX } from './sfx/engine.ts';\n" },
+  { rel: 'src/audio/ambience.ts', text: "export { AmbienceSystem } from './ambience/ambience.ts';\n" },
+  { rel: 'src/audio/ambientPolicy.ts', text: "export * from './core/ambientPolicy.ts';\n" },
+  { rel: 'src/audio/recipes.ts', text: "export * from './data/recipes.ts';\n" },
+  { rel: 'src/audio/sampleBank.ts', text: "export * from './data/sampleBank.ts';\n" }
+];
+const a5Clone = () => A5_BASE.map((f) => ({ ...f }));
+function assertA5(files) {
+  assert.deepEqual(analyze(files).violations, []);
+}
+
+ok('A5 正样本：data ← core ← {sfx, ambience} 单向依赖 + 门面再导出零违规（ambience 不依赖 sfx）', () => {
+  assertA5(a5Clone());
+  assert.equal(audioGroupOf('src/audio/ambience/ambience.ts'), 'ambience');
+  assert.equal(audioGroupOf('src/audio/sfx/engine.ts'), 'sfx');
+  assert.equal(audioGroupOf('src/audio/core/audioBus.ts'), 'core');
+});
+ok('A5 注入式负样本 1：ambience/ambience.ts 注入 ../sfx/engine.ts 必须被同一判据拒绝', () => {
+  const files = a5Clone();
+  assertA5(files);
+  files[5].text += "import { SFX } from '../sfx/engine.ts';\n";
+  assert.throws(() => assertA5(files), /ambience\/ambience\.ts.*sfx\/engine\.ts/);
+});
+ok('A5 注入式负样本 2：ambience 门面注入 ./sfx.ts、core 注入 sfx 形成反向/循环依赖必须被拒', () => {
+  const files = a5Clone();
+  assertA5(files);
+  files[7].text += "import { SFX } from './sfx.ts';\n";
+  assert.throws(() => assertA5(files), /ambience\.ts.*sfx\.ts/);
+  files[7].text = "export { AmbienceSystem } from './ambience/ambience.ts';\n";
+  files[2].text += "import { SFX } from '../sfx/engine.ts';\n";
+  assert.throws(() => assertA5(files), /core\/audioBus\.ts.*sfx\/engine\.ts/);
+  files[2].text = A5_BASE[2].text + "import { AmbienceSystem } from '../ambience/ambience.ts';\n";
+  files[4].text += "import { AmbienceSystem } from '../ambience/ambience.ts';\n";
+  assert.throws(() => assertA5(files), /循环依赖/);
+});
+ok('A5 真实源码核对：子目录齐全、ambience 零 sfx import、音量与总线单一真源在 core/audioBus.ts', () => {
+  const rels = new Set(real.map((f) => f.rel));
+  for (const p of ['src/audio/core/audioBus.ts', 'src/audio/core/ambientPolicy.ts',
+                   'src/audio/sfx/engine.ts', 'src/audio/ambience/ambience.ts',
+                   'src/audio/data/recipes.ts', 'src/audio/data/sampleBank.ts',
+                   'src/audio/sfx.ts', 'src/audio/ambience.ts']) {
+    assert.ok(rels.has(p), `缺少子目录/门面文件 ${p}`);
+  }
+  const byRel = new Map(real.map((f) => [f.rel, f.text]));
+  const amb = byRel.get('src/audio/ambience/ambience.ts');
+  assert.match(amb, /from '\.\.\/core\/audioBus\.ts'/);
+  assert.equal(/from ['"][^'"]*sfx(\/[^'"]*)?\.ts['"]/.test(amb), false, 'ambience 不得 import sfx');
+  assert.match(byRel.get('src/audio/core/audioBus.ts'), /export function getSFXVolume\(\)/);
+  assert.match(byRel.get('src/audio/core/audioBus.ts'), /export const AUDIO_INTERNALS/);
+  assert.match(byRel.get('src/audio/sfx/engine.ts'), /_internals: AUDIO_INTERNALS/);
+  assert.equal(analyze(real).violations.length, 0);
 });
 
 console.log(`\nLAYERING: ${pass} passed${process.exitCode ? ' / FAIL' : ' / 0 failed'} | 违规 ${res.violations.length} | 白名单命中 ${res.whitelistHits.length}`);

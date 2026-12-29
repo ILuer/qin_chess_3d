@@ -61,7 +61,7 @@ function assertAmbientPolicy(policy = { decideAmbientStart, shouldStartAmbientOn
 
 /** 接线锚点：策略函数必须真的被 ambience.start() 与主循环/手势入口调用（否则是死导出） */
 function assertAmbientWiring(ambSrc, mainSrc) {
-  assert.match(ambSrc, /import \{ decideAmbientStart \} from '\.\/ambientPolicy\.ts';/, 'ambience.ts 须引入策略');
+  assert.match(ambSrc, /import \{ decideAmbientStart \} from '\.\.\/core\/ambientPolicy\.ts';/, 'ambience/ambience.ts 须引入策略');
   const decAt = ambSrc.indexOf('const _dec = decideAmbientStart(');
   const buildAt = ambSrc.indexOf('this._buildLayers()');
   assert.ok(decAt > 0 && buildAt > decAt, 'start() 的决策须在建层之前');
@@ -134,7 +134,7 @@ console.log('-- lazy resources gate (G-06) --');
 
 okPositive('ambient policy: disabled/not-ready never start; gesture + toggle gating', () => assertAmbientPolicy());
 okPositive('ambient wiring: ambience.start() & main gesture/loop call the policy', () =>
-  assertAmbientWiring(read('src/audio/ambience.ts'), read('src/main.ts')));
+  assertAmbientWiring(read('src/audio/ambience/ambience.ts'), read('src/main.ts')));
 okPositive('sample split: core/heavy/ambient partition covers manifest without overlap', () => assertSampleSplit());
 okPositive('SW precache excludes lazy chunks (three.webgpu / qrScan) in VM', () => assertSwLazy(loadSw()));
 okPositive('AIEngine constructor does not spawn Worker; ensureWorker spawns one lazily', () =>
@@ -151,10 +151,10 @@ okNegative('neg: gesture init ignoring ambient switch is rejected', () => {
 });
 okNegative('neg: main audioInit unconditionally starting ambient is rejected', () => {
   const badMain = read('src/main.ts').replace('shouldStartAmbientOnGesture(SFX.isAmbient())', 'true');
-  assert.throws(() => assertAmbientWiring(read('src/audio/ambience.ts'), badMain), /手势初始化/);
+  assert.throws(() => assertAmbientWiring(read('src/audio/ambience/ambience.ts'), badMain), /手势初始化/);
 });
 okNegative('neg: ambience.start() building layers before disabled check is rejected', () => {
-  const badAmb = read('src/audio/ambience.ts').replace("if (_dec === 'disabled') return false;", '');
+  const badAmb = read('src/audio/ambience/ambience.ts').replace("if (_dec === 'disabled') return false;", '');
   assert.throws(() => assertAmbientWiring(badAmb, read('src/main.ts')), /早退/);
 });
 okNegative('neg: SW filter keeping qrScan chunk is rejected', () => {
