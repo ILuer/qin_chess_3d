@@ -715,8 +715,8 @@ function _normRotationChannel(c: string): string | null {
  *
  * **编排层直写通道**（声明式数据 = R-Z2 第三项）。
  *
- * 定义：**动作/编排层**（`combat/CaptureAction.ts` 的 `executeCannon`、`animator.ts` 的
- * `cannonCapture`）**绕过 `POSE_TABLE`**、直接 `sg[sub].rotation[axis] = …` 写入的子组·轴。
+ * 定义：**动作/编排层**（`combat/CaptureAction.ts` 的 `executeCannon`；旧 `animator.cannonCapture`
+ * 已于 AN-14 删除）**绕过 `POSE_TABLE`**、直接 `sg[sub].rotation[axis] = …` 写入的子组·轴。
  * 判定粒度仍是通道键 `sub.axis`（R-Z3）；只登记 **rotation** 通道（`zeroChannels` 只写 rotation）。
  *
  * 声明纪律（**为什么是纯数据、不是运行时扫描**）：

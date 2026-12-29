@@ -174,7 +174,7 @@ export class CombatDirector {
    * @param {number} impactTime — performance.now() 绝对时间
    */
   triggerImpactAt(impactTime: number): void {
-    // 当前炮流程走 cannonCapture 的 onHit 回调，此方法供未来精确对齐
+    // 当前炮流程走 executeCannon 的 onHit 回调（旧 animator.cannonCapture 已删），此方法供未来精确对齐
     this.sequencer.fire('T_ZERO', impactTime);
   }
 

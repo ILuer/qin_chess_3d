@@ -79,6 +79,21 @@ const assertBatteredCollapse = (t, main, rout, rt, stage = SRC.stage) => {
   assert.ok(rt.indexOf('if (isEndgame) this.hooks.clearXiangqiVisualCache();') < rt.indexOf("resetSharedStage('mode-switch'"),
     '终局离场前须摘主入口 pieceMeshes，防 idle 在崩解前覆写残破骨骼');
 };
+/** AN-15：转场就地崩解与终局溃散两套实现共存且职责分离（不得合并/删除） */
+const assertTwoCollapseSystems = (t, rout, rt, main, stage) => {
+  assert.ok(t.includes('function collapseBatteredPiece(')
+    && t.includes('collapseBatteredPiece(mesh, delay, done);')
+    && t.includes('职责边界（AN-15）：仅用于切玩法转场'),
+    '转场崩解须保留且标注「切玩法转场就地崩解」职责边界');
+  assert.ok(rout.includes('export class RoutSequence')
+    && rout.includes('职责边界（AN-15）：仅负责本局分出胜负后的终局溃散')
+    && rout.includes('this.active || this.completed || this.released'),
+    '终局溃散须保留且标注「对局终局溃散」职责边界并保住 hold 姿态');
+  assert.ok(rt.includes('this.hooks.playRoutEnd(') && main.includes('routSequence = new RoutSequence('),
+    '对局终局须实际接入 RoutSequence，不得只留转场崩解');
+  assert.ok(stage.includes('if (opts?.keepRoutPose) rout.releaseWorldTime();'),
+    'A2-1 keepRoutPose 守卫须保住终局破败姿态（D-Z1）');
+};
 const assertTrueContract = (f, rt, main, bm, fm) => {
   assert.ok(bm.includes('export const XIANGQI_TOP_W = TOP_W;')
     && fm.includes('export const FLIP_TOP_W = TOP_W;')
@@ -362,6 +377,8 @@ console.log('── 象棋→陷棋三段式转场门禁 ──');
 ok('普通态原地高飞 + 随机错峰 + 材质淡出（不缩小）', () => assertLaunchExit(SRC.trans));
 ok('终局残存破败棋子直接就地崩解（不复位/不缩小/不滑出）', () =>
   assertBatteredCollapse(SRC.trans, SRC.main, SRC.rout, SRC.rt, SRC.stage));
+ok('AN-15 两套崩解共存且职责分离：切玩法就地崩解 ≠ 对局终局溃散', () =>
+  assertTwoCollapseSystems(SRC.trans, SRC.rout, SRC.rt, SRC.main, SRC.stage));
 ok('棋盘整体收缩 / 延伸，盘面格子渐隐渐显（红边随整体缩放）', () =>
   assertTrueContract(SRC.fold, SRC.rt, SRC.main, SRC.boardMesh, SRC.flipMesh));
 ok('空棋盘上 32 枚井盖随机错峰细腻落盖（含井口环同落）', () => {
@@ -408,6 +425,18 @@ okNegative('负样本：终局退回 dissolvePiece 整体缩小消失必须被�
   const s = all({ trans: SRC.trans.replace('function collapseBatteredPiece(', 'function collapseUnused(')
     .replace('collapseBatteredPiece(mesh, delay, done);', 'animator.dissolvePiece(mesh, { knockDist: 0 });') });
   assertBatteredCollapse(s.trans, s.main, s.rout, s.rt);
+});
+
+okNegative('负样本（注入）：转场崩解改委托终局溃散（合并两套崩解）必须被拒', () => {
+  const s = all({ trans: SRC.trans.replace('collapseBatteredPiece(mesh, delay, done);',
+    'this.hooks.playRoutEnd?.("r", done);') });
+  assertTwoCollapseSystems(s.trans, s.rout, s.rt, s.main, s.stage);
+});
+
+okNegative('负样本（注入）：RoutSequence 职责边界改成与转场崩解合并必须被拒', () => {
+  const s = all({ rout: SRC.rout.replace('职责边界（AN-15）：仅负责本局分出胜负后的终局溃散',
+    '职责边界（AN-15）：已与转场崩解合并') });
+  assertTwoCollapseSystems(s.trans, s.rout, s.rt, s.main, s.stage);
 });
 
 okNegative('负样本：终局演出已播完时 abort 复位必须被拒', () => {

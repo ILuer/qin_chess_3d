@@ -45,7 +45,11 @@ export function finishModeTransitionTweens(
   return finishTaggedTweens(anim, [TRANSITION_TAG, FOLD_TAG], maxRounds);
 }
 
-/** 终局破败棋子就地崩解：以当前破败姿态为起点做增量部件散架，绝不复位/位移 root/缩小 */
+/**
+ * 终局破败棋子就地崩解：以当前破败姿态为起点做增量部件散架，绝不复位/位移 root/缩小。
+ * 职责边界（AN-15）：仅用于切玩法转场时让已终局破败的棋子就地崩解退场；对局分出胜负后的
+ * 终局溃散演出由 RoutSequence 负责，二者不合并（D-Z1 终局溃散红线 / A2-1 keepRoutPose 守卫）。
+ */
 function collapseBatteredPiece(mesh: any, delay: number, onDone: () => void): void {
   const sub = mesh.userData?.subGroups || {};
   const start = new Map<any, { rx: number; ry: number; rz: number; px: number; py: number; pz: number; sy: number }>();

@@ -631,7 +631,7 @@ function executeSummon(cd: any, attacker: any, victim: any, fromCell: { file: nu
  *   - 四段总长锚定 CAPTURE_TOTAL.C = 1.25s（P5 节奏硬规则：写实只做内部时间重分配，不拖局）
  *   - 装填段锚定 CAPTURE_BEAT.C.A1 = 0.22（R1 指出现状未使用，本次落地）
  *   - 保留「全程输入锁 + onLand(_busy 释放) 回调」收尾契约；命中帧 T 落 FIRE 末
- *   - animator.cannonCapture 保留为兼容回退（标注废弃），本路径不再委托
+ *   - AN-14 核证：旧 animator.cannonCapture 无调用点已删除，本路径为炮吃子唯一实现
  */
 function executeCannon(cd: any, attacker: any, victim: any, fromCell: { file: number, rank: number }, toCell: { file: number, rank: number }, opts: { aiFast?: boolean, impactLevel?: string, onComplete?: () => void } = {}): Promise<void> {
   return new Promise<void>((resolve) => {
@@ -852,7 +852,7 @@ function executeCannon(cd: any, attacker: any, victim: any, fromCell: { file: nu
     // ⑤ VANISH · 原位淡出（设计稿 §3.6「本体原位淡出」）
     // 炮吃子后必须落到目标格（中国象棋规则），但炮不是走过去的 —— 隔山打牛，
     // 所以用「原位淡出 → 目标位淡入」表达换位，而非平移穿越挡子。
-    // ★ 这是上一轮重构丢失的动作（旧 animator.cannonCapture 有，executeCannon 漏了），
+    // ★ 这是上一轮重构丢失的动作（旧已删 animator.cannonCapture 曾有，executeCannon 漏了），
     //   导致画面里炮停在原格、与棋局状态脱节。此处复原。
     let fadeBackup: Array<{ mesh: any, orig: any }> | null = null;
     steps.push({

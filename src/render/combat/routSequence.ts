@@ -279,6 +279,8 @@ type SavedState = {
 /**
  * 终局 GroupBeat：B0 帐破旗折 → B1 死寂 → B2 分层溃散 → B3 胜旗升起（叠压）。
  * skip() 与完整播放走同一个 applyFrame(1)，因此终帧逐项一致。
+ * 职责边界（AN-15）：仅负责本局分出胜负后的终局溃散演出（D-Z1 败方棋子终态保留不淡出）；
+ * 切玩法转场时终局破败棋子的就地崩解退场由 modeTransition.collapseBatteredPiece 负责，二者不合并。
  */
 export class RoutSequence {
   deps: RoutDeps;

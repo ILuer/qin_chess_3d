@@ -1951,7 +1951,7 @@ export function createPieceMesh(type: string, side: string, opts?: any): any {
   group.userData.topY = PIECE_TOP_Y[type] || 0.9;
 
   // H2：缓存 orient / idleGroup 引用（建棋一次查表，动画热路径每帧直接读 userData，
-  // 消除 tickIdle / _moveFlourish / captureStrike 每帧 64 次 getObjectByName）。
+  // 消除 tickIdle 热路径每帧 64 次 getObjectByName（旧 _moveFlourish / captureStrike 已于 AN-14 删除）。
   const orientRef = group.getObjectByName('orient') || group;
   group.userData._orient = orientRef;
   group.userData._idleGroup = orientRef.getObjectByName('idleGroup') || orientRef;

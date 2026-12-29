@@ -19,7 +19,11 @@ import {
   IDLE_BASE_GAIN
 } from './combat/vignette.ts';
 // 战斗姿态现由 CombatDirector → CaptureAction/MoveAction → PieceChoreography 统一驱动；
-// animator 仅保留纯通用回退（点头 / 前压 / 消散），不再依赖任何外部编排 stub。
+// animator 仅保留通用补间、开场弧线/落定回弹、待机 vignette 与吃子消散（dissolvePiece
+// 内调 applyDissolvePose），不再依赖任何外部编排 stub。
+// AN-14 核证：旧回退动画 movePiece / captureStrike / cannonCapture / lunge / restorePiece
+// 及附属 MOVE_FLAVOR / MOVE_LEAN / _moveFlourish 全仓无调用点，已删除；arcMove / squashLand
+// 仍由 main.ts 开场入场使用，保留。
 // （历史 _getChoreoStub 已删除：其恒返回 null，真实编排走 CombatDirector 实时路径。）
 
 // ---------------------------------------------------------------------------
@@ -72,34 +76,8 @@ export const Easing = {
   }
 };
 
-// ---------------------------------------------------------------------------
-// 阶段三分兵种移动风味（lift = 相对基准抛物线高度的倍率）
-// ---------------------------------------------------------------------------
-// 用户体验准则（2026-08-08 用户硬性约束）：所有棋子不得离地跳太高。
-// liftHeight 基准 0.85，以下倍率将其压到 0.03~0.17 世界单位（贴地/极低弧）。
-const MOVE_FLAVOR_DEFAULT = { liftMul: 0.12 };
-const MOVE_FLAVOR = {
-  [PT.PAWN]:     { liftMul: 0.18 },   // 兵：低伏前冲，贴地
-  [PT.HORSE]:    { liftMul: 0.20 },   // 马：单段贴地冲刺（已删两跃，绝不腾空）
-  [PT.ELEPHANT]: { liftMul: 0.20 },   // 象：🔴 2026-12-02 取消「低弧滑翔/严守贴地」约束——改腾空飞行（见 88 号规格）
-  [PT.ADVISOR]:  { liftMul: 0.15 },   // 士：稳步，几乎不离地
-  [PT.ROOK]:     { liftMul: 0.07 },   // 车：轮行，车体基本不抬
-  [PT.CANNON]:   { liftMul: 0.05 },   // 炮：推车拖行，绝腾空
-  [PT.KING]:     { liftMul: 0.12 }    // 帅：起身移驾，龙椅隐现
-};
-
-// 移动时整枚棋子的"前压"幅度（仅作用于 idleGroup.rotation.x，由 _moveFlourish 施加；
-// 子组随动交给编排 moveFlourish，二者写不同节点，互不冲突）。
-// MOVE_LEAN 值已按 action-system §6 上调（2026-08-09 用户评审通过）
-const MOVE_LEAN = {
-  [PT.PAWN]: -0.18,
-  [PT.HORSE]: -0.30,   // 骑兵单段冲刺，最强前压
-  [PT.ELEPHANT]: -0.16,
-  [PT.ADVISOR]: -0.10,
-  [PT.ROOK]: -0.08,
-  [PT.CANNON]: -0.06,
-  [PT.KING]: -0.12
-};
+// AN-14：MOVE_FLAVOR / MOVE_LEAN 旧副本已删（唯一真源在 combat/CombatConstants.ts，
+// 本文件旧值含 HORSE -0.30 与现行 0 不一致，属调参陷阱）。
 
 // ---------------------------------------------------------------------------
 // 材质透明化辅助（吃子消散用；可回滚，供悔棋恢复）
@@ -398,7 +376,7 @@ export class Animator {
         // 轻微前倾，增加"被推动"的重量感
         const tilt = Math.sin(Math.PI * t) * 0.09;
         mesh.rotation.x = tilt * (target.z > from.z ? -1 : 1);
-        // 兵种专属随动（子组摆臂 / 龙椅隐现等），由 movePiece 注入
+        // 兵种专属随动（子组摆臂 / 龙椅隐现等），由调用方 opts.onFlourish 注入
         if (opts.onFlourish) opts.onFlourish(t, raw, mesh);
       },
       onComplete: () => {
@@ -465,7 +443,7 @@ export class Animator {
     // ★ R-1 贴地败退（设计原文：US-4 / 附录 A.4「受击方贴地败退，败退沿盘面滑出；root 恒贴地」）
     //   本方法原实现有**三处**违反 GLOBAL-1：
     //     ① `mesh.position.y = startY - t*0.75` —— 整枚棋子沉入盘面以下 0.75（穿透，容差 0.02，37 倍）；
-    //     ② 因此 restorePiece 不还原 position.y → 悔棋复原后棋子**永久埋在地下**（可见 bug）；
+    //     ② 因此旧复原路径不还原 position.y → 悔棋复原后棋子**永久埋在地下**（可见 bug）；
     //     ③ `mesh.rotation.z = t*0.55` —— 绕形心倾倒，x<0 一侧顶点降到盘面下（穿透）。
     //   现改为「贴地败退 + 沿盘面滑出」：败退方向由调用方按「攻击者→受害者」向量传入，
     //   整枚棋子沿盘面平移滑出（root y 恒 0），配合缩小与淡出收束。
@@ -475,7 +453,7 @@ export class Animator {
     const slide = opts.knockDist != null ? opts.knockDist : 0.55;
     const basePos = mesh.position.clone();
     basePos.y = 0;
-    // 记录消散前基准位，供 restorePiece（悔棋）完整还原位置
+    // 记录消散前基准位，供悔棋重建/复原时还原位置
     if (!mesh.userData.__dissolveBasePos) mesh.userData.__dissolveBasePos = basePos.clone();
     // 被吃方专属附加（BK-14 等）：分兵种消散风味，由 PieceChoreography 的
     // applyDissolvePose 驱动（见下方 onUpdate），不再依赖外部编排 stub。
@@ -519,49 +497,6 @@ export class Animator {
     });
   }
 
-  /** 恢复被消散过的棋子（悔棋用） */
-  restorePiece(mesh: any): void {
-    const backup = mesh.userData.__fadeBackup;
-    if (backup) { restoreMaterials(backup); mesh.userData.__fadeBackup = null; }
-    const base = mesh.userData.__baseScale;
-    if (base) mesh.scale.copy(base); else mesh.scale.set(1, 1, 1);
-    mesh.rotation.set(0, mesh.userData.__baseRotY || 0, 0);
-    // ★ R-1：消散期间棋子沿盘面滑出（dissolvePiece），复原必须一并还原位置，
-    //   否则悔棋后棋子停留在滑出后的错格；原实现连沉降位移都不还原，
-    //   棋子会永久埋进盘面以下 0.75（可见 bug）。
-    const home = mesh.userData.__dissolveBasePos;
-    if (home) { mesh.position.copy(home); mesh.userData.__dissolveBasePos = null; }
-    else { mesh.position.y = 0; }
-    // ★ 还原消散期对 idleGroup 的纵向压缩（applyDissolvePose 的 scaleY 通道）。
-    //   原实现只还原 root scale，不动 idleGroup —— 兵/卒消散后 idleGroup.scale.y 恒为
-    //   基准 ×0.7，悔棋复原的棋子会永久保持压扁态（可见 bug）。
-    const orient = mesh.userData._orient || mesh.getObjectByName('orient') || mesh;
-    const idleGroup = mesh.userData._idleGroup || orient.getObjectByName('idleGroup') || orient;
-    const idleBase = idleGroup && idleGroup.userData ? idleGroup.userData.__dissolveBase : null;
-    if (idleBase) {
-      idleGroup.scale.set(idleBase.x, idleBase.y, idleBase.z);
-      idleGroup.userData.__dissolveBase = null;
-    }
-  }
-
-  /** 攻击方向目标冲刺一小段（吃子的第一拍） */
-  lunge(mesh: any, towards: any, ratio = 0.24, duration = TIMING.captureLunge): TweenHandle {
-    const from = mesh.position.clone();
-    const to = from.clone().lerp(towards, ratio);
-    // ★ R-1（冻结红线）：原实现 `to.y = from.y + 0.12` 会给整枚棋子加纵向弧，违反
-    //   「禁止整体（root）离地」（0.12 是容差 0.02 的 6 倍）。改为**纯水平冲刺**：
-    //   突击感由 horizontal 位移 + 调用方的部件级关节动作（挥戈/扬蹄）承担。
-    //   本方法当前无调用方（Attack 演出已由 CaptureAction 的 A0 贴地冲锋取代）。
-    to.y = 0;
-    return this.add({
-      duration,
-      easing: Easing.easeOutQuad,
-      lock: true,
-      onUpdate: t => mesh.position.lerpVectors(from, to, t),
-      onComplete: () => mesh.position.copy(to)
-    });
-  }
-
   // -------------------------------------------------------------------------
   // 阶段三：分兵种动画（待机 / 移动 / 吃子）
   //   设计约束：
@@ -573,11 +508,6 @@ export class Animator {
   //   - 朝向：红方朝 -Z、黑方朝 +Z 已烘焙进 orient 的 180° 旋转，
   //     子组一律在「本地 +Z = 前」坐标系内建模，物理方向天然正确。
   // -------------------------------------------------------------------------
-
-  /** 各兵种移动风味参数（lift 为相对基准的倍率） */
-  get _moveFlavor() {
-    return MOVE_FLAVOR;
-  }
 
   /**
    * 每帧待机 vignette 序列器。必须在主循环里对每个棋子调用一次。
@@ -619,7 +549,7 @@ export class Animator {
       }
 
       // H2：优先读 createPieceMesh 缓存的引用（热路径每帧 0 次 getObjectByName）；
-      // 回退路径仅为未走 createPieceMesh 的旧实例/测试桩保留。
+      // 缓存未命中时的只读查找兜底（非旧版动画回退），仅服务未走 createPieceMesh 的旧实例/测试桩。
       const orient = ud._orient || group.getObjectByName('orient') || group;
       // idleGroup：整枚棋子的微动作用层。绝不写 orient 的 rotation/position，
       // 否则会触发欧拉→四元数重算，把黑方 Y=180° 的朝向翻成 X=180°（头朝下）。
@@ -743,167 +673,6 @@ export class Animator {
       if (!s || !s.rotation) continue;                             // 子组缺失（建模段）则跳过
       s.rotation.y = 2 * Math.PI * (t / loop_i) * m.periodRatio + phMech;
     }
-  }
-
-  /**
-   * 分兵种移动：贴地位移（root 恒 y=0）+ 兵种专属风味（子组随动）。
-   * @param {THREE.Object3D} piece
-   * @param {THREE.Vector3} target 目标世界坐标
-   * @param {string} type  PT.* 之一
-   * @param {string} side  'r'|'b'
-   * @param {Object} opts { duration, waypoints, onLand }
-   */
-  movePiece(piece: any, target: any, type: string, side: string, opts: any = {}): TweenHandle {
-    const flavor = MOVE_FLAVOR[type] || MOVE_FLAVOR_DEFAULT;
-    // ★ R-1（冻结红线）：原实现 lift = TIMING.liftHeight × flavor.liftMul（0.0425~0.17）
-    //   会给整枚棋子加抛物弧，违反「禁止整体（root）离地」（容差 0.02）。
-    //   本方法当前无调用方（走子演出已由 render/combat/MoveAction.ts 的贴地位移取代）；
-    //   保留 API 但 lift 恒置 0，`flavor.liftMul` 仅作历史记录不再参与位移。
-    void flavor;
-    // 朝向：平滑转向移动方向（绕 Y，配合 orient 的 180° 阵营基调）—— 偏航非位移，不涉 R-1
-    const dx = target.x - piece.position.x;
-    const dz = target.z - piece.position.z;
-    const spin = headingYaw(side, dx, dz) - piece.rotation.y;
-    return this.arcMove(piece, target, {
-      duration: opts.duration,
-      lift: 0,
-      waypoints: opts.waypoints,
-      spin,
-      easing: opts.easing,
-      onFlourish: (t, raw, mesh) => {
-        try { this._moveFlourish(mesh, type, t, raw); } catch (e) { /* 安全兜底 */ }
-      },
-      onComplete: () => { if (opts.onLand) opts.onLand(); }
-    });
-  }
-
-  /** 移动过程中的整体前压（仅作用于 idleGroup；子组随动交给编排 moveFlourish） */
-  _moveFlourish(mesh: any, type: string, t: number, raw?: number): void {
-    // H2：读缓存引用（热路径），回退为旧查找
-    const ud = mesh.userData || {};
-    const orient = ud._orient || mesh.getObjectByName('orient') || mesh;
-    const idleGroup = ud._idleGroup || orient.getObjectByName('idleGroup') || orient;
-    const k = Math.sin(Math.PI * t);
-    const lean = MOVE_LEAN[type] || 0;
-    idleGroup.rotation.x = lean * k;
-  }
-
-  /**
-   * 吃子时攻击方的「斩杀」姿态（非炮）。短促前刺 + 复位；
-   * 拥有可动子组的兵种额外做专属挥击。
-   * @returns {Object} 主补间句柄
-   */
-  captureStrike(piece: any, type: string, side: string, opts: any = {}): TweenHandle {
-    const sub = piece.userData.subGroups || {};
-    // —— 通用斩杀点头 + 有可动子组则挥击（分兵种编排由 CombatDirector/PieceChoreography 统一驱动）——
-    const ud = piece.userData;
-    // H2：读缓存引用（热路径），回退为旧查找
-    const orient = ud._orient || piece.getObjectByName('orient') || piece;
-    const idleGroup = ud._idleGroup || orient.getObjectByName('idleGroup') || orient;
-    const dur = TIMING.strikeRecoil != null ? TIMING.strikeRecoil : 0.18;
-    const nod = type === PT.ADVISOR ? 0.40 : (type === PT.KING ? 0.22 : 0.28);
-    const a = this.add({
-      duration: dur, easing: Easing.easeOutQuad,
-      onUpdate: (t: number) => { idleGroup.rotation.x = -nod * Math.sin(Math.PI * t); },
-      onComplete: () => { idleGroup.rotation.x = 0; }
-    });
-    if (sub && sub.spearman) {
-      this.add({ duration: dur, easing: Easing.easeOutCubic,
-        onUpdate: (t: number) => { sub.spearman.rotation.x = -0.6 * Math.sin(Math.PI * t); },
-        onComplete: () => { sub.spearman.rotation.x = 0; } });
-    }
-    return a;
-  }
-
-  /**
-   * 炮吃子：抛石命中 + 攻击者原位消失、目标位出现、警戒后复位。
-   * 与「滑行动画」不同，炮是远程攻击，本体不沿格线平移。
-   * @param {THREE.Object3D} attacker 炮（仍在 from 处）
-   * @param {THREE.Object3D} victim 被吃子（在 to 处）
-   * @param {THREE.Vector3} fromVec 起点世界坐标
-   * @param {THREE.Vector3} toVec 落点世界坐标
-   * @param {string} side
-   * @param {Object} opts { onHit(victim), onLand() }
-   */
-  cannonCapture(attacker: any, victim: any, fromVec: any, toVec: any, side: string, opts: any = {}): void {
-    const ud = attacker.userData;
-    const sg = ud.subGroups;
-    const scene = attacker.parent;
-    const topY = ud.topY || 1.0;
-
-    // 全程输入锁：覆盖「抛石 → 命中 → 原位消失 → 目标位出现 → 警戒复位」
-    // 整段结束才解锁并回调收尾，避免待机微动抢拍、或回合在播片中途流转。
-    this.add({ duration: 1.25, lock: true, onComplete: () => { if (opts.onLand) opts.onLand(); } });
-
-    // ① 抛石机甩臂 + 士兵推车
-    const throwDur = 0.34;
-    if (sg && sg.trebuchet) {
-      // 幅度 0.48：子组已锚定到机身中枢（SUBGROUP_JOINTS.C.trebuchet），
-      // 旋转是绕机器自身而非绕棋子原点，原先的 0.9 会变成整机翻倒。
-      this.add({ duration: throwDur, easing: Easing.easeOutCubic,
-        onUpdate: (t: number) => { sg.trebuchet.rotation.z = -0.48 * Math.sin(Math.PI * Math.min(1, t * 1.4)); },
-        onComplete: () => { if (sg.trebuchet) sg.trebuchet.rotation.z = 0; } });
-    }
-    if (sg && sg.soldierL && sg.soldierR) {
-      this.add({ duration: throwDur, easing: Easing.easeOutCubic,
-        onUpdate: (t: number) => { const k = Math.sin(Math.PI * t) * 0.4; sg.soldierL.rotation.x = k; sg.soldierR.rotation.x = k; },
-        onComplete: () => { sg.soldierL.rotation.x = 0; sg.soldierR.rotation.x = 0; } });
-    }
-
-    // ② 抛石弹道（自抛石机飞向目标）
-    const proj = new THREE.Mesh(
-      new THREE.SphereGeometry(0.07, 10, 8),
-      new THREE.MeshStandardMaterial({ color: 0x6f7d63, emissive: 0x241f15, emissiveIntensity: 0.45, roughness: 0.9, metalness: 0.1 })
-    );
-    proj.castShadow = true;
-    const start = fromVec.clone(); start.y = topY * 0.6 + 0.2;
-    proj.position.copy(start);
-    if (scene) scene.add(proj);
-    const mid = new THREE.Vector3((start.x + toVec.x) / 2, Math.max(start.y, toVec.y) + 0.95, (start.z + toVec.z) / 2);
-    const arc = new THREE.CatmullRomCurve3([start, mid, toVec.clone()]);
-    const tmp = new THREE.Vector3();
-    this.add({ duration: 0.36, delay: 0.12, easing: Easing.linear,
-      onUpdate: (t: number) => { arc.getPoint(Math.min(1, t), tmp); proj.position.copy(tmp); proj.rotation.x += 0.32; },
-      onComplete: () => {
-        if (scene) scene.remove(proj);
-        proj.geometry.dispose(); proj.material.dispose();
-        if (opts.onHit) opts.onHit(victim);   // 命中：消散被吃子 + 粒子 + 震屏
-      }
-    });
-
-    // ③ 命中后：攻击者原位消失 → 目标位出现 → 警戒复位
-    this.delay(0.56, () => {
-      const fadeOut = cloneMaterialsForFade(attacker);
-      this.add({ duration: 0.16, easing: Easing.easeInQuad,
-        onUpdate: (t: number) => setTreeOpacity(attacker, 1 - t),
-        onComplete: () => {
-          attacker.position.copy(toVec);
-          this.add({ duration: 0.18, easing: Easing.easeOutQuad,
-            onUpdate: (t: number) => setTreeOpacity(attacker, t),
-            onComplete: () => {
-              restoreMaterials(fadeOut);
-              attacker.userData.__fadeBackup = null;
-              // 警戒姿态：抛石机后坐 + 士兵戒备，随复位
-              if (sg) {
-                this.add({ duration: 0.3, easing: Easing.easeOutCubic,
-                  onUpdate: (t: number) => {
-                    const k = Math.sin(Math.PI * t);
-                    if (sg.trebuchet) sg.trebuchet.rotation.z = 0.18 * k;
-                    if (sg.soldierL) sg.soldierL.rotation.x = -0.20 * k;
-                    if (sg.soldierR) sg.soldierR.rotation.x = -0.20 * k;
-                  },
-                  onComplete: () => {
-                    if (sg.trebuchet) sg.trebuchet.rotation.z = 0;
-                    sg.soldierL.rotation.x = 0; sg.soldierR.rotation.x = 0;
-                  }
-                });
-              }
-              // 收尾（清 _busy + 走子完成）由开头的全程输入锁 onComplete 统一接管
-            }
-          });
-        }
-      });
-    });
   }
 
   /** 非法操作时的左右抖动（Oil：明确的拒绝反馈） */
