@@ -1281,27 +1281,13 @@ function onFlipGameOver(info: any): void {
 }
 
 /** 同步控件启用 / 状态显示 */
-function syncControls(): void {
+/**
+ * 跨玩法共用设置同步（音效 / 环境 / 音量 / 人机与难度 / 视角 / 跟随相机 / 联机按钮）。
+ * 🔴 必须与玩法分流解耦，绝不含 flipRuntime?.active 早退：
+ *    此前把共用设置同步塞进「陷棋早退」之前的象棋分支，导致陷棋态点任何设置按钮都只改真源、不刷按钮状态（L3 反馈根因）。
+ */
+function syncSharedControls(): void {
   if (!controls) return;
-  if (flipRuntime?.active) {
-    const f = flipRuntime.undoFloor();
-    const canFlipUndo = f.maxSteps > 0 && !animator.isBusy && !aiBusy && !gameOver
-      && !(netMode() && (net.halted || !!net.undoPending));
-    controls.setUndoEnabled(canFlipUndo);
-    controls.setUndoLabel('悔棋');
-    controls.setNetState(netMode());
-    controls.setMasterAvailable(true);   // 陷棋 AI 不依赖 worker，大师档可用
-    return;
-  }
-  if (aiEngine) controls.setMasterAvailable(aiEngine.mode !== 'sliced');
-  // T-008：联机按钮不再一刀切禁用——可请求时放行，挂起且自己是请求方时变成「撤回请求」。
-  const myUndoRequest = !!(net.undoPending && net.undoPending.requester === net.modeRole);
-  const localUndo = !netMode() && gs.canUndo() && !animator.isBusy && !aiBusy && !gameOver;
-  const canUndo = netMode()
-    ? (net.undoPending ? myUndoRequest : canRequestUndo(gs, undoRequestCtx()).ok)
-    : localUndo;
-  controls.setUndoEnabled(canUndo);
-  controls.setUndoLabel(myUndoRequest ? '撤回请求' : '悔棋');
   controls.setNetState(netMode());
   controls.setAIState(aiEnabled, difficulty);
   controls.setSoundState(SFX.isEnabled());
@@ -1313,6 +1299,35 @@ function syncControls(): void {
     controls.setTopViewState(sceneSys.isTopView);
   }
   if (followCam) controls.setFollowCamState(followCam.enabled);
+}
+
+/** 玩法专属控件同步：悔棋按钮可用性与文案、大师档可用性 */
+function syncModeControls(): void {
+  if (!controls) return;
+  if (flipRuntime?.active) {
+    controls.setMasterAvailable(true);   // 陷棋 AI 不依赖 worker，大师档可用
+    const f = flipRuntime.undoFloor();
+    const canFlipUndo = f.maxSteps > 0 && !animator.isBusy && !aiBusy && !gameOver
+      && !(netMode() && (net.halted || !!net.undoPending));
+    controls.setUndoEnabled(canFlipUndo);
+    controls.setUndoLabel('悔棋');
+    return;
+  }
+  if (aiEngine) controls.setMasterAvailable(aiEngine.mode !== 'sliced');
+  // T-008：联机按钮不再一刀切禁用——可请求时放行，挂起且自己是请求方时变成「撤回请求」。
+  const myUndoRequest = !!(net.undoPending && net.undoPending.requester === net.modeRole);
+  const localUndo = !netMode() && gs.canUndo() && !animator.isBusy && !aiBusy && !gameOver;
+  const canUndo = netMode()
+    ? (net.undoPending ? myUndoRequest : canRequestUndo(gs, undoRequestCtx()).ok)
+    : localUndo;
+  controls.setUndoEnabled(canUndo);
+  controls.setUndoLabel(myUndoRequest ? '撤回请求' : '悔棋');
+}
+
+/** 唯一总入口：先刷跨玩法共用设置，再刷玩法专属控件，任一玩法下设置按钮都不漏同步 */
+function syncControls(): void {
+  syncSharedControls();
+  syncModeControls();
 }
 
 // ---------------------------------------------------------------------------

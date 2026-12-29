@@ -18,6 +18,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { partitionControlSync } from '../src/core/controlsSyncPolicy.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -454,6 +455,54 @@ ok('T-51 注入负样本 6 · 协商浮层不倒计时/不取消必须被行为�
       d.show(mode, '无等待态', showActions, autoHideMs);
     } };
   }), /T51-⑦ 等待条须可见/);
+});
+
+// —— L3 跨玩法设置失效根因门禁：共用设置同步与玩法分流必须解耦 ——
+function fnBody(src, name) {
+  const i = src.indexOf(`function ${name}(`);
+  if (i < 0) return '';
+  const s = src.indexOf('{', i);
+  let depth = 0;
+  for (let p = s; p < src.length; p++) {
+    if (src[p] === '{') depth++;
+    else if (src[p] === '}' && --depth === 0) return src.slice(s, p + 1);
+  }
+  return '';
+}
+function assertControlSyncPartition(src) {
+  const sharedBody = fnBody(src, 'syncSharedControls');
+  const modeBody = fnBody(src, 'syncModeControls');
+  const entryBody = fnBody(src, 'syncControls');
+  const { shared, mode } = partitionControlSync();
+  assert.ok(shared.length === 8, '共用设置同步清单须覆盖全部 8 项');
+  for (const setter of shared) {
+    assert.ok(sharedBody.includes(`controls.${setter}(`), `syncSharedControls 必须同步 ${setter}`);
+    assert.ok(!modeBody.includes(`controls.${setter}(`), `${setter} 不得被挪入玩法专属同步`);
+  }
+  for (const setter of mode) assert.ok(modeBody.includes(`controls.${setter}(`), `syncModeControls 负责 ${setter}`);
+  assert.ok(!/flipRuntime/.test(sharedBody), 'syncSharedControls 不得含玩法分流或玩法早退');
+  assert.ok(modeBody.includes('flipRuntime?.active'), 'syncModeControls 才允许按玩法分流');
+  assert.ok(entryBody.indexOf('syncSharedControls()') >= 0 && entryBody.indexOf('syncSharedControls()') < entryBody.indexOf('syncModeControls()'),
+    'syncControls 必须先无条件调用 syncSharedControls 再调 syncModeControls');
+}
+ok('L3 跨玩法设置：共用同步与玩法分流解耦（8 项共用设置无条件刷新）', () => assertControlSyncPartition(read('src/main.ts')));
+ok('L3 注入负样本 1 · 共用同步含 flipRuntime 早退必须被拒', () => {
+  const src = read('src/main.ts').replace(/\r\n/g, '\n');
+  const bad = src.replace('function syncSharedControls(): void {\n  if (!controls) return;',
+    'function syncSharedControls(): void {\n  if (flipRuntime?.active) return;\n  if (!controls) return;');
+  assert.throws(() => assertControlSyncPartition(bad), /不得含玩法分流或玩法早退/);
+});
+ok('L3 注入负样本 2 · 共用设置被挪入玩法分支必须被拒', () => {
+  const src = read('src/main.ts').replace(/\r\n/g, '\n');
+  const bad = src.replace('  controls.setSoundState(SFX.isEnabled());\n', '')
+    .replace('function syncModeControls(): void {\n  if (!controls) return;',
+      'function syncModeControls(): void {\n  if (!controls) return;\n  controls.setSoundState(SFX.isEnabled());');
+  assert.throws(() => assertControlSyncPartition(bad), /setSoundState/);
+});
+ok('L3 注入负样本 3 · 入口漏调共用同步必须被拒', () => {
+  const src = read('src/main.ts').replace(/\r\n/g, '\n');
+  const bad = src.replace('function syncControls(): void {\n  syncSharedControls();', 'function syncControls(): void {\n  void 0;');
+  assert.throws(() => assertControlSyncPartition(bad), /必须先无条件调用 syncSharedControls/);
 });
 
 console.log(`\nA11Y: ${pass} passed${process.exitCode ? ' / FAIL' : ' / 0 failed'} | 违规 ${violations.length}`);
