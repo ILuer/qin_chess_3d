@@ -11,17 +11,24 @@
  *   3) /dist/chunks/ 仍是 cache-first（内容哈希 = 可缓存）
  *   4) 导航请求（HTML）仍是 network-first
  *   5) CACHE_NAME 已递增且带版本号（activate 才能清理旧缓存）
+ *   6) A-04/05 对账：PRECACHE_CORE 每项稳定文件真实存在（dist/* 对应 build.mjs 产物与清单），
+ *      _headers 的 CSP / Cache-Control 与预缓存清单不冲突；__SHELL_VERSION__ 格式与合法日期。
  *
  * 判据口径变更（2026-12-27，G-12 批次 A）：sw.js 本身即缓存策略文本，路由断言保留（属策略断言，
  * 与 main/hud 重构无关）；新增「版本不得低于基线 v2.1.1-20261225 + 日期合法 + 不得回退」守卫与负样本。
- * 说明：是否因内容变更而递增无法由单快照静态证明（仍属发布纪律），此处只守下限与格式。
+ * 说明：是否因内容变更而递增无法由单快照静态证明（仍属发布纪律），此处只守下限与格式，
+ * 不依赖「必须大于上次提交版本」的历史状态；版本递增仍由发布流程人工控制。
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const src = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
+const headers = readFileSync(path.join(ROOT, '_headers'), 'utf8');
 
-/** 版本下限（基线 2026-12-25，随版本递增只上调不改低） */
+/** 版本下限（基线 2026-12-25，随版本递增只上调不改低；非历史状态依赖） */
 const MIN_SW_VERSION = { major: 2, minor: 1, patch: 1, date: '20261225' };
 
 function parseShellVersion(s) {
@@ -93,7 +100,110 @@ ok('networkFirst 离线回退同时查运行时缓存与预缓存', () => {
   assert.match(m[0], /caches\.match\(req\)/);
 });
 
-// ── 负样本（版本守卫必须能拒）──────────────────────────────
+// ── A-04/05 · PRECACHE_CORE ↔ 仓库/build 产物 ↔ _headers 对账 ─────────────
+/** 从 sw.js 文本提取 PRECACHE_CORE 的相对路径项 */
+function parsePrecacheCore(swText) {
+  const m = swText.match(/const PRECACHE_CORE = \[([\s\S]*?)\];/);
+  assert.ok(m, '未找到 PRECACHE_CORE 数组');
+  const entries = [...m[1].matchAll(/'(\.\/[^']+)'/g)].map(x => x[1]);
+  assert.ok(entries.length >= 8, `PRECACHE_CORE 项过少：${entries.length}`);
+  return entries;
+}
+
+/** 解析 _headers 中生效（非注释）的路径块与 Cache-Control 规则 */
+function parseHeaderRules(headersText) {
+  const rules = [];
+  let current = null;
+  for (const raw of headersText.split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (/^\S/.test(raw)) {
+      current = raw.startsWith('/') ? { pattern: trimmed, control: '' } : null;
+      if (current) rules.push(current);
+    } else if (current && /^Cache-Control:/i.test(trimmed)) {
+      current.control = trimmed.slice(trimmed.indexOf(':') + 1).trim();
+    }
+  }
+  return rules;
+}
+
+/** Cloudflare Pages 多规则命中时以靠后者为准 */
+function cacheControlFor(rules, urlPath) {
+  let control = '';
+  for (const r of rules) {
+    const re = new RegExp('^' + r.pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$');
+    if (re.test(urlPath)) control = r.control;
+  }
+  return control;
+}
+
+/**
+ * 单一对账判据（正样本喂真实文本；注入式负样本喂坏 sw / 坏 _headers / 坏文件表）：
+ *   - __SHELL_VERSION__ 格式 qin-chess-shell-vX.Y.Z-YYYYMMDD 且日期合法（无历史状态依赖）
+ *   - PRECACHE_CORE 全为同源相对路径、无重复、无 .map，每项稳定文件真实存在
+ *   - dist/* 对应 build.mjs 产物 + dist/assets-manifest.json 清单内文件全部存在
+ *   - _headers 生效 CSP 对 'self' 放行脚本/worker/默认源；sw.js 为 no-cache；
+ *     预缓存项不得命中 no-store，非内容版本化外壳不得 immutable（immutable 仅限 icons/* 纪律）
+ */
+function assertSwReconciliation({
+  swText, headersText,
+  exists = (rel) => existsSync(path.join(ROOT, rel)),
+  readText = (rel) => readFileSync(path.join(ROOT, rel), 'utf8')
+}) {
+  parseShellVersion(swText); // 格式 + 日期段校验；版本递增仍由发布流程人工控制
+  const core = parsePrecacheCore(swText);
+  const seen = new Set();
+  for (const entry of core) {
+    assert.match(entry, /^\.\/(?!.*\.\.)[A-Za-z0-9._\/-]+$/, `预缓存项须为同源相对路径：${entry}`);
+    assert.ok(!entry.endsWith('.map'), `预缓存不得包含 sourcemap：${entry}`);
+    assert.ok(!seen.has(entry), `预缓存清单重复项：${entry}`);
+    seen.add(entry);
+    const rel = entry === './' ? 'index.html' : entry.slice(2);
+    assert.ok(exists(rel), `预缓存稳定文件不存在：${entry}（对应仓库/build 产物 ${rel}）`);
+  }
+  assert.ok(seen.has('./index.html') && seen.has('./dist/assets-manifest.json'),
+    'PRECACHE_CORE 必须包含 ./index.html 与 ./dist/assets-manifest.json');
+
+  // dist/assets-manifest.json 由 build.mjs 生成；清单内每项须真实存在且无 .map
+  const manifest = JSON.parse(readText('dist/assets-manifest.json'));
+  assert.ok(Array.isArray(manifest.files) && manifest.files.length > 0, 'assets-manifest.json.files 非空');
+  assert.ok(manifest.files.includes('dist/main.js') && manifest.files.includes('dist/worker.js'),
+    '构建清单须登记 dist/main.js 与 dist/worker.js');
+  for (const f of manifest.files) {
+    assert.ok(!f.endsWith('.map'), `构建清单不得含 .map：${f}`);
+    assert.ok(exists(f), `构建清单产物不存在：${f}`);
+  }
+
+  // _headers 生效 CSP 与安全缓存策略不得与预缓存清单冲突
+  const active = headersText.split(/\r?\n/).filter(l => l.trim() && !l.trim().startsWith('#'));
+  const csp = active.map(l => l.trim()).find(l => l.startsWith('Content-Security-Policy:'));
+  assert.ok(csp, '_headers 必须包含生效 Content-Security-Policy');
+  assert.match(csp, /default-src[^;]*'self'/, 'CSP default-src 须放行同源预缓存外壳');
+  assert.match(csp, /script-src[^;]*'self'/, 'CSP script-src 须放行同源 dist/main.js');
+  assert.match(csp, /worker-src[^;]*'self'/, 'CSP worker-src 须放行同源 dist/worker.js');
+
+  const rules = parseHeaderRules(headersText);
+  assert.equal(cacheControlFor(rules, '/sw.js'), 'no-cache', 'sw.js 必须 no-cache（版本切换入口）');
+  for (const entry of core) {
+    const urlPath = entry === './' ? '/' : entry.slice(1);
+    const control = cacheControlFor(rules, urlPath);
+    assert.doesNotMatch(control, /no-store/, `预缓存项 ${entry} 不得被 no-store 拒绝缓存`);
+    const isImmutable = /\bimmutable\b/.test(control);
+    if (isImmutable) {
+      assert.ok(urlPath.startsWith('/icons/'),
+        `预缓存项 ${entry} 非内容版本化路径不得 immutable（与 _headers 缓存策略冲突）`);
+    } else if (!urlPath.startsWith('/icons/') && !urlPath.startsWith('/vendor/')) {
+      assert.match(control, /no-cache|must-revalidate/,
+        `预缓存项 ${entry} 须可校验更新（no-cache/must-revalidate），当前：${control}`);
+    }
+  }
+}
+
+ok('A-04/05 正样本 · PRECACHE_CORE 文件/构建清单/_headers CSP 与缓存策略三方对账 + 版本格式合法', () => {
+  assertSwReconciliation({ swText: src, headersText: headers });
+});
+
+// ── 负样本（版本守卫与对账判据必须能拒）──────────────────────────────
 function okNegative(name, fn) {
   try { fn(); console.error('  ❌ ' + name + '（应被拒却通过）'); process.exitCode = 1; }
   catch (e) { pass++; console.log('  ✅ [负] ' + name); }
@@ -109,6 +219,24 @@ okNegative('负样本：版本回退到 v2.1.0-20261224 必须被拒', () => {
 okNegative('负样本：非法日期 20261340 必须被拒', () => {
   const bad = src.replace(/qin-chess-shell-v[\d.]+-\d{8}/, 'qin-chess-shell-v2.1.2-20261340');
   parseShellVersion(bad);
+});
+
+okNegative('负样本（注入）：PRECACHE_CORE 加一个不存在的稳定文件必须被拒', () => {
+  const bad = src.replace("'./dist/worker.js',", "'./dist/worker.js',\n  './dist/does-not-exist.js',");
+  assert.notEqual(bad, src, '负样本替换须生效');
+  assertSwReconciliation({ swText: bad, headersText: headers });
+});
+
+okNegative('负样本（注入）：破坏 __SHELL_VERSION__ 格式（缺日期段）必须被拒', () => {
+  const bad = src.replace(/qin-chess-shell-v[\d.]+-\d{8}/, 'qin-chess-shell-v2.1.1');
+  assert.notEqual(bad, src, '负样本替换须生效');
+  assertSwReconciliation({ swText: bad, headersText: headers });
+});
+
+okNegative('负样本（注入）：_headers 缓存策略与预缓存清单冲突（sw.js no-store）必须被拒', () => {
+  const bad = headers.replace('/sw.js\n  Cache-Control: no-cache', '/sw.js\n  Cache-Control: no-store');
+  assert.notEqual(bad, headers, '负样本替换须生效');
+  assertSwReconciliation({ swText: src, headersText: bad });
 });
 
 console.log(`\nSW-CACHE: ${pass} passed`);

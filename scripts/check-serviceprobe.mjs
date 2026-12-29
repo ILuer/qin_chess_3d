@@ -228,6 +228,40 @@ ok('CSP connect-src 放行全部 DEFAULT_BROKERS', () => {
   }
 });
 
+// ── A-04/05 · SIGNAL_CODES ↔ DEFAULT_BROKERS 目录对账（正样本 / 注入式负样本）──
+/**
+ * 单一判据：短码候选不得漂移出主目录（DEFAULT_BROKERS），旧短码 e/c/h 索引（1/2/3）锁定；
+ * 新节点只能追加到末尾，顺序/短码映射变更须在 roomLink.ts 与提交说明中显式说明。
+ */
+function assertSignalCodesReconciled({ signalCodes, brokers }) {
+  const catalog = new Set(brokers);
+  const keys = Object.keys(signalCodes);
+  assert.ok(keys.length >= 5, '短码表至少覆盖 5 个稳定节点');
+  assert.deepEqual(keys.slice(0, 3), ['e', 'c', 'h'],
+    '旧短码 e/c/h 索引（1/2/3）不得变更；如需变更须显式说明并处理历史二维码兼容');
+  assert.ok(keys.every(k => /^[a-z]$/.test(k)), '短码必须为单字节小写字母');
+  const seen = new Set();
+  for (const [key, url] of Object.entries(signalCodes)) {
+    assert.ok(catalog.has(url), `短码 ${key} 指向目录外 URL：${url}（须先登记 DEFAULT_BROKERS 并同步 _headers CSP）`);
+    assert.ok(url.startsWith('wss://'), `短码 ${key} 必须是 WSS：${url}`);
+    assert.ok(!seen.has(url), `多个短码指向同一 URL：${url}`);
+    seen.add(url);
+  }
+}
+
+ok('A-04/05 正样本 · SIGNAL_CODES 每个 URL 均属 DEFAULT_BROKERS，旧短码索引稳定', () => {
+  assertSignalCodesReconciled({ signalCodes: SIGNAL_CODES, brokers: DEFAULT_BROKERS });
+});
+
+okNeg('neg: A-04/05 注入式负样本 · 短码指向目录外 URL 必须被拒', () => {
+  const rogue = 'wss://rogue.example/mqtt';
+  assert.equal(DEFAULT_BROKERS.includes(rogue), false, '注入 URL 须在主目录外');
+  assert.throws(() => assertSignalCodesReconciled({
+    signalCodes: { ...SIGNAL_CODES, w: rogue },
+    brokers: DEFAULT_BROKERS
+  }), /目录外 URL/);
+});
+
 ok('STUN 池：国内 B 站节点置顶、无已知死节点、全 stun:', () => {
   assert.equal(STUN_SERVERS[0], 'stun:stun.chat.bilibili.com:3478', '国内最快节点置顶');
   assert.ok(!STUN_SERVERS.some(s => s.includes('miwifi')), '小米节点已死，不得回归');
