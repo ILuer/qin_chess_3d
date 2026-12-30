@@ -288,11 +288,12 @@ export class FlipRuntime implements GameModeRuntime {
     if (withTransition && this.active !== (mode === 'flip')) void this.switchMode(mode);
   }
 
-  /** 房间链接入房时带回的玩法；不静默降级，不一致则握手期拒绝开局 */
+  /** 房间级玩法契约入房时双向同步（缺省象棋）：与房主玩法不一致时切到目标玩法，不静默降级 */
   applyRoomMode(mode: GameModeId | undefined): void {
     const target: GameModeId = normalizeMode(mode);
     this.setRequestedMode(target, false);
-    if (this.requestedMode === 'flip' && !this.active) void this.switchMode('flip');
+    // 🔴 双向对称：原实现只处理「进陷棋」、不处理「回象棋」，导致房主象棋+房客陷棋时联机玩法分叉（L3 反馈）
+    if (this.active !== (target === 'flip')) void this.switchMode(target);
   }
 
 

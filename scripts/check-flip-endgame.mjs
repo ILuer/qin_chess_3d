@@ -1684,4 +1684,39 @@ if (process.env.G03C4_SENSITIVITY === '1') {
   for (const [name, fn] of probes) { fn(); console.log('  ✅ [C4 灵敏度] ' + name); }
 }
 
+// —— L3 房间级玩法同步：applyRoomMode 双向契约（防房主/房客玩法分叉） ——
+function assertRoomModeSync(impl = FlipRuntime.prototype.applyRoomMode) {
+  const calls = [];
+  const mk = (active, mode) => ({
+    active, requestedMode: mode,
+    setRequestedMode(m) { this.requestedMode = m; },
+    switchMode(m) { calls.push(m); this.active = (m === 'flip'); }
+  });
+  const flipGuest = mk(true, 'flip');
+  impl.call(flipGuest, 'xiangqi');
+  check(calls.includes('xiangqi') && flipGuest.requestedMode === 'xiangqi' && flipGuest.active === false,
+    '房间契约缺省象棋时陷棋房客须切回象棋');
+  const xqGuest = mk(false, 'xiangqi');
+  impl.call(xqGuest, undefined);
+  check(calls.length === 1 && xqGuest.requestedMode === 'xiangqi', '缺省象棋与房客一致时不得重复切玩法');
+  const flipJoin = mk(false, 'xiangqi');
+  impl.call(flipJoin, 'flip');
+  check(calls.includes('flip') && flipJoin.requestedMode === 'flip', '房间契约陷棋时房客须切到陷棋');
+}
+okPositive('L3 房间级玩法双向同步：缺省象棋/陷棋均按房主契约同步且不重复切', () => assertRoomModeSync());
+okNegative('L3 注入负样本 1 · applyRoomMode 只进陷棋不回象棋必须被拒', () => {
+  assert.throws(() => assertRoomModeSync(function (mode) {
+    const target = mode === 'flip' ? 'flip' : 'xiangqi';
+    this.setRequestedMode(target, false);
+    if (target === 'flip' && !this.active) this.switchMode('flip');
+  }), /须切回象棋/);
+});
+okNegative('L3 注入负样本 2 · applyRoomMode 玩法已一致仍重复切必须被拒', () => {
+  assert.throws(() => assertRoomModeSync(function (mode) {
+    const target = mode === 'flip' ? 'flip' : 'xiangqi';
+    this.setRequestedMode(target, false);
+    this.switchMode(target);
+  }), /不得重复切玩法/);
+});
+
 console.log(`── 迷阵终局门禁：正样本 ${pos} / 负样本 ${neg} ──`);

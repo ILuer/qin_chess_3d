@@ -1687,7 +1687,8 @@ function enterFromRoomLink(link: RoomLink): void {
   if (net.session) { net.session.roomId = link.rid; net.session.gameIndex = link.g; }
   net.roomSecret = link.sec;                 // 会话临时密钥（信令帧加密用）
   net.signalUrl = link.sig ?? null;          // 公共信令地址（可选）
-  if (link.mode) flipRuntime?.applyRoomMode(link.mode);  // 房间级玩法契约（缺省象棋）
+  // 🔴 无条件应用房间级玩法契约（缺省象棋）：房主象棋 + 房客陷棋时也必须把房客切回象棋（L3 反馈）
+  flipRuntime?.applyRoomMode(link.mode);
   if (link.nick) hud.setNetNickname(link.nick);
   hud.showToast(plan.toastText, plan.toastKind, plan.life);
   // 有信令地址 → 启动公共信令，SDP 码自动送达，无需手动复制。
