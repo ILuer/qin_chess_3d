@@ -134,6 +134,10 @@ import {
   parseHashRoomLink, planRoomLinkEntry, planScannedTextRoute, scanAttachReject,
   buildRoomLinkPayload, planQuickRoomPanel, shouldApplyPreflightResult
 } from './net/roomEntryPolicy.ts';
+// 页面刷新后房间会话坐标恢复（sessionStorage；刷新保留、关标签清除）
+import {
+  RESUME_STORAGE_KEY, createResumeRecord, planResumeEntry
+} from './net/sessionResume.ts';
 // T-35：大循环纯决策外迁（渲染调用顺序 / markOrder / 看门狗锚点均留在 main.ts）
 import {
   planFrameTiming, shouldSyncChatSeats, shouldDriveChatHandshake,
@@ -1715,8 +1719,31 @@ function currentRoomLink(): RoomLink | null {
  * 🔴 身份不是连接前置：无身份也能进房看棋/走棋，身份异步旁路（聊天需设身份）。
  * link.role 是「生成者期望接收方扮演的角色」：guest=对战、spectator=观战。
  */
-function enterFromRoomLink(link: RoomLink): void {
-  const plan = planRoomLinkEntry(link, net.modeRole);
+function saveResumeRecord(role: RoomLinkRole): void {
+  try {
+    if (!net.roomId || !net.roomSecret) return;
+    const rec = createResumeRecord({
+      rid: net.roomId, sec: net.roomSecret, g: net.matchSession?.gameIndex ?? 1,
+      role, sig: net.signalUrl, mode: flipRuntime?.requestedMode,
+      nick: net.session?.nickname, now: Date.now()
+    });
+    sessionStorage.setItem(RESUME_STORAGE_KEY, JSON.stringify(rec));
+  } catch (e) { /* 隐私模式或存储禁用时静默降级，不影响联机 */ }
+}
+
+function clearResumeRecord(): void {
+  try { sessionStorage.removeItem(RESUME_STORAGE_KEY); } catch (e) { /* 忽略 */ }
+}
+
+function enterFromRoomLink(link: RoomLink, restoredRole?: RoomLinkRole): void {
+  const plan = restoredRole
+    ? {
+        kind: 'enter' as const, role: restoredRole,
+        toastText: `已恢复${restoredRole === 'host' ? '房主' : restoredRole === 'guest' ? '对战' : '观战'}会话`,
+        toastKind: 'info' as const, life: 4,
+        startSignal: !!link.sig, joinReady: !link.sig && restoredRole === 'spectator'
+      }
+    : planRoomLinkEntry(link, net.modeRole);
   if (plan.kind === 'reject-busy') {
     hud.showToast(plan.toastText, 'warn', plan.life);
     return;
@@ -1730,6 +1757,7 @@ function enterFromRoomLink(link: RoomLink): void {
   net.signalUrl = link.sig ?? null;          // 公共信令地址（可选）
   // 🔴 无条件应用房间级玩法契约（缺省象棋）：房主象棋 + 房客陷棋时也必须把房客切回象棋（L3 反馈）
   flipRuntime?.applyRoomMode(link.mode);
+  saveResumeRecord(role);
   if (link.nick) hud.setNetNickname(link.nick);
   hud.showToast(plan.toastText, plan.toastKind, plan.life);
   // 有信令地址 → 启动公共信令，SDP 码自动送达，无需手动复制。
@@ -1860,6 +1888,7 @@ function startSignalTransport(role: RoomLinkRole): void {
           // 实测连上后统一真源：链接 sig == 房主实际所在 broker，再发出的码一定可用。
           if (role === 'host' && live && live !== net.signalUrl) {
             net.signalUrl = live;
+            saveResumeRecord(role);   // 实测 broker 回写后同步刷新恢复凭据，避免刷新后连旧节点
             console.info(`[NET:signal] 实测节点与选定节点不同，链接 sig 更新为：${live}`);
             if (net.roomId && net.roomSecret) showQuickRoomPanel(net.roomShareRole, true); // 按实测节点重出二维码/链接
           }
@@ -3390,6 +3419,7 @@ async function netAcceptJoin(): Promise<void> {
 }
 
 function netLeave(): void {
+  clearResumeRecord();                    // 主动离房清除刷新恢复凭据
   activeBehavior()?.leaveToDefault?.();   // 离场回到默认场景
   netClearUndoPending();
   flipRuntime?.cancelNegotiations();
@@ -3925,6 +3955,14 @@ async function boot(): Promise<void> {
     // 房间链接 / 扫码：点开即进入对应角色（身份异步旁路，不阻塞连接）
     const incomingLink = currentRoomLink();
     if (incomingLink) enterFromRoomLink(incomingLink);
+    else {
+      // 页面刷新恢复：URL hash 已被入房时消费，改从 sessionStorage 恢复房间坐标与本机角色
+      let resumeRaw: unknown = null;
+      try { resumeRaw = JSON.parse(sessionStorage.getItem(RESUME_STORAGE_KEY) || 'null'); } catch (e) { /* 坏数据忽略 */ }
+      const resume = planResumeEntry(resumeRaw, Date.now());
+      if (resume.kind === 'expired') clearResumeRecord();
+      else if (resume.kind === 'resume') enterFromRoomLink(resume.link, resume.role);
+    }
 
     // 调试句柄
     (window as any).__game = {

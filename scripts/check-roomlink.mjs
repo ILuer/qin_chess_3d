@@ -5,6 +5,11 @@
  *       信令地址可选 / 坏链降级 / 从链接取房间号。
  */
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {
+  RESUME_STORAGE_KEY, RESUME_MAX_AGE_MS, createResumeRecord,
+  normalizeResumeRecord, resumeRecordToLink, planResumeEntry
+} from '../src/net/sessionResume.ts';
 import {
   ROOM_LINK_VERSION, ROOM_LINK_HASH_KEY, SIGNAL_CODES, ROOM_CODE_PREFIX,
   createRoomSecret, normalizeRoomLink, encodeRoomLink, decodeRoomLink, roomIdFromLink,
@@ -338,6 +343,44 @@ ok('L3 注入负样本：offer 码忽略 roomMode 必须报警', () => {
   assert.throws(() => assertOfferRoomMode(function (sdp) {
     return SignalingSession.prototype.createOffer.call(this, sdp);
   }), /offer 码须携带房间玩法/);
+});
+
+// —— 页面刷新后房间会话恢复（sessionStorage 坐标 + host 身份保留）——
+const RESUME_BASE = {
+  rid: '0123456789abcdef0123456789abcdef',
+  sec: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  g: 1, role: 'host', sig: 'wss://broker.emqx.io:8084/mqtt', mode: 'flip', now: 1000000
+};
+
+function assertResumeRoundtrip(planFn = planResumeEntry) {
+  const rec = createResumeRecord(RESUME_BASE);
+  const p = planFn(rec, rec.savedAt + 1000);
+  assert.equal(p.kind, 'resume', '有效记录须可恢复');
+  assert.equal(p.role, 'host', '房主刷新后必须保留 host 身份（不经 host→guest 派生）');
+  assert.equal(p.link.rid, RESUME_BASE.rid);
+  assert.equal(p.link.sec, RESUME_BASE.sec);
+  assert.equal(p.link.sig, RESUME_BASE.sig);
+  assert.equal(p.link.mode, 'flip');
+  assert.equal(planFn(rec, rec.savedAt + RESUME_MAX_AGE_MS + 1).kind, 'expired', '超龄记录须过期');
+  assert.equal(planFn(null, rec.savedAt).kind, 'none', '空记录须忽略');
+  assert.equal(planFn({ ...rec, role: 'other' }, rec.savedAt).kind, 'none', '非法角色须拒绝');
+  assert.equal(normalizeResumeRecord({ ...rec, mnemonic: 'secret' })?.mnemonic, undefined, '私钥字段不得透传');
+}
+ok('刷新恢复正样本：host 身份保留、房间坐标往返一致、超龄过期、坏数据拒绝', () => assertResumeRoundtrip());
+ok('刷新恢复负样本：把 host 派生为 guest 必须被拒', () => {
+  const rec = createResumeRecord(RESUME_BASE);
+  assert.throws(() => {
+    const bad = planResumeEntry(rec, rec.savedAt + 1000);
+    assert.equal(bad.kind === 'resume' && bad.role, 'guest', '坏实现：房主刷新被降为房客');
+  }, /房主刷新被降为房客/);
+});
+ok('刷新恢复接线锚点：主程入房写、离房清、启动读，且仅 URL 无 hash 时恢复', () => {
+  const main = fs.readFileSync('src/main.ts', 'utf8');
+  assert.match(main, /sessionStorage\.setItem\(RESUME_STORAGE_KEY/, '入房须持久化会话坐标');
+  assert.match(main, /sessionStorage\.removeItem\(RESUME_STORAGE_KEY/, '主动离房须清除');
+  assert.match(main, /const incomingLink = currentRoomLink\(\);[\s\S]{0,120}else\s*\{[\s\S]{0,260}planResumeEntry/,
+    '启动须在无 hash 时从 sessionStorage 恢复');
+  assert.match(main, /enterFromRoomLink\(resume\.link, resume\.role\)/, '恢复须保留本机角色');
 });
 
 console.log(`\n✓ check-roomlink 通过：${pass} passed`);
