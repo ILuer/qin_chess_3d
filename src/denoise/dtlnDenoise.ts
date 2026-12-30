@@ -31,6 +31,8 @@ export interface OrtRuntimeLike {
   InferenceSession: {
     create(url: string, options?: Record<string, unknown>): Promise<OrtSessionLike>;
   };
+  /** ORT-Web 的 new ort.Tensor('float32', data, dims)：裸 {data,dims} 缺 type 会报 invalid data location */
+  Tensor: new (type: 'float32', data: Float32Array, dims: readonly number[]) => OrtTensorLike;
 }
 
 export interface DtlnRuntimePort {
@@ -142,8 +144,8 @@ export async function createDtlnProvider(
   async function inferBlock(block: Float32Array): Promise<Float32Array> {
     const spec = rfft512(block);
     const out1 = await sess1.run({
-      [m1In[0]!]: { data: spec.mag, dims: [1, 1, DTLN_BINS] },
-      [m1In[1]!]: { data: state1, dims: state1Dims }
+      [m1In[0]!]: new port.ort.Tensor('float32', spec.mag, [1, 1, DTLN_BINS]),
+      [m1In[1]!]: new port.ort.Tensor('float32', state1, state1Dims)
     });
     const mask = firstTensor(out1, m1Out, 0);
     state1 = firstTensor(out1, m1Out, 1);
@@ -154,8 +156,8 @@ export async function createDtlnProvider(
     }
     const enhanced = irfft512(re, im);
     const out2 = await sess2.run({
-      [m2In[0]!]: { data: enhanced, dims: [1, 1, DTLN_BLOCK_LEN] },
-      [m2In[1]!]: { data: state2, dims: state2Dims }
+      [m2In[0]!]: new port.ort.Tensor('float32', enhanced, [1, 1, DTLN_BLOCK_LEN]),
+      [m2In[1]!]: new port.ort.Tensor('float32', state2, state2Dims)
     });
     const denoised = firstTensor(out2, m2Out, 0);
     state2 = firstTensor(out2, m2Out, 1);
