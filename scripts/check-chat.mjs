@@ -5,6 +5,8 @@
  *       E2EE 会话往返 / SAS 一致 / 篡改密文拒绝 / MITM 换公钥 SAS 不同。
  */
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   encodeChatWire, decodeChatWire, sanitizeChat, canChat, chatDisabledReason,
   ChatStore, CHAT_MAX_TEXT, CHAT_QUICK_PHRASES, CHAT_STORE_LIMIT, CHAT_STORE_KEY
@@ -1134,7 +1136,6 @@ function t38Harness(over = {}) {
     voiceKeyOf: (m) => `${m.uidShort || ''}:${typeof m.seq === 'number' ? m.seq : ''}`,
     playVoice: (m) => { rec.plays.push(m); },
     highlightChatRecord: (uidShort, seq) => { rec.highlights.push([uidShort, seq]); },
-    isMobileLayout: () => rec.mobile,
     getViewportWidth: () => rec.width,
     prefersReducedMotion: () => rec.reducedMotion,
     ...(over.deps || {})
@@ -1489,6 +1490,26 @@ ok('T-38 注入式负样本 7 · 旧「淘汰前 childElementCount % laneMod」�
   const bad = { viewportWidth: 1280, activeCount: 30, laneLastEnteredAt: [30, 27, 28, 29] };
   const badLane = bad.activeCount % 4;   // 注入旧缺陷：恒 0（而真 LRU 应选 1 轨）
   assert.throws(() => assert.equal(badLane, planDanmakuPlacement(bad).lane, '坏实现：达上限后全堆 0 轨'));
+});
+
+function assertBreakpointConsistency(policySrc = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/chat/danmakuPolicy.ts'), 'utf8')) {
+  const dom = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/dom.ts'), 'utf8');
+  const css = fs.readFileSync(path.resolve(process.cwd(), 'styles/main.css'), 'utf8');
+  const domMobile = Number(dom.match(/\(max-width:\s*(\d+)px\)/)?.[1]);
+  const policyMobile = Number(policySrc.match(/DANMAKU_MOBILE_MAX\s*=\s*(\d+)/)?.[1]);
+  const policyTablet = Number(policySrc.match(/DANMAKU_TABLET_MAX\s*=\s*(\d+)/)?.[1]);
+  assert.equal(policyMobile, domMobile, '弹幕移动端断点须与 dom.ts 移动端断点一致');
+  assert.ok(css.includes(`@media (max-width: ${policyMobile}px)`), '弹幕移动端断点须与 CSS 一致');
+  assert.ok(css.includes(`@media (max-width: ${policyTablet}px)`), '弹幕平板断点须与 CSS 一致');
+}
+
+ok('T-38 正样本 8 · 断点单一真源一致性：policy / dom.ts / CSS 三处不漂移（零运行耦合）', () => {
+  assertBreakpointConsistency();
+});
+
+ok('T-38 注入式负样本 8 · 弹幕策略断点与 dom.ts/CSS 漂移必须被拒', () => {
+  const policy = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/chat/danmakuPolicy.ts'), 'utf8');
+  assert.throws(() => assertBreakpointConsistency(policy.replace('DANMAKU_MOBILE_MAX = 768', 'DANMAKU_MOBILE_MAX = 800')), /dom\.ts 移动端断点一致/);
 });
 
 console.log(`\nCHAT: ${pass} passed`);

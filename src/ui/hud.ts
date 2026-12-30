@@ -503,7 +503,6 @@ export class HUD {
       voiceKeyOf: (m) => this.voiceKeyOf(m),
       playVoice: (m) => this.playVoice(m),
       highlightChatRecord: (uidShort, seq) => this.highlightChatRecord(uidShort, seq),
-      isMobileLayout: () => this.isMobileLayout(),
       getViewportWidth: () => window.innerWidth || 0,
       prefersReducedMotion: () => prefersReducedMotion()
     });

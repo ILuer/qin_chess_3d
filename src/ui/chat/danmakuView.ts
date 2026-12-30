@@ -29,7 +29,6 @@ export interface DanmakuViewDeps {
   voiceKeyOf(m: { uidShort?: string; seq?: number }): string;
   playVoice(m: { uidShort?: string; seq?: number; voiceData?: string }): void | Promise<void>;
   highlightChatRecord(uidShort: string, seq: number | null): void;
-  isMobileLayout(): boolean;
   getViewportWidth(): number;
   prefersReducedMotion(): boolean;
 }
