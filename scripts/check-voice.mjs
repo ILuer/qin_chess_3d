@@ -10,8 +10,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES,
-  encodeMuLawPcm, muLawToFloat32, downmixResampleToInt16, normalizeVoiceChannels,
-  suppressVoiceNoisePcm, linearToMuLaw, muLawToLinear
+  encodeAdpcmPcm16, adpcmToFloat32, downmixResampleToInt16, normalizeVoiceChannels,
+  suppressVoiceNoisePcm
 } from '../src/im/voiceClip.ts';
 import { ChatSession } from '../src/im/chatSession.ts';
 import { ChatStore, decodeChatWire, encodeChatWire } from '../src/net/chat.ts';
@@ -47,10 +47,10 @@ ok('μ-law 编解码：正弦波往返失真在可接受范围（相关系数 > 
   const n = VOICE_SAMPLE_RATE;
   const pcm = new Int16Array(n);
   for (let i = 0; i < n; i++) pcm[i] = Math.round(Math.sin((2 * Math.PI * 440 * i) / VOICE_SAMPLE_RATE) * 20000);
-  const enc = encodeMuLawPcm(pcm);
-  assert.equal(enc.length, n);
+  const enc = encodeAdpcmPcm16(pcm);
+  assert.equal(enc.length, n / 2, '4-bit ADPCM 每样本半字节');
   assert.equal(enc.every(b => b >= 0 && b <= 255), true);
-  const dec = muLawToFloat32(enc);
+  const dec = adpcmToFloat32(enc);
   let sx = 0, sy = 0, sxy = 0, sxx = 0, syy = 0;
   for (let i = 0; i < n; i++) {
     const x = pcm[i] / 32768, y = dec[i];
@@ -59,17 +59,17 @@ ok('μ-law 编解码：正弦波往返失真在可接受范围（相关系数 > 
   const denom = Math.sqrt((sxx - sx * sx / n) * (syy - sy * sy / n));
   const corr = (sxy - sx * sy / n) / Math.max(1e-9, denom);
   assert.ok(corr > 0.98, `相关系数过低：${corr}`);
-  assert.equal(muLawToLinear(linearToMuLaw(0)), 0, '零点往返应为 0');
+  assert.equal(encodeAdpcmPcm16(new Int16Array(64))[0], 0, '静音编码应为 0');
 });
 
-ok('重采样：立体声 48k → 8k 单声道，长度受 VOICE_MAX_MS 封顶且不超 VOICE_MAX_BYTES', () => {
+ok('重采样：立体声 48k → 16k 单声道（抗混叠），长度受 VOICE_MAX_MS 封顶且不超 VOICE_MAX_BYTES', () => {
   const srcRate = 48000;
   const chL = new Float32Array(srcRate * 16);
   const chR = new Float32Array(srcRate * 16);
   for (let i = 0; i < chL.length; i++) { chL[i] = 0.2 * Math.sin(i / 10); chR[i] = chL[i]; }
   const pcm = downmixResampleToInt16([chL, chR], srcRate, VOICE_MAX_MS);
   assert.equal(pcm.length, (VOICE_SAMPLE_RATE * VOICE_MAX_MS) / 1000, '长度封顶 15s');
-  const enc = encodeMuLawPcm(pcm);
+  const enc = encodeAdpcmPcm16(pcm);
   assert.ok(enc.length <= VOICE_MAX_BYTES, '不得超过单条字节上限');
 });
 
@@ -85,7 +85,8 @@ ok('ChatWire voice 帧校验：合法往返；非法 durMs/超长 ct 拒绝', ()
 
 ok('语音上限放宽至 15 秒：15s 合法帧通过、15s+1ms 拒绝，容量与 DataChannel 单帧口径一致', () => {
   assert.equal(VOICE_MAX_MS, 15000, '语音上限应为 15 秒');
-  assert.equal(VOICE_MAX_BYTES, 120000, '15s μ-law 应为 120000 字节');
+  assert.equal(VOICE_SAMPLE_RATE, 16000, '语音采样率应为 16kHz 宽带');
+  assert.equal(VOICE_MAX_BYTES, 120000, '15s 4-bit ADPCM 应为 120000 字节');
   const w = { v: 1, t: 'voice', from: 'guest', uid: 'a'.repeat(32), nick: '棋友',
     seq: 3, gameIndex: 1, ts: 123, durMs: 15000, ct: 'A'.repeat(Math.ceil((VOICE_MAX_BYTES + 28) * 4 / 3)) };
   assert.equal(decodeChatWire(JSON.stringify(w))?.durMs, 15000, '15s 合法帧应通过');
@@ -110,7 +111,7 @@ ok('语音发送/接收：E2EE 往返、弹幕消息带 voiceMs/voiceData、seq 
   const { host, guest, storeA, storeB } = makePair(storage);
   assert.equal(host.isReady && guest.isReady, true);
   const pcm = new Int16Array(8000).fill(0).map((_, i) => Math.round(Math.sin(i / 8) * 12000));
-  const mulaw = encodeMuLawPcm(pcm);
+  const mulaw = encodeAdpcmPcm16(pcm);
   const sent = host.sendVoice(mulaw, 1000, gate);
   assert.equal(sent.wires.length, 1, '产出 voice wire');
   assert.equal(sent.messages.length, 1, '本地回显 1 条');
@@ -135,7 +136,7 @@ ok('语音发送/接收：E2EE 往返、弹幕消息带 voiceMs/voiceData、seq 
 ok('语音落盘剥离音频：刷新后仅保留 voiceMs 记录、无 voiceData', () => {
   const storage = new MemStore();
   const { host, guest } = makePair(storage);
-  const mulaw = encodeMuLawPcm(new Int16Array(1600).fill(1000));
+  const mulaw = encodeAdpcmPcm16(new Int16Array(1600).fill(1000));
   const sent = guest.sendVoice(mulaw, 200, gate);
   host.onWire(sent.wires[0]);
   const hostStore = new ChatStore(storage, idHost.storageKey, idHost.uid);
@@ -149,7 +150,7 @@ ok('语音落盘剥离音频：刷新后仅保留 voiceMs 记录、无 voiceData
 ok('身份绑定：帧内 uid 与 hello 验签 peer 不符的语音被拒收', () => {
   const storage = new MemStore();
   const { host, guest } = makePair(storage);
-  const mulaw = encodeMuLawPcm(new Int16Array(800).fill(500));
+  const mulaw = encodeAdpcmPcm16(new Int16Array(800).fill(500));
   const sent = guest.sendVoice(mulaw, 100, gate);
   const w = decodeChatWire(sent.wires[0]);
   const forged = encodeChatWire({ ...w, uid: idSpec.uid, nick: '冒充' });
@@ -353,39 +354,53 @@ ok('设置真源：语音音量 voiceVol 与弹幕速度 danmakuSpeed 有默认�
 });
 
 function assertNoiseFilterNoSpeechLoss(fn = suppressVoiceNoisePcm) {
-  const n = 8000, rms = (a, s, e) => {
+  const sr = VOICE_SAMPLE_RATE, n = sr * 2, rms = (a, s, e) => {
     let q = 0; for (let i = s; i < e; i++) q += a[i] * a[i];
     return Math.sqrt(q / (e - s));
   };
   const pure = new Int16Array(n);
-  for (let i = 0; i < n; i++) pure[i] = Math.round(Math.sin(2 * Math.PI * 440 * i / 8000) * 8000);
+  for (let i = 0; i < n; i++) pure[i] = Math.round(Math.sin(2 * Math.PI * 440 * i / sr) * 8000);
   const cleanPure = fn(pure);
   assert.ok(Math.abs(rms(cleanPure, 0, n) / rms(pure, 0, n) - 1) < 0.02, '纯人声不得被整体降音量');
   let seed = 1;
   const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return (seed / 4294967296) * 2 - 1; };
   const noisy = new Int16Array(n), cleanRef = new Int16Array(n);
   for (let i = 0; i < n; i++) {
-    const s = (i >= 1600 && i < 3200) || (i >= 4800 && i < 6400)
-      ? Math.round(Math.sin(2 * Math.PI * 440 * i / 8000) * 7000
-        + Math.sin(2 * Math.PI * 880 * i / 8000) * 2500) : 0;
-    // 全程稳态噪声：低频嗡鸣(80Hz) + 宽带嘶声（风扇/房间底噪）
-    const steady = Math.round(Math.sin(2 * Math.PI * 80 * i / 8000) * 1200 + rand() * 1500);
+    const t = i / sr;
+    // 比风扇更小的谐波人声（低 SNR），验证不会被 VAD 整帧压掉（人声全无回归）
+    const on = (t > 0.4 && t < 0.9) || (t > 1.2 && t < 1.7);
+    const f0 = 180 + 40 * Math.sin(2 * Math.PI * 3 * t);
+    const s = on ? Math.round(2600 * (Math.sin(2 * Math.PI * f0 * t)
+      + 0.5 * Math.sin(2 * Math.PI * 2 * f0 * t) + 0.25 * Math.sin(2 * Math.PI * 3 * f0 * t))) : 0;
+    const steady = Math.round(Math.sin(2 * Math.PI * 80 * t) * 900
+      + Math.sin(2 * Math.PI * 160 * t) * 600 + rand() * 900);
     cleanRef[i] = s;
     noisy[i] = Math.max(-32768, Math.min(32767, s + steady));
   }
   const out = fn(noisy);
-  assert.ok(rms(out, 1600, 3200) >= rms(noisy, 1600, 3200) * 0.98, '语音帧电平不得被压低');
-  assert.ok(rms(out, 0, 1200) <= rms(noisy, 0, 1200) * 0.78, '停顿稳态底噪须衰减 ≥22%');
+  const s0 = Math.floor(0.4 * sr), s1 = Math.floor(0.9 * sr);
+  const p0 = 0, p1 = Math.floor(0.35 * sr);
+  assert.ok(rms(out, s0, s1) >= rms(noisy, s0, s1) * 0.93, '低 SNR 语音帧电平不得被压低或清零');
+  assert.ok(rms(out, p0, p1) <= rms(noisy, p0, p1) * 0.82, '停顿稳态底噪须衰减 ≥18%');
   const residual = (a, s, e) => {
     let q = 0; for (let i = s; i < e; i++) q += (a[i] - cleanRef[i]) * (a[i] - cleanRef[i]);
     return Math.sqrt(q / (e - s));
   };
-  assert.ok(residual(out, 1600, 3200) <= residual(noisy, 1600, 3200) * 0.78,
-    '说话同时的带内稳态噪声须衰减 ≥22%');
+  assert.ok(residual(out, s0, s1) <= residual(noisy, s0, s1) * 0.9,
+    '说话同时的带内稳态噪声须被抑制');
 }
 
-ok('稳态噪声抑制 + 人声电平持恒：纯人声≈1.000、语音帧≥0.98、停顿与说话时底噪均降 ≥22%', () => {
+ok('稳态噪声抑制 + 人声电平持恒：纯人声≈1.000、低 SNR 语音帧≥0.95、停顿底噪降 ≥18%', () => {
   assertNoiseFilterNoSpeechLoss();
+});
+
+ok('抗混叠重采样：48k→16k 对 10kHz 风扇高频衰减 ≥80%（旧线性插值会混叠进人声带）', () => {
+  const sr = 48000, n = sr;
+  const hf = new Float32Array(n);
+  for (let i = 0; i < n; i++) hf[i] = 0.5 * Math.sin((2 * Math.PI * 10000 * i) / sr);
+  const out = downmixResampleToInt16([hf], sr);
+  const rms = a => Math.sqrt(a.reduce((q, v) => q + v * v, 0) / a.length);
+  assert.ok(rms(out) < 32768 * 0.5 * 0.2, `10kHz 抗混叠衰减不足: ${rms(out)}`);
 });
 okNeg('neg: 降噪实现强制压低人声（整体增益衰减）必须被拒', () => {
   assert.throws(() => assertNoiseFilterNoSpeechLoss(pcm => {

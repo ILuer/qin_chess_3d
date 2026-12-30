@@ -52,6 +52,8 @@ export interface VaultRecord {
   nonce: string;       // base64url，12B：AES-GCM nonce
   ct: string;          // base64url：AES-GCM(助记词 UTF-8)
   credId?: string;     // base64url：PRF 模式的 WebAuthn credential id
+  /** PIN 备份：PRF 凭据失效/换浏览器_profile 时可用 PIN 解锁，避免被 12 词恢复码卡死 */
+  pinBackup?: { nonce: string; ct: string };
   createdAt: number;
 }
 
@@ -110,7 +112,8 @@ function realWebAuthnPort(): WebAuthnPort {
             challenge: random(32),
             rp: { name: '象棋 3D · 本机身份', id: (globalThis.location?.hostname || undefined) as string | undefined },
             user: { id: random(16), name: 'qin-local-identity', displayName: '本机身份' },
-            pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+            // ES256 + RS256：Chromium 要求至少包含默认算法之一，避免注册兼容性告警
+            pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
             authenticatorSelection: {
               authenticatorAttachment: 'platform',
               userVerification: 'required',
@@ -246,10 +249,17 @@ export function decodeVault(text: string | null): VaultRecord | null {
   if (typeof r.uidShort !== 'string' || typeof r.salt !== 'string' ||
       typeof r.nonce !== 'string' || typeof r.ct !== 'string') return null;
   if (r.credId !== undefined && typeof r.credId !== 'string') return null;
+  let pinBackup: { nonce: string; ct: string } | undefined;
+  if (r.pinBackup !== undefined) {
+    const pb = r.pinBackup as Record<string, unknown>;
+    if (!pb || typeof pb.nonce !== 'string' || typeof pb.ct !== 'string') return null;
+    pinBackup = { nonce: pb.nonce, ct: pb.ct };
+  }
   return {
     v: VAULT_VERSION, kdf: r.kdf, uid: r.uid, uidShort: r.uidShort.slice(0, 8),
     salt: r.salt, nonce: r.nonce, ct: r.ct,
     ...(typeof r.credId === 'string' ? { credId: r.credId } : {}),
+    ...(pinBackup ? { pinBackup } : {}),
     createdAt: Number.isFinite(r.createdAt) ? r.createdAt as number : 0
   };
 }
@@ -307,6 +317,15 @@ export async function createIdentityVault(
       const record = sealVault(mnemonic, kek, {
         uid: meta.uid, uidShort: meta.uidShort, kdf: 'prf', credId: material.credId, salt
       }, rnd);
+      // 有 PIN 时同时封一份 PIN 备份：PRF 凭据失效时仍可用 PIN 解锁，不被 12 词恢复码卡死
+      if (isValidPin(opts.pin)) {
+        const pinNonce = randomBytes(NONCE_BYTES, rnd);
+        const pinKek = derivePinKek(opts.pin, salt);
+        record.pinBackup = {
+          nonce: bytesToBase64Url(pinNonce),
+          ct: bytesToBase64Url(gcm(pinKek, pinNonce).encrypt(utf8Encode(normalizeMnemonic(mnemonic))))
+        };
+      }
       saveVault(opts.storage, record);
       return { record, kdf: 'prf', downgraded: false };
     }
@@ -333,8 +352,16 @@ export async function unlockIdentityVault(
     if (!credId) throw new Error('保险箱缺少凭据，请用恢复码重新绑定');
     const port = opts.port || realWebAuthnPort();
     const prf = await port.get(credId, salt);
-    if (!prf) throw new Error('生物识别未完成或凭据已失效，请用恢复码重新绑定');
-    return { mnemonic: openVault(record, derivePrfKek(prf)), record };
+    if (prf) return { mnemonic: openVault(record, derivePrfKek(prf)), record };
+    // PRF 凭据失效 → 自动降级到创建时封存的 PIN 备份（若有）
+    if (record.pinBackup && isValidPin(opts.pin)) {
+      const kek = derivePinKek(opts.pin, salt);
+      const mnemonic = openVault({
+        ...record, nonce: record.pinBackup.nonce, ct: record.pinBackup.ct
+      }, kek);
+      return { mnemonic, record };
+    }
+    throw new Error('生物识别未完成或凭据已失效，请用 PIN 或恢复码重新绑定');
   }
   const kek = derivePinKek(opts.pin, salt);
   return { mnemonic: openVault(record, kek), record };

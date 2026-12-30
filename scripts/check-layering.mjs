@@ -409,9 +409,9 @@ ok('归位核对：src/im/ 七文件与 core/voiceLimits.ts 存在，七个旧�
   for (const p of [...IM_FILES, VL]) assert.ok(rels.has(p), `缺少归位文件 ${p}`);
   for (const p of IM_OLD) assert.equal(rels.has(p), false, `旧路径仍存在 ${p}`);
   const byRel = new Map(real.map((f) => [f.rel, f.text]));
-  assert.match(byRel.get(VL), /export const VOICE_SAMPLE_RATE = 8000;/);
+  assert.match(byRel.get(VL), /export const VOICE_SAMPLE_RATE = 16000;/);
   assert.match(byRel.get(VL), /export const VOICE_MAX_MS = 15000;/);
-  assert.match(byRel.get(VL), /export const VOICE_MAX_BYTES = \(VOICE_SAMPLE_RATE \* VOICE_MAX_MS\) \/ 1000; \/\/ 120000/);
+  assert.match(byRel.get(VL), /VOICE_MAX_BYTES = \(VOICE_SAMPLE_RATE \* VOICE_MAX_MS\) \/ 1000 \/ 2; \/\/ 120000/);
   assert.match(byRel.get('src/im/voiceClip.ts'), /import \{ VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES \} from '\.\.\/core\/voiceLimits\.ts';/);
   assert.match(byRel.get('src/im/voiceClip.ts'), /export \{ VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES \};/);
   assert.match(byRel.get('src/net/chat.ts'), /from '\.\.\/core\/voiceLimits\.ts'/);

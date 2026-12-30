@@ -655,4 +655,46 @@ ok('T-40 注入式负样本 6 · 坏策略 getVaultState（恒 PIN）被 prf 生
   );
 });
 
+await okAsync('PRF 凭据失效时自动降级 PIN 备份（双 KDF，解锁不再被 12 词恢复码卡死）', async () => {
+  const mnemonic = generateMnemonic();
+  const keys = deriveIdentity(mnemonic);
+  const storage = memStorage();
+  const salt = new Uint8Array(32).fill(7);
+  const prf = new Uint8Array(32).fill(9);
+  const port = {
+    available: async () => true,
+    create: async () => ({ credId: new Uint8Array([1, 2, 3]), prf }),
+    get: async () => null       // 模拟生物识别凭据失效 / 换 profile
+  };
+  const created = await createIdentityVault(mnemonic,
+    { uid: keys.uid, uidShort: keys.uidShort },
+    { storage, preferBiometric: true, pin: '12345678', port });
+  assert.equal(created.kdf, 'prf');
+  assert.ok(created.record.pinBackup && created.record.pinBackup.ct, 'PRF 创建时须同时封存 PIN 备份');
+  // 落盘往返须保留 pinBackup
+  const reloaded = decodeVault(storage.getItem(VAULT_STORAGE_KEY));
+  assert.ok(reloaded.pinBackup, 'decodeVault 须保留 PIN 备份');
+  const unlocked = await unlockIdentityVault(storage, { pin: '12345678', port });
+  assert.equal(unlocked.mnemonic, normalizeMnemonic(mnemonic), 'PRF 失效后须用 PIN 备份解锁');
+});
+
+await okAsync('PRF 失效且无 PIN 备份时明确报错；错 PIN 不得解开', async () => {
+  const mnemonic = generateMnemonic();
+  const keys = deriveIdentity(mnemonic);
+  const storage = memStorage();
+  const port = {
+    available: async () => true,
+    create: async () => ({ credId: new Uint8Array([4, 5]), prf: new Uint8Array(32).fill(3) }),
+    get: async () => null
+  };
+  await createIdentityVault(mnemonic, { uid: keys.uid, uidShort: keys.uidShort },
+    { storage, preferBiometric: true, port });
+  await assert.rejects(() => unlockIdentityVault(storage, { pin: '12345678', port }), /PIN 或恢复码/);
+  // 有备份但错 PIN 必须拒绝
+  const storage2 = memStorage();
+  await createIdentityVault(mnemonic, { uid: keys.uid, uidShort: keys.uidShort },
+    { storage: storage2, preferBiometric: true, pin: '12345678', port });
+  await assert.rejects(() => unlockIdentityVault(storage2, { pin: 'wrongpin', port }), /PIN 或恢复码|密钥错误/);
+});
+
 console.log(`\n✓ check-identityvault 通过：${pass} passed`);

@@ -5,7 +5,7 @@
  * voiceVol 经 GainNode 控制。播放状态通过 onSpeakingChange 回调外抛，不反向依赖弹幕视图。
  */
 import { base64UrlToBytes } from '../../net/bin.ts';
-import { muLawToFloat32 } from '../../im/voiceClip.ts';
+import { adpcmToFloat32 } from '../../im/voiceClip.ts';
 import { VOICE_SAMPLE_RATE } from '../../core/voiceLimits.ts';
 
 export interface VoiceMessageRef {
@@ -71,7 +71,7 @@ export function createVoicePlayer(deps: VoicePlayerDeps): VoicePlayer {
     }
     try {
       const bytes = base64UrlToBytes(m.voiceData);
-      const samples = muLawToFloat32(bytes);
+      const samples = adpcmToFloat32(bytes);
       const buf = ac.createBuffer(1, Math.max(1, samples.length), VOICE_SAMPLE_RATE);
       buf.copyToChannel(samples as unknown as Float32Array<ArrayBuffer>, 0);
       const src = ac.createBufferSource();

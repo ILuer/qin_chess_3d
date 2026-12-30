@@ -7,7 +7,7 @@
 import { base64UrlToBytes } from '../../net/bin.ts';
 import {
   VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES,
-  downmixResampleToInt16, encodeMuLawPcm, muLawToFloat32, normalizeVoiceChannels,
+  downmixResampleToInt16, encodeAdpcmPcm16, adpcmToFloat32, normalizeVoiceChannels,
   suppressVoiceNoisePcm
 } from '../../im/voiceClip.ts';
 import {
@@ -15,7 +15,7 @@ import {
   markVoiceCancel, consumeVoiceDiscard, type VoiceCancelState
 } from '../voiceUiPolicy.ts';
 
-export { VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES, muLawToFloat32 };
+export { VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES, adpcmToFloat32 };
 
 export interface VoiceRecorderDeps {
   toast(msg: string, type?: string, life?: number): void;
@@ -94,9 +94,9 @@ export function createVoiceRecorder(deps: VoiceRecorderDeps): VoiceRecorder {
       if (!pcm.length) { deps.toast('录音为空，请重试', 'warn', 2.0); return; }
       // 本地频谱减：只削噪声分量，不强制压低人声电平（浏览器 NS/AGC/EC 均已关闭）
       const clean = suppressVoiceNoisePcm(pcm, VOICE_SAMPLE_RATE);
-      const mulaw = encodeMuLawPcm(clean);
+      const adpcm = encodeAdpcmPcm16(clean);
       const durMs = Math.max(1, Math.min(VOICE_MAX_MS, Math.round((pcm.length / VOICE_SAMPLE_RATE) * 1000)));
-      deps.onSend(mulaw, durMs);
+      deps.onSend(adpcm, durMs);
     } catch (e) {
       deps.toast('语音处理失败，请重试', 'warn', 2.4);
     }
