@@ -9,6 +9,8 @@
  *            源码接线组导出/注入断言（2026-12-29/T-G03b）：
  *            main/RT/CONSTANTS/INPUT/EFFECTS/SCENE 窄锚点迁至纯策略 + 坏依赖注入；
  *            G-07/G-08 转场字面与 G-12 DOM/井盖/演出/AI 契约文本按理由保留。
+ *            C4：真实 FlipRuntime 单 bundle 导入取代源码抠体受控执行外壳，
+ *            判据与被测对象同源同实例（run-esbuild.mjs 单图打包 + DOM/hooks 桩全留门禁）。
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -69,6 +71,11 @@ import {
   SHADOW_LIGHT_KEYS, planShadowInit, applyShadowRecovery, planShadowsEnabled, applyShadowsEnabled
 } from '../src/render/shadowRecoveryPolicy.ts';
 import { createFlipChain, chainTipHex, hexToBytes, ChainVerifier } from '../src/net/flipChain.ts';
+// C4：真实 FlipRuntime 与上述全部纯模块由 run-esbuild.mjs 打进同一 ESM 图（单一实例，零副本）
+import { FlipRuntime } from '../src/flipRuntime.ts';
+import { flipToWorld } from '../src/core/flip/constants.ts';
+import { computePreMoveHash } from '../src/core/flip/moveHash.ts';
+import { decodeFlipWire } from '../src/net/flipWire.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = [path.resolve(here, '..'), process.cwd()]
@@ -699,7 +706,7 @@ function assertSwitchResets(rt, main, anim) {
   assertModeSwitchPolicy();
   assertSwitchModePlan();
   assertStuckTransitionRecovery();
-  assertInitUINoButtonBinding(rt);
+  assertInitUINoButtonBinding();
   // G-07/G-08 共用转场字面锚点：保留原字面，行为判据见上述纯策略与 G-07/G-08
   const sw = fnBody(rt, 'switchMode');
   check(sw.includes("this.hooks.resetSharedStage('mode-switch'")
@@ -715,7 +722,7 @@ function assertSwitchResets(rt, main, anim) {
 /** ⑨ 全面沿用象棋动作演出 + 4×8 坐标映射 + 井盖几何共享（性能；G-03b 接线 spy） */
 function assertCombatReuse(rt, main, silo, moveAction, captureAction) {
   assertFlipSelectionWiring();
-  assertCommitMoveWiring(null, rt);
+  assertCommitMoveWiring();
   assertCombatDelegation();
   assertEnterFlipWiring();
   assertCoordAndPickPolicies();
@@ -780,11 +787,91 @@ function assertHudRuleAndStates(hudCls = HUD, flipRules = FLIP_RULE_CHEATSHEET, 
     '陷棋规则须含帅/将 8 邻吃子，且炮吃子与车区分');
 }
 
-/** 用受控外壳执行 RT 方法体做接线 spy（G-03c：不引入 three 依赖，不扫描 DOM 文案） */
-function runRtMethod(rt, name, self, env = {}) {
-  const body = fnBody(rt, name).replace(/^[^{]*\{/, '').replace(/\}\s*$/, '')
-    .replace(/:\s*string\b/g, '').replace(/gate\.reason!/g, 'gate.reason');
-  return new Function(...Object.keys(env), body).apply(self, Object.values(env));
+/**
+ * C4：真实 FlipRuntime 实例化桩（零运行时代码改动；DOM 与 hooks 全留门禁内）
+ * 与门禁所有 .ts 导入同属 run-esbuild.mjs 单次 esbuild 图，模块实例严格同源。
+ */
+function withRealRuntime(calls, hookOverrides, fn) {
+  const hadDoc = Object.prototype.hasOwnProperty.call(globalThis, 'document');
+  const prev = globalThis.document;
+  const bound = [];
+  const els = new Map();
+  const getEl = id => {
+    if (!els.has(id)) {
+      const classes = new Set();
+      els.set(id, {
+        id, textContent: '', hidden: true, style: {}, attrs: {},
+        classList: { add: k => classes.add(k), remove: k => classes.delete(k), contains: k => classes.has(k) },
+        setAttribute(k, v) { this.attrs[k] = v; },
+        addEventListener: (ev, handler) => bound.push([id, ev, handler])
+      });
+    }
+    return els.get(id);
+  };
+  globalThis.document = { getElementById: getEl, querySelector: () => null };
+  let rt = null;
+  try {
+    rt = new FlipRuntime({ ...makeRtSpyHooks(calls), ...hookOverrides });
+    return fn({ rt, els, bound, getEl });
+  } finally {
+    rt?.consentDialog?.clearTimer();   // 清协商等待 interval，避免 Node 进程挂起
+    if (hadDoc) globalThis.document = prev;
+    else delete globalThis.document;
+  }
+}
+
+function makeRtSpyHooks(calls) {
+  const net = {
+    ready: true, halted: false, disconnected: false, peer: { isOpen: true },
+    undoPending: false, modeRole: 'host', matchSession: { gameIndex: 1 }
+  };
+  return {
+    getHud: () => ({
+      renderFlipStates: view => calls.push(['renderFlipStates', view]),
+      setRuleMode: mode => calls.push(['setRuleMode', mode]),
+      hideGameOver() {}, syncAll() {},
+      showToast: (m, t, l) => calls.push(['toast', m, t, l])
+    }),
+    getEffects: () => ({
+      clearAllHints: () => calls.push(['clearSelection']),
+      showLastMoveMarker() {},
+      setHintLayer: (lift, order) => calls.push(['setHintLayer', lift, order])
+    }),
+    getInput: () => ({ setEnabled() {}, reset() {} }),
+    getSceneSys: () => null,
+    getNet: () => net,
+    getNetModeRole: () => 'host',
+    getMySeat: () => 'host',
+    isNetGameInProgress: () => false,
+    sendPeer: text => calls.push(['sendPeer', decodeFlipWire(text)]),
+    fanoutSpectators: text => calls.push(['fanoutSpectators', decodeFlipWire(text)]),
+    playCombatMove: (m, mesh, victim, finish) => {
+      calls.push(['playCombatMove', m, mesh, victim]);
+      finish();
+    },
+    onGameReset: () => calls.push(['onGameReset'])
+  };
+}
+
+/** C4 实例一致性自检：真实 FlipRuntime 变更的可变状态必须落到门禁直接 import 的同一模块实例 */
+function assertSharedModuleInstance() {
+  const expected = flipToWorld(2, 3);
+  const calls = [];
+  try {
+    withRealRuntime(calls, { getSceneSys: () => null }, ({ rt }) => {
+      // enterFlipState → 真实 applyEnterFlipWiring → 真实 setCoordMapper(flipToWorld)
+      rt.enterFlipState();
+      const actual = cellWorld(2, 3);
+      check(actual.x === expected.x && actual.z === expected.z
+        && rt.active === true && rt.state !== null
+        && calls.some(c => c[0] === 'setRuleMode' && c[1] === 'flip')
+        && calls.some(c => c[0] === 'setHintLayer' && c[1] === 0.068 && c[2] === 4),
+        'C4 真实 FlipRuntime 必须与门禁共享同一份 constants 模块实例（_coordMapper 不可漂移）');
+    });
+  } finally { setCoordMapper(); }
+  const restored = cellWorld(2, 3);
+  check(restored.x !== expected.x || restored.z !== expected.z,
+    'C4 共享坐标映射须可恢复默认 9×10');
 }
 
 /** G-03b：切玩法接线组纯决策（自愈 / 防重入 / 同玩法重开 / 坐标与提示层 / 规则） */
@@ -880,47 +967,36 @@ function assertCommitPreHash(badDeps = null, impl = planCommitPreHash) {
     'preHash 必须通过 sendFlipMove 发出，且远端帧不得回发');
 }
 
-/** G-03b：RT.commitMove 接线 spy（playCombatMove 缺席必须被拒） */
-function assertCommitMoveWiring(playImpl = null, rt = RT) {
+/** G-03b + C4：真实 FlipRuntime.commitMove 接线 spy（playCombatMove 缺席必须被拒） */
+function assertCommitMoveWiring(playImpl = null, hookOverrides = {}) {
   const calls = [];
   const move = { from: { file: 1, rank: 2 }, to: { file: 2, rank: 3 }, captured: false };
-  const self = {
-    state: { applyMove: () => true },
-    isNet: () => true,
-    clearSelection: () => calls.push(['clearSelection']),
-    checkpoint: () => calls.push(['checkpoint']),
-    flipBusy: false,
-    pieceMeshes: new Map([[2 * 4 + 1, { userData: {} }]]),
-    refreshCell: () => {}, updateHud: () => {}, afterAction: () => {},
-    sendFlipMove: (m, h) => calls.push(['sendFlipMove', h]),
-    hooks: {
-      playCombatMove: playImpl ?? ((m, mesh, victim, finish) => {
-        calls.push(['playCombatMove', m, mesh, victim]);
-        finish();
-      })
-    }
-  };
-  const ok = runRtMethod(rt, 'commitMove', self, {
-    move, fromRemote: false, planCommitPreHash, planCommitWire, computePreMoveHash: () => 'pre-view'
+  withRealRuntime(calls, hookOverrides, ({ rt }) => {
+    if (playImpl) rt.hooks.playCombatMove = playImpl;
+    const state = new FlipState({ gameIndex: 0 });
+    state.applyMove = () => true;   // 仅替落子合法性判定；真实状态/快照/公开视图哈希全真
+    rt.state = state;
+    rt.pieceMeshes = new Map([[2 * 4 + 1, { userData: {} }]]);
+    rt.refreshCell = () => {};
+    rt.updateHud = () => {};
+    rt.afterAction = () => {};
+    const preHash = computePreMoveHash(state);
+    const ok = rt.commitMove(move, false);
+    check(ok === true && calls.some(c => c[0] === 'playCombatMove')
+      && calls.some(c => c[0] === 'sendPeer' && c[1]?.t === 'flip-move' && c[1]?.h === preHash)
+      && calls.some(c => c[0] === 'clearSelection'),
+      'commitMove 必须委托 CombatDirector 演出并发送落子前哈希');
   });
-  check(ok === true && calls.some(c => c[0] === 'playCombatMove')
-    && calls.some(c => c[0] === 'sendFlipMove' && c[1] === 'pre-view')
-    && calls.some(c => c[0] === 'clearSelection'),
-    'commitMove 必须委托 CombatDirector 演出并发送落子前哈希');
 }
 
-/** G-03b：RT.initUI 不抢绑玩法按钮（唯一接线归全局菜单 installModeSessions） */
-function assertInitUINoButtonBinding(rt = RT) {
-  const bound = [];
-  const doc = {
-    getElementById: id => ({
-      textContent: '',
-      addEventListener: ev => bound.push([id, ev])
-    })
-  };
-  const self = { consentDialog: { init() {} } };
-  runRtMethod(rt, 'initUI', self, { document: doc });
-  check(bound.length === 0, '玩法按钮必须由全局菜单统一接线，玩法运行时不得自行抢绑');
+/** G-03b + C4：真实 FlipRuntime.initUI 不抢绑玩法按钮（唯一接线归全局菜单 installModeSessions） */
+function assertInitUINoButtonBinding() {
+  withRealRuntime([], {}, ({ rt, bound, els }) => {
+    rt.initUI();   // 构造函数已调一次，重复调用仍不得抢绑
+    const modeBound = bound.filter(([id]) => id === 'btn-mode' || id === 'btn-flip-mode-propose');
+    check(modeBound.length === 0 && els.has('mode-negotiate') && bound.length > 0,
+      '玩法按钮必须由全局菜单统一接线，玩法运行时不得自行抢绑');
+  });
 }
 
 /** G-03b：rebuildPieces 孤儿网格清理（已 dispose 的只摘除，绝不重复减引用计数） */
@@ -1056,47 +1132,34 @@ function assertMenuDispatchNoHardcode() {
     'mode-propose 不得以 isGameOver() 拒绝终局态切玩法（须仅由 isNetGameInProgress 判定）');
 }
 
-/** G-03c：FlipRuntime updateHud 刷新 + 发起协商的一次性接线 spy（不重复 T-47 DOM 判据） */
-function assertRuntimeHudAndNegotiation(rt = RT) {
+/** G-03c + C4：真实 FlipRuntime.updateHud / proposeMode / requestModeSwitch 的一次性接线 spy */
+function assertRuntimeHudAndNegotiation(hookOverrides = {}) {
+  assertSharedModuleInstance();
   const calls = [];
-  const hud = {
-    renderFlipStates: view => calls.push(['renderFlipStates', view]),
-    setRuleMode: mode => calls.push(['setRuleMode', mode]),
-    hideGameOver() {}, syncAll() {}, showToast() {}
-  };
-  const self = {
-    state: new FlipState({ gameIndex: 0 }),
-    active: false, transitioning: false, requestedMode: 'xiangqi',
-    flipStatus: { textContent: '' },
-    modeProposal: null,
-    hooks: {
-      getHud: () => hud,
-      getNetModeRole: () => 'host',
-      getMySeat: () => 'host',
-      isNetGameInProgress: () => false,
-      getNet: () => ({ ready: true, halted: false, disconnected: false, peer: { isOpen: true }, undoPending: false }),
-      sendPeer: () => true,
-      fanoutSpectators: () => {}
-    },
-    toast() {},
-    mySeatOf: () => 'host',
-    send: w => calls.push(['send', w]),
-    pushPublicStateToSpectators() {}
-  };
-  self.isLinkAlive = () => true;
-  self.isNet = () => !!self.hooks.getNetModeRole();
-  self.showModeNegotiate = (...args) => calls.push(['show', ...args]);
-  self.proposeMode = target => runRtMethod(rt, 'proposeMode', self, { target });
-  runRtMethod(rt, 'updateHud', self, {
-    document: { querySelector: () => null }, projectPublicView, maxUndoSteps,
-    sideName: s => (s === 'r' ? '红方' : '黑方')
+  withRealRuntime(calls, hookOverrides, ({ rt, getEl }) => {
+    rt.state = new FlipState({ gameIndex: 0 });
+    rt.active = false;
+    rt.transitioning = false;
+    rt.requestedMode = 'xiangqi';
+    rt.flipStatus = { textContent: '' };
+    rt.modeProposal = null;
+    const proposeWire = () => calls.some(c => c[0] === 'sendPeer' && c[1]?.t === 'mode-propose'
+      && c[1]?.mode === 'flip' && c[1]?.from === 'host');
+    rt.updateHud();
+    check(calls.some(c => c[0] === 'renderFlipStates' && Array.isArray(c[1]?.cells) && Array.isArray(c[1]?.pool)),
+      'updateHud 必须通过 hud.renderFlipStates 刷新三类状态');
+    // requestModeSwitch → showModeNegotiate(真实 consentDialog) + proposeMode → mode-propose 帧
+    calls.length = 0;
+    rt.requestModeSwitch();
+    check(getEl('mode-negotiate-title').textContent === '切换玩法：陷棋'
+      && getEl('mode-negotiate-status').textContent === '正在协商……'
+      && proposeWire(),
+      '功能菜单玩法按钮在联机态须直接发起协商并显示浮层');
+    // proposeMode 独立入口（联机面板/协议回调）同样须发 mode-propose
+    calls.length = 0;
+    rt.proposeMode('flip');
+    check(proposeWire(), '功能菜单玩法按钮在联机态须直接发起协商并显示浮层');
   });
-  runRtMethod(rt, 'requestModeSwitch', self, { nextModeFromActive, canProposeModeSwitch: () => ({ ok: true }) });
-  check(calls.some(c => c[0] === 'renderFlipStates' && Array.isArray(c[1]?.cells) && Array.isArray(c[1]?.pool)),
-    'updateHud 必须通过 hud.renderFlipStates 刷新三类状态');
-  check(calls.some(c => c[0] === 'show' && c[1] === 'flip' && c[2] === '正在协商……')
-    && calls.some(c => c[0] === 'send' && c[1]?.t === 'mode-propose' && c[1]?.mode === 'flip' && c[1]?.from === 'host'),
-    '功能菜单玩法按钮在联机态须直接发起协商并显示浮层');
 }
 
 /** ⑩ WebGPU 阴影失效自愈 + 提示层（暗棋上/明棋下）+ 三类棋子状态展示（G-03b 注入断言） */
@@ -1187,7 +1250,7 @@ function assertModeSessionDecoupling(main, rt, descFn = createModeSessionDescrip
   // 2026-12-27 G-04 + G-03b：落子前哈希走 commitPolicy.planCommitPreHash / planCommitWire，
   // 行为判据见 check-flip-move-hash.mjs 与 assertCommitPreHash / assertCommitMoveWiring。
   assertCommitPreHash();
-  assertCommitMoveWiring(null, rt);
+  assertCommitMoveWiring();
   // 2026-12-29 / T-G03c：canNext 同源自指文本断言已删，行为判据见 assertGameOverInfoFlow
   // 阶段 2 / T-22 + G-03c：先手派生 / replaceGame / isXiangqiCacheValid 判据见 G-07 check-mode-stage L302-325 行为断言
   assertOrphanCleanup();
@@ -1320,10 +1383,11 @@ okNegative('负样本（注入）：onSelect 误调 clearSelection 抹掉 input.
 });
 okNegative('负样本（注入）：commitMove 缺席 playCombatMove 退回简易位移必须被拒', () => {
   let playCalls = 0;
-  const badRt = RT.replace('this.hooks.playCombatMove(move, mesh, victim, finish);', 'finish();');
-  assert.notEqual(badRt, RT);
-  assert.throws(() => assertCommitMoveWiring(() => { playCalls++; }, badRt), /playCombatMove|commitMove/);
-  check(playCalls === 0, '注入的 playCombatMove spy 缺席（零调用）守卫');
+  // 真实实例注入坏 hooks.playCombatMove：只 finish() 补间位移，不委托 CombatDirector
+  assert.throws(() => assertCommitMoveWiring(null, {
+    playCombatMove: (m, mesh, victim, finish) => { playCalls++; finish(); }
+  }), /playCombatMove|commitMove/);
+  check(playCalls === 1, '注入的坏 playCombatMove 必须实际生效（未委托 CombatDirector 演出）');
 });
 
 okNegative('负样本（注入）：主循环不处理 depthTexture 阴影异常必须被拒', () => {
@@ -1589,5 +1653,35 @@ okNegative('负样本（注入）：观众判据忽略 isNet 必须被拒', () =
 okNegative('负样本（注入）：观众判据忽略座位必须被拒', () => {
   assert.throws(() => assertOfflineVsSpectator(() => false), /联机无座位必须判观众/);
 });
+
+/** C4 灵敏度自检（G03C4_SENSITIVITY=1 时启用，不计入 17 正 / 40 负守恒） */
+function withRtProtoOverride(name, bad, fn) {
+  const orig = FlipRuntime.prototype[name];
+  FlipRuntime.prototype[name] = bad;
+  try { return fn(); }
+  finally { FlipRuntime.prototype[name] = orig; }
+}
+if (process.env.G03C4_SENSITIVITY === '1') {
+  const probes = [
+    ['commitMove 缺席 playCombatMove', () =>
+      assert.throws(() => assertCommitMoveWiring(null, {
+        playCombatMove: (_m, _mesh, _v, finish) => finish()
+      }), /playCombatMove|commitMove/)],
+    ['initUI 抢绑 #btn-mode', () =>
+      withRtProtoOverride('initUI', function () {
+        document.getElementById('btn-mode').addEventListener('click', () => {});
+      }, () => assert.throws(() => assertInitUINoButtonBinding(), /抢绑/))],
+    ['proposeMode 不发 mode-propose', () =>
+      withRtProtoOverride('proposeMode', () => {},
+        () => assert.throws(() => assertRuntimeHudAndNegotiation(), /功能菜单玩法按钮/))],
+    ['updateHud 漏刷 renderFlipStates', () =>
+      withRtProtoOverride('updateHud', () => {},
+        () => assert.throws(() => assertRuntimeHudAndNegotiation(), /renderFlipStates/))],
+    ['requestModeSwitch 不发协商浮层与 mode-propose', () =>
+      withRtProtoOverride('requestModeSwitch', () => {},
+        () => assert.throws(() => assertRuntimeHudAndNegotiation(), /功能菜单玩法按钮/))]
+  ];
+  for (const [name, fn] of probes) { fn(); console.log('  ✅ [C4 灵敏度] ' + name); }
+}
 
 console.log(`── 迷阵终局门禁：正样本 ${pos} / 负样本 ${neg} ──`);

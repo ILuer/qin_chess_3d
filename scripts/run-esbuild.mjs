@@ -25,8 +25,27 @@ import fs from 'node:fs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const VENDOR = path.join(ROOT, 'vendor', 'three-r185');
 const require = createRequire(import.meta.url);
 const esbuild = require(path.join(ROOT, 'node_modules', 'esbuild'));
+
+/**
+ * three 供应商别名（与 build.mjs 同源）：门禁脚本导入含 three 的 TS 模块时，
+ * 必须解析到 vendor/three-r185 而非 node_modules（仓库不装 three 包）。
+ * 单 bundle 编译保证门禁判据与真实模块共享同一份实例，绝不产生第二份副本。
+ */
+const threeVendorPlugin = {
+  name: 'three-vendor',
+  setup(build) {
+    build.onResolve({ filter: /^three$/ }, () => ({ path: path.join(VENDOR, 'three.module.js'), namespace: 'file' }));
+    build.onResolve({ filter: /^three\/webgpu$/ }, () => ({ path: path.join(VENDOR, 'three.webgpu.js'), namespace: 'file' }));
+    build.onResolve({ filter: /^three\/addons\// }, args => {
+      const rel = args.path.slice('three/addons/'.length);
+      const p = path.join(VENDOR, 'addons', rel);
+      return { path: fs.existsSync(p) ? p : p + '.js', namespace: 'file' };
+    });
+  }
+};
 
 const target = process.argv[2];
 if (!target) {
@@ -46,7 +65,8 @@ const result = await esbuild.build({
   write: false,
   platform: 'node',
   target: 'es2022',
-  logLevel: 'silent'
+  logLevel: 'silent',
+  plugins: [threeVendorPlugin]
 });
 
 const tmp = path.join(os.tmpdir(), `qin-contract-${process.pid}-${path.basename(entry, '.mjs')}.mjs`);
