@@ -74,8 +74,11 @@ function assertDenoiseContract(c = {
   assert.equal(c.DTLN_BINS, 257, '512 点 rfft 半谱 257 bin');
   assert.deepEqual([...c.DTLN_STATE_DIMS], [1, 2, 128, 2], 'DTLN LSTM 状态维度');
   assert.equal(c.ORT_VERSION, '1.20.1', 'ORT 版本化目录');
-  assert.ok(c.ORT_MODULE_URL.endsWith('ort.webgpu.bundle.min.mjs'), 'ORT 同源版本化模块');
-  assert.ok(c.ORT_WASM_DIR.startsWith('./vendor/ort-'), 'WASM 同源版本化目录');
+  assert.ok(c.ORT_MODULE_URL.startsWith('/vendor/ort-') && c.ORT_MODULE_URL.endsWith('ort.webgpu.bundle.min.mjs'),
+    'ORT 须站点根绝对路径（Worker 位于 /dist/，相对路径会 404）');
+  assert.ok(c.ORT_WASM_DIR.startsWith('/vendor/ort-'), 'WASM 同源版本化目录须站点根绝对路径');
+  assert.ok(c.DTLN_MODEL_1_URL.startsWith('/assets/') && c.DTLN_MODEL_2_URL.startsWith('/assets/'),
+    '模型 URL 须站点根绝对路径（不得相对 /dist/denoise-worker.js 解析）');
   assert.ok(c.DTLN_MODEL_1_URL.includes('dtln/model_1.onnx') && c.DTLN_MODEL_2_URL.includes('dtln/model_2.onnx'));
   assert.equal(c.planDenoiseBackend({ dtlnReady: true, webgpuReady: true }), 'dtln-webgpu');
   assert.equal(c.planDenoiseBackend({ dtlnReady: true, webgpuReady: false }), 'dtln-wasm');
@@ -93,6 +96,14 @@ okNeg('neg: 篡改 hop 或降级策略必须被拒', () => {
     ORT_VERSION, ORT_MODULE_URL, ORT_WASM_DIR, DTLN_MODEL_1_URL, DTLN_MODEL_2_URL,
     planDenoiseBackend, shouldLoadDtln
   }, DTLN_BLOCK_SHIFT: 256 }), /8ms hop/);
+});
+
+okNeg('neg: 资产 URL 退回相对路径（Worker 内解析成 /dist/vendor 404、静默降级 DSP）必须被拒', () => {
+  assert.throws(() => assertDenoiseContract({ ...{
+    DENOISE_SAMPLE_RATE, DTLN_BLOCK_LEN, DTLN_BLOCK_SHIFT, DTLN_BINS, DTLN_STATE_DIMS,
+    ORT_VERSION, ORT_MODULE_URL, ORT_WASM_DIR, DTLN_MODEL_1_URL, DTLN_MODEL_2_URL,
+    planDenoiseBackend, shouldLoadDtln
+  }, ORT_MODULE_URL: './vendor/ort-1.20.1/ort.webgpu.bundle.min.mjs' }), /站点根绝对路径/);
 });
 
 await ok('DTLN 身份映射：FFT→mask→IFFT→overlap-add 全通时逐样本还原输入', async () => {
@@ -157,8 +168,8 @@ await ok('资产合规：MIT 权重与 ORT 均在同源版本化目录且低于 
   }
   const wasm = fs.statSync(path.join(ROOT, `vendor/ort-${ORT_VERSION}/ort-wasm-simd-threaded.jsep.wasm`)).size;
   assert.ok(wasm < 25 * 1024 * 1024, '单文件须低于 CF Pages 25MiB 上限');
-  const m1 = fs.statSync(path.join(ROOT, DTLN_MODEL_1_URL.slice(2))).size;
-  const m2 = fs.statSync(path.join(ROOT, DTLN_MODEL_2_URL.slice(2))).size;
+  const m1 = fs.statSync(path.join(ROOT, DTLN_MODEL_1_URL.slice(1))).size;
+  const m2 = fs.statSync(path.join(ROOT, DTLN_MODEL_2_URL.slice(1))).size;
   assert.ok(m1 + m2 < 5 * 1024 * 1024, 'DTLN 双模型合计 <5MB');
   assert.match(read('assets/models/dtln/LICENSE'), /MIT License/);
   assert.match(read(`vendor/ort-${ORT_VERSION}/LICENSE`), /MIT License/);

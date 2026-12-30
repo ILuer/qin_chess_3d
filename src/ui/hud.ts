@@ -2393,9 +2393,9 @@ export class HUD {
     return `${m.uidShort || ''}:${typeof m.seq === 'number' ? m.seq : ''}`;
   }
 
-  /** 播放一条语音消息（委托 ui/voice/voicePlayer.ts，零 HUD 内 WebAudio 装配） */
-  async playVoice(m: { uidShort?: string; seq?: number; voiceData?: string }): Promise<void> {
-    await this.voicePlayer.play(m);
+  /** 播放一条语音消息（委托 ui/voice/voicePlayer.ts 顺序队列；manual 可中断实时播放） */
+  async playVoice(m: { uidShort?: string; seq?: number; voiceData?: string }, mode?: 'auto' | 'manual'): Promise<void> {
+    await this.voicePlayer.play(m, mode);
   }
 
   private setVoiceRecordingUI(on: boolean): void {

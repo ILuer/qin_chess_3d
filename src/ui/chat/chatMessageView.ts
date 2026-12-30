@@ -26,7 +26,7 @@ export interface ChatMessageViewDeps {
   getImSeatMap(): Record<string, 'red' | 'black' | 'spectator'>;
   getVoiceMsgs(): Map<string, any>;
   voiceKeyOf(m: { uidShort?: string; seq?: number }): string;
-  playVoice(m: { uidShort?: string; seq?: number; voiceData?: string }): void | Promise<void>;
+  playVoice(m: { uidShort?: string; seq?: number; voiceData?: string }, mode?: 'auto' | 'manual'): void | Promise<void>;
   refreshChatBadge(): void;
   showDock(show: boolean): void;
   incUnread(): void;
@@ -73,7 +73,7 @@ export function createChatMessageView(deps: ChatMessageViewDeps): ChatMessageVie
         play.className = 'voice-play-btn';
         play.textContent = '播放';
         play.disabled = !m.voiceData;
-        play.addEventListener('click', (ev) => { ev.stopPropagation(); void deps.playVoice(m); });
+        play.addEventListener('click', (ev) => { ev.stopPropagation(); void deps.playVoice(m, 'manual'); });
         body.appendChild(play);
       } else {
         body.textContent = m.text; // 纯文本，杜绝 HTML 注入
@@ -89,8 +89,8 @@ export function createChatMessageView(deps: ChatMessageViewDeps): ChatMessageVie
       imChatList.scrollTop = imChatList.scrollHeight;
       deps.incUnread();
       deps.refreshChatBadge();
-      // 语音消息：收到对端语音自动播放（用户手势策略拦截时退化为点击播放）。
-      if (isVoice && !m.mine && m.voiceData) void deps.playVoice(m);
+      // 语音消息：收到对端语音按时序入队自动播放，绝不并发叠播（用户手势策略拦截时退化为点击播放）。
+      if (isVoice && !m.mine && m.voiceData) void deps.playVoice(m, 'auto');
     },
 
     /** 弹幕回溯：按 uidShort + seq 定位抽屉里的对应记录并高亮、打开联机会话。 */

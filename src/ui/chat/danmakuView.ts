@@ -30,7 +30,7 @@ export interface DanmakuViewDeps {
   getVoiceMsgs(): Map<string, any>;
   getVoicePlayingKey(): string | null;
   voiceKeyOf(m: { uidShort?: string; seq?: number }): string;
-  playVoice(m: { uidShort?: string; seq?: number; voiceData?: string }): void | Promise<void>;
+  playVoice(m: { uidShort?: string; seq?: number; voiceData?: string }, mode?: 'auto' | 'manual'): void | Promise<void>;
   highlightChatRecord(uidShort: string, seq: number | null): void;
   getViewportWidth(): number;
   getNow(): number;
@@ -97,7 +97,7 @@ export function createDanmakuView(deps: DanmakuViewDeps): DanmakuView {
       }
       item.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        if (m.voiceData) void deps.playVoice(m);
+        if (m.voiceData) void deps.playVoice(m, 'manual');
         else deps.highlightChatRecord(String(m.uidShort), typeof m.seq === 'number' ? m.seq : null);
       });
     } else {

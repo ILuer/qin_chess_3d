@@ -1,8 +1,12 @@
 /**
- * voicePlayer.ts —— 语音消息播放（零 HUD / 零玩法依赖，IM 主程可直接复用）
+ * voicePlayer.ts —— 语音消息顺序播放队列（零 HUD / 零玩法依赖，IM 主程可直接复用）
  *
- * WebAudio 直接按 μ-law 解码样本播放，无需 media-src/CSP 放行；音量由设置真源
+ * WebAudio 直接按 ADPCM 解码样本播放，无需 media-src/CSP 放行；音量由设置真源
  * voiceVol 经 GainNode 控制。播放状态通过 onSpeakingChange 回调外抛，不反向依赖弹幕视图。
+ *
+ * 播放纪律：
+ *  - 实时新语音（mode='auto'，默认）按到达时序 FIFO 排队，绝不并发叠播；
+ *  - 手动点击聊天记录/弹幕喇叭（mode='manual'）优先级最高：中断当前播放并清空待播队列，立即播放。
  */
 import { base64UrlToBytes } from '../../net/bin.ts';
 import { adpcmToFloat32 } from '../../im/voiceClip.ts';
@@ -14,6 +18,8 @@ export interface VoiceMessageRef {
   voiceData?: string;
 }
 
+export type VoicePlayMode = 'auto' | 'manual';
+
 export interface VoicePlayerDeps {
   toast(msg: string, type?: string, life?: number): void;
   keyOf(m: VoiceMessageRef): string;
@@ -24,16 +30,24 @@ export interface VoicePlayerDeps {
 }
 
 export interface VoicePlayer {
-  play(m: VoiceMessageRef): Promise<void>;
+  play(m: VoiceMessageRef, mode?: VoicePlayMode): Promise<void>;
   stop(): void;
   /** 用户手势内解锁 AudioContext（避免自动播放策略静默拦掉语音） */
   unlock(): void;
+}
+
+interface QueueItem {
+  m: VoiceMessageRef;
+  key: string;
 }
 
 export function createVoicePlayer(deps: VoicePlayerDeps): VoicePlayer {
   let ctx: AudioContext | null = null;
   let source: AudioBufferSourceNode | null = null;
   let playingKey: string | null = null;
+  let finishActive: (() => void) | null = null;
+  let draining = false;
+  const queue: QueueItem[] = [];
 
   function ensureCtx(): AudioContext | null {
     try {
@@ -47,30 +61,35 @@ export function createVoicePlayer(deps: VoicePlayerDeps): VoicePlayer {
     } catch (e) { return null; }
   }
 
-  function stop(): void {
+  /** 中断当前播放（保留待播队列，供手动播放前的清队单独处理） */
+  function stopCurrent(): void {
     const oldKey = playingKey;
     if (source) {
       try { source.onended = null; source.stop(); } catch (e) { /* 已停止 */ }
     }
     source = null;
     playingKey = null;
+    const fin = finishActive; finishActive = null;
     if (oldKey) deps.onSpeakingChange(oldKey, false);
+    fin?.();   // 唤醒等待该条结束的队列循环
   }
 
-  async function play(m: VoiceMessageRef): Promise<void> {
-    if (!m.voiceData) { deps.toast('该语音已过期（仅保留记录）', 'warn', 2.2); return; }
+  function stop(): void {
+    queue.length = 0;
+    stopCurrent();
+  }
+
+  async function startOne(item: QueueItem): Promise<void> {
     const ac = ensureCtx();
     if (!ac) { deps.toast('当前浏览器不支持语音播放', 'warn', 2.2); return; }
-    const key = deps.keyOf(m);
-    stop();
     try { await ac.resume(); } catch (e) { /* 被自动播放策略拦截 */ }
     if (ac.state !== 'running') {
-      deps.onSpeakingChange(key, false);
+      deps.onSpeakingChange(item.key, false);
       deps.toast('点击语音消息或弹幕喇叭即可播放', 'info', 2.2);
       return;
     }
     try {
-      const bytes = base64UrlToBytes(m.voiceData);
+      const bytes = base64UrlToBytes(item.m.voiceData!);
       const samples = adpcmToFloat32(bytes);
       const buf = ac.createBuffer(1, Math.max(1, samples.length), VOICE_SAMPLE_RATE);
       buf.copyToChannel(samples as unknown as Float32Array<ArrayBuffer>, 0);
@@ -81,22 +100,51 @@ export function createVoicePlayer(deps: VoicePlayerDeps): VoicePlayer {
       src.connect(gain);
       gain.connect(ac.destination);
       source = src;
-      playingKey = key;
-      src.onended = () => {
-        if (playingKey === key) {
-          source = null;
-          playingKey = null;
-          deps.onSpeakingChange(key, false);
-        }
-      };
-      deps.onSpeakingChange(key, true);
-      src.start();
+      playingKey = item.key;
+      deps.onSpeakingChange(item.key, true);
+      await new Promise<void>((resolve) => {
+        finishActive = resolve;
+        src.onended = () => {
+          if (playingKey === item.key) {
+            source = null;
+            playingKey = null;
+            deps.onSpeakingChange(item.key, false);
+          }
+          if (finishActive === resolve) finishActive = null;
+          resolve();
+        };
+        src.start();
+      });
     } catch (e) {
-      source = null;
-      playingKey = null;
-      deps.onSpeakingChange(key, false);
+      stopCurrent();
       deps.toast('语音播放失败', 'warn', 2.2);
     }
+  }
+
+  async function drain(): Promise<void> {
+    if (draining) return;
+    draining = true;
+    try {
+      while (queue.length) {
+        const item = queue.shift()!;
+        await startOne(item);
+      }
+    } finally {
+      draining = false;
+    }
+  }
+
+  async function play(m: VoiceMessageRef, mode: VoicePlayMode = 'auto'): Promise<void> {
+    if (!m.voiceData) { deps.toast('该语音已过期（仅保留记录）', 'warn', 2.2); return; }
+    const key = deps.keyOf(m);
+    if (mode === 'manual') {
+      queue.length = 0;       // 手动优先：清空待播实时队列，播完不再蹦出旧语音
+      stopCurrent();          // 中断正在播放的实时语音
+      return startOne({ m, key });
+    }
+    if (playingKey === key || queue.some(q => q.key === key)) return;  // 同条去重
+    queue.push({ m, key });
+    if (!playingKey && !draining) void drain();
   }
 
   function unlock(): void {
