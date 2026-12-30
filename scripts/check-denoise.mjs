@@ -281,4 +281,18 @@ okNeg('neg: 主线程直接 import ORT（不进 Worker）必须被拒', () => {
   assert.throws(() => assertDecoupling(bad), /主线程不得执行 ONNX/);
 });
 
+function assertOrtCsp(headers = read('_headers')) {
+  const csp = headers.split(/\r?\n/).map(l => l.trim())
+    .find(l => l.startsWith('Content-Security-Policy:'));
+  assert.ok(csp, '_headers 须有生效 CSP');
+  assert.match(csp, /script-src[^;]*'unsafe-eval'/,
+    'ORT-Web JSEP/WASM 编译需 unsafe-eval，否则 WebAssembly.instantiate 被 CSP 拦截、静默降级 DSP');
+}
+
+await ok('CSP 放行 ORT-Web WASM 编译（防 AI 降噪静默降级 DSP）', () => assertOrtCsp());
+okNeg('neg: CSP 移除 unsafe-eval（线上实测致 DTLN 从未启用）必须被拒', () => {
+  const bad = read('_headers').replace("'unsafe-inline' 'unsafe-eval'", "'unsafe-inline'");
+  assert.throws(() => assertOrtCsp(bad), /unsafe-eval/);
+});
+
 console.log(`\nDENOISE: ${pos} passed / ${neg} neg passed`);

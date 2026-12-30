@@ -10,12 +10,15 @@
 #   ⚠ 不变量：src/net/signalTransport.ts 的 DEFAULT_BROKERS 增删节点时，必须同步改这里，
 #   否则浏览器会在 CSP 层直接拦截 WebSocket，表现为「所有 broker 都不可用」（已踩坑）。
 #   默认离线手动换码不发起任何外部连接，宪法 C4 不受影响。
+# - 'unsafe-eval'：ONNX Runtime Web 1.20.1 的 JSEP/WASM 编译在 Worker 内需要它；
+#   线上实测缺此项会以 "WebAssembly.instantiate() violates CSP" 静默降级 DSP（AI 降噪从未启用）。
+#   无第三方脚本、全同源静态托管，风险可控；后续若换掉 JSEP wasm 可收紧。
 # 后续若迁移掉 inline script（引入 nonce/hash），可收紧 script-src 移除 'unsafe-inline'。
 /*
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   X-Frame-Options: SAMEORIGIN
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; connect-src 'self' wss://broker-cn.emqx.io:8084 wss://broker.emqx.io:8084 wss://mqtt.eclipseprojects.io:443 wss://broker.hivemq.com:8884 wss://broker.codenow.cn:8084
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; connect-src 'self' wss://broker-cn.emqx.io:8084 wss://broker.emqx.io:8084 wss://mqtt.eclipseprojects.io:443 wss://broker.hivemq.com:8884 wss://broker.codenow.cn:8084
 
 # 入口 HTML 不缓存，保证部署后立即生效
 /index.html
