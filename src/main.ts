@@ -19,6 +19,9 @@ import { modeRegistry, type ModeSession } from './core/modeSession.ts';
 // 阶段 2 / T-24：全局菜单 ↔ ModeSession 装配点（从 main.ts 抽出）
 // G-03a / T-G03a：全局菜单动作分流
 import { installModeSessions, dispatchModeResign, dispatchModeRestart, dispatchModeNextGame } from './core/modeSessions.ts';
+import { modeBehaviorRegistry, type ModeBehavior } from './core/modeBehavior.ts';
+import { createFlipModeBehavior } from './core/flip/modeBehaviorAdapter.ts';
+import { DEFAULT_MODE_ID } from './core/defaultMode.ts';
 import { presentFlipGameOver } from './core/flip/endgameRuntime.ts';
 import { ReviewController } from './core/reviewController.ts';   // L2：复盘状态机（纯逻辑）
 import { loadSave, writeSave, clearSave, buildSave } from './core/save.ts';   // M4 对局存档/恢复
@@ -62,7 +65,7 @@ import {
 import { createFlipRuntimeHooks } from './core/flip/runtimeHooks.ts';
 // 阶段 2 / T-25：拾取坐标 / 联机帧分流 / 认输帧序 / 阴影自愈触发纯决策
 import {
-  resolveBoardPickWorld, shouldRouteFlipWire, shouldRejectXiangqiWireInFlip,
+  shouldRouteFlipWire,
   runNetResignSync, shouldRecoverShadowOnLoopError
 } from './core/flip/wiringPolicy.ts';
 // G-03b：重建前孤儿网格清理纯策略
@@ -233,6 +236,9 @@ let combatDirector: any = null; // CombatDirector 战场演出总调度
 let routSequence: RoutSequence | null = null; // 终局 GroupBeat（59 §7.1）
 let ambience: any = null;       // AmbienceSystem · 8 层战场环境音（T1 · 死代码复活）
 let flipRuntime: FlipRuntime | null = null; // 迷阵玩法运行时（默认 null，boot 不触发转场）
+/** 主程唯一玩法分派入口：经 ModeRegistry 取当前激活玩法 id，再查行为注册表（零玩法 if/早退） */
+const activeModeId = (): GameModeId => (modeRegistry.active()?.id as GameModeId) || DEFAULT_MODE_ID;
+const activeBehavior = (): ModeBehavior | null => modeBehaviorRegistry.active(activeModeId());
 
 // ---------------------------------------------------------------------------
 // T-002 · P2P 联机会话状态（逻辑层只做预校验；唯一落子入口仍是 applyMove）
@@ -681,7 +687,7 @@ const IDLE_SOUND_INTERVAL = 1.1; // 触发周期（秒）
 let idleSoundTimer = 0;          // 倒计时
 
 function pumpAI(dt: number, frameTiming?: PieceFrameTiming): void {
-  if (flipRuntime?.active) { flipRuntime.tick(dt, frameTiming); return; }
+  if (activeBehavior()?.tick?.(dt, frameTiming)) return;
   if (netMode()) return;      // T-002：联机模式由远端走法驱动，AI 回合泵冻结
   if (reviewActive) return;   // L2：复盘期间 AI 回合泵停止
   if (!gs || !aiEnabled || gameOver || aiBusy) return;
@@ -695,7 +701,7 @@ function pumpAI(dt: number, frameTiming?: PieceFrameTiming): void {
 
 /** 异步请求 AI 思考；完成后落子 */
 async function requestAI(): Promise<void> {
-  if (flipRuntime?.active) return;  // 迷阵 AI 由 flipRuntime.tick 驱动，不吃 FEN
+  if (activeBehavior()?.drivesOwnAI?.()) return;  // 玩法自驱 AI，不吃 FEN
   aiEngine?.ensureWorker();         // 首次 AI 回合才创建 Worker
   if (aiBusy) return;
   aiBusy = true;
@@ -753,11 +759,7 @@ function applyUndoSteps(steps: number, focusIndex?: number): void {
 
 function doUndo(): void {
   exitReviewIfActive();   // L2：E9/E10 —— 破坏性操作优先退出复盘再执行
-  if (flipRuntime?.active) {
-    if (netMode()) { flipRuntime.requestNetUndo(); return; }  // 联机共识 + floor 校验
-    flipRuntime.requestUndo(aiEnabled ? 2 : 1);
-    return;
-  }
+  if (activeBehavior()?.undo?.()) return;
   if (netMode()) { netRequestUndo(); return; }   // T-008：联机走双方共识，不在这里单边回退
   if (gameOver || animator.isBusy || aiBusy) return;
   if (!gs.canUndo()) return;
@@ -899,7 +901,24 @@ function registerModeSessions(): void {
     doNetNextGameXiangqi,
     doResignXiangqi
   }, modeRegistry, document);
-  if (flipRuntime) modeRegistry.registerRuntime(flipRuntime);
+  // 玩法行为注册表：主程全部玩法分派只查此表，零玩法布尔链式 if
+  modeBehaviorRegistry.register({
+    id: 'xiangqi',
+    masterBlockedBySliced: () => !!(aiEngine && aiEngine.mode === 'sliced'),
+    matchResetKind: () => 'xiangqi'
+  });
+  if (flipRuntime) {
+    modeBehaviorRegistry.register(createFlipModeBehavior(flipRuntime, {
+      netMode,
+      aiEnabled: () => aiEnabled,
+      isBusy: () => animator.isBusy || aiBusy,
+      gameOver: () => gameOver,
+      netHaltedOrUndoPending: () => netMode() && (net.halted || !!net.undoPending),
+      flipFromWorld,
+      controls: () => controls
+    }));
+    modeRegistry.registerRuntime(flipRuntime);
+  }
 }
 
 function toggleAI(): void {
@@ -916,7 +935,7 @@ function toggleAI(): void {
 
 function setDifficulty(level: number): void {
   // D10：大师档（4）仅 worker 模式开放——controls 已灰显，此处兜底拦截
-  if (Number(level) === 4 && aiEngine && aiEngine.mode === 'sliced' && !flipRuntime?.active) {
+  if (Number(level) === 4 && aiEngine && aiEngine.mode === 'sliced' && !activeBehavior()?.drivesOwnAI?.()) {
     hud.showToast('大师难度仅在 AI 独立线程模式可用（已保持当前难度）', 'warn', 2.4);
     syncControls();
     return;
@@ -1284,7 +1303,7 @@ function onFlipGameOver(info: any): void {
 /** 同步控件启用 / 状态显示 */
 /**
  * 跨玩法共用设置同步（音效 / 环境 / 音量 / 人机与难度 / 视角 / 跟随相机 / 联机按钮）。
- * 🔴 必须与玩法分流解耦，绝不含 flipRuntime?.active 早退：
+ * 🔴 必须与玩法分流解耦，绝不含玩法布尔早退：
  *    此前把共用设置同步塞进「陷棋早退」之前的象棋分支，导致陷棋态点任何设置按钮都只改真源、不刷按钮状态（L3 反馈根因）。
  */
 function syncSharedControls(): void {
@@ -1306,15 +1325,7 @@ function syncSharedControls(): void {
 /** 玩法专属控件同步：悔棋按钮可用性与文案、大师档可用性 */
 function syncModeControls(): void {
   if (!controls) return;
-  if (flipRuntime?.active) {
-    controls.setMasterAvailable(true);   // 陷棋 AI 不依赖 worker，大师档可用
-    const f = flipRuntime.undoFloor();
-    const canFlipUndo = f.maxSteps > 0 && !animator.isBusy && !aiBusy && !gameOver
-      && !(netMode() && (net.halted || !!net.undoPending));
-    controls.setUndoEnabled(canFlipUndo);
-    controls.setUndoLabel('悔棋');
-    return;
-  }
+  if (activeBehavior()?.syncControls?.()) return;
   if (aiEngine) controls.setMasterAvailable(aiEngine.mode !== 'sliced');
   // T-008：联机按钮不再一刀切禁用——可请求时放行，挂起且自己是请求方时变成「撤回请求」。
   const myUndoRequest = !!(net.undoPending && net.undoPending.requester === net.modeRole);
@@ -1392,14 +1403,15 @@ function restoreFromSave(save: any): { restored: boolean, full: boolean } {
 // ---------------------------------------------------------------------------
 
 const inputGame = {
-  // 🔴 非迷阵态必须回退 9×10 fromWorld：返回 null 会让 pickCell 恒失败（象棋点空格=取消选中，无法走子）
+  // 🔴 默认玩法必须回退 9×10 fromWorld：返回 null 会让 pickCell 恒失败（象棋点空格=取消选中）
   fromWorld: (x: number, z: number): any =>
-    resolveBoardPickWorld(x, z, !!flipRuntime?.active, flipFromWorld, fromWorld),
-  isLocked: (): boolean => flipRuntime?.active ? flipRuntime.adapter.isLocked()
-    : reviewActive || animator.isBusy || aiBusy || gameOver
-    || (netMode() && (net.queue.length > 0 || net.halted || net.undoPending !== null)),
+    activeBehavior()?.input?.fromWorld?.(x, z) ?? fromWorld(x, z),
+  isLocked: (): boolean => activeBehavior()?.input?.isLocked?.()
+    ?? (reviewActive || animator.isBusy || aiBusy || gameOver
+    || (netMode() && (net.queue.length > 0 || net.halted || net.undoPending !== null))),
   canControl: (side: string): boolean => {
-    if (flipRuntime?.active) return flipRuntime.adapter.canControl(side);
+    const custom = activeBehavior()?.input?.canControl?.(side);
+    if (custom !== undefined) return custom;
     if (reviewActive || gameOver || aiBusy) return false;
     if (side !== gs.sideToMove) return false;
     if (netMode()) {
@@ -1408,43 +1420,41 @@ const inputGame = {
     }
     return !aiEnabled || side === humanSide;
   },
-  pieceAt: (f: number, r: number): any => flipRuntime?.active ? flipRuntime.adapter.pieceAt(f, r) : gs.pieceAt(f, r),
-  legalMoves: (f: number, r: number): any => flipRuntime?.active ? flipRuntime.adapter.legalMoves(f, r) : gs.getLegalMoves(f, r),
-  blockedPoints: (f: number, r: number): any => flipRuntime?.active ? flipRuntime.adapter.blockedPoints(f, r) : gs.getBlockedPoints(f, r),
-  whyIllegal: (from: any, to: any): any => flipRuntime?.active ? flipRuntime.adapter.whyIllegal(from, to) : gs.whyIllegal(from, to),
-  meshAt: (f: number, r: number): any => flipRuntime?.active ? flipRuntime.adapter.meshAt(f, r)
-    : (pieceMeshes[f] ? pieceMeshes[f]![r] : null),
+  pieceAt: (f: number, r: number): any => activeBehavior()?.input?.pieceAt?.(f, r) ?? gs.pieceAt(f, r),
+  legalMoves: (f: number, r: number): any => activeBehavior()?.input?.legalMoves?.(f, r) ?? gs.getLegalMoves(f, r),
+  blockedPoints: (f: number, r: number): any => activeBehavior()?.input?.blockedPoints?.(f, r) ?? gs.getBlockedPoints(f, r),
+  whyIllegal: (from: any, to: any): any => activeBehavior()?.input?.whyIllegal?.(from, to) ?? gs.whyIllegal(from, to),
+  meshAt: (f: number, r: number): any => activeBehavior()?.input?.meshAt?.(f, r)
+    ?? (pieceMeshes[f] ? pieceMeshes[f]![r] : null),
 
   onSelect: (sel: any): void => {
-    if (flipRuntime?.active) { flipRuntime.adapter.onSelect(sel); return; }
+    if (activeBehavior()?.input?.onSelect?.(sel) !== undefined) return;
     if (hoverMesh && hoverMesh === sel.mesh) { animator.unhover(hoverMesh); hoverMesh = null; }
     effects.highlightSelected(sel.mesh);          // 选中光环（Windex）
     effects.showMoveHints(sel.moves);             // 合法落点光圈 / 危险环
     effects.showBlockedHints(sel.blocked);        // 蹩马腿 / 塞象眼 灰叉
-    // 跟随相机：平滑聚焦选中棋子；携带落点自适应距离，保证全部落点标记在视口内（UI-FIX-123）
     if (followCam) {
       followCam.setTarget(sel.mesh, { fitRadius: followFitRadiusFor(sel) });
-      // 跟随期间 fixed 视图窄屏适配让位（避免 resize 时与 fitRadius 打架）
       if (sceneSys) sceneSys.viewAutoFit = false;
     }
     SFX.play('select', { piece: sel.type, faction: sel.side });
   },
   onDeselect: (): void => {
-    if (flipRuntime?.active) { flipRuntime.adapter.onDeselect(); return; }
+    if (activeBehavior()?.input?.onDeselect?.() !== undefined) return;
     effects.clearAllHints();
     if (hoverMesh) { animator.unhover(hoverMesh); hoverMesh = null; }
     if (followCam) {
-      followCam.clearTarget();       // 取消选中：平滑回到棋盘中心视图
+      followCam.clearTarget();
       if (sceneSys) sceneSys.viewAutoFit = true;
     }
   },
   onMove: (from: any, to: any): void => {
-    if (flipRuntime?.active) { flipRuntime.adapter.onMove(from, to); return; }
+    if (activeBehavior()?.input?.onMove?.(from, to) !== undefined) return;
     applyMove(from, to);
   },
   /** 联机态点不可控棋子时给明确 toast（canControl 只是判定，不负责提示） */
   onNoop: (_cell: any, piece: any): void => {
-    if (flipRuntime?.active) { flipRuntime.adapter.onNoop(_cell, piece); return; }
+    if (activeBehavior()?.input?.onNoop?.(_cell, piece) !== undefined) return;
     if (!netMode() || !piece || net.halted) return;
     if (net.undoPending) hud.showToast('悔棋请求处理中，暂不能落子', 'warn', 2.2);
     else if (net.mySeat === null) hud.showToast('观战模式下不可落子', 'warn', 2.2);
@@ -1452,13 +1462,13 @@ const inputGame = {
     else if (piece.side !== gs.sideToMove) hud.showToast('现在不是你的回合', 'warn', 2.2);
   },
   onIllegal: (from: any, to: any, reason: string, mesh: any): void => {
-    if (flipRuntime?.active) { flipRuntime.adapter.onIllegal(from, to, reason, mesh); return; }
-    if (mesh) animator.shakeMesh(mesh, 0.12, 0.3); // 明确拒绝反馈（Oil）
+    if (activeBehavior()?.input?.onIllegal?.(from, to, reason, mesh) !== undefined) return;
+    if (mesh) animator.shakeMesh(mesh, 0.12, 0.3);
     SFX.play('illegal');
     hud.showToast(reason || '这步棋走不了', 'warn');
   },
   onHover: (mesh: any): void => {
-    if (flipRuntime?.active) { flipRuntime.adapter.onHover(mesh); return; }
+    if (activeBehavior()?.input?.onHover?.(mesh) !== undefined) return;
     if (hoverMesh && hoverMesh !== mesh) { animator.unhover(hoverMesh); }
     const sel = input && input.getSelection();
     if (mesh && (!sel || sel.mesh !== mesh)) {
@@ -2217,7 +2227,7 @@ function netCompleteUndo(baseLen: number, steps: number): void {
 
 /** 四个悔棋帧的分派；观众只跟随 ack，任何上行在 onNetWire 已被丢弃。 */
 function handleUndoWire(wire: UndoWire, text: string): void {
-  if (flipRuntime?.active) return;   // 迷阵走 flip-undo-* 独立共识（含 floor 校验）
+  if (activeBehavior()?.consumesUndoWire?.()) return;   // 玩法独立悔棋共识（含 floor 校验）
   const ms = net.matchSession;
   if (!ms || net.halted) return;
   if (wire.gameIndex !== ms.gameIndex) {
@@ -2368,7 +2378,7 @@ function doNetNextGameXiangqi(): void { matchWireBridge.nextGameXiangqi(); }
 function resetBoardForMatch(side: string, ms: MatchSession): void {
   resetSharedStage('net-match-reset');
   const plan = planMatchBoardReset({
-    flipActive: !!flipRuntime?.active,
+    flipActive: activeBehavior()?.matchResetKind?.() === 'flip',
     side,
     gameIndex: ms.gameIndex,
     redSeatName: seatOwnerName(ms.redSeat())
@@ -2419,11 +2429,11 @@ function onNetWire(text: string): void {
   // 迷阵协议（封闭联合白名单）：全部合法 FlipWire 均交 flipRuntime；
   // 🔴 chain-tip 会在棋盘翻转转场途中（active 尚未置真）到达，若按 active 过滤会丢链尖 ⇒ 双端「链节校验失败」。
   //    handleWire 内部对需要 state 的帧自有 state 判空，不会误处理。
-  if (shouldRouteFlipWire(text, !!flipRuntime, isFlipWireText)) {
+  if (shouldRouteFlipWire(text, modeBehaviorRegistry.has('flip'), isFlipWireText)) {
     flipRuntime!.handleWire(text);
     return;
   }
-  if (shouldRejectXiangqiWireInFlip(!!flipRuntime?.active)) return;   // 迷阵态拒绝象棋帧，避免串线
+  if (activeBehavior()?.rejectsXiangqiWire?.()) return;   // 当前玩法拒绝象棋帧，避免串线
   const wire = decodeMatchWire(text);
   if (!wire) {
     const legacy = decodeMoveWire(text);   // 兼容 T-001 老走法信封
@@ -3352,7 +3362,7 @@ async function netAcceptJoin(): Promise<void> {
 }
 
 function netLeave(): void {
-  if (flipRuntime?.active) void flipRuntime.switchMode('xiangqi'); // 离场回到默认场景
+  activeBehavior()?.leaveToDefault?.();   // 离场回到默认场景
   netClearUndoPending();
   flipRuntime?.cancelNegotiations();
   preflightRound++;  // 作废在途预检回调，避免离场后浮层又冒出来
@@ -4068,7 +4078,7 @@ function startLoop(): void {
     idleFrame++;
     // 阶段 3 / T-50（D1=A）：逐棋子动画唯一真源在 animatePieceFrame。
     // 迷阵态由 flipRuntime.tick() 共用同一入口驱动 4×8 明棋；象棋态在此走 9×10 网格。
-    if (!flipRuntime?.active) {
+    if (!activeBehavior()?.drivesOwnIdleFrame?.()) {
       for (let f = 0; f < FILES; f++) {
         if (!pieceMeshes[f]) continue;
         for (let r = 0; r < RANKS; r++) {

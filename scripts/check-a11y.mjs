@@ -487,7 +487,8 @@ function assertControlSyncPartition(src) {
   }
   for (const setter of mode) assert.ok(modeBody.includes(`controls.${setter}(`), `syncModeControls 负责 ${setter}`);
   assert.ok(!/flipRuntime/.test(sharedBody), 'syncSharedControls 不得含玩法分流或玩法早退');
-  assert.ok(modeBody.includes('flipRuntime?.active'), 'syncModeControls 才允许按玩法分流');
+  assert.ok(modeBody.includes('activeBehavior()?.syncControls?.()'), 'syncModeControls 须经行为注册表分流（零玩法 if）');
+  assert.ok(!/flipRuntime\?\.active/.test(modeBody), 'syncModeControls 不得含玩法布尔早退');
   assert.ok(entryBody.indexOf('syncSharedControls()') >= 0 && entryBody.indexOf('syncSharedControls()') < entryBody.indexOf('syncModeControls()'),
     'syncControls 必须先无条件调用 syncSharedControls 再调 syncModeControls');
 }
@@ -602,6 +603,55 @@ ok('玩法 HUD 槽位接线锚点：HUD 无条件调用 applyHudSlots 且未来�
     && html.includes('data-hud-slot="combat"'), '后续玩法槽位须预置占位');
   assert.ok(html.includes('data-hud-slot="actionBar"') && html.includes('id="btn-settings"'),
     '玩法专属操作槽须与共用按钮分离，设置入口永不随玩法隐藏');
+});
+
+// —— 主程玩法行为注册表（彻底消除 main.ts 写死链式 if） ——
+const { ModeBehaviorRegistry } = await import('../src/core/modeBehavior.ts');
+const { createFlipModeBehavior } = await import('../src/core/flip/modeBehaviorAdapter.ts');
+function assertModeBehaviorContract(registry = new ModeBehaviorRegistry()) {
+  const calls = [];
+  const rt = {
+    active: true, transitioning: false,
+    tick: () => calls.push('tick'),
+    requestNetUndo: () => calls.push('netUndo'),
+    requestUndo: n => calls.push('undo:' + n),
+    undoFloor: () => ({ maxSteps: 2 }),
+    switchMode: m => calls.push('leave:' + m),
+    adapter: { isLocked: () => true, canControl: () => true, onSelect: () => calls.push('select') }
+  };
+  registry.register({ id: 'xiangqi', matchResetKind: () => 'xiangqi', masterBlockedBySliced: () => true });
+  registry.register(createFlipModeBehavior(rt, {
+    netMode: () => false, aiEnabled: () => true, isBusy: () => false, gameOver: () => false,
+    netHaltedOrUndoPending: () => false, flipFromWorld: (x, z) => [x, z],
+    controls: () => ({ setMasterAvailable() {}, setUndoEnabled() {}, setUndoLabel() {} })
+  }));
+  // 合成第 3 玩法：只注册行为，主程零改动
+  registry.register({ id: 'action-trial', tick: () => { calls.push('trial:tick'); return true; },
+    drivesOwnAI: () => true, consumesUndoWire: () => true, matchResetKind: () => 'xiangqi' });
+  assert.equal(registry.active('xiangqi').matchResetKind(), 'xiangqi');
+  assert.equal(registry.active('flip').undo(), true, '行为注册表分派 undo');
+  assert.ok(calls.includes('undo:2'), '委托运行时真方法');
+  assert.equal(registry.active('flip').input.isLocked(), true, '输入端口委托');
+  assert.equal(registry.active('flip').input.fromWorld(1, 2)[0], 1, '坐标端口委托');
+  assert.equal(registry.active('action-trial').drivesOwnAI(), true, '第 3 玩法无需改主程');
+  assert.equal(registry.active('action-trial').tick(0.016), true);
+  assert.equal(registry.active('unknown').matchResetKind(), 'xiangqi', '未知玩法回退默认');
+}
+ok('主程解耦：ModeBehaviorRegistry 行为表分派 + 合成第 3 玩法零改主程', () => assertModeBehaviorContract());
+
+ok('主程解耦硬门禁：main.ts 代码零 flipRuntime?.active 链式 if（仅注释可提及）', () => {
+  const code = read('src/main.ts').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  assert.equal(/flipRuntime\?\.active|flipRuntime\.active/.test(code), false,
+    'main.ts 不得残留玩法布尔链式 if');
+  assert.ok(code.includes('activeBehavior()?.tick?.(dt, frameTiming)'), '帧驱动须走行为表');
+  assert.ok(code.includes('activeBehavior()?.syncControls?.()'), '控件分流须走行为表');
+  assert.ok(code.includes("modeBehaviorRegistry.register(createFlipModeBehavior"), '玩法行为须在唯一装配点注册');
+});
+
+ok('主程解耦注入负样本 · 主程回退写死 flipRuntime?.active 早退必须被拒', () => {
+  const bad = 'function pumpAI(dt: number): void { if (flipRuntime?.active) { flipRuntime.tick(dt); return; } }';
+  assert.throws(() => assert.equal(/flipRuntime\?\.active/.test(bad), false, 'main.ts 不得残留玩法布尔链式 if'),
+    /main\.ts 不得残留玩法布尔链式 if/);
 });
 
 console.log(`\nA11Y: ${pass} passed${process.exitCode ? ' / FAIL' : ' / 0 failed'} | 违规 ${violations.length}`);
