@@ -14,12 +14,14 @@ import {
   downmixResampleToInt16, encodeMuLawPcm, muLawToFloat32, normalizeVoiceChannels
 } from '../im/voiceClip.ts';
 import { VOICE_SAMPLE_RATE, VOICE_MAX_MS } from '../core/voiceLimits.ts';
+import { getSettings } from '../core/settings.ts';
 import { announce, trapFocus, type FocusTrapHandle } from './a11y.ts';
 import {
   micErrorCopy, shouldCaptureVoicePointer, negotiateVoiceRecorder,
   markVoiceCancel, consumeVoiceDiscard, voiceCaptureConstraints, type VoiceCancelState
 } from './voiceUiPolicy.ts';
 import { createChatMessageView } from './chat/chatMessageView.ts';
+import { installOverlayDismiss, type OverlayDismissEntry } from './overlayDismiss.ts';
 import { createChatControls } from './chat/chatControls.ts';
 import { createDanmakuView } from './chat/danmakuView.ts';
 import { createVaultPanel } from './hud/vaultPanel.ts';
@@ -131,6 +133,8 @@ export class HUD {
   ruleMode: 'xiangqi' | 'flip' = 'xiangqi';
   helpClose: any;
   helpBackdrop: any;
+  /** 通配点击空白消隐：全部可消隐浮层登记于此，由单次 pointerdown 委托统一处理 */
+  _dismissableOverlays: OverlayDismissEntry[] = [];
   /** T-002 联机面板：昵称/状态/座位一律 textContent 写入，禁 innerHTML。 */
   netPanel: any;
   netRoles: any;        // 三个 .net-role 角色按钮
@@ -504,6 +508,8 @@ export class HUD {
       playVoice: (m) => this.playVoice(m),
       highlightChatRecord: (uidShort, seq) => this.highlightChatRecord(uidShort, seq),
       getViewportWidth: () => window.innerWidth || 0,
+      getNow: () => performance.now(),
+      getDanmakuSpeed: () => getSettings().danmakuSpeed,
       prefersReducedMotion: () => prefersReducedMotion()
     });
     // T-40：身份徽章 / 本机保险箱面板；全部通过 getter/回调实时跟随 hud 可变局部，不快照 DOM。
@@ -618,6 +624,11 @@ export class HUD {
     if (isMobileLayout()) {
       this.toggleMoveLog(true);
     }
+  }
+
+  /** 扩展点：新浮层只需登记一项，无需新增空白点击监听（共用关注点零改动） */
+  addDismissableOverlay(entry: OverlayDismissEntry): void {
+    this._dismissableOverlays.push(entry);
   }
 
   _bind(): void {
@@ -799,6 +810,39 @@ export class HUD {
     if (this.undoRequestBackdrop) {
       this.undoRequestBackdrop.addEventListener('click', () => this._resolveUndoRequest(false));
     }
+    // 通配「点击空白处浮层消隐」：一次 document pointerdown 委托覆盖所有登记浮层，
+    // 终局 / 玩法协商 / 悔棋确认等阻塞弹窗不登记（避免误关关键流程）。
+    this.addDismissableOverlay({
+      id: 'net-panel',
+      isOpen: () => this.isNetPanelOpen(),
+      close: () => this.closeNetPanel(),
+      panel: () => this.netPanel,
+      triggers: () => [$('#btn-net')]
+    });
+    this.addDismissableOverlay({
+      id: 'export-panel',
+      isOpen: () => this._exportPanelOpen(),
+      close: () => this.closeExportPanel(),
+      panel: () => this.exportPanel,
+      triggers: () => [$('#btn-export')]
+    });
+    this.addDismissableOverlay({
+      id: 'qr-scan-modal',
+      isOpen: () => !!(this.qrScanModal && this.qrScanModal.classList.contains('is-visible')),
+      close: () => this.closeQrScan(),
+      panel: () => this.qrScanModal,
+      triggers: () => [this.btnNetScan]
+    });
+    this.addDismissableOverlay({
+      id: 'im-dock',
+      isOpen: () => !!(this.imDock && this.imDock.classList.contains('is-visible')
+        && !this.imDock.classList.contains('is-collapsed')),
+      close: () => this.toggleDock(),
+      panel: () => this.imDock,
+      triggers: () => [this.imDockToggle, $('.im-bubble')]
+    });
+    installOverlayDismiss(document, this._dismissableOverlays);
+
     // Esc：controls 在输入框聚焦时跳过快捷键，这里独立兜底保证浮层一定能关。
     window.addEventListener('keydown', (ev: KeyboardEvent) => {
       if (ev.key !== 'Escape' || !this.isNetCodeModalOpen()) return;
@@ -2374,7 +2418,10 @@ export class HUD {
       buf.copyToChannel(samples as unknown as Float32Array<ArrayBuffer>, 0);
       const src = ctx.createBufferSource();
       src.buffer = buf;
-      src.connect(ctx.destination);
+      const gain = ctx.createGain();
+      gain.gain.value = getSettings().voiceVol;
+      src.connect(gain);
+      gain.connect(ctx.destination);
       this._voiceSource = src;
       this._voicePlayingKey = key;
       src.onended = () => {

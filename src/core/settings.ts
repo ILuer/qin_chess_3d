@@ -33,9 +33,11 @@ export interface LocalSettings {
   topView: boolean;        // true = 俯视
   followCam: boolean;      // true = 跟随相机启用（followCam.enabled）
   reviewInterval: number;  // 复盘自动播放间隔 ms
+  voiceVol: number;        // 语音消息播放音量 0..1
+  danmakuSpeed: number;    // 弹幕飞行速度倍率 0.5..2（越大越快）
 }
 
-/** 默认值与当前运行时默认值一致：人机开 / 难度2 / 红方斜视 / 跟随开 / 1s */
+/** 默认值与当前运行时默认值一致：人机开 / 难度2 / 红方斜视 / 跟随开 / 1s / 语音0.8 / 弹幕1× */
 export const DEFAULT_SETTINGS: LocalSettings = {
   aiEnabled: true,
   difficulty: 2,
@@ -43,7 +45,9 @@ export const DEFAULT_SETTINGS: LocalSettings = {
   flipView: false,
   topView: false,
   followCam: true,
-  reviewInterval: 1000
+  reviewInterval: 1000,
+  voiceVol: 0.8,
+  danmakuSpeed: 1
 };
 
 /** 模块内缓存：一次加载后供 getSettings() 同步读取，写操作同步更新 */
@@ -91,6 +95,14 @@ function validInterval(v: unknown): boolean {
   return typeof v === 'number' && REVIEW_INTERVALS.some(ms => ms === v);
 }
 
+function validUnit(v: unknown): boolean {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
+}
+
+function validDanmakuSpeed(v: unknown): boolean {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0.5 && v <= 2;
+}
+
 /** 字段逐个校验归一化；非法值逐字段回默认，绝不整体丢弃 */
 export function normalizeSettings(raw: unknown): LocalSettings {
   const r = (raw && typeof raw === 'object') ? raw as Record<string, unknown> : {};
@@ -101,7 +113,9 @@ export function normalizeSettings(raw: unknown): LocalSettings {
     flipView: typeof r.flipView === 'boolean' ? r.flipView : DEFAULT_SETTINGS.flipView,
     topView: typeof r.topView === 'boolean' ? r.topView : DEFAULT_SETTINGS.topView,
     followCam: typeof r.followCam === 'boolean' ? r.followCam : DEFAULT_SETTINGS.followCam,
-    reviewInterval: validInterval(r.reviewInterval) ? r.reviewInterval as number : DEFAULT_SETTINGS.reviewInterval
+    reviewInterval: validInterval(r.reviewInterval) ? r.reviewInterval as number : DEFAULT_SETTINGS.reviewInterval,
+    voiceVol: validUnit(r.voiceVol) ? r.voiceVol as number : DEFAULT_SETTINGS.voiceVol,
+    danmakuSpeed: validDanmakuSpeed(r.danmakuSpeed) ? r.danmakuSpeed as number : DEFAULT_SETTINGS.danmakuSpeed
   };
 }
 

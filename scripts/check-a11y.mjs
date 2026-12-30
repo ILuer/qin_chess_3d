@@ -511,5 +511,49 @@ ok('L3 注入负样本 3 · 入口漏调共用同步必须被拒', () => {
   assert.throws(() => assertControlSyncPartition(bad), /必须先无条件调用 syncSharedControls/);
 });
 
+// —— 通配「点击空白处浮层消隐」单一委托（零逐浮层监听） ——
+const { shouldDismissOverlay, installOverlayDismiss } = await import('../src/ui/overlayDismiss.ts');
+function assertOverlayDismiss(policy = { shouldDismissOverlay, installOverlayDismiss }) {
+  const mk = (label) => ({ label, contains: n => !!n && typeof n === 'object' && n.label === label });
+  const panel = mk('panel'), trigger = mk('trigger'), outside = mk('outside');
+  const entry = {
+    id: 'demo', isOpen: () => true, close() { this.closed = (this.closed || 0) + 1; },
+    panel: () => panel, triggers: () => [trigger]
+  };
+  assert.equal(policy.shouldDismissOverlay(panel, entry), false, '点击浮层内部不得消隐');
+  assert.equal(policy.shouldDismissOverlay(trigger, entry), false, '点击触发按钮不得消隐');
+  assert.equal(policy.shouldDismissOverlay(outside, entry), true, '点击空白处必须消隐');
+  entry.isOpen = () => false;
+  assert.equal(policy.shouldDismissOverlay(outside, entry), false, '已关闭浮层不得重复消隐');
+  const listeners = [];
+  const doc = { addEventListener: (...a) => listeners.push(a), removeEventListener: () => {} };
+  entry.isOpen = () => true;
+  const detach = policy.installOverlayDismiss(doc, [entry]);
+  assert.equal(listeners.length, 1, '通配委托只能挂一次 document 监听');
+  assert.equal(listeners[0][0], 'pointerdown', '委托事件须为 pointerdown');
+  listeners[0][1]({ target: outside });
+  assert.equal(entry.closed, 1, '空白处点击须触发 close');
+  listeners[0][1]({ target: panel });
+  assert.equal(entry.closed, 1, '内部点击不得触发 close');
+  detach();
+}
+ok('通配浮层消隐：单一 pointerdown 委托 + 浮层/触发区豁免 + 关闭态幂等', () => assertOverlayDismiss());
+ok('通配浮层消隐注入负样本 · 点击浮层内部也消隐必须被拒', () => {
+  const bad = { shouldDismissOverlay: () => true, installOverlayDismiss: installOverlayDismiss };
+  assert.throws(() => assertOverlayDismiss(bad), /点击浮层内部不得消隐/);
+});
+ok('通配浮层消隐注入负样本 · 每浮层各自挂监听（非单一委托）必须被拒', () => {
+  const bad = { shouldDismissOverlay, installOverlayDismiss: (doc, entries) => { for (const _ of entries) doc.addEventListener('pointerdown', () => {}); } };
+  assert.throws(() => assertOverlayDismiss(bad), /只能挂一次|空白处点击须触发 close/);
+});
+ok('通配浮层消隐接线锚点：hud.ts 调 installOverlayDismiss 且阻塞弹窗不登记', () => {
+  const src = read('src/ui/hud.ts');
+  assert.ok(src.includes('installOverlayDismiss(document, this._dismissableOverlays)'), '须单次统一安装');
+  assert.ok(src.includes("id: 'net-panel'") && src.includes("id: 'export-panel'")
+    && src.includes("id: 'qr-scan-modal'") && src.includes("id: 'im-dock'"), '须覆盖四类缺失空白消隐浮层');
+  assert.ok(!src.includes("id: 'game-over'") && !src.includes("id: 'undo-request-modal'"),
+    '终局与悔棋确认阻塞弹窗不得登记');
+});
+
 console.log(`\nA11Y: ${pass} passed${process.exitCode ? ' / FAIL' : ' / 0 failed'} | 违规 ${violations.length}`);
 if (violations.length) for (const x of violations) console.error('  ❌ ' + x);

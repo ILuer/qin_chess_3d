@@ -1293,8 +1293,9 @@ function syncSharedControls(): void {
   controls.setAIState(aiEnabled, difficulty);
   controls.setSoundState(SFX.isEnabled());
   if (ambience) controls.setAmbientState(ambience.isEnabled());
-  // 音量滑块初始同步（背景 / 棋子，独立于主音量）
-  try { controls.setVolumeStates(SFX.getAmbientVolume(), SFX.getSFXVolume()); } catch (e) { /* 忽略 */ }
+  // 音量滑块初始同步（背景 / 棋子 / 语音，独立于主音量）+ 弹幕速度
+  try { controls.setVolumeStates(SFX.getAmbientVolume(), SFX.getSFXVolume(), getSettings().voiceVol); } catch (e) { /* 忽略 */ }
+  try { controls.setDanmakuSpeedState(getSettings().danmakuSpeed); } catch (e) { /* 忽略 */ }
   if (sceneSys) {
     controls.setFlipState(sceneSys.viewSide);
     controls.setTopViewState(sceneSys.isTopView);
@@ -3764,6 +3765,8 @@ async function boot(): Promise<void> {
       // 音量（背景 / 棋子，独立于主音量）— 滑块实时调节
       setAmbientVolume: (v: number) => { try { SFX.setAmbientVolume(v); } catch (e) { /* 忽略 */ } },
       setSFXVolume: (v: number) => { try { SFX.setSFXVolume(v); } catch (e) { /* 忽略 */ } },
+      setVoiceVolume: (v: number) => { try { saveSettings({ voiceVol: v }); } catch (e) { /* 忽略 */ } },
+      setDanmakuSpeed: (v: number) => { try { saveSettings({ danmakuSpeed: v }); } catch (e) { /* 忽略 */ } },
       toggleFollowCamera,
       resign: doResign,
       toggleNet: () => toggleNetPanel(),

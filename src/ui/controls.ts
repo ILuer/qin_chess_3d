@@ -37,9 +37,13 @@ export class Controls {
   btnSettingsClose: any;
   valSfx: any;
   valAmbient: any;
+  valVoice: any;
+  valDanmakuSpeed: any;
   selDifficulty: any;
   rangeAmbient: any;
   rangeSfx: any;
+  rangeVoice: any;
+  rangeDanmakuSpeed: any;
 
   /**
    * @param {Object} actions
@@ -85,9 +89,13 @@ export class Controls {
     this.btnSettingsClose = $('#btn-settings-close');
     this.valSfx = $('#val-sfx');
     this.valAmbient = $('#val-ambient');
+    this.valVoice = $('#val-voice');
+    this.valDanmakuSpeed = $('#val-danmaku-speed');
     this.selDifficulty = $('#select-difficulty');
     this.rangeAmbient = $('#range-ambient');
     this.rangeSfx = $('#range-sfx');
+    this.rangeVoice = $('#range-voice');
+    this.rangeDanmakuSpeed = $('#range-danmaku-speed');
 
     this._bindButtons();
     this._bindKeys();
@@ -178,6 +186,16 @@ export class Controls {
       const v = Number((ev.target as HTMLInputElement).value) / 100;
       this._call('setSFXVolume', v);
       if (this.valSfx) this.valSfx.textContent = String(Math.round(v * 100));
+    });
+    this._on(this.rangeVoice, 'input', (ev: Event) => {
+      const v = Number((ev.target as HTMLInputElement).value) / 100;
+      this._call('setVoiceVolume', v);
+      if (this.valVoice) this.valVoice.textContent = String(Math.round(v * 100));
+    });
+    this._on(this.rangeDanmakuSpeed, 'input', (ev: Event) => {
+      const pct = Number((ev.target as HTMLInputElement).value);
+      this._call('setDanmakuSpeed', pct / 100);
+      if (this.valDanmakuSpeed) this.valDanmakuSpeed.textContent = `${pct}%`;
     });
 
     // —— 设置抽屉（视图/辅助分组收纳） ——
@@ -316,14 +334,24 @@ export class Controls {
     label.textContent = on ? '音效 开' : '音效 关';
   }
 
-  /** 同步两个音量滑块到当前持久化值（init 时调用） */
-  setVolumeStates(ambientVol: number, sfxVol: number): void {
+  /** 同步音量滑块到当前持久化值（init 时调用；语音音量独立持久化在 settings） */
+  setVolumeStates(ambientVol: number, sfxVol: number, voiceVol = 0.8): void {
     const av = Math.round(clamp(ambientVol, 0, 1) * 100);
     const sv = Math.round(clamp(sfxVol, 0, 1) * 100);
+    const vv = Math.round(clamp(voiceVol, 0, 1) * 100);
     if (this.rangeAmbient) this.rangeAmbient.value = String(av);
     if (this.rangeSfx) this.rangeSfx.value = String(sv);
+    if (this.rangeVoice) this.rangeVoice.value = String(vv);
     if (this.valAmbient) this.valAmbient.textContent = String(av);
     if (this.valSfx) this.valSfx.textContent = String(sv);
+    if (this.valVoice) this.valVoice.textContent = String(vv);
+  }
+
+  /** 同步弹幕速度滑块（0.5..2 倍率，显示百分比） */
+  setDanmakuSpeedState(speed: number): void {
+    const pct = Math.round(clamp(speed, 0.5, 2) * 100);
+    if (this.rangeDanmakuSpeed) this.rangeDanmakuSpeed.value = String(pct);
+    if (this.valDanmakuSpeed) this.valDanmakuSpeed.textContent = `${pct}%`;
   }
 
   setAmbientState(on: boolean): void {

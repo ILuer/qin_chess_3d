@@ -284,10 +284,10 @@ function assertVoiceCapturePolicy(policy = voiceCaptureConstraints()) {
   const a = policy?.audio;
   assert.equal(a?.autoGainControl, false, 'AGC 必须显式关闭（1–2s 内自动压低人声）');
   assert.equal(a?.echoCancellation, false, '回声消除必须显式关闭（无其它音频仍会收敛压低人声）');
-  assert.equal(a?.noiseSuppression, false, '噪声抑制必须显式关闭（会把人声当稳态噪声削掉）');
+  assert.equal(a?.noiseSuppression, true, '噪声抑制必须开启（只降噪不降音量，电平由归一化补偿）');
 }
 
-ok('录音采集约束：AGC/回声消除/噪声抑制全部显式关闭，杜绝录音 1–2 秒瞬时变小', () => {
+ok('录音采集约束：仅开噪声抑制、AGC/回声消除显式关闭（只降噪不降音量）', () => {
   assertVoiceCapturePolicy();
 });
 okNeg('neg: AGC 仍开启必须被拒', () => {
@@ -296,8 +296,8 @@ okNeg('neg: AGC 仍开启必须被拒', () => {
 okNeg('neg: 回声消除仍开启必须被拒', () => {
   assert.throws(() => assertVoiceCapturePolicy({ audio: { autoGainControl: false, echoCancellation: true, noiseSuppression: false } }), /回声消除/);
 });
-okNeg('neg: 噪声抑制仍开启必须被拒', () => {
-  assert.throws(() => assertVoiceCapturePolicy({ audio: { autoGainControl: false, echoCancellation: false, noiseSuppression: true } }), /噪声抑制/);
+okNeg('neg: 噪声抑制关闭（噪音过大）必须被拒', () => {
+  assert.throws(() => assertVoiceCapturePolicy({ audio: { autoGainControl: false, echoCancellation: false, noiseSuppression: false } }), /噪声抑制/);
 });
 
 function assertVoiceNormalization(fn = normalizeVoiceChannels) {
@@ -324,6 +324,18 @@ okNeg('neg: 归一化增益无上限（把噪声底放到 0.7）必须被拒', (
     for (const c of out) for (let i = 0; i < c.length; i++) c[i] = Math.min(1, c[i] * 700);
     return out;
   }), /轻输入须抬至目标峰值|已达标输入不得衰减|封顶 maxGain/);
+});
+
+import { normalizeSettings, DEFAULT_SETTINGS } from '../src/core/settings.ts';
+
+ok('设置真源：语音音量 voiceVol 与弹幕速度 danmakuSpeed 有默认值且合法值保留/非法值回默认', () => {
+  assert.equal(DEFAULT_SETTINGS.voiceVol, 0.8);
+  assert.equal(DEFAULT_SETTINGS.danmakuSpeed, 1);
+  const s = normalizeSettings({ voiceVol: 0.5, danmakuSpeed: 1.5 });
+  assert.equal(s.voiceVol, 0.5);
+  assert.equal(s.danmakuSpeed, 1.5);
+  assert.equal(normalizeSettings({ voiceVol: 2, danmakuSpeed: 0.1 }).voiceVol, 0.8, '越界语音音量回默认');
+  assert.equal(normalizeSettings({ voiceVol: -1, danmakuSpeed: 9 }).danmakuSpeed, 1, '越界弹幕速度回默认');
 });
 
 console.log(`\nVOICE: ${pass} passed / ${neg} neg passed`);

@@ -1093,7 +1093,7 @@ ok('T-37 注入式负样本 6 · 快照式坏 getImChatInput 被禁言/getter �
 console.log('── T-38 · danmakuView 弹幕视图行为门禁（正样本 / 注入式负样本） ──');
 
 const { createDanmakuView } = await import('../src/ui/chat/danmakuView.ts');
-const { planDanmakuPlacement, danmakuMaxOnScreen } = await import('../src/ui/chat/danmakuPolicy.ts');
+const { planDanmakuPlacement, danmakuMaxOnScreen, danmakuClearanceMs } = await import('../src/ui/chat/danmakuPolicy.ts');
 
 /** T-38 DOM 桩：复用 T36El 并补 createElementNS / classList.toggle / style / dataset / isConnected，零浏览器/零网络。 */
 function t38WithDom(fn, timers = []) {
@@ -1121,6 +1121,8 @@ function t38Harness(over = {}) {
     reducedMotion: false,
     mobile: false,
     width: 1280,
+    now: 0,
+    speed: 1,
     voicePlayingKey: null,
     seatMap: { host: 'red', guest: 'black', spectator: 'spectator' },
     voiceMsgs: new Map(),
@@ -1137,6 +1139,8 @@ function t38Harness(over = {}) {
     playVoice: (m) => { rec.plays.push(m); },
     highlightChatRecord: (uidShort, seq) => { rec.highlights.push([uidShort, seq]); },
     getViewportWidth: () => rec.width,
+    getNow: () => { rec.now += 2000; return rec.now; },
+    getDanmakuSpeed: () => rec.speed,
     prefersReducedMotion: () => rec.reducedMotion,
     ...(over.deps || {})
   };
@@ -1465,31 +1469,33 @@ ok('T-38 注入式负样本 6 · 快照式坏 getDanmakuLayer 被 getter 跟随�
   assert.throws(() => t38WithDom(() => assertDanmakuViewContract(h), h.timers), /T-38 (桌面 4 轨错峰|桌面 4 轨 LRU 错峰|deps getter 跟随可变局部)/);
 });
 
-ok('T-38 正样本 7 · 弹幕屏幕分档上限与 LRU 轨道策略（移动 10 / 平板 20 / 桌面 30）', () => {
+ok('T-38 正样本 7 · 屏幕分档上限、碰撞避让排队与速度倍率（移动 10 / 平板 20 / 桌面 30）', () => {
   assert.equal(danmakuMaxOnScreen(360), 10, '移动端同屏上限 10');
   assert.equal(danmakuMaxOnScreen(768), 10, '768px 归移动端');
   assert.equal(danmakuMaxOnScreen(900), 20, '平板同屏上限 20');
   assert.equal(danmakuMaxOnScreen(1199), 20, '1199px 归平板');
   assert.equal(danmakuMaxOnScreen(1280), 30, '桌面同屏上限 30');
-  let last = [-Infinity, -Infinity, -Infinity, -Infinity];
-  const lanes = [];
-  for (let i = 0; i < 34; i++) {
-    const active = Math.min(30, i);
-    const p = planDanmakuPlacement({ viewportWidth: 1280, activeCount: active, laneLastEnteredAt: last });
-    assert.equal(p.evictCount, i >= 30 ? 1 : 0, '超限才淘汰最早一条');
-    assert.equal(p.top, p.lane * 30 + 4, 'top 由 LRU 轨号派生');
-    lanes.push(p.lane);
-    last = last.slice();
-    last[p.lane] = i;
-  }
-  assert.equal(lanes.slice(0, 4).join(','), '0,1,2,3', '首轮 4 轨轮转');
-  assert.equal(lanes.slice(30, 34).join(','), '2,3,0,1', '达 30 条上限后仍 4 轨轮转而非全堆 0 轨');
+  const tail = { enteredAt: 1000, durationSec: 10, itemWidth: 200 };
+  const clearance = danmakuClearanceMs(tail, 1280);
+  const pIdle = planDanmakuPlacement({ viewportWidth: 1280, activeCount: 1, now: 1000, speed: 1,
+    laneLast: [tail, null, null, null] });
+  assert.equal(pIdle.lane, 1, '优先选空闲轨');
+  assert.equal(pIdle.delayMs, 0, '空闲轨零等待');
+  const pBusy = planDanmakuPlacement({ viewportWidth: 1280, activeCount: 4, now: 1000, speed: 1,
+    laneLast: [tail, tail, tail, tail] });
+  assert.ok(pBusy.delayMs > 0, '全部轨道仍在碰撞窗口内必须排队而非硬塞重叠');
+  const pFree = planDanmakuPlacement({ viewportWidth: 1280, activeCount: 4, now: 1000 + clearance + 50, speed: 1,
+    laneLast: [tail, tail, tail, tail] });
+  assert.equal(pFree.delayMs, 0, '前一条右缘离开后放行');
+  const pFast = planDanmakuPlacement({ viewportWidth: 1280, activeCount: 0, now: 0, speed: 2,
+    laneLast: [null, null, null, null] });
+  assert.equal(pFast.durationSec, 4.5, '弹幕速度 2× 时飞行时长减半');
 });
 
-ok('T-38 注入式负样本 7 · 旧「淘汰前 childElementCount % laneMod」策略全堆 0 轨必须被拒', () => {
-  const bad = { viewportWidth: 1280, activeCount: 30, laneLastEnteredAt: [30, 27, 28, 29] };
-  const badLane = bad.activeCount % 4;   // 注入旧缺陷：恒 0（而真 LRU 应选 1 轨）
-  assert.throws(() => assert.equal(badLane, planDanmakuPlacement(bad).lane, '坏实现：达上限后全堆 0 轨'));
+ok('T-38 注入式负样本 7 · 忽略碰撞窗口直接硬塞同轨必须被拒', () => {
+  const tail = { enteredAt: 1000, durationSec: 10, itemWidth: 200 };
+  const input = { viewportWidth: 1280, activeCount: 4, now: 1000, speed: 1, laneLast: [tail, tail, tail, tail] };
+  assert.throws(() => assert.ok(planDanmakuPlacement(input).delayMs === 0, '坏实现：忽略碰撞窗口'));
 });
 
 function assertBreakpointConsistency(policySrc = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/chat/danmakuPolicy.ts'), 'utf8')) {
@@ -1510,6 +1516,32 @@ ok('T-38 正样本 8 · 断点单一真源一致性：policy / dom.ts / CSS 三�
 ok('T-38 注入式负样本 8 · 弹幕策略断点与 dom.ts/CSS 漂移必须被拒', () => {
   const policy = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/chat/danmakuPolicy.ts'), 'utf8');
   assert.throws(() => assertBreakpointConsistency(policy.replace('DANMAKU_MOBILE_MAX = 768', 'DANMAKU_MOBILE_MAX = 800')), /dom\.ts 移动端断点一致/);
+});
+
+ok('T-38 正样本 9 · 突发同帧弹幕：视图层有界排队延迟入场，绝不硬塞同轨重叠', () => {
+  const timers = [];
+  t38WithDom(() => {
+    const h = t38Harness({ deps: { getNow: () => h.rec.now } });
+    for (let i = 1; i <= 6; i++) {
+      h.view.pushDanmaku({ from: 'host', uidShort: 'u' + i, nick: '甲', text: '弹幕' + i, seq: i });
+    }
+    assert.equal(h.danmakuLayer.children.length, 4, '4 轨各 1 条立即入场');
+    const delays = timers.filter(t => t.ms > 0);
+    assert.equal(delays.length, 2, '其余 2 条进入延迟队列而非重叠硬塞');
+    h.rec.now = 1000;
+    for (const t of delays) t.fn();
+    assert.equal(h.danmakuLayer.children.length, 6, '碰撞窗口过后队列条目正常入场');
+  }, timers);
+});
+
+ok('T-38 注入式负样本 9 · 突发 6 条全立即入场（无碰撞排队）必须被拒', () => {
+  t38WithDom(() => {
+    const h = t38Harness({ deps: { getNow: () => h.rec.now } });
+    for (let i = 1; i <= 6; i++) {
+      h.view.pushDanmaku({ from: 'host', uidShort: 'u' + i, nick: '甲', text: '弹幕' + i, seq: i });
+    }
+    assert.throws(() => assert.equal(h.danmakuLayer.children.length, 6, '坏实现：无碰撞排队'));
+  });
 });
 
 console.log(`\nCHAT: ${pass} passed`);

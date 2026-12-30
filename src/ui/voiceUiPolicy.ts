@@ -21,12 +21,13 @@ export interface VoiceCaptureAudioConstraints {
 }
 
 /**
- * 麦克风采集约束：显式关闭 AGC / 回声消除 / 噪声抑制。
- * 根因：三者由浏览器在采集端持续调增益，即使无其它音频播放也会在录音 1–2 秒内
+ * 麦克风采集约束：仅开噪声抑制，显式关闭 AGC / 回声消除。
+ * 根因：AGC/EC 在采集端持续调增益，即使无其它音频播放也会在录音 1–2 秒内
  * 自动收敛压低人声（L3「第一条语音第二秒几乎听不到」）；播放端无任何增益环节。
+ * 只降噪不降音量：noiseSuppression=true + autoGainControl=false + 统一电平归一化补偿。
  */
 export function voiceCaptureConstraints(): { audio: VoiceCaptureAudioConstraints } {
-  return { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } };
+  return { audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: false } };
 }
 
 /** 按 name 区分麦克风错误文案（权限拒绝 / 无设备 / 被占用 / 兜底） */
