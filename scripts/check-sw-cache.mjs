@@ -152,6 +152,22 @@ function assertSwReconciliation({
 }) {
   parseShellVersion(swText); // 格式 + 日期段校验；版本递增仍由发布流程人工控制
   const core = parsePrecacheCore(swText);
+  // 🔴 干净 checkout（如 CF Pages 构建）先跑 check:contract 再跑 build.mjs，
+  //    此时 dist/* 尚未生成：对 dist 项校验 build.mjs 的产出声明契约；
+  //    构建产物已存在时再追加真实文件与 assets-manifest.json 对账，两姿态判据均不降级。
+  const buildText = readText('build.mjs');
+  const buildOutputs = new Set();
+  // 主 bundle 由 common.outdir + entryPoints: [resolveEntry('src/main.js')] 推导为 dist/main.js
+  if (/entryPoints:\s*\[resolveEntry\('src\/main\.js'\)\]/.test(buildText)) buildOutputs.add('dist/main.js');
+  // worker 为显式 outfile（build.mjs 注释：隐式 worker 在 CF Pages 构建中不可靠）
+  for (const m of buildText.matchAll(/outfile:\s*path\.join\(OUTDIR,\s*'([^']+)'\)/g)) {
+    buildOutputs.add(`dist/${m[1]}`);
+  }
+  if (/path\.join\(OUTDIR,\s*'assets-manifest\.json'\)/.test(buildText)) buildOutputs.add('dist/assets-manifest.json');
+  assert.ok(buildOutputs.has('dist/main.js') && buildOutputs.has('dist/worker.js')
+    && buildOutputs.has('dist/assets-manifest.json'),
+    'build.mjs 必须声明产出 dist/main.js、dist/worker.js 与 dist/assets-manifest.json');
+  const buildReady = exists('dist/assets-manifest.json');
   const seen = new Set();
   for (const entry of core) {
     assert.match(entry, /^\.\/(?!.*\.\.)[A-Za-z0-9._\/-]+$/, `预缓存项须为同源相对路径：${entry}`);
@@ -159,19 +175,26 @@ function assertSwReconciliation({
     assert.ok(!seen.has(entry), `预缓存清单重复项：${entry}`);
     seen.add(entry);
     const rel = entry === './' ? 'index.html' : entry.slice(2);
-    assert.ok(exists(rel), `预缓存稳定文件不存在：${entry}（对应仓库/build 产物 ${rel}）`);
+    if (rel.startsWith('dist/')) {
+      assert.ok(buildOutputs.has(rel), `预缓存 dist 项须由 build.mjs 声明产出：${entry}`);
+      if (buildReady) assert.ok(exists(rel), `预缓存构建产物不存在：${entry}（对应 ${rel}）`);
+    } else {
+      assert.ok(exists(rel), `预缓存稳定文件不存在：${entry}（对应仓库文件 ${rel}）`);
+    }
   }
   assert.ok(seen.has('./index.html') && seen.has('./dist/assets-manifest.json'),
     'PRECACHE_CORE 必须包含 ./index.html 与 ./dist/assets-manifest.json');
 
-  // dist/assets-manifest.json 由 build.mjs 生成；清单内每项须真实存在且无 .map
-  const manifest = JSON.parse(readText('dist/assets-manifest.json'));
-  assert.ok(Array.isArray(manifest.files) && manifest.files.length > 0, 'assets-manifest.json.files 非空');
-  assert.ok(manifest.files.includes('dist/main.js') && manifest.files.includes('dist/worker.js'),
-    '构建清单须登记 dist/main.js 与 dist/worker.js');
-  for (const f of manifest.files) {
-    assert.ok(!f.endsWith('.map'), `构建清单不得含 .map：${f}`);
-    assert.ok(exists(f), `构建清单产物不存在：${f}`);
+  if (buildReady) {
+    // dist/assets-manifest.json 由 build.mjs 生成；清单内每项须真实存在且无 .map
+    const manifest = JSON.parse(readText('dist/assets-manifest.json'));
+    assert.ok(Array.isArray(manifest.files) && manifest.files.length > 0, 'assets-manifest.json.files 非空');
+    assert.ok(manifest.files.includes('dist/main.js') && manifest.files.includes('dist/worker.js'),
+      '构建清单须登记 dist/main.js 与 dist/worker.js');
+    for (const f of manifest.files) {
+      assert.ok(!f.endsWith('.map'), `构建清单不得含 .map：${f}`);
+      assert.ok(exists(f), `构建清单产物不存在：${f}`);
+    }
   }
 
   // _headers 生效 CSP 与安全缓存策略不得与预缓存清单冲突
@@ -237,6 +260,12 @@ okNegative('负样本（注入）：_headers 缓存策略与预缓存清单冲�
   const bad = headers.replace('/sw.js\n  Cache-Control: no-cache', '/sw.js\n  Cache-Control: no-store');
   assert.notEqual(bad, headers, '负样本替换须生效');
   assertSwReconciliation({ swText: src, headersText: bad });
+});
+
+okNegative('负样本（注入）：build.mjs 撤销 dist/worker.js 产出声明必须被拒（干净构建态判据灵敏度）', () => {
+  const badBuild = readText('build.mjs').replace("outfile: path.join(OUTDIR, 'worker.js'),", 'void 0,');
+  assert.notEqual(badBuild, readText('build.mjs'), '负样本替换须生效');
+  assertSwReconciliation({ swText: src, headersText: headers, readText: (rel) => rel === 'build.mjs' ? badBuild : readText(rel) });
 });
 
 console.log(`\nSW-CACHE: ${pass} passed`);
