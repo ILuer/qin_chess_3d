@@ -111,6 +111,42 @@ export function runStuckTransitionRecovery(
   return plan;
 }
 
+/**
+ * L3 解耦契约：玩法「状态装配」与「转场演出」正交。
+ * immediate=true（入房/房间契约同步）只做同步装配，不锁输入、不挂跳过提示、不播补间，
+ * 且必须挂载目标棋盘；在途演出不得拒绝立即装配（forceClearTransitioning）。
+ */
+export function planModeSwitchPresentation(input: {
+  immediate: boolean;
+  transitioning: boolean;
+}): {
+  forceClearTransitioning: boolean;
+  lockInput: boolean;
+  attachSkipHint: boolean;
+  playTweens: boolean;
+  mustMountBoard: boolean;
+} {
+  const immediate = !!input.immediate;
+  return {
+    forceClearTransitioning: immediate,
+    lockInput: !immediate,
+    attachSkipHint: !immediate,
+    playTweens: !immediate,
+    mustMountBoard: true
+  };
+}
+
+/**
+ * 目标棋盘唯一挂载点：animated 与 immediate 两条路径必须都经此函数挂回 holder，
+ * 杜绝「立即装配丢弃 onMidpoint 返回值导致空棋盘」（L3 回归）。
+ */
+export function mountTargetBoard(holder: { add(o: any): void }, board: any): any {
+  if (!board) return board;
+  board.scale?.set(1, 1, 1);
+  holder.add(board);
+  return board;
+}
+
 /** G-03b：进入陷棋的接线三件套（规则 / 4×8 坐标覆写 / 提示层抬升），依赖全注入 */
 export function applyEnterFlipWiring(deps: {
   setRuleMode(mode: 'flip'): void;

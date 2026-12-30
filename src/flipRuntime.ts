@@ -61,7 +61,8 @@ import {
 import {
   nextModeFromActive, planTransitionRecovery, isSameModeRestart,
   canProposeModeSwitch, shouldReenterSwitch,
-  planSwitchMode, runStuckTransitionRecovery, canAcceptModeProposal, applyEnterFlipWiring
+  planSwitchMode, runStuckTransitionRecovery, canAcceptModeProposal, applyEnterFlipWiring,
+  planModeSwitchPresentation, mountTargetBoard
 } from './core/flip/modeSwitchPolicy.ts';
 // G-03b：落子前哈希 / 走法帧 / 选中接线纯策略
 import { planCommitPreHash, planCommitWire, applyFlipSelection } from './core/flip/commitPolicy.ts';
@@ -311,6 +312,7 @@ export class FlipRuntime implements GameModeRuntime {
   // -------------------------------------------------------------------------
 
   async switchMode(target: GameModeId, immediate = false): Promise<void> {
+    const presentation = planModeSwitchPresentation({ immediate, transitioning: this.transitioning });
     const wantFlip = target === 'flip';
     // G-03b：切玩法接线决策走纯策略（转场文本与原字面保持不变，供 G-07/G-08 共用锚点）
     const switchPlan = planSwitchMode({
@@ -340,6 +342,9 @@ export class FlipRuntime implements GameModeRuntime {
     this.detachTransitionSkip?.();
     this.detachTransitionSkip = null;
     this.recoverStuckTransition();
+    // 🔴 立即装配（入房/房间契约）不得被在途视觉转场拒绝：先强制收敛转场标志，
+    //    否则动画折页未死时 shouldReenterSwitch 会直接 return，导致玩法不同步且棋盘空白（L3 反馈）
+    if (presentation.forceClearTransitioning) this.transitioning = false;
     if (!shouldReenterSwitch(this.transitioning)) return;   // 真转场进行中，防重入
     const holder = this.hooks.getBoardGroup();
     const sceneSys = this.hooks.getSceneSys();
@@ -373,17 +378,6 @@ export class FlipRuntime implements GameModeRuntime {
       return;
     }
 
-    this.transitioning = true;
-    this.hooks.getInput()?.setEnabled?.(false);
-    // D2=A：默认完整播；仅转场期间挂 Space / 点击画布跳过，快进同一补间链汇入同一 settle
-    this.detachTransitionSkip = attachTransitionSkip(() => { finishModeTransitionTweens(animator); });
-    this.clearSelection();
-    this.requestedMode = target;
-    if (this.btnMode) this.btnMode.textContent = wantFlip ? '玩法：陷棋' : '玩法：象棋';
-    if (this.flipStatus) this.flipStatus.hidden = !wantFlip;
-    const remainRow = document.getElementById('flip-remain-row');
-    if (remainRow) remainRow.hidden = !wantFlip;
-
     const finishTransition = () => {
       this.detachTransitionSkip?.();
       this.detachTransitionSkip = null;
@@ -393,7 +387,9 @@ export class FlipRuntime implements GameModeRuntime {
       this.hooks.syncControls();
     };
 
-    // 换盘点：清棋子 / 状态 / 联机瞬态；返回目标棋盘 Group 供落位
+    // 换盘点：清棋子 / 状态 / 联机瞬态；棋盘挂载由本函数独占，杜绝 animated / immediate 两条路径
+    // 对 boardFold.ts「onMidpoint 返回值须由调用方 holder.add」这一隐式契约产生分叉（L3 空棋盘根因）
+    const mountBoard = (board: any): any => mountTargetBoard(holder, board);
     const swapAtMidpoint = (realOldBoards: any[], clearHolder: boolean, emptyBoard: boolean): any => {
       const pg = sceneSys.piecesGroup;
       if (wantFlip && !this.xiangqiCache) {
@@ -419,7 +415,7 @@ export class FlipRuntime implements GameModeRuntime {
         this.enterFlipState();
         // 折叠展开全程保持「空棋盘」：井盖与井口环全部隐藏待落，直到阶段③逐格盖落
         if (emptyBoard) this.ensureSiloBatch().setDropAll(MODE_TRANSITION.siloDropHeight);
-        return this.flipBoardCache || createFlipBoard();
+        return mountBoard(this.flipBoardCache || createFlipBoard());
       }
       setCoordMapper();
       this.hooks.getEffects()?.setHintLayer?.();
@@ -432,17 +428,34 @@ export class FlipRuntime implements GameModeRuntime {
       this.gameOverReported = false;
       this.hooks.onGameReset();
       this.hooks.resetXiangqiBoard(this.xiangqiCache?.pieces);
-      return this.xiangqiCache?.boards?.[0] || createBoard();
+      return mountBoard(this.xiangqiCache?.boards?.[0] || createBoard());
     };
 
-    // 入房握手期 / 房间契约同步（immediate）：跳过三段异步补间，直接走同一换盘点装配目标玩法；
-    // 否则后续 resetSharedStage('net-match-reset') 的 killAll 会截断阶段①，导致 requestedMode 已同步但 active 仍为 false（L3 手动贴码反馈）
-    if (immediate) {
+    // 入房握手期 / 房间契约同步（immediate）：纯状态装配，不锁输入、不播演出、不挂跳过提示；
+    // 与动画路径共享同一 mountBoard 换盘点，杜绝「玩法同步了但棋盘空白」与「无演出却等演出时长」（L3 反馈）
+    if (!presentation.playTweens) {
       this.clearSelection();
+      this.requestedMode = target;
+      if (this.btnMode) this.btnMode.textContent = wantFlip ? '玩法：陷棋' : '玩法：象棋';
+      if (this.flipStatus) this.flipStatus.hidden = !wantFlip;
+      const remainRow = document.getElementById('flip-remain-row');
+      if (remainRow) remainRow.hidden = !wantFlip;
       swapAtMidpoint(holder.children.slice(), true, false);
       finishTransition();
       return;
     }
+
+    this.transitioning = true;
+    if (presentation.lockInput) this.hooks.getInput()?.setEnabled?.(false);
+    // D2=A：默认完整播；仅转场期间挂 Space / 点击画布跳过，快进同一补间链汇入同一 settle
+    if (presentation.attachSkipHint)
+      this.detachTransitionSkip = attachTransitionSkip(() => { finishModeTransitionTweens(animator); });
+    this.clearSelection();
+    this.requestedMode = target;
+    if (this.btnMode) this.btnMode.textContent = wantFlip ? '玩法：陷棋' : '玩法：象棋';
+    if (this.flipStatus) this.flipStatus.hidden = !wantFlip;
+    const remainRow2 = document.getElementById('flip-remain-row');
+    if (remainRow2) remainRow2.hidden = !wantFlip;
 
     // 阶段②：象棋→陷棋 = 四周机械折叠收缩到陷棋台面尺寸；逆向 = 外翼机械展开回象棋台面
     const startFold = () => {

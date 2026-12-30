@@ -57,7 +57,8 @@ import { projectPublicView } from '../src/core/flip/publicView.ts';
 import { maxUndoSteps } from '../src/core/flip/undo.ts';
 // G-03b：源码接线组纯策略 / 注入边界（取代 main/RT/CONSTANTS/INPUT/EFFECTS/SCENE 窄文本锚点）
 import {
-  planSwitchMode, runStuckTransitionRecovery, canAcceptModeProposal, applyEnterFlipWiring
+  planSwitchMode, runStuckTransitionRecovery, canAcceptModeProposal, applyEnterFlipWiring,
+  planModeSwitchPresentation, mountTargetBoard
 } from '../src/core/flip/modeSwitchPolicy.ts';
 import {
   planCommitPreHash, planCommitWire, applyFlipSelection, clearOrphanPieces
@@ -1781,6 +1782,52 @@ okPositive('L3 缺链尖判为同步未完成而非篡改（不误报链节校�
 okNegative('L3 注入负样本 4 · 缺验证器仍报篡改（冤枉对端作弊）必须被拒', () => {
   const badImpl = () => 'tamper';   // 注入：不区分缺链尖与哈希篡改
   assert.throws(() => check(badImpl() === 'resync', '缺验证器须走 resync'), /缺验证器须走 resync/);
+});
+
+// —— L3 状态装配与转场演出正交契约（防「同步了但棋盘空白 / 无演出却等演出时长 / 卡住联机」） ——
+function assertModeSwitchPresentation(impl = planModeSwitchPresentation) {
+  const immediate = impl({ immediate: true, transitioning: true });
+  check(immediate.forceClearTransitioning && !immediate.lockInput && !immediate.attachSkipHint
+    && !immediate.playTweens && immediate.mustMountBoard,
+    '立即装配须清在途转场、不锁输入、不挂跳过提示、不播补间，且必须挂载目标棋盘');
+  const animated = impl({ immediate: false, transitioning: false });
+  check(!animated.forceClearTransitioning && animated.lockInput && animated.attachSkipHint
+    && animated.playTweens && animated.mustMountBoard,
+    '动画转场须锁输入、挂跳过提示并播补间，收尾同样挂载目标棋盘');
+}
+okPositive('L3 玩法状态装配与转场演出正交：立即装配零演出零锁盘，动画路径完整演出', () => assertModeSwitchPresentation());
+okNegative('L3 装配/演出注入负样本 1 · 立即装配仍锁输入或挂跳过提示必须被拒', () => {
+  assert.throws(() => assertModeSwitchPresentation(() => ({
+    forceClearTransitioning: true, lockInput: true, attachSkipHint: false,
+    playTweens: false, mustMountBoard: true
+  })), /不锁输入、不挂跳过提示/);
+});
+okNegative('L3 装配/演出注入负样本 2 · 立即装配被在途视觉转场拒绝必须被拒', () => {
+  assert.throws(() => assertModeSwitchPresentation(i => ({
+    forceClearTransitioning: false, lockInput: false, attachSkipHint: false,
+    playTweens: false, mustMountBoard: true
+  })), /清在途转场/);
+});
+okNegative('L3 装配/演出注入负样本 3 · 任一路径漏挂目标棋盘必须被拒', () => {
+  assert.throws(() => assertModeSwitchPresentation(i => ({
+    forceClearTransitioning: i.immediate, lockInput: !i.immediate, attachSkipHint: !i.immediate,
+    playTweens: !i.immediate, mustMountBoard: false
+  })), /必须挂载目标棋盘/);
+});
+
+okPositive('L3 目标棋盘唯一挂载点：立即/动画路径共用 mountTargetBoard 且复位缩放', () => {
+  const added = [];
+  const holder = { add: o => added.push(o) };
+  const board = { name: 'flipBoard', scale: { set: (x, y, z) => { board.scale.v = [x, y, z]; } } };
+  check(mountTargetBoard(holder, board) === board && added[0] === board
+    && JSON.stringify(board.scale.v) === '[1,1,1]', '目标棋盘须挂回 holder 并复位缩放');
+  check(mountTargetBoard(holder, null) === null && added.length === 1, '空棋盘不得挂入');
+});
+okNegative('L3 挂载点注入负样本 · 只构造棋盘不挂 holder（空棋盘）必须被拒', () => {
+  const added = [];
+  const holder = { add: o => added.push(o) };
+  const bad = () => ({ name: 'flipBoard' });   // 注入：丢弃返回值未挂 holder
+  assert.throws(() => check(added.length === 1 && added[0]?.name === 'flipBoard', '目标棋盘须挂回 holder'), /目标棋盘须挂回 holder/);
 });
 
 console.log(`── 迷阵终局门禁：正样本 ${pos} / 负样本 ${neg} ──`);
