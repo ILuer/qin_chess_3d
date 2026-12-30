@@ -10,15 +10,17 @@
 #   ⚠ 不变量：src/net/signalTransport.ts 的 DEFAULT_BROKERS 增删节点时，必须同步改这里，
 #   否则浏览器会在 CSP 层直接拦截 WebSocket，表现为「所有 broker 都不可用」（已踩坑）。
 #   默认离线手动换码不发起任何外部连接，宪法 C4 不受影响。
-# - 全局文档**不放行** 'unsafe-eval'：ONNX Runtime Web 1.20.1 的 JSEP/WASM 编译
-#   只在 /dist/denoise-worker-v2.js 这一条独立 Worker 响应头上单点放行（见下方专用规则），
-#   不扩大主文档与其余脚本的动态代码执行面。
+# - 可控 unsafe：用 CSP3 'wasm-unsafe-eval' 而非 'unsafe-eval'。
+#   只放行 WebAssembly 编译（ORT-Web JSEP/WASM 所需，GPU 优先死线不动），
+#   仍禁止 eval() / new Function() / 字符串定时器等任意 JS 动态执行。
+#   🔴 CF Pages 多 _headers 规则是追加多个 CSP 头（交集），路径规则无法豁免全局 CSP，
+#      故不设 Worker 专用 CSP 头，统一由全局可控指令覆盖。
 # 后续若迁移掉 inline script（引入 nonce/hash），可收紧 script-src 移除 'unsafe-inline'。
 /*
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   X-Frame-Options: SAMEORIGIN
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; connect-src 'self' wss://broker-cn.emqx.io:8084 wss://broker.emqx.io:8084 wss://mqtt.eclipseprojects.io:443 wss://broker.hivemq.com:8884 wss://broker.codenow.cn:8084
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; connect-src 'self' wss://broker-cn.emqx.io:8084 wss://broker.emqx.io:8084 wss://mqtt.eclipseprojects.io:443 wss://broker.hivemq.com:8884 wss://broker.codenow.cn:8084
 
 # 入口 HTML 不缓存，保证部署后立即生效
 /index.html
@@ -65,14 +67,6 @@
 # 兜底：若因异常仍部署了 .map，至少禁止其被 CDN / 浏览器缓存
 /dist/*.map
   Cache-Control: no-store
-
-# DTLN 专用 Worker：可控 unsafe 单点收敛。
-# 仅此响应头允许 'unsafe-eval'（ORT-Web JSEP/WASM 编译必需）；无 'unsafe-inline'、
-# 无外部脚本来源、无外部连接；主文档与其余 dist 资源仍受全局 CSP 约束。
-# 🔴 未知项：须单轮真实浏览器探针确认 Chromium 在 Worker 内 WASM 编译读 Worker CSP 而非父文档 CSP，
-#    未实测前不得宣称 DTLN 已启用。
-/dist/denoise-worker-v2.js
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self'; connect-src 'self'
 
 # 战场音频采样（assets/audio/**：SAMPLE_MANIFEST 登记 44 条 = 38 WAV + 6 MP3，
 # 磁盘 3.989MB / 解码 float32 37.605MB；另含 1 份 ATTRIBUTION.md）。

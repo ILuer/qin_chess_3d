@@ -283,26 +283,22 @@ okNeg('neg: 主线程直接 import ORT（不进 Worker）必须被拒', () => {
 
 function assertOrtCsp(headers = read('_headers')) {
   const lines = headers.split(/\r?\n/).map(l => l.trim());
-  const globalCsp = lines.find(l => l.startsWith('Content-Security-Policy:'));
-  assert.ok(globalCsp, '_headers 须有全局 CSP');
-  assert.doesNotMatch(globalCsp, /'unsafe-eval'/, '全局文档不得放行 unsafe-eval（须单点收敛到 Worker）');
-  const idx = lines.findIndex(l => l === '/dist/denoise-worker-v2.js');
-  assert.ok(idx >= 0, '须有 /dist/denoise-worker-v2.js 专用路径规则');
-  const workerCsp = lines.slice(idx + 1, idx + 4).find(l => l.startsWith('Content-Security-Policy:'));
-  assert.ok(workerCsp, 'Worker 规则须下发独立 CSP');
-  assert.match(workerCsp, /script-src 'self' 'unsafe-eval'/, 'Worker 须单点放行 ORT-Web JSEP/WASM 编译');
-  assert.doesNotMatch(workerCsp, /'unsafe-inline'/, 'Worker 不得放行 unsafe-inline');
-  assert.match(workerCsp, /connect-src 'self'/, 'Worker 不得开放外部连接');
+  const csps = lines.filter(l => l.startsWith('Content-Security-Policy:'));
+  assert.equal(csps.length, 1, 'CF Pages 多 CSP 头是交集，不得额外下发 Worker 专用 CSP 头');
+  const csp = csps[0];
+  assert.doesNotMatch(csp, /'unsafe-eval'/, '不得放行裸 unsafe-eval（允许 eval/new Function）');
+  assert.match(csp, /script-src[^;]*'wasm-unsafe-eval'/,
+    '须放行 CSP3 wasm-unsafe-eval：仅允许 WASM 编译，GPU 优先死线不动且不放行 JS 动态执行');
 }
 
-await ok('CSP 可控 unsafe：全局无 unsafe-eval，仅 DTLN Worker 单点放行且无 unsafe-inline', () => assertOrtCsp());
-okNeg('neg: 全局 CSP 混入 unsafe-eval 必须被拒', () => {
-  const bad = read('_headers').replace("script-src 'self' 'unsafe-inline';", "script-src 'self' 'unsafe-inline' 'unsafe-eval';");
-  assert.throws(() => assertOrtCsp(bad), /全局文档不得放行/);
+await ok('CSP 可控 unsafe：仅放行 wasm-unsafe-eval，禁止裸 unsafe-eval 与多头交集', () => assertOrtCsp());
+okNeg('neg: 放宽为裸 unsafe-eval 必须被拒', () => {
+  const bad = read('_headers').replace("'unsafe-inline' 'wasm-unsafe-eval'", "'unsafe-inline' 'unsafe-eval'");
+  assert.throws(() => assertOrtCsp(bad), /不得放行裸 unsafe-eval/);
 });
-okNeg('neg: Worker CSP 缺 unsafe-eval（致 DTLN 静默降级 DSP）必须被拒', () => {
-  const bad = read('_headers').replace("script-src 'self' 'unsafe-eval'; style-src 'self';", "script-src 'self'; style-src 'self';");
-  assert.throws(() => assertOrtCsp(bad), /单点放行/);
+okNeg('neg: 移除 wasm-unsafe-eval（致 DTLN 静默降级 DSP）必须被拒', () => {
+  const bad = read('_headers').replace("'unsafe-inline' 'wasm-unsafe-eval';", "'unsafe-inline';");
+  assert.throws(() => assertOrtCsp(bad), /wasm-unsafe-eval/);
 });
 
 console.log(`\nDENOISE: ${pos} passed / ${neg} neg passed`);
