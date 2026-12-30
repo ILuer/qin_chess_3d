@@ -1690,20 +1690,22 @@ function assertRoomModeSync(impl = FlipRuntime.prototype.applyRoomMode) {
   const mk = (active, mode) => ({
     active, requestedMode: mode,
     setRequestedMode(m) { this.requestedMode = m; },
-    switchMode(m) { calls.push(m); this.active = (m === 'flip'); }
+    switchMode(m, immediate = false) { calls.push({ m, immediate }); this.active = (m === 'flip'); }
   });
   const flipGuest = mk(true, 'flip');
   impl.call(flipGuest, 'xiangqi');
-  check(calls.includes('xiangqi') && flipGuest.requestedMode === 'xiangqi' && flipGuest.active === false,
+  check(calls.some(c => c.m === 'xiangqi') && flipGuest.requestedMode === 'xiangqi' && flipGuest.active === false,
     '房间契约缺省象棋时陷棋房客须切回象棋');
   const xqGuest = mk(false, 'xiangqi');
   impl.call(xqGuest, undefined);
   check(calls.length === 1 && xqGuest.requestedMode === 'xiangqi', '缺省象棋与房客一致时不得重复切玩法');
   const flipJoin = mk(false, 'xiangqi');
   impl.call(flipJoin, 'flip');
-  check(calls.includes('flip') && flipJoin.requestedMode === 'flip', '房间契约陷棋时房客须切到陷棋');
+  check(calls.some(c => c.m === 'flip') && flipJoin.requestedMode === 'flip', '房间契约陷棋时房客须切到陷棋');
+  // 入房握手期异步补间会被 resetSharedStage('net-match-reset') killAll 截断，必须走立即装配路径
+  check(calls.every(c => c.immediate === true), '入房玩法同步必须走 immediate 立即装配，禁止依赖异步转场补间');
 }
-okPositive('L3 房间级玩法双向同步：缺省象棋/陷棋均按房主契约同步且不重复切', () => assertRoomModeSync());
+okPositive('L3 房间级玩法双向同步：缺省象棋/陷棋均按房主契约同步且立即装配不重复切', () => assertRoomModeSync());
 okNegative('L3 注入负样本 1 · applyRoomMode 只进陷棋不回象棋必须被拒', () => {
   assert.throws(() => assertRoomModeSync(function (mode) {
     const target = mode === 'flip' ? 'flip' : 'xiangqi';
@@ -1717,6 +1719,13 @@ okNegative('L3 注入负样本 2 · applyRoomMode 玩法已一致仍重复切必
     this.setRequestedMode(target, false);
     this.switchMode(target);
   }), /不得重复切玩法/);
+});
+okNegative('L3 注入负样本 3 · applyRoomMode 走异步转场（无 immediate）必须被拒', () => {
+  assert.throws(() => assertRoomModeSync(function (mode) {
+    const target = mode === 'flip' ? 'flip' : 'xiangqi';
+    this.setRequestedMode(target, false);
+    if (this.active !== (target === 'flip')) this.switchMode(target);
+  }), /immediate 立即装配/);
 });
 
 console.log(`── 迷阵终局门禁：正样本 ${pos} / 负样本 ${neg} ──`);

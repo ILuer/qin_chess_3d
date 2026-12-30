@@ -292,8 +292,9 @@ export class FlipRuntime implements GameModeRuntime {
   applyRoomMode(mode: GameModeId | undefined): void {
     const target: GameModeId = normalizeMode(mode);
     this.setRequestedMode(target, false);
-    // 🔴 双向对称：原实现只处理「进陷棋」、不处理「回象棋」，导致房主象棋+房客陷棋时联机玩法分叉（L3 反馈）
-    if (this.active !== (target === 'flip')) void this.switchMode(target);
+    // 🔴 双向对称 + 立即切换：入房握手期不播会被后续 resetSharedStage('net-match-reset') 强杀的异步转场，
+    //    原实现只处理「进陷棋」且走完整转场，导致手动贴码房客 requestedMode 已同步但 active 仍为 false（L3 反馈）
+    if (this.active !== (target === 'flip')) void this.switchMode(target, true);
   }
 
 
@@ -301,7 +302,7 @@ export class FlipRuntime implements GameModeRuntime {
   // 场景切换（棋盘翻转转场；默认 boot 不触发）
   // -------------------------------------------------------------------------
 
-  async switchMode(target: GameModeId): Promise<void> {
+  async switchMode(target: GameModeId, immediate = false): Promise<void> {
     const wantFlip = target === 'flip';
     // G-03b：切玩法接线决策走纯策略（转场文本与原字面保持不变，供 G-07/G-08 共用锚点）
     const switchPlan = planSwitchMode({
@@ -425,6 +426,15 @@ export class FlipRuntime implements GameModeRuntime {
       this.hooks.resetXiangqiBoard(this.xiangqiCache?.pieces);
       return this.xiangqiCache?.boards?.[0] || createBoard();
     };
+
+    // 入房握手期 / 房间契约同步（immediate）：跳过三段异步补间，直接走同一换盘点装配目标玩法；
+    // 否则后续 resetSharedStage('net-match-reset') 的 killAll 会截断阶段①，导致 requestedMode 已同步但 active 仍为 false（L3 手动贴码反馈）
+    if (immediate) {
+      this.clearSelection();
+      swapAtMidpoint(holder.children.slice(), true, false);
+      finishTransition();
+      return;
+    }
 
     // 阶段②：象棋→陷棋 = 四周机械折叠收缩到陷棋台面尺寸；逆向 = 外翼机械展开回象棋台面
     const startFold = () => {
