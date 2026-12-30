@@ -10,14 +10,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES,
-  encodeMuLawPcm, muLawToFloat32, downmixResampleToInt16, linearToMuLaw, muLawToLinear
+  encodeMuLawPcm, muLawToFloat32, downmixResampleToInt16, normalizeVoiceChannels, linearToMuLaw, muLawToLinear
 } from '../src/im/voiceClip.ts';
 import { ChatSession } from '../src/im/chatSession.ts';
 import { ChatStore, decodeChatWire, encodeChatWire } from '../src/net/chat.ts';
 import { deriveIdentity } from '../src/im/identity.ts';
 import {
   VOICE_RECORDER_MIMES, micErrorCopy, shouldCaptureVoicePointer,
-  negotiateVoiceRecorder, markVoiceCancel, consumeVoiceDiscard
+  negotiateVoiceRecorder, markVoiceCancel, consumeVoiceDiscard, voiceCaptureConstraints
 } from '../src/ui/voiceUiPolicy.ts';
 
 let pass = 0, neg = 0;
@@ -235,6 +235,8 @@ ok('接线锚点：hud.ts 的 pointerup / pointercancel 分别走停止与取消
   assert.match(src, /consumeVoiceDiscard\(this\._voiceCancelState\)/, '发送前须消费取消标志');
   assert.match(src, /negotiateVoiceRecorder<MediaRecorder>/, '录音格式须走策略');
   assert.match(src, /micErrorCopy\(name\)/, '错误文案须走策略');
+  assert.match(src, /getUserMedia\(voiceCaptureConstraints\(\)/, '采集约束须走单一策略（AGC/EC/NS 显式关闭）');
+  assert.match(src, /normalizeVoiceChannels\(rawCh\)/, '编码前须统一电平归一化');
 });
 
 // —— 负样本：坏策略注入同一断言函数必须被拒 ——
@@ -260,6 +262,12 @@ okNeg('neg: 探测通过即构造、不做构造兜底必须被拒', () => {
     negotiateVoiceRecorder: p => { for (const t of VOICE_RECORDER_MIMES) if (!p.isSupported || p.isSupported(t)) { try { return p.create(t); } catch { return null; } } return null; } };
   assert.throws(() => assertRecorderMimePolicy(leaky));
 });
+okNeg('neg: 录音采集绕开 voiceCaptureConstraints（回退内置 AGC/EC/NS）必须被拒', () => {
+  assert.throws(() => assert.match(
+    'getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });',
+    /getUserMedia\(voiceCaptureConstraints\(\)/, '采集约束须走单一策略（AGC/EC/NS 显式关闭）'
+  ));
+});
 okNeg('neg: 全部 mime 失败后无默认回退必须被拒', () => {
   const leaky = { VOICE_RECORDER_MIMES, micErrorCopy, negotiateVoiceRecorder: p => {
     for (const t of VOICE_RECORDER_MIMES) {
@@ -269,6 +277,53 @@ okNeg('neg: 全部 mime 失败后无默认回退必须被拒', () => {
     return null;
   } };
   assert.throws(() => assertRecorderMimePolicy(leaky));
+});
+
+// —— 录音采集电平时变增益根治（AGC/EC/NS 显式关闭 + 统一电平归一化） ——
+function assertVoiceCapturePolicy(policy = voiceCaptureConstraints()) {
+  const a = policy?.audio;
+  assert.equal(a?.autoGainControl, false, 'AGC 必须显式关闭（1–2s 内自动压低人声）');
+  assert.equal(a?.echoCancellation, false, '回声消除必须显式关闭（无其它音频仍会收敛压低人声）');
+  assert.equal(a?.noiseSuppression, false, '噪声抑制必须显式关闭（会把人声当稳态噪声削掉）');
+}
+
+ok('录音采集约束：AGC/回声消除/噪声抑制全部显式关闭，杜绝录音 1–2 秒瞬时变小', () => {
+  assertVoiceCapturePolicy();
+});
+okNeg('neg: AGC 仍开启必须被拒', () => {
+  assert.throws(() => assertVoiceCapturePolicy({ audio: { autoGainControl: true, echoCancellation: false, noiseSuppression: false } }), /AGC/);
+});
+okNeg('neg: 回声消除仍开启必须被拒', () => {
+  assert.throws(() => assertVoiceCapturePolicy({ audio: { autoGainControl: false, echoCancellation: true, noiseSuppression: false } }), /回声消除/);
+});
+okNeg('neg: 噪声抑制仍开启必须被拒', () => {
+  assert.throws(() => assertVoiceCapturePolicy({ audio: { autoGainControl: false, echoCancellation: false, noiseSuppression: true } }), /噪声抑制/);
+});
+
+function assertVoiceNormalization(fn = normalizeVoiceChannels) {
+  const mk = amp => [new Float32Array(8000).fill(amp)];
+  const boosted = fn(mk(0.2));
+  assert.ok(Math.abs(boosted[0][0] - 0.7) < 0.01, '轻输入须抬至目标峰值');
+  const loud = fn(mk(0.9));
+  assert.ok(Math.abs(loud[0][0] - 0.9) < 0.01, '已达标输入不得衰减');
+  const silent = fn(mk(0));
+  assert.equal(silent[0][0], 0, '静音不得被放大');
+  const tiny = fn(mk(0.001));
+  assert.ok(Math.abs(tiny[0][0] - 0.004) < 0.001, '增益须封顶 maxGain=4 防放大噪声底');
+}
+
+ok('录音统一电平：轻输入抬至 0.7、强输入不衰减、静音不放大、增益封顶 4×', () => {
+  assertVoiceNormalization();
+});
+okNeg('neg: 不做统一电平归一化必须被拒', () => {
+  assert.throws(() => assertVoiceNormalization(ch => ch), /抬至目标峰值/);
+});
+okNeg('neg: 归一化增益无上限（把噪声底放到 0.7）必须被拒', () => {
+  assert.throws(() => assertVoiceNormalization(ch => {
+    const out = ch.map(c => new Float32Array(c));
+    for (const c of out) for (let i = 0; i < c.length; i++) c[i] = Math.min(1, c[i] * 700);
+    return out;
+  }), /轻输入须抬至目标峰值|已达标输入不得衰减|封顶 maxGain/);
 });
 
 console.log(`\nVOICE: ${pass} passed / ${neg} neg passed`);

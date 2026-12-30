@@ -1091,6 +1091,7 @@ ok('T-37 注入式负样本 6 · 快照式坏 getImChatInput 被禁言/getter �
 console.log('── T-38 · danmakuView 弹幕视图行为门禁（正样本 / 注入式负样本） ──');
 
 const { createDanmakuView } = await import('../src/ui/chat/danmakuView.ts');
+const { planDanmakuPlacement, danmakuMaxOnScreen } = await import('../src/ui/chat/danmakuPolicy.ts');
 
 /** T-38 DOM 桩：复用 T36El 并补 createElementNS / classList.toggle / style / dataset / isConnected，零浏览器/零网络。 */
 function t38WithDom(fn, timers = []) {
@@ -1117,6 +1118,7 @@ function t38Harness(over = {}) {
     danmakuOn: true,
     reducedMotion: false,
     mobile: false,
+    width: 1280,
     voicePlayingKey: null,
     seatMap: { host: 'red', guest: 'black', spectator: 'spectator' },
     voiceMsgs: new Map(),
@@ -1133,6 +1135,7 @@ function t38Harness(over = {}) {
     playVoice: (m) => { rec.plays.push(m); },
     highlightChatRecord: (uidShort, seq) => { rec.highlights.push([uidShort, seq]); },
     isMobileLayout: () => rec.mobile,
+    getViewportWidth: () => rec.width,
     prefersReducedMotion: () => rec.reducedMotion,
     ...(over.deps || {})
   };
@@ -1146,7 +1149,7 @@ function t38Harness(over = {}) {
 /**
  * 同一判据函数：正样本喂好 deps 全项通过；注入式负样本喂坏 deps / 坏策略必须报警。
  * 覆盖：关闭/reduced-motion/空容器早退、席位/is-mine/昵称/纯文本 60 字截断、
- *       语音喇叭 SVG 逐字属性/is-speaking/1.8s 静止、8 条上限与 2/4 轨错峰/animationend、
+ *       语音喇叭 SVG 逐字属性/is-speaking/1.8s 静止、16/8 条上限与 2/4 轨 LRU 错峰/animationend、
  *       点击派发 playVoice 与 highlightChatRecord、setVoiceDanmakuSpeaking/clear、getter 跟随可变局部。
  */
 function assertDanmakuViewContract(h) {
@@ -1266,22 +1269,39 @@ function assertDanmakuViewContract(h) {
   assert.equal(danmakuLayer.children.length, 0, 'T-38 clear 清空容器');
   assert.equal(danmakuLayer.classList.contains('is-visible'), false, 'T-38 clear 移除 is-visible');
 
-  // ⑤ 8 条上限 / 桌面 4 轨错峰 / animationend 移除
-  for (let i = 1; i <= 9; i++) view.pushDanmaku(msg(100 + i));
+  // ⑤ 桌面 30 条上限 / 4 轨 LRU 错峰（达上限后不堆 0 轨）/ animationend 移除
+  for (let i = 1; i <= 31; i++) view.pushDanmaku(msg(100 + i));
   items = danmakuLayer.querySelectorAll('.danmaku-item');
-  assert.equal(items.length, 8, 'T-38 同屏 8 条上限移除最早一条');
-  assert.equal(items[0].dataset.uid, 'u102', 'T-38 同屏 8 条上限移除最早一条');
-  assert.deepEqual(items.map(el => el.style.top), ['34px', '64px', '94px', '4px', '34px', '64px', '94px', '4px'], 'T-38 桌面 4 轨错峰');
-  assert.deepEqual(items.map(el => el.style.animationDuration), ['10s', '11s', '9s', '10s', '11s', '9s', '10s', '11s'], 'T-38 动画时长 9+(lanes%3)');
+  assert.equal(items.length, 30, 'T-38 桌面同屏 30 条上限移除最早一条');
+  assert.equal(items[0].dataset.uid, 'u102', 'T-38 桌面同屏 30 条上限移除最早一条');
+  assert.deepEqual([...new Set(items.map(el => Number(el.dataset.lane)))].sort((a, b) => a - b), [0, 1, 2, 3],
+    'T-38 桌面 4 轨 LRU 错峰（不堆 0 轨重叠）');
+  assert.ok(items.every((el, i) => i === 0 || el.style.top !== items[i - 1].style.top),
+    'T-38 相邻弹幕不得同轨');
+  assert.equal(items[items.length - 1].style.top, '64px', 'T-38 超限时选最久未用轨（第 2 轨）');
+  assert.ok(items.every(el => el.style.animationDuration === `${9 + (Number(el.dataset.lane) % 3)}s`),
+    'T-38 动画时长 9+(lane%3)');
   items[0].dispatch('animationend');
-  assert.equal(danmakuLayer.children.length, 7, 'T-38 animationend 移除');
+  assert.equal(danmakuLayer.children.length, 29, 'T-38 animationend 移除');
 
-  // ⑥ 移动端 2 轨错峰
+  // ⑥ 移动端 2 轨错峰（上限 10）与平板 4 轨（上限 20）
   view.clear();
-  rec.mobile = true;
+  rec.mobile = true; rec.width = 360;
   for (let i = 1; i <= 4; i++) view.pushDanmaku(msg(200 + i));
   assert.deepEqual(danmakuLayer.querySelectorAll('.danmaku-item').map(el => el.style.top), ['4px', '34px', '4px', '34px'], 'T-38 移动端 2 轨错峰');
-  rec.mobile = false;
+  for (let i = 5; i <= 11; i++) view.pushDanmaku(msg(200 + i));
+  assert.equal(danmakuLayer.children.length, 10, 'T-38 移动端同屏 10 条上限');
+  assert.deepEqual(danmakuLayer.querySelectorAll('.danmaku-item').map(el => el.style.top),
+    ['34px', '4px', '34px', '4px', '34px', '4px', '34px', '4px', '34px', '4px'], 'T-38 移动端 2 轨 LRU 错峰');
+  rec.mobile = false; rec.width = 900;
+  view.clear();
+  for (let i = 1; i <= 21; i++) view.pushDanmaku(msg(300 + i));
+  items = danmakuLayer.querySelectorAll('.danmaku-item');
+  assert.equal(items.length, 20, 'T-38 平板同屏 20 条上限');
+  assert.equal(items[0].dataset.uid, 'u302', 'T-38 平板同屏 20 条上限移除最早一条');
+  assert.deepEqual([...new Set(items.map(el => Number(el.dataset.lane)))].sort((a, b) => a - b), [0, 1, 2, 3],
+    'T-38 平板 4 轨 LRU 错峰');
+  rec.width = 1280;
 
   // ⑦ getter 跟随可变局部（无构造快照）：容器/席位表替换即时生效
   view.clear();
@@ -1363,16 +1383,17 @@ ok('T-38 正样本 4 · 播放中 key 驱动 is-speaking 与 setVoiceDanmakuSpea
   });
 });
 
-ok('T-38 正样本 5 · 8 条上限与 animationend 交错滚动后仍守住上限', () => {
+ok('T-38 正样本 5 · 桌面 30 条上限与 animationend 交错滚动后仍守住上限', () => {
   t38WithDom(() => {
     const h = t38Harness();
     const push = (i) => h.view.pushDanmaku({ from: 'host', uidShort: 'u' + i, nick: '甲', text: 't' + i, seq: i });
-    for (let i = 1; i <= 8; i++) push(i);
-    assert.deepEqual(h.danmakuLayer.querySelectorAll('.danmaku-item').map(el => el.dataset.uid), ['u1','u2','u3','u4','u5','u6','u7','u8'], 'T-38 同屏 8 条上限移除最早一条');
+    for (let i = 1; i <= 30; i++) push(i);
+    assert.equal(h.danmakuLayer.children.length, 30, 'T-38 桌面同屏 30 条上限');
+    assert.equal(h.danmakuLayer.querySelectorAll('.danmaku-item')[0].dataset.uid, 'u1', 'T-38 桌面 30 条上限');
     h.danmakuLayer.querySelectorAll('.danmaku-item')[2].dispatch('animationend');
-    push(9); push(10);
-    assert.deepEqual(h.danmakuLayer.querySelectorAll('.danmaku-item').map(el => el.dataset.uid), ['u2','u4','u5','u6','u7','u8','u9','u10'], 'T-38 animationend 移除');
-    assert.equal(h.danmakuLayer.children.length, 8, 'T-38 同屏 8 条上限移除最早一条');
+    push(31); push(32);
+    assert.equal(h.danmakuLayer.children.length, 30, 'T-38 桌面同屏 30 条上限移除最早一条');
+    assert.equal(h.danmakuLayer.querySelectorAll('.danmaku-item')[0].dataset.uid, 'u2', 'T-38 animationend 移除');
     h.view.clear();
     assert.equal(h.danmakuLayer.children.length, 0, 'T-38 clear 清空容器');
     assert.equal(h.danmakuLayer.classList.contains('is-visible'), false, 'T-38 clear 移除 is-visible');
@@ -1417,9 +1438,9 @@ ok('T-38 注入式负样本 2 · 坏 prefersReducedMotion（恒 true）被早退
   assert.throws(() => t38WithDom(() => assertDanmakuViewContract(h), h.timers), /T-38 .*reduced-motion 早退/);
 });
 
-ok('T-38 注入式负样本 3 · 坏 isMobileLayout（恒 true）被桌面 4 轨判据拒绝', () => {
-  const h = t38Harness({ deps: { isMobileLayout: () => true } });
-  assert.throws(() => t38WithDom(() => assertDanmakuViewContract(h), h.timers), /T-38 桌面 4 轨错峰/);
+ok('T-38 注入式负样本 3 · 坏 getViewportWidth（恒手机宽）被桌面 4 轨判据拒绝', () => {
+  const h = t38Harness({ deps: { getViewportWidth: () => 360 } });
+  assert.throws(() => t38WithDom(() => assertDanmakuViewContract(h), h.timers), /T-38 (桌面 4 轨错峰|桌面同屏 30 条上限)/);
 });
 
 ok('T-38 注入式负样本 4 · 坏 voiceKeyOf / getVoiceMsgs 被语音缓存与 SVG 判据拒绝', () => {
@@ -1440,7 +1461,34 @@ ok('T-38 注入式负样本 6 · 快照式坏 getDanmakuLayer 被 getter 跟随�
   const h = t38Harness();
   const snapshot = h.danmakuLayer;
   h.deps.getDanmakuLayer = () => snapshot;
-  assert.throws(() => t38WithDom(() => assertDanmakuViewContract(h), h.timers), /T-38 deps getter 跟随可变局部/);
+  assert.throws(() => t38WithDom(() => assertDanmakuViewContract(h), h.timers), /T-38 (桌面 4 轨错峰|桌面 4 轨 LRU 错峰|deps getter 跟随可变局部)/);
+});
+
+ok('T-38 正样本 7 · 弹幕屏幕分档上限与 LRU 轨道策略（移动 10 / 平板 20 / 桌面 30）', () => {
+  assert.equal(danmakuMaxOnScreen(360), 10, '移动端同屏上限 10');
+  assert.equal(danmakuMaxOnScreen(768), 10, '768px 归移动端');
+  assert.equal(danmakuMaxOnScreen(900), 20, '平板同屏上限 20');
+  assert.equal(danmakuMaxOnScreen(1199), 20, '1199px 归平板');
+  assert.equal(danmakuMaxOnScreen(1280), 30, '桌面同屏上限 30');
+  let last = [-Infinity, -Infinity, -Infinity, -Infinity];
+  const lanes = [];
+  for (let i = 0; i < 34; i++) {
+    const active = Math.min(30, i);
+    const p = planDanmakuPlacement({ viewportWidth: 1280, activeCount: active, laneLastEnteredAt: last });
+    assert.equal(p.evictCount, i >= 30 ? 1 : 0, '超限才淘汰最早一条');
+    assert.equal(p.top, p.lane * 30 + 4, 'top 由 LRU 轨号派生');
+    lanes.push(p.lane);
+    last = last.slice();
+    last[p.lane] = i;
+  }
+  assert.equal(lanes.slice(0, 4).join(','), '0,1,2,3', '首轮 4 轨轮转');
+  assert.equal(lanes.slice(30, 34).join(','), '2,3,0,1', '达 30 条上限后仍 4 轨轮转而非全堆 0 轨');
+});
+
+ok('T-38 注入式负样本 7 · 旧「淘汰前 childElementCount % laneMod」策略全堆 0 轨必须被拒', () => {
+  const bad = { viewportWidth: 1280, activeCount: 30, laneLastEnteredAt: [30, 27, 28, 29] };
+  const badLane = bad.activeCount % 4;   // 注入旧缺陷：恒 0（而真 LRU 应选 1 轨）
+  assert.throws(() => assert.equal(badLane, planDanmakuPlacement(bad).lane, '坏实现：达上限后全堆 0 轨'));
 });
 
 console.log(`\nCHAT: ${pass} passed`);

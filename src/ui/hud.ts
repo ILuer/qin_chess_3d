@@ -11,13 +11,13 @@ import {
 } from '../core/constants.ts';
 import { base64UrlToBytes } from '../net/bin.ts';
 import {
-  downmixResampleToInt16, encodeMuLawPcm, muLawToFloat32
+  downmixResampleToInt16, encodeMuLawPcm, muLawToFloat32, normalizeVoiceChannels
 } from '../im/voiceClip.ts';
 import { VOICE_SAMPLE_RATE, VOICE_MAX_MS } from '../core/voiceLimits.ts';
 import { announce, trapFocus, type FocusTrapHandle } from './a11y.ts';
 import {
   micErrorCopy, shouldCaptureVoicePointer, negotiateVoiceRecorder,
-  markVoiceCancel, consumeVoiceDiscard, type VoiceCancelState
+  markVoiceCancel, consumeVoiceDiscard, voiceCaptureConstraints, type VoiceCancelState
 } from './voiceUiPolicy.ts';
 import { createChatMessageView } from './chat/chatMessageView.ts';
 import { createChatControls } from './chat/chatControls.ts';
@@ -504,6 +504,7 @@ export class HUD {
       playVoice: (m) => this.playVoice(m),
       highlightChatRecord: (uidShort, seq) => this.highlightChatRecord(uidShort, seq),
       isMobileLayout: () => this.isMobileLayout(),
+      getViewportWidth: () => window.innerWidth || 0,
       prefersReducedMotion: () => prefersReducedMotion()
     });
     // T-40：身份徽章 / 本机保险箱面板；全部通过 getter/回调实时跟随 hud 可变局部，不快照 DOM。
@@ -2417,7 +2418,7 @@ export class HUD {
     }
     let stream: MediaStream;
     try {
-      stream = await md.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      stream = await md.getUserMedia(voiceCaptureConstraints() as any);
     } catch (e) {
       const name = String((e as { name?: string })?.name || '');
       this.showToast(micErrorCopy(name), 'warn', 3.2);
@@ -2509,8 +2510,9 @@ export class HUD {
         this.showToast('当前浏览器无法解码录音格式，请改用文字或快捷发言', 'warn', 3.2);
         return;
       }
-      const ch: Float32Array[] = [];
-      for (let c = 0; c < audioBuf.numberOfChannels; c++) ch.push(audioBuf.getChannelData(c));
+      const rawCh: Float32Array[] = [];
+      for (let c = 0; c < audioBuf.numberOfChannels; c++) rawCh.push(audioBuf.getChannelData(c));
+      const ch = normalizeVoiceChannels(rawCh);
       const pcm = downmixResampleToInt16(ch, audioBuf.sampleRate, VOICE_MAX_MS);
       if (!pcm.length) { this.showToast('录音为空，请重试', 'warn', 2.0); return; }
       const mulaw = encodeMuLawPcm(pcm);

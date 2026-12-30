@@ -7,6 +7,7 @@
  *       不持有 HUD 实例或 DOM 快照——所有可变局部（弹幕容器、开关、席位表、
  *       语音缓存、播放 key、点击回调、布局/无障碍判定）均通过 deps getter/回调实时读取。
  */
+import { danmakuLaneCount, planDanmakuPlacement } from './danmakuPolicy.ts';
 
 export interface DanmakuViewMessage {
   from: string;
@@ -29,6 +30,7 @@ export interface DanmakuViewDeps {
   playVoice(m: { uidShort?: string; seq?: number; voiceData?: string }): void | Promise<void>;
   highlightChatRecord(uidShort: string, seq: number | null): void;
   isMobileLayout(): boolean;
+  getViewportWidth(): number;
   prefersReducedMotion(): boolean;
 }
 
@@ -103,13 +105,28 @@ export function createDanmakuView(deps: DanmakuViewDeps): DanmakuView {
         item.appendChild(textEl);
         item.addEventListener('click', () => deps.highlightChatRecord(String(m.uidShort), typeof m.seq === 'number' ? m.seq : null));
       }
-      // 轨道错峰：同屏最多 8 条，超出移除最早一条；移动端 2 轨，桌面 4 轨。
-      const lanes = danmakuLayer.childElementCount;
-      if (lanes >= 8) danmakuLayer.firstElementChild?.remove();
-      const laneMod = deps.isMobileLayout() ? 2 : 4;
-      const top = (lanes % laneMod) * 30 + 4;
-      item.style.top = `${top}px`;
-      item.style.animationDuration = `${9 + (lanes % 3)}s`;
+      // 轨道错峰：按各轨最近入场时刻选最久未用轨（LRU），杜绝达上限后全堆 0 轨重叠；
+      // 同屏上限按视口尺寸分档（移动 10 / 平板 20 / 桌面 30），超出移除最早一条。
+      const viewportWidth = deps.getViewportWidth();
+      const laneCount = danmakuLaneCount(viewportWidth);
+      const lastByLane = Array.from({ length: laneCount }, () => -Infinity);
+      for (const el of Array.from(danmakuLayer.children) as HTMLElement[]) {
+        const lane = Number(el.dataset.lane);
+        const enteredAt = Number(el.dataset.enteredAt);
+        if (Number.isInteger(lane) && lane >= 0 && lane < laneCount && Number.isFinite(enteredAt)) {
+          if (enteredAt > (lastByLane[lane] ?? -Infinity)) lastByLane[lane] = enteredAt;
+        }
+      }
+      const plan = planDanmakuPlacement({
+        viewportWidth,
+        activeCount: danmakuLayer.childElementCount,
+        laneLastEnteredAt: lastByLane
+      });
+      for (let i = 0; i < plan.evictCount; i++) danmakuLayer.firstElementChild?.remove();
+      item.style.top = `${plan.top}px`;
+      item.style.animationDuration = `${plan.durationSec}s`;
+      item.dataset.lane = String(plan.lane);
+      item.dataset.enteredAt = String(performance.now());
       item.dataset.uid = String(m.uidShort);
       if (typeof m.seq === 'number') item.dataset.seq = String(m.seq);
       item.addEventListener('animationend', () => item.remove());

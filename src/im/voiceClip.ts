@@ -55,6 +55,36 @@ export function muLawToFloat32(bytes: Uint8Array): Float32Array {
 }
 
 /**
+ * 采集后统一电平：按 95 分位绝对幅度把整段抬至目标峰值（只增益不衰减，封顶 maxGain）。
+ * 关闭浏览器 AGC 后用于消除设备间电平差；静音或已达标信号原样返回。
+ */
+export function normalizeVoiceChannels(
+  channels: ReadonlyArray<Float32Array>,
+  targetPeak = 0.7,
+  maxGain = 4
+): Float32Array[] {
+  const out = channels.map(c => new Float32Array(c));
+  const n = out[0]?.length ?? 0;
+  if (n === 0 || out.length === 0) return out;
+  const samples: number[] = [];
+  const step = Math.max(1, Math.floor(n / 2048));
+  for (let i = 0; i < n; i += step) {
+    let s = 0;
+    for (const c of out) s += Math.abs(c[i] || 0);
+    samples.push(s / out.length);
+  }
+  samples.sort((a, b) => a - b);
+  const peak = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.95))] || 0;
+  if (peak <= 1e-4) return out;
+  const gain = Math.min(maxGain, Math.max(1, targetPeak / peak));
+  if (gain === 1) return out;
+  for (const c of out) {
+    for (let i = 0; i < c.length; i++) c[i] = Math.max(-1, Math.min(1, (c[i] || 0) * gain));
+  }
+  return out;
+}
+
+/**
  * 任意声道/采样率的录音数据 → 8kHz 单声道 16-bit PCM（限长 maxMs）。
  * @param channels 每声道 Float32Array（AudioBuffer.getChannelData 的结果）
  */
