@@ -363,20 +363,28 @@ function assertNoiseFilterNoSpeechLoss(fn = suppressVoiceNoisePcm) {
   assert.ok(Math.abs(rms(cleanPure, 0, n) / rms(pure, 0, n) - 1) < 0.02, '纯人声不得被整体降音量');
   let seed = 1;
   const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return (seed / 4294967296) * 2 - 1; };
-  const noisy = new Int16Array(n);
+  const noisy = new Int16Array(n), cleanRef = new Int16Array(n);
   for (let i = 0; i < n; i++) {
     const s = (i >= 1600 && i < 3200) || (i >= 4800 && i < 6400)
-      ? Math.round(Math.sin(2 * Math.PI * 440 * i / 8000) * 8000) : 0;
-    // 低频设备轰鸣（80Hz）+ 宽带白噪，覆盖常见麦克风底噪
-    const noise = Math.round(Math.sin(2 * Math.PI * 80 * i / 8000) * 3000 + rand() * 600);
-    noisy[i] = Math.max(-32768, Math.min(32767, s + noise));
+      ? Math.round(Math.sin(2 * Math.PI * 440 * i / 8000) * 7000
+        + Math.sin(2 * Math.PI * 880 * i / 8000) * 2500) : 0;
+    // 全程稳态噪声：低频嗡鸣(80Hz) + 宽带嘶声（风扇/房间底噪）
+    const steady = Math.round(Math.sin(2 * Math.PI * 80 * i / 8000) * 1200 + rand() * 1500);
+    cleanRef[i] = s;
+    noisy[i] = Math.max(-32768, Math.min(32767, s + steady));
   }
   const out = fn(noisy);
   assert.ok(rms(out, 1600, 3200) >= rms(noisy, 1600, 3200) * 0.98, '语音帧电平不得被压低');
-  assert.ok(rms(out, 0, 1200) < rms(noisy, 0, 1200) * 0.8, '带外低频噪声必须被衰减 ≥20%');
+  assert.ok(rms(out, 0, 1200) <= rms(noisy, 0, 1200) * 0.78, '停顿稳态底噪须衰减 ≥22%');
+  const residual = (a, s, e) => {
+    let q = 0; for (let i = s; i < e; i++) q += (a[i] - cleanRef[i]) * (a[i] - cleanRef[i]);
+    return Math.sqrt(q / (e - s));
+  };
+  assert.ok(residual(out, 1600, 3200) <= residual(noisy, 1600, 3200) * 0.78,
+    '说话同时的带内稳态噪声须衰减 ≥22%');
 }
 
-ok('只降噪不降音量：带外过滤保持纯人声/语音帧电平、衰减低频轰鸣 ≥20%', () => {
+ok('稳态噪声抑制 + 人声电平持恒：纯人声≈1.000、语音帧≥0.98、停顿与说话时底噪均降 ≥22%', () => {
   assertNoiseFilterNoSpeechLoss();
 });
 okNeg('neg: 降噪实现强制压低人声（整体增益衰减）必须被拒', () => {

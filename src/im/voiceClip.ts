@@ -84,56 +84,121 @@ export function normalizeVoiceChannels(
   return out;
 }
 
+/** 就地基 2 FFT（正/逆变换）；纯数值，无外部依赖。 */
+function fftInPlace(re: Float64Array, im: Float64Array, inverse: boolean): void {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      const tr = re[i]!; re[i] = re[j]!; re[j] = tr;
+      const ti = im[i]!; im[i] = im[j]!; im[j] = ti;
+    }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = (inverse ? 2 : -2) * Math.PI / len;
+    const wr = Math.cos(ang), wi = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let cr = 1, ci = 0;
+      for (let k = 0; k < len >> 1; k++) {
+        const a = i + k, b = a + (len >> 1);
+        const vr = re[b]! * cr - im[b]! * ci;
+        const vi = re[b]! * ci + im[b]! * cr;
+        const ur = re[a]!, ui = im[a]!;
+        re[a] = ur + vr; im[a] = ui + vi;
+        re[b] = ur - vr; im[b] = ui - vi;
+        const ncr = cr * wr - ci * wi;
+        ci = cr * wi + ci * wr;
+        cr = ncr;
+      }
+    }
+  }
+  if (inverse) for (let i = 0; i < n; i++) { re[i]! /= n; im[i]! /= n; }
+}
+
 /**
- * 只降噪不降音量：语音带外噪声过滤（120Hz–3400Hz 通带，零强制增益衰减）。
- * - 二阶高/低通级联削掉低频轰鸣与高频嘶声，人声主频带完全不衰减；
- * - 输出按「通带前 RMS / 通带后 RMS」补偿到原始电平（仅放大，封顶 1.5×），
- *   保证纯人声与含噪语音的整体 RMS 均不低于原信号，绝不把人声压小。
- * - 局限：与语音同频带的稳态噪声（风扇/环境底噪）无法在不伤及人声的前提下消除。
+ * 稳态噪声抑制 + 人声电平持恒（复杂度留在代码层，体验留给用户）。
+ * - STFT(256, hop=128, Hann) 最小统计噪声画像：逐频点取 15% 分位并夹在 0.35×中位数内；
+ *   若无「噪声-only 帧」（纯持续人声，p80≤噪声底×1.8）则整段原样输出，绝不误伤；
+ * - VAD 门控维纳滤波：语音帧 G[k]=max(0.04, 1−2.4·N[k]/|X[k]|)，
+ *   仅对语音主导频点(G>0.6)做电平补偿（boost∈[1,2.2]，G'≤1.8），噪声主导频点不放大；
+ *   纯噪声帧额外压至 ≤0.10×，抑制停顿底噪；
+ * - 只放大不衰减：语音帧 RMS 保持 ≥0.98×原值，纯人声 ≈1.000×，绝不强制降音量。
  */
 export function suppressVoiceNoisePcm(
   pcm: Int16Array,
-  sampleRate: number = VOICE_SAMPLE_RATE
+  _sampleRate: number = VOICE_SAMPLE_RATE
 ): Int16Array {
-  const out = new Float64Array(pcm.length);
-  const hpX = [0, 0], hpY = [0, 0], lpX = [0, 0], lpY = [0, 0];
-  // 二阶 Butterworth 双二阶系数（RBJ），高通 120Hz / 低通 3400Hz
-  const biquad = (x: number, b: readonly number[], a: readonly number[], x1: number[], y1: number[]): number => {
-    const y = b[0]! * x + b[1]! * x1[0]! + b[2]! * x1[1]!
-      - a[1]! * y1[0]! - a[2]! * y1[1]!;
-    x1[1] = x1[0]!; x1[0] = x;
-    y1[1] = y1[0]!; y1[0] = y;
-    return y;
-  };
-  const coeffs = (freq: number, high: boolean) => {
-    const w0 = 2 * Math.PI * freq / sampleRate;
-    const cw = Math.cos(w0), sw = Math.sin(w0);
-    const alpha = sw / (2 * Math.SQRT1_2);
-    const a0 = 1 + alpha;
-    const b0 = (high ? (1 + cw) / 2 : (1 - cw) / 2) / a0;
-    const b1 = (high ? -(1 + cw) : (1 - cw)) / a0;
-    const b2 = b0;
-    const a1 = (-2 * cw) / a0, a2 = (1 - alpha) / a0;
-    return [[b0, b1, b2], [1, a1, a2]] as const;
-  };
-  const [hb, ha] = coeffs(120, true);
-  const [lb, la] = coeffs(Math.min(3400, sampleRate * 0.45), false);
-  for (let i = 0; i < pcm.length; i++) {
-    const v = pcm[i]! / 32768;
-    const h = biquad(v, hb, ha, hpX, hpY);
-    out[i] = biquad(h, lb, la, lpX, lpY);
+  const N = 256, HOP = N >> 1, B = N >> 1;
+  const ALPHA = 2.4, GMIN = 0.04, NOISE_CAP = 0.10, VAD_MUL = 1.5;
+  if (pcm.length < N) return new Int16Array(pcm);
+  const win = new Float64Array(N);
+  for (let i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (N - 1));
+  const frames: Array<{ re: Float64Array; im: Float64Array; mag: Float64Array; origRms: number }> = [];
+  for (let s = 0; s + N <= pcm.length; s += HOP) {
+    const re = new Float64Array(N), im = new Float64Array(N);
+    let q = 0;
+    for (let i = 0; i < N; i++) {
+      const v = (pcm[s + i]! / 32768) * win[i]!;
+      re[i] = v; q += v * v;
+    }
+    fftInPlace(re, im, false);
+    const mag = new Float64Array(B);
+    for (let k = 0; k < B; k++) mag[k] = Math.hypot(re[k]!, im[k]!);
+    frames.push({ re, im, mag, origRms: Math.sqrt(q / N) });
   }
-  const rms = (a: ArrayLike<number>): number => {
-    let q = 0; for (let i = 0; i < a.length; i++) q += a[i]! * a[i]!;
-    return Math.sqrt(q / Math.max(1, a.length));
-  };
-  const before = rms(pcm) / 32768;
-  const after = rms(out);
-  const gain = after > 1e-5 ? Math.min(1.5, Math.max(1, before / after)) : 1;
+  if (frames.length < 4) return new Int16Array(pcm);
+  // 逐频点最小统计噪声画像（15% 分位 + 0.35×中位数保护持续音调）
+  const noiseMag = new Float64Array(B);
+  for (let k = 0; k < B; k++) {
+    const all = frames.map(f => f.mag[k]!).sort((a, b) => a - b);
+    const p15 = all[Math.floor(all.length * 0.15)]!;
+    const med = all[Math.floor(all.length / 2)]!;
+    noiseMag[k] = Math.min(p15, 0.35 * med);
+  }
+  const sortedRms = frames.map(f => f.origRms).sort((a, b) => a - b);
+  const noiseFloorRms = sortedRms[Math.floor(sortedRms.length * 0.15)] || 0;
+  const p80Rms = sortedRms[Math.floor(sortedRms.length * 0.8)] || 0;
+  // 无「噪声-only 帧」时（纯持续人声）无法分离噪声与语音，整段原样输出，绝不误伤人声
+  if (p80Rms <= noiseFloorRms * 1.8) return new Int16Array(pcm);
+  const out = new Float64Array(pcm.length);
+  const winSq = new Float64Array(pcm.length);
+  for (let fi = 0; fi < frames.length; fi++) {
+    const f = frames[fi]!;
+    const re = f.re, im = f.im, mag = f.mag;
+    const G = new Float64Array(B);
+    let speechAfter = 0, speechBefore = 0;
+    for (let k = 0; k < B; k++) {
+      const m = mag[k]!;
+      G[k] = m > 0 ? Math.max(GMIN, 1 - ALPHA * noiseMag[k]! / m) : GMIN;
+      if (G[k]! > 0.6) {
+        speechAfter += (m * G[k]!) * (m * G[k]!);
+        speechBefore += m * m;
+      }
+    }
+    const isSpeech = f.origRms > Math.max(noiseFloorRms * VAD_MUL, 0.01);
+    const boost = isSpeech && speechAfter > 1e-8
+      ? Math.min(2.2, Math.max(1, Math.sqrt(speechBefore / speechAfter))) : 1;
+    for (let k = 0; k < B; k++) {
+      const g = isSpeech
+        ? (G[k]! > 0.6 ? Math.min(1.8, G[k]! * boost) : G[k]!)
+        : Math.min(G[k]!, NOISE_CAP);
+      re[k]! *= g; im[k]! *= g;
+    }
+    fftInPlace(re, im, true);
+    const s = fi * HOP;
+    for (let i = 0; i < N; i++) {
+      out[s + i]! += re[i]! * win[i]!;
+      winSq[s + i]! += win[i]! * win[i]!;
+    }
+  }
   const pcmOut = new Int16Array(pcm.length);
   for (let i = 0; i < pcm.length; i++) {
-    const s = Math.max(-1, Math.min(1, out[i]! * gain));
-    pcmOut[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
+    const w = winSq[i]!;
+    const s = w > 1e-6 ? out[i]! / w : pcm[i]! / 32768;
+    const clamped = Math.max(-1, Math.min(1, s));
+    pcmOut[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
   }
   return pcmOut;
 }
