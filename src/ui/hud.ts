@@ -9,19 +9,14 @@
 import {
   RED, BLACK, SIDE_NAMES, PIECE_NAMES, PALETTE, TIMING, PT
 } from '../core/constants.ts';
-import { base64UrlToBytes } from '../net/bin.ts';
-import {
-  downmixResampleToInt16, encodeMuLawPcm, muLawToFloat32, normalizeVoiceChannels
-} from '../im/voiceClip.ts';
-import { VOICE_SAMPLE_RATE, VOICE_MAX_MS } from '../core/voiceLimits.ts';
 import { getSettings } from '../core/settings.ts';
 import { announce, trapFocus, type FocusTrapHandle } from './a11y.ts';
-import {
-  micErrorCopy, shouldCaptureVoicePointer, negotiateVoiceRecorder,
-  markVoiceCancel, consumeVoiceDiscard, voiceCaptureConstraints, type VoiceCancelState
-} from './voiceUiPolicy.ts';
+import { shouldCaptureVoicePointer } from './voiceUiPolicy.ts';
+import { createVoicePlayer } from './voice/voicePlayer.ts';
+import { createVoiceRecorder } from './voice/voiceRecorder.ts';
 import { createChatMessageView } from './chat/chatMessageView.ts';
 import { installOverlayDismiss, type OverlayDismissEntry } from './overlayDismiss.ts';
+import { modeHudRegistry, ModeHudRegistry } from './modeHudRegistry.ts';
 import { createChatControls } from './chat/chatControls.ts';
 import { createDanmakuView } from './chat/danmakuView.ts';
 import { createVaultPanel } from './hud/vaultPanel.ts';
@@ -220,15 +215,12 @@ export class HUD {
   _chatPhrases: ReadonlyArray<string> = [];
   // —— 语音消息（按住说话 / 接收自动播放 / 弹幕喇叭状态）——
   _voiceAllowed = true;
-  _voiceRecorder: any = null;
-  _voiceStream: any = null;
-  _voiceChunks: Blob[] = [];
-  _voiceStartAt = 0;
+  /** 语音采集/播放已外迁到 ui/voice/，HUD 只保留接线与播放态标记 */
+  private readonly voicePlayer: ReturnType<typeof createVoicePlayer>;
+  private readonly voiceRecorder: ReturnType<typeof createVoiceRecorder>;
+  /** 玩法 HUD 槽位注册表（共用壳按激活玩法统一刷新，零玩法分支） */
+  readonly modeHud: ModeHudRegistry;
   _voiceRecording = false;
-  _voiceCancelState: VoiceCancelState = { discard: false };    // pointercancel 取消本次录音：不发送
-  _voiceTimer: ReturnType<typeof setTimeout> | null = null;
-  _voiceCtx: AudioContext | null = null;
-  _voiceSource: AudioBufferSourceNode | null = null;
   _voicePlayingKey: string | null = null;
   _voiceMsgs: Map<string, any> = new Map();
   _chatEnabled = false;
@@ -512,6 +504,24 @@ export class HUD {
       getDanmakuSpeed: () => getSettings().danmakuSpeed,
       prefersReducedMotion: () => prefersReducedMotion()
     });
+    // 语音采集/播放外迁：HUD 只提供事件与反馈接线，零 MediaRecorder/WebAudio 装配
+    this.voicePlayer = createVoicePlayer({
+      toast: (msg, type, life) => this.showToast(msg, type, life),
+      keyOf: m => this.voiceKeyOf(m),
+      onSpeakingChange: (key, on) => this.danmakuView.setVoiceDanmakuSpeaking(key, on),
+      getVoiceVolume: () => getSettings().voiceVol
+    });
+    this.voiceRecorder = createVoiceRecorder({
+      toast: (msg, type, life) => this.showToast(msg, type, life),
+      canRecord: () => !!this._chatEnabled && !!this._voiceAllowed,
+      speechBlockReason: () => this.chatControls.speechBlockReason(),
+      onSend: (bytes, durMs) => this.opts.onVoiceSend?.(bytes, durMs),
+      onRecordingUI: on => this.setVoiceRecordingUI(on)
+    });
+    // 玩法 HUD 槽位注册表：新玩法只需注册 ModeHudDescriptor，共用壳零改动
+    this.modeHud = new ModeHudRegistry();
+    this.modeHud.register({ modeId: 'xiangqi', slots: ['status', 'moveLog', 'actionBar', 'help'] });
+    this.modeHud.register({ modeId: 'flip', slots: ['status', 'moveLog', 'actionBar', 'help'] });
     // T-40：身份徽章 / 本机保险箱面板；全部通过 getter/回调实时跟随 hud 可变局部，不快照 DOM。
     this.vaultPanel = createVaultPanel({
       getIdentityShort: () => this._identityShort,
@@ -619,6 +629,7 @@ export class HUD {
     this._lastTurnSide = null;
 
     this._bind();
+    this.applyHudSlots('xiangqi');
     this.renderHelp();
     // 移动端默认折叠对局记录，避免遮挡核心棋盘（UI-FIX-123）
     if (isMobileLayout()) {
@@ -1318,9 +1329,21 @@ export class HUD {
   // 帮助面板
   // -------------------------------------------------------------------------
 
-  /** 切换玩法时同步刷新帮助面板规则（象棋 ↔ 陷棋） */
+  /** 无条件统一出口：按当前激活玩法描述符刷新全部 HUD 槽位（零玩法 if/早退） */
+  applyHudSlots(modeId: string): void {
+    if (!this.modeHud) return;   // 无构造完整体（门禁薄壳）时静默跳过
+    this.modeHud.applySlots(modeId, id => {
+      if (id === 'status') return this.hud;
+      if (id === 'moveLog') return this.moveLog;
+      if (id === 'help') return this.helpPanel;
+      return $(`[data-hud-slot="${id}"]`);
+    });
+  }
+
+  /** 切换玩法时同步刷新 HUD 槽位与帮助面板规则 */
   setRuleMode(mode: 'xiangqi' | 'flip'): void {
     this.ruleMode = mode === 'flip' ? 'flip' : 'xiangqi';
+    this.applyHudSlots(this.ruleMode);
     this.renderHelp();
   }
 
@@ -2001,10 +2024,7 @@ export class HUD {
     // 首次任意触摸/按键时解锁 WebAudio：否则接收方没点过语音按钮，自动播放语音时
     // AudioContext 仍 suspended，会被浏览器自动播放策略静默拦掉。
     if (typeof window !== 'undefined') {
-      const unlock = (): void => {
-        const c = this.ensureVoiceCtx();
-        if (c && c.state === 'suspended') { try { void c.resume(); } catch (e) { /* 忽略 */ } }
-      };
+      const unlock = (): void => this.voicePlayer.unlock();
       window.addEventListener('pointerdown', unlock, { once: true, passive: true } as AddEventListenerOptions);
       window.addEventListener('keydown', unlock, { once: true });
     }
@@ -2373,75 +2393,13 @@ export class HUD {
     return `${m.uidShort || ''}:${typeof m.seq === 'number' ? m.seq : ''}`;
   }
 
-  private ensureVoiceCtx(): AudioContext | null {
-    try {
-      if (!this._voiceCtx) {
-        const AC = (window as any).AudioContext || (window as any).webkitAudioContext;
-        if (!AC) return null;
-        this._voiceCtx = new AC() as AudioContext;
-      }
-      return this._voiceCtx;
-    } catch (e) { return null; }
-  }
-
-  private setVoiceDanmakuSpeaking(key: string, on: boolean): void {
-    this.danmakuView.setVoiceDanmakuSpeaking(key, on);
-  }
-
-  private stopVoicePlayback(updateDanmaku = true): void {
-    const oldKey = this._voicePlayingKey;
-    if (this._voiceSource) {
-      try { this._voiceSource.onended = null; this._voiceSource.stop(); } catch (e) { /* 已停止 */ }
-    }
-    this._voiceSource = null;
-    this._voicePlayingKey = null;
-    if (updateDanmaku && oldKey) this.setVoiceDanmakuSpeaking(oldKey, false);
-  }
-
-  /** 播放一条语音消息（WebAudio 直接按 μ-law 解码样本播放，无需 media-src/CSP 放行）。 */
+  /** 播放一条语音消息（委托 ui/voice/voicePlayer.ts，零 HUD 内 WebAudio 装配） */
   async playVoice(m: { uidShort?: string; seq?: number; voiceData?: string }): Promise<void> {
-    if (!m.voiceData) { this.showToast('该语音已过期（仅保留记录）', 'warn', 2.2); return; }
-    const ctx = this.ensureVoiceCtx();
-    if (!ctx) { this.showToast('当前浏览器不支持语音播放', 'warn', 2.2); return; }
-    const key = this.voiceKeyOf(m);
-    this.stopVoicePlayback(true);
-    try { await ctx.resume(); } catch (e) { /* 被自动播放策略拦截 */ }
-    if (ctx.state !== 'running') {
-      this.setVoiceDanmakuSpeaking(key, false);
-      this.showToast('点击语音消息或弹幕喇叭即可播放', 'info', 2.2);
-      return;
-    }
-    try {
-      const bytes = base64UrlToBytes(m.voiceData);
-      const samples = muLawToFloat32(bytes);
-      const buf = ctx.createBuffer(1, Math.max(1, samples.length), VOICE_SAMPLE_RATE);
-      buf.copyToChannel(samples as unknown as Float32Array<ArrayBuffer>, 0);
-      const src = ctx.createBufferSource();
-      src.buffer = buf;
-      const gain = ctx.createGain();
-      gain.gain.value = getSettings().voiceVol;
-      src.connect(gain);
-      gain.connect(ctx.destination);
-      this._voiceSource = src;
-      this._voicePlayingKey = key;
-      src.onended = () => {
-        if (this._voicePlayingKey === key) {
-          this._voiceSource = null;
-          this._voicePlayingKey = null;
-          this.setVoiceDanmakuSpeaking(key, false);
-        }
-      };
-      this.setVoiceDanmakuSpeaking(key, true);
-      src.start();
-    } catch (e) {
-      this._voiceSource = null;
-      this._voicePlayingKey = null;
-      this.setVoiceDanmakuSpeaking(key, false);
-      this.showToast('语音播放失败', 'warn', 2.2);
-    }
+    await this.voicePlayer.play(m);
   }
 
   private setVoiceRecordingUI(on: boolean): void {
+    this._voiceRecording = on;
     for (const btn of [this.quickSayMic, this.imChatMic]) {
       if (!btn) continue;
       btn.classList.toggle('is-recording', on);
@@ -2450,124 +2408,10 @@ export class HUD {
     }
   }
 
-  /** 按住说话：录音 → 8kHz μ-law → onVoiceSend(bytes, durMs)。上限 15s，松手自动停止并发送。 */
-  private async startVoiceRecord(): Promise<void> {
-    if (this._voiceRecording) return;
-    if (!this._chatEnabled || !this._voiceAllowed) {
-      this.showToast(this.chatControls.speechBlockReason(), 'warn', 2.2);
-      return;
-    }
-    const md = navigator.mediaDevices as any;
-    if (!md || typeof md.getUserMedia !== 'function' || typeof MediaRecorder === 'undefined') {
-      this.showToast('当前浏览器不支持语音消息（建议用 Chrome/Edge 或手机浏览器）', 'warn', 2.8);
-      return;
-    }
-    let stream: MediaStream;
-    try {
-      stream = await md.getUserMedia(voiceCaptureConstraints() as any);
-    } catch (e) {
-      const name = String((e as { name?: string })?.name || '');
-      this.showToast(micErrorCopy(name), 'warn', 3.2);
-      return;
-    }
-    // 在用户手势内解锁音频上下文
-    const ctx = this.ensureVoiceCtx();
-    try { await ctx?.resume(); } catch (e) { /* 忽略 */ }
-    // 编码协商：桌面 Chrome/Android 多为 webm/opus；iOS Safari 仅 mp4(AAC/Opus)；旧 Firefox 走 ogg。
-    // 逐个 isTypeSupported + 实际构造兜底（探测通过但构造抛错的环境也存在）。
-    const rec = negotiateVoiceRecorder<MediaRecorder>({
-      isSupported: (t) => {
-        if (typeof (MediaRecorder as any).isTypeSupported === 'function') return (MediaRecorder as any).isTypeSupported(t);
-        return true;
-      },
-      create: (t) => (t ? new MediaRecorder(stream, { mimeType: t }) : new MediaRecorder(stream))
-    });
-    if (!rec) {
-      try { stream.getTracks().forEach(t => t.stop()); } catch (e2) { /* 忽略 */ }
-      this.showToast('无法启动录音：当前浏览器不支持可用的录音格式，请改用文字/快捷发言', 'warn', 3.2);
-      return;
-    }
-    this._voiceStream = stream;
-    this._voiceRecorder = rec;
-    this._voiceChunks = [];
-    this._voiceStartAt = performance.now();
-    this._voiceRecording = true;
-    rec.ondataavailable = (ev: BlobEvent) => { if (ev.data && ev.data.size > 0) this._voiceChunks.push(ev.data); };
-    rec.onstop = () => { void this.finishVoiceRecord(); };
-    try { rec.start(); } catch (e) {
-      this._voiceRecording = false;
-      try { stream.getTracks().forEach(t => t.stop()); } catch (e2) { /* 忽略 */ }
-      this._voiceRecorder = null; this._voiceStream = null;
-      this.showToast('无法启动录音', 'warn', 2.2);
-      return;
-    }
-    this.setVoiceRecordingUI(true);
-    this._voiceTimer = setTimeout(() => this.stopVoiceRecord(), VOICE_MAX_MS);
-  }
-
-  private stopVoiceRecord(): void {
-    if (this._voiceTimer) { clearTimeout(this._voiceTimer); this._voiceTimer = null; }
-    if (!this._voiceRecording) return;
-    this._voiceRecording = false;
-    this.setVoiceRecordingUI(false);
-    try {
-      if (this._voiceRecorder && this._voiceRecorder.state !== 'inactive') this._voiceRecorder.stop();
-      else void this.finishVoiceRecord();
-    } catch (e) { void this.finishVoiceRecord(); }
-  }
-
-  private cancelVoiceRecord(): void {
-    if (this._voiceTimer) { clearTimeout(this._voiceTimer); this._voiceTimer = null; }
-    if (!this._voiceRecording) return;
-    markVoiceCancel(this._voiceCancelState);
-    this._voiceRecording = false;
-    this.setVoiceRecordingUI(false);
-    try {
-      if (this._voiceRecorder && this._voiceRecorder.state !== 'inactive') this._voiceRecorder.stop();
-      else void this.finishVoiceRecord();
-    } catch (e) { void this.finishVoiceRecord(); }
-  }
-
-  private async finishVoiceRecord(): Promise<void> {
-    const discard = consumeVoiceDiscard(this._voiceCancelState);
-    const chunks = this._voiceChunks; this._voiceChunks = [];
-    const stream = this._voiceStream; this._voiceStream = null;
-    const rec = this._voiceRecorder; this._voiceRecorder = null;
-    const elapsed = Math.round(performance.now() - this._voiceStartAt);
-    try { stream?.getTracks?.().forEach((t: MediaStreamTrack) => t.stop()); } catch (e) { /* 忽略 */ }
-    if (discard) return;                 // 手势被系统取消（来电/切后台）：丢弃，不误发
-    if (chunks.length === 0) return;
-    const blob = new Blob(chunks, { type: rec?.mimeType || 'audio/webm' });
-    if (blob.size < 200 || elapsed < 250) { this.showToast('说话时间太短', 'info', 1.8); return; }
-    try {
-      const ctx = this.ensureVoiceCtx();
-      if (!ctx) { this.showToast('当前环境不支持语音处理', 'warn', 2.2); return; }
-      const ab = await blob.arrayBuffer();
-      let audioBuf: AudioBuffer;
-      try {
-        audioBuf = await new Promise<AudioBuffer>((resolve, reject) => {
-          try {
-            const p = ctx.decodeAudioData(ab, resolve, reject);
-            if (p && typeof (p as any).then === 'function') (p as any).then(resolve).catch(reject);
-          } catch (e) { reject(e); }
-        });
-      } catch (e) {
-        // 常见于 iOS Safari 某些 mp4 录音或浏览器不支持该容器解码：明确告知改用文字
-        this.showToast('当前浏览器无法解码录音格式，请改用文字或快捷发言', 'warn', 3.2);
-        return;
-      }
-      const rawCh: Float32Array[] = [];
-      for (let c = 0; c < audioBuf.numberOfChannels; c++) rawCh.push(audioBuf.getChannelData(c));
-      const ch = normalizeVoiceChannels(rawCh);
-      const pcm = downmixResampleToInt16(ch, audioBuf.sampleRate, VOICE_MAX_MS);
-      if (!pcm.length) { this.showToast('录音为空，请重试', 'warn', 2.0); return; }
-      const mulaw = encodeMuLawPcm(pcm);
-      const durMs = Math.max(1, Math.min(VOICE_MAX_MS, Math.round((pcm.length / VOICE_SAMPLE_RATE) * 1000)));
-      this.opts.onVoiceSend?.(mulaw, durMs);
-    } catch (e) {
-      this.showToast('语音处理失败，请重试', 'warn', 2.4);
-    }
-  }
+  /** 按住说话：录音 → 8kHz μ-law → onVoiceSend(bytes, durMs)（委托 ui/voice/voiceRecorder.ts） */
+  private startVoiceRecord(): Promise<void> { return this.voiceRecorder.start(); }
+  private stopVoiceRecord(): void { this.voiceRecorder.stop(); }
+  private cancelVoiceRecord(): void { this.voiceRecorder.cancel(); }
 
   /** 终局内嵌聊天条显隐 + 禁用原因可见文字（替代 title，触屏可见）。 */
   showGameoverChat(show: boolean, reason: string): void {
@@ -2606,14 +2450,8 @@ export class HUD {
 
   /** 重置聊天区（离开对局时）。 */
   resetChat(): void {
-    this.stopVoicePlayback(true);
-    if (this._voiceTimer) { clearTimeout(this._voiceTimer); this._voiceTimer = null; }
-    if (this._voiceRecording) {
-      this._voiceRecording = false;
-      try { this._voiceRecorder?.stop?.(); } catch (e) { /* 忽略 */ }
-      try { this._voiceStream?.getTracks?.().forEach((t: MediaStreamTrack) => t.stop()); } catch (e) { /* 忽略 */ }
-    }
-    this._voiceRecorder = null; this._voiceStream = null; this._voiceChunks = []; this._voiceCancelState.discard = false;
+    this.voicePlayer.stop();
+    this.voiceRecorder.cancel();
     this.setVoiceRecordingUI(false);
     this._voiceMsgs.clear();
     this.setImTab('chat');

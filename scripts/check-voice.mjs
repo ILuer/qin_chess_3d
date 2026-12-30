@@ -227,16 +227,29 @@ function loadHud() {
   throw new Error('找不到 src/ui/hud.ts');
 }
 
-ok('接线锚点：hud.ts 的 pointerup / pointercancel 分别走停止与取消', () => {
+function loadVoiceRecorder() {
+  return fs.readFileSync(path.resolve(process.cwd(), 'src/ui/voice/voiceRecorder.ts'), 'utf8');
+}
+function loadVoicePlayer() {
+  return fs.readFileSync(path.resolve(process.cwd(), 'src/ui/voice/voicePlayer.ts'), 'utf8');
+}
+
+ok('接线锚点：hud.ts 只做事件接线，采集/播放实现外迁至 ui/voice/', () => {
   const src = loadHud();
   assert.match(src, /setPointerCapture\?\.\(ev\.pointerId\)/, 'pointerdown 须捕获指针');
   assert.match(src, /pointercancel[\s\S]{0,80}cancelVoiceRecord\(\)/, 'pointercancel 应走取消而非发送');
-  assert.match(src, /markVoiceCancel\(this\._voiceCancelState\)/, '取消须走策略');
-  assert.match(src, /consumeVoiceDiscard\(this\._voiceCancelState\)/, '发送前须消费取消标志');
-  assert.match(src, /negotiateVoiceRecorder<MediaRecorder>/, '录音格式须走策略');
-  assert.match(src, /micErrorCopy\(name\)/, '错误文案须走策略');
-  assert.match(src, /getUserMedia\(voiceCaptureConstraints\(\)/, '采集约束须走单一策略（AGC/EC/NS 显式关闭）');
-  assert.match(src, /normalizeVoiceChannels\(rawCh\)/, '编码前须统一电平归一化');
+  assert.match(src, /createVoiceRecorder\(/, 'HUD 须委托 voiceRecorder');
+  assert.match(src, /createVoicePlayer\(/, 'HUD 须委托 voicePlayer');
+  assert.doesNotMatch(src, /\bgetUserMedia\s*\(|\bnew MediaRecorder\b|\bdecodeAudioData\s*\(/,
+    'HUD 不得再持有 MediaRecorder/WebAudio 采集装配（IM 主程演进边界）');
+  const rec = loadVoiceRecorder();
+  assert.match(rec, /markVoiceCancel\(cancelState\)/, '取消须走策略');
+  assert.match(rec, /consumeVoiceDiscard\(cancelState\)/, '发送前须消费取消标志');
+  assert.match(rec, /negotiateVoiceRecorder<MediaRecorder>/, '录音格式须走策略');
+  assert.match(rec, /micErrorCopy\(name\)/, '错误文案须走策略');
+  assert.match(rec, /getUserMedia\(voiceCaptureConstraints\(\)/, '采集约束须走单一策略（AGC/EC/NS 显式关闭）');
+  assert.match(rec, /normalizeVoiceChannels\(rawCh\)/, '编码前须统一电平归一化');
+  assert.match(loadVoicePlayer(), /gain\.gain\.value = deps\.getVoiceVolume\(\)/, '播放音量须走设置真源');
 });
 
 // —— 负样本：坏策略注入同一断言函数必须被拒 ——

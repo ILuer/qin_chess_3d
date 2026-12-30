@@ -235,7 +235,7 @@
   </div>
 
   <!-- 左上角 HUD：回合 / 计时 / 吃子陈列 -->
-  <aside id="hud">
+  <aside id="hud" data-hud-slot="status">
     <div class="turn-indicator">
       <span class="turn-swatch"></span>
       <span class="turn-label">红方走棋</span>
@@ -248,11 +248,16 @@
     <div class="captured-row" id="flip-remain-row" hidden><span class="captured-label">剩余</span><span class="captured-red" id="flip-remain-chips"></span></div>
   </aside>
 
+  <!-- 后续玩法 HUD 槽位占位（默认隐藏；由 ModeHudDescriptor 统一启用，共用壳零改动） -->
+  <div id="hud-slot-minimap" data-hud-slot="minimap" hidden></div>
+  <div id="hud-slot-movement" data-hud-slot="movement" hidden></div>
+  <div id="hud-slot-combat" data-hud-slot="combat" hidden></div>
+
   <!-- 将军横幅 -->
   <div class="check-banner" aria-hidden="true">将 军 ！</div>
 
   <!-- 右侧走子记录（可折叠，移动端不遮挡棋盘） -->
-  <section id="move-log">
+  <section id="move-log" data-hud-slot="moveLog">
     <header class="panel-header">
       <button class="move-log-collapse" type="button" aria-expanded="true">
         <svg class="fn-icon" aria-hidden="true"><use href="#ic-list"/></svg>
@@ -270,9 +275,12 @@
 
   <!-- 底部主操作栏（极简：只留核心对局操作 + 设置入口；视图/辅助全部收进设置抽屉） -->
   <nav id="controls" aria-label="主操作">
-    <button id="btn-undo" class="btn" type="button">悔棋</button>
-    <button id="btn-restart" class="btn btn-primary" type="button">重新开局</button>
-    <button id="btn-resign" class="btn btn-danger" type="button">认输</button>
+    <!-- 玩法专属操作槽：共用按钮（联机/切换/设置）留在外层，不随玩法隐藏 -->
+    <span id="hud-slot-actionBar" data-hud-slot="actionBar" class="hud-slot-inline">
+      <button id="btn-undo" class="btn" type="button">悔棋</button>
+      <button id="btn-restart" class="btn btn-primary" type="button">重新开局</button>
+      <button id="btn-resign" class="btn btn-danger" type="button">认输</button>
+    </span>
     <button id="btn-net" class="btn" type="button" aria-pressed="false">联机对战</button>
     <button id="btn-mode" class="btn" type="button" title="切换玩法：象棋 / 陷棋（暗棋）">玩法：象棋</button>
     <button id="btn-settings" class="btn btn-settings" type="button" aria-expanded="false" aria-controls="settings-panel">设置</button>
@@ -392,7 +400,7 @@
   <button class="help-toggle btn" type="button" aria-expanded="false" aria-label="规则说明">
     <svg class="fn-icon" aria-hidden="true"><use href="#ic-book"/></svg><span>规则</span>
   </button>
-  <aside class="help-panel" aria-hidden="true">
+  <aside class="help-panel" data-hud-slot="help" aria-hidden="true">
     <button class="help-close" type="button" aria-label="关闭">×</button>
     <div class="help-content"></div>
   </aside>

@@ -555,5 +555,54 @@ ok('通配浮层消隐接线锚点：hud.ts 调 installOverlayDismiss 且阻塞�
     '终局与悔棋确认阻塞弹窗不得登记');
 });
 
+// —— 玩法 HUD 槽位全面解耦（面向多玩法：小地图 / 移动操控 / 普攻 / 技能） ——
+const { HUD_SLOTS, planHudSlots, assertHudDescriptor } = await import('../src/ui/hudSlots.ts');
+const { ModeHudRegistry } = await import('../src/ui/modeHudRegistry.ts');
+function assertHudSlotContract(registry = new ModeHudRegistry()) {
+  assert.ok(['minimap', 'movement', 'combat', 'status', 'moveLog', 'actionBar', 'help']
+    .every(s => HUD_SLOTS.includes(s)), '槽位契约须覆盖后续玩法的小地图/移动/普攻/技能');
+  registry.register({ modeId: 'xiangqi', slots: ['status', 'moveLog', 'actionBar', 'help'] });
+  registry.register({ modeId: 'flip', slots: ['status', 'moveLog', 'actionBar', 'help'] });
+  // 合成第 3 种动作玩法：仅登记描述符，共用壳零改动
+  registry.register({ modeId: 'action-trial', slots: ['status', 'movement', 'combat', 'minimap', 'help'] });
+  const els = {};
+  const getSlotEl = id => (els[id] ??= { hidden: false });
+  registry.applySlots('xiangqi', getSlotEl);
+  assert.equal(els.minimap.hidden, true, '象棋态小地图须隐藏');
+  assert.equal(els.movement.hidden, true, '象棋态移动操控须隐藏');
+  assert.equal(els.combat.hidden, true, '象棋态普攻/技能须隐藏');
+  assert.equal(els.moveLog.hidden, false, '象棋态走子记录须显示');
+  registry.applySlots('action-trial', getSlotEl);
+  assert.equal(els.minimap.hidden, false, '动作玩法小地图须显示');
+  assert.equal(els.movement.hidden, false, '动作玩法移动操控须显示');
+  assert.equal(els.combat.hidden, false, '动作玩法普攻/技能须显示');
+  assert.equal(els.moveLog.hidden, true, '未声明槽位一律隐藏');
+  assert.equal(planHudSlots(null).status, false, '无激活玩法时全槽隐藏');
+  assert.throws(() => assertHudDescriptor({ modeId: 'bad', slots: ['unknown-slot'] }), /未知 HUD 槽位/);
+  assert.throws(() => assertHudDescriptor({ modeId: 'bad', slots: ['status', 'status'] }), /重复 HUD 槽位/);
+}
+ok('玩法 HUD 槽位全面解耦：新玩法登记描述符即启用小地图/移动/普攻/技能，共用壳零改动', () => {
+  assertHudSlotContract();
+});
+ok('玩法 HUD 槽位注入负样本 · 共用壳按玩法布尔早退截断必须被拒', () => {
+  const bad = new ModeHudRegistry();
+  bad.applySlots = (modeId, getSlotEl) => {
+    const el = getSlotEl('minimap');
+    if (modeId === 'xiangqi') return;   // 注入：单玩法早退，遗留旧槽位显隐
+    el.hidden = false;
+  };
+  assert.throws(() => assertHudSlotContract(bad), /象棋态小地图须隐藏/);
+});
+ok('玩法 HUD 槽位接线锚点：HUD 无条件调用 applyHudSlots 且未来槽位已占位', () => {
+  const hud = read('src/ui/hud.ts');
+  const html = read('index.html');
+  assert.match(hud, /setRuleMode\(mode[^\n]*\{\s*this\.ruleMode[\s\S]{0,120}this\.applyHudSlots\(/,
+    '玩法切换须无条件走统一槽位出口');
+  assert.ok(html.includes('data-hud-slot="minimap"') && html.includes('data-hud-slot="movement"')
+    && html.includes('data-hud-slot="combat"'), '后续玩法槽位须预置占位');
+  assert.ok(html.includes('data-hud-slot="actionBar"') && html.includes('id="btn-settings"'),
+    '玩法专属操作槽须与共用按钮分离，设置入口永不随玩法隐藏');
+});
+
 console.log(`\nA11Y: ${pass} passed${process.exitCode ? ' / FAIL' : ' / 0 failed'} | 违规 ${violations.length}`);
 if (violations.length) for (const x of violations) console.error('  ❌ ' + x);

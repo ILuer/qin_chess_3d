@@ -415,8 +415,10 @@ ok('归位核对：src/im/ 七文件与 core/voiceLimits.ts 存在，七个旧�
   assert.match(byRel.get('src/im/voiceClip.ts'), /import \{ VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES \} from '\.\.\/core\/voiceLimits\.ts';/);
   assert.match(byRel.get('src/im/voiceClip.ts'), /export \{ VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES \};/);
   assert.match(byRel.get('src/net/chat.ts'), /from '\.\.\/core\/voiceLimits\.ts'/);
-  assert.match(byRel.get('src/ui/hud.ts'), /from '\.\.\/core\/voiceLimits\.ts'/);
-  assert.match(byRel.get('src/ui/hud.ts'), /from '\.\.\/im\/voiceClip\.ts'/);
+  // 语音采集/播放已外迁到 src/ui/voice/，常量与编解码真源仍归 core/voiceLimits + im/voiceClip
+  assert.match(byRel.get('src/ui/voice/voiceRecorder.ts'), /from '\.\.\/\.\.\/im\/voiceClip\.ts'/);
+  assert.match(byRel.get('src/ui/voice/voicePlayer.ts'), /from '\.\.\/\.\.\/core\/voiceLimits\.ts'/);
+  assert.match(byRel.get('src/ui/voice/voicePlayer.ts'), /from '\.\.\/\.\.\/im\/voiceClip\.ts'/);
 });
 
 // ── T-52：src/shared/ 纯逻辑公共工具层（独立层，非白名单例外）───────────────
