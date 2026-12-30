@@ -8,7 +8,10 @@
  *  - 新增第 3 / 第 4 种玩法时，只需注册新会话，不改全局菜单与主循环。
  *
  * 与网络层的关系：会话只表达自己的能力与状态，不碰 SDP / ICE / 信令。
+ * 面向 N 玩法：默认玩法（DEFAULT_MODE_ID）的激活态由「无其它玩法激活」派生，
+ * 注册表按「非默认优先于默认」选激活会话，新增玩法只需注册，不改共用关注点。
  */
+import { DEFAULT_MODE_ID } from './defaultMode.ts';
 
 export interface ModeGameOverInfo {
   title: string;
@@ -40,6 +43,10 @@ export interface ModeSession {
   requestModeSwitch(): void;
   /** 玩法私有联机帧；返回 true 表示已消费 */
   handleWire?(text: string): boolean;
+  /** 观战扇出通道：passthrough=原样转发，whitelist=由本会话 fanoutSpectators 白名单化 */
+  readonly fanoutChannel: 'passthrough' | 'whitelist';
+  /** whitelist 通道的扇出实现；共用扇出层只经此端口调用，零玩法硬编码 */
+  fanoutSpectators?(text: string): void;
 }
 
 import type { GameModeRuntime } from './gameModeRuntime.ts';
@@ -63,9 +70,16 @@ export class ModeRegistry {
     this.runtimes.set(runtime.id, runtime);
   }
 
-  /** 当前激活玩法；注册表为空时返回 null */
+  /** 当前激活的非默认玩法；用于默认玩法派生自身激活态，与注册顺序无关 */
+  nonDefaultActive(): ModeSession | null {
+    return this.sessions.find(s => s.id !== DEFAULT_MODE_ID && s.isActive()) ?? null;
+  }
+
+  /** 当前激活玩法（非默认优先于默认）；注册表为空时返回 null */
   active(): ModeSession | null {
-    return this.sessions.find(s => s.isActive()) ?? null;
+    return this.nonDefaultActive()
+      ?? this.sessions.find(s => s.id === DEFAULT_MODE_ID && s.isActive())
+      ?? null;
   }
 
   /** 当前激活玩法对应的统一运行时（未注册返回 null） */

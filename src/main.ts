@@ -890,6 +890,7 @@ function registerModeSessions(): void {
     getGameOver: () => gameOver,
     clearGameOver: () => { gameOver = false; },
     getGs: () => gs,
+    getModeRegistry: () => modeRegistry,
     getFlipRuntime: () => flipRuntime,
     getHud: () => hud,
     getAnimator: () => animator,
@@ -1628,11 +1629,12 @@ function pumpNetQueueFrame(): void {
 
 /** 把一条线协议转发给全部观战席（观众只读：只有 host 侧调用）。 */
 function netFanoutToSpectators(text: string): void {
-  // G-17：扇出通道判据由 net/spectatorSync.ts 提供（host 限定 + 迷阵白名单），门禁行为断言。
-  const plan = planSpectatorFanout(net.modeRole, !!flipRuntime?.active);
+  // G-17：扇出通道判据由 net/spectatorSync.ts 提供（host 限定 + 会话声明通道），门禁行为断言。
+  // 面向 N 玩法：白名单通道经当前激活 ModeSession 的 fanoutSpectators 端口执行，零玩法硬编码。
+  const active = modeRegistry.active();
+  const plan = planSpectatorFanout(net.modeRole, active?.fanoutChannel ?? 'passthrough');
   if (plan === 'drop') return;
-  // 🔴 迷阵态白名单化：禁止原样转发象棋帧（含 startFen / moves / fen）
-  if (plan === 'flip') { flipRuntime!.fanoutToSpectators(text); return; }
+  if (plan === 'whitelist') { active?.fanoutSpectators?.(text); return; }
   for (const sp of net.spectators) if (sp.ready) sp.peer.send(text);
 }
 

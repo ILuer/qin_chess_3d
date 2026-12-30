@@ -35,12 +35,24 @@ ok("A2 客人认输（resign）经房主落地后必须扇出观众", () => {
   assert.equal(shouldFanoutGuestWire('resign', false), true);
 });
 
-ok("A3 扇出通道：仅 host 可扇出（guest/spectator drop）；host+迷阵走 flip 白名单", () => {
-  assert.equal(planSpectatorFanout('host', false), 'xiangqi');
-  assert.equal(planSpectatorFanout('host', true), 'flip');
-  assert.equal(planSpectatorFanout('guest', false), 'drop');
-  assert.equal(planSpectatorFanout('spectator', false), 'drop');
-  assert.equal(planSpectatorFanout(null, false), 'drop');
+ok("A3 扇出通道：仅 host 可扇出（guest/spectator drop）；host 按会话声明通道分流", () => {
+  assert.equal(planSpectatorFanout('host', 'passthrough'), 'passthrough');
+  assert.equal(planSpectatorFanout('host', 'whitelist'), 'whitelist');
+  assert.equal(planSpectatorFanout('guest', 'passthrough'), 'drop');
+  assert.equal(planSpectatorFanout('spectator', 'whitelist'), 'drop');
+  assert.equal(planSpectatorFanout(null, 'passthrough'), 'drop');
+});
+
+ok("A5 面向 N 玩法：任意第 3 玩法只声明 whitelist 通道即走自身扇出端口（共用层零改动）", () => {
+  const sessions = [
+    { id: 'trial', fanoutChannel: 'whitelist', fanoutSpectators: t => t + ':trial' },
+    { id: 'xiangqi', fanoutChannel: 'passthrough' }
+  ];
+  const active = sessions[0];
+  const plan = planSpectatorFanout('host', active.fanoutChannel);
+  assert.equal(plan, 'whitelist');
+  assert.equal(active.fanoutSpectators('frame'), 'frame:trial');
+  assert.equal(planSpectatorFanout('guest', active.fanoutChannel), 'drop');
 });
 
 ok("A4 房主/客人本地走棋均扇出；观众只读不扇出", () => {
@@ -56,8 +68,11 @@ okNegative('负样本：停局(halted)仍扇出 move 必须被拒', () => {
 okNegative('负样本：非 move/resign 帧（score/session/next）被误扇出必须被拒', () => {
   assert.equal(shouldFanoutGuestWire('score', false), true);
 });
-okNegative('负样本：观众反向扇出（plan=xiangqi）必须被拒', () => {
-  assert.equal(planSpectatorFanout('spectator', false), 'xiangqi');
+okNegative('负样本：观众反向扇出（plan=passthrough）必须被拒', () => {
+  assert.equal(planSpectatorFanout('spectator', 'passthrough'), 'passthrough');
+});
+okNegative('负样本：非房主误入白名单通道必须被拒', () => {
+  assert.equal(planSpectatorFanout('guest', 'whitelist'), 'whitelist');
 });
 okNegative('负样本：房主本地走棋被误删扇出必须被拒', () => {
   assert.equal(shouldFanoutLocalMove('host'), false);

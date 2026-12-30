@@ -12,6 +12,7 @@ export interface ModeSessionsDeps {
   getGameOver(): boolean;
   clearGameOver?(): void;
   getGs(): { history: any[] };
+  getModeRegistry(): { nonDefaultActive(): ModeSession | null };
   getFlipRuntime(): any;
   getHud(): { showToast(msg: string, kind?: string, duration?: number): void; hideGameOver(): void };
   getAnimator(): { killAll(...args: any[]): void };
@@ -36,8 +37,8 @@ export function restartWithNetGate(deps: ModeSessionsDeps, localRestart: () => v
   }
 }
 
-/** 两份 ModeSession 描述符：陷棋必须先于默认象棋注册 */
-export function createModeSessionDescriptors(deps: ModeSessionsDeps): [ModeSessionDescriptor, ModeSessionDescriptor] {
+/** N 玩法会话描述符：非默认玩法在前，默认玩法（DEFAULT_MODE_ID）殿后 */
+export function createModeSessionDescriptors(deps: ModeSessionsDeps): ModeSessionDescriptor[] {
   const restart = (localRestart: () => void) => restartWithNetGate(deps, localRestart);
   const netCanNext = (): boolean => !!(deps.netMode() && deps.getNet().modeRole === 'host' && !deps.getNet().halted);
   const switchMode = (): void => deps.getFlipRuntime()?.requestModeSwitch();
@@ -63,19 +64,23 @@ export function createModeSessionDescriptors(deps: ModeSessionsDeps): [ModeSessi
       else deps.getHud().showToast('无法开始陷棋下一局', 'warn');
     },
     resign: () => deps.getFlipRuntime()?.requestResign(),
-    requestModeSwitch: switchMode
+    requestModeSwitch: switchMode,
+    fanoutChannel: 'whitelist',
+    fanoutSpectators: text => deps.getFlipRuntime()?.fanoutToSpectators(text)
   };
 
   const xiangqi: ModeSessionDescriptor = {
     id: 'xiangqi', label: '象棋',
-    isActive: () => !deps.getFlipRuntime()?.active,
+    // 默认玩法由「无任何非默认玩法激活」派生，新增第 3/N 玩法无需改此处
+    isActive: () => !deps.getModeRegistry().nonDefaultActive(),
     isBusy: isTransitioning,
     restart: () => restart(deps.doResetLocalXiangqi),
     isNetGameInProgress: () => deps.getGs().history.length > deps.getNet().historyBaseline && !deps.getGameOver(),
     canNextGame: netCanNext,
     nextGame: deps.doNetNextGameXiangqi,
     resign: deps.doResignXiangqi,
-    requestModeSwitch: switchMode
+    requestModeSwitch: switchMode,
+    fanoutChannel: 'passthrough'
   };
 
   return [flip, xiangqi];

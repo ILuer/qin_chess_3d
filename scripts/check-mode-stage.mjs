@@ -359,6 +359,7 @@ ok('ModeSession 转场忙守卫杜绝重入（窄锚点）', () => {
   const deps = {
     netMode: () => false, getNet: () => ({ modeRole: null, halted: false, historyBaseline: 0 }),
     getGameOver: () => false, getGs: () => ({ history: [] }),
+    getModeRegistry: () => ({ nonDefaultActive: () => flipRuntime.active ? { id: 'flip' } : null }),
     getFlipRuntime: () => flipRuntime, getHud: () => ({ showToast() {}, hideGameOver() {} }),
     getAnimator: () => ({ killAll() {} }),
     netNextGame() {}, doResetLocalXiangqi() {}, doNetNextGameXiangqi() {}, doResignXiangqi() {}

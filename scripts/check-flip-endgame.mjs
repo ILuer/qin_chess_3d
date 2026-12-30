@@ -206,12 +206,15 @@ function makeModeSessionEnv(overrides = {}) {
     requestResign: () => calls.push(['requestResign']),
     requestNextGame: () => { calls.push(['requestNextGame']); return true; },
     resetLocalGame: () => calls.push(['resetLocalGame']),
-    requestModeSwitch: () => calls.push(['requestModeSwitch'])
+    requestModeSwitch: () => calls.push(['requestModeSwitch']),
+    fanoutToSpectators: t => calls.push(['flip-fanout', t])
   };
+  const registry = new ModeRegistry();
   const deps = {
     netMode: () => true, getNet: () => net,
     getGameOver: () => false, clearGameOver: () => calls.push(['clearGameOver']),
     getGs: () => ({ history: [{}, {}] }),
+    getModeRegistry: () => registry,
     getFlipRuntime: () => flipRuntime, getHud: () => hud, getAnimator: () => animator,
     netNextGame: () => calls.push(['netNextGame']),
     doResetLocalXiangqi: () => calls.push(['doResetLocalXiangqi']),
@@ -219,7 +222,7 @@ function makeModeSessionEnv(overrides = {}) {
     doResignXiangqi: () => calls.push(['doResignXiangqi']),
     ...overrides
   };
-  return { deps, calls, net, hud, animator, flipRuntime };
+  return { deps, calls, net, hud, animator, flipRuntime, registry };
 }
 
 /** ①⑤⑥⑫ 两份 ModeSession 描述符的顺序与行为 */
@@ -279,12 +282,45 @@ function assertSessionInstall(installFn = installModeSessions, make = makeModeSe
   const registered = [];
   const buttons = {};
   const doc = { getElementById: id => (buttons[id] = { handler: null, addEventListener(_t, fn) { this.handler = fn; } }) };
-  installFn(env.deps, { register: s => registered.push(s), active: () => registered.find(s => s.isActive()) ?? null }, doc);
+  installFn(env.deps, {
+    register: s => registered.push(s),
+    nonDefaultActive: () => registered.find(s => s.id !== 'xiangqi' && s.isActive()) ?? null,
+    active: () => registered.find(s => s.id !== 'xiangqi' && s.isActive())
+      ?? registered.find(s => s.id === 'xiangqi' && s.isActive()) ?? null
+  }, doc);
   check(registered.length === 2 && registered[0].id === 'flip' && registered[1].id === 'xiangqi',
-    '必须按 flip → xiangqi 注册两个 ModeSession');
+    '非默认玩法在前、默认象棋殿后注册两个 ModeSession');
   check(typeof buttons['btn-mode']?.handler === 'function', '功能菜单「玩法」按钮须全局接线一次');
   buttons['btn-mode'].handler();
   check(env.calls.some(c => c[0] === 'requestModeSwitch'), '玩法按钮须委托当前会话 requestModeSwitch');
+}
+
+/** N 玩法解耦：新增第 3 玩法时默认会话激活态与注册表选主均无需改共用代码 */
+function assertNModeSessionDecoupling(descFn = createModeSessionDescriptors, make = makeModeSessionEnv) {
+  const env = make();
+  const sessions = descFn(env.deps);
+  const trial = {
+    id: 'trial', label: '试玩玩法', isActive: () => true,
+    restart() {}, isNetGameInProgress: () => false, canNextGame: () => false,
+    nextGame() {}, resign() {}, requestModeSwitch() {},
+    fanoutChannel: 'whitelist', fanoutSpectators: t => env.calls.push(['trial-fanout', t])
+  };
+  env.registry.register(trial);
+  for (const s of sessions) env.registry.register(s);
+  check(env.registry.active()?.id === 'trial', '任意第 3 玩法激活时须优先于默认象棋');
+  check(sessions.find(s => s.id === 'xiangqi')?.isActive() === false,
+    '默认象棋激活态须由「无非默认玩法激活」派生（不硬编码 flip）');
+  trial.isActive = () => false;
+  check(env.registry.active()?.id === 'xiangqi' && sessions.find(s => s.id === 'xiangqi')?.isActive() === true,
+    '无非默认玩法激活时默认象棋须自动激活');
+  check(sessions.find(s => s.id === 'flip')?.fanoutChannel === 'whitelist'
+    && sessions.find(s => s.id === 'xiangqi')?.fanoutChannel === 'passthrough',
+    '会话须声明扇出通道而非由共用层按玩法布尔推断');
+  trial.fanoutSpectators('frame-trial');
+  sessions.find(s => s.id === 'flip')?.fanoutSpectators?.('frame-flip');
+  check(env.calls.some(c => c[0] === 'trial-fanout' && c[1] === 'frame-trial')
+    && env.calls.some(c => c[0] === 'flip-fanout' && c[1] === 'frame-flip'),
+    '白名单通道须委托各玩法会话自身 fanoutSpectators 端口（共用层零玩法分支）');
 }
 
 /** ⑩⑪⑫ main 薄接线纯决策行为 */
@@ -1241,6 +1277,7 @@ function assertL3Fixes(main, html, aiSrc, rt, pickWorld = resolveBoardPickWorld)
 function assertModeSessionDecoupling(main, rt, descFn = createModeSessionDescriptors) {
   assertSessionInstall();
   assertSessionDescriptors(descFn);
+  assertNModeSessionDecoupling(descFn);
   // G-03b：doReset / doResign / netNextGame / onFlipGameOver 四函数禁玩法硬编码 → ModeRegistry 分流行为断言
   assertMenuDispatchNoHardcode();
   assertHooksNetGate();
@@ -1828,6 +1865,30 @@ okNegative('L3 挂载点注入负样本 · 只构造棋盘不挂 holder（空棋
   const holder = { add: o => added.push(o) };
   const bad = () => ({ name: 'flipBoard' });   // 注入：丢弃返回值未挂 holder
   assert.throws(() => check(added.length === 1 && added[0]?.name === 'flipBoard', '目标棋盘须挂回 holder'), /目标棋盘须挂回 holder/);
+});
+
+okPositive('N 玩法解耦：默认会话态由注册表派生、扇出通道由会话声明（新增玩法零改共用关注点）', () => {
+  assertNModeSessionDecoupling();
+});
+okNegative('N 玩法注入负样本 · 默认会话态硬编码 flip 布尔（第 3 玩法激活仍自认激活）必须被拒', () => {
+  const env = makeModeSessionEnv();
+  const [, xiangqi] = createModeSessionDescriptors(env.deps);
+  env.flipRuntime.active = true;
+  check(xiangqi.isActive() === true, '坏实现：默认会话只看 flip 布尔');
+});
+okNegative('N 玩法注入负样本 · 注册表按注册顺序选主（默认先注册时抢主）必须被拒', () => {
+  const registered = [];
+  const badRegistry = {
+    register: s => registered.push(s),
+    nonDefaultActive: () => registered.find(s => s.id !== 'xiangqi' && s.isActive()) ?? null,
+    active: () => registered.find(s => s.isActive()) ?? null   // 注入：旧的顺序选主
+  };
+  const env = makeModeSessionEnv();
+  const [, xiangqi] = createModeSessionDescriptors(env.deps);
+  badRegistry.register(xiangqi);
+  badRegistry.register({ id: 'trial', isActive: () => true, fanoutChannel: 'passthrough' });
+  assert.throws(() => check(badRegistry.active()?.id === 'trial', '坏实现：按注册顺序选主导致默认抢主'),
+    /按注册顺序选主/);
 });
 
 console.log(`── 迷阵终局门禁：正样本 ${pos} / 负样本 ${neg} ──`);
