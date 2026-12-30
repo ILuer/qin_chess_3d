@@ -11,7 +11,7 @@
 #   否则浏览器会在 CSP 层直接拦截 WebSocket，表现为「所有 broker 都不可用」（已踩坑）。
 #   默认离线手动换码不发起任何外部连接，宪法 C4 不受影响。
 # - 全局文档**不放行** 'unsafe-eval'：ONNX Runtime Web 1.20.1 的 JSEP/WASM 编译
-#   只在 /dist/denoise-worker.js 这一条独立 Worker 响应头上单点放行（见下方专用规则），
+#   只在 /dist/denoise-worker-v2.js 这一条独立 Worker 响应头上单点放行（见下方专用规则），
 #   不扩大主文档与其余脚本的动态代码执行面。
 # 后续若迁移掉 inline script（引入 nonce/hash），可收紧 script-src 移除 'unsafe-inline'。
 /*
@@ -71,7 +71,7 @@
 # 无外部脚本来源、无外部连接；主文档与其余 dist 资源仍受全局 CSP 约束。
 # 🔴 未知项：须单轮真实浏览器探针确认 Chromium 在 Worker 内 WASM 编译读 Worker CSP 而非父文档 CSP，
 #    未实测前不得宣称 DTLN 已启用。
-/dist/denoise-worker.js
+/dist/denoise-worker-v2.js
   Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self'; connect-src 'self'
 
 # 战场音频采样（assets/audio/**：SAMPLE_MANIFEST 登记 44 条 = 38 WAV + 6 MP3，

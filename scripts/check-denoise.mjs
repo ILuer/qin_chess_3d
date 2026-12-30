@@ -78,7 +78,7 @@ function assertDenoiseContract(c = {
     'ORT 须站点根绝对路径（Worker 位于 /dist/，相对路径会 404）');
   assert.ok(c.ORT_WASM_DIR.startsWith('/vendor/ort-'), 'WASM 同源版本化目录须站点根绝对路径');
   assert.ok(c.DTLN_MODEL_1_URL.startsWith('/assets/') && c.DTLN_MODEL_2_URL.startsWith('/assets/'),
-    '模型 URL 须站点根绝对路径（不得相对 /dist/denoise-worker.js 解析）');
+    '模型 URL 须站点根绝对路径（不得相对 /dist/denoise-worker-v2.js 解析）');
   assert.ok(c.DTLN_MODEL_1_URL.includes('dtln/model_1.onnx') && c.DTLN_MODEL_2_URL.includes('dtln/model_2.onnx'));
   assert.equal(c.planDenoiseBackend({ dtlnReady: true, webgpuReady: true }), 'dtln-webgpu');
   assert.equal(c.planDenoiseBackend({ dtlnReady: true, webgpuReady: false }), 'dtln-wasm');
@@ -192,7 +192,7 @@ function assertDecoupling(s = SRC) {
   assert.match(s.worker, /await import\(spec\)/, 'ORT 须在 Worker 内变量拼接动态 import 以避免打进 bundle');
   assert.doesNotMatch(s.worker, /import\s+\*\s+as\s+ort\s+from/, 'ORT 不得静态 import');
   assert.match(s.worker, /requestAdapter\(\)/, 'Worker 内须显式探测 GPU 并打印探针');
-  assert.match(s.build, /outfile: path\.join\(OUTDIR, 'denoise-worker\.js'\)/, 'build.mjs 须显式产出 denoise-worker.js');
+  assert.match(s.build, /outfile: path\.join\(OUTDIR, 'denoise-worker-v2\.js'\)/, 'build.mjs 须显式产出版本化 denoise-worker-v2.js');
   for (const f of fs.readdirSync(path.join(ROOT, 'src/denoise'))) {
     const src = read(`src/denoise/${f}`);
     assert.doesNotMatch(src, /\b(?:flipRuntime|activeBehavior|modeRegistry|ModeSession|document\.|window\.)/,
@@ -286,8 +286,8 @@ function assertOrtCsp(headers = read('_headers')) {
   const globalCsp = lines.find(l => l.startsWith('Content-Security-Policy:'));
   assert.ok(globalCsp, '_headers 须有全局 CSP');
   assert.doesNotMatch(globalCsp, /'unsafe-eval'/, '全局文档不得放行 unsafe-eval（须单点收敛到 Worker）');
-  const idx = lines.findIndex(l => l === '/dist/denoise-worker.js');
-  assert.ok(idx >= 0, '须有 /dist/denoise-worker.js 专用路径规则');
+  const idx = lines.findIndex(l => l === '/dist/denoise-worker-v2.js');
+  assert.ok(idx >= 0, '须有 /dist/denoise-worker-v2.js 专用路径规则');
   const workerCsp = lines.slice(idx + 1, idx + 4).find(l => l.startsWith('Content-Security-Policy:'));
   assert.ok(workerCsp, 'Worker 规则须下发独立 CSP');
   assert.match(workerCsp, /script-src 'self' 'unsafe-eval'/, 'Worker 须单点放行 ORT-Web JSEP/WASM 编译');
