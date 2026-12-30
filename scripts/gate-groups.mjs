@@ -53,5 +53,7 @@ export const GATES = [
   { file: 'check-anim-sot.mjs', how: 'direct', groups: ['anim', 'meta'] },
   { file: 'check-layering.mjs', how: 'direct', groups: ['meta'] },
   { file: 'check-a11y.mjs', how: 'direct', groups: ['ui', 'meta'] },
-  { file: 'check-neterror.mjs', how: 'esbuild', groups: ['net', 'meta'] }
+  { file: 'check-neterror.mjs', how: 'esbuild', groups: ['net', 'meta'] },
+  // ── DTLN 通用语音降噪层（独立于玩法/IM/HUD，供语音消息与未来语音通话共用）──
+  { file: 'check-denoise.mjs', how: 'esbuild', groups: ['meta'] }
 ];

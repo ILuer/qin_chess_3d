@@ -4,7 +4,8 @@
  *
  * 目的：把「core 零外依 / ai 只依赖 core / render 只依赖 render+core / audio 自洽 /
  *       net 只碰 net+core（不碰 im/root/three）/ ui 只碰 ui+core+im+局部 net /
- *       im 只碰 im+core+net / 只有入口可任意跨层」固化成自动门禁。
+ *       im 只碰 im+core+net / denoise 独立纯逻辑层（供语音消息与语音通话共用） /
+ *       只有入口可任意跨层」固化成自动门禁。
  * 做法：正则解析 src/**\/*.ts 的静态 import / export-from / 动态 import('...')（支持 .js→.ts 说明符），
  *       按相对路径解析到 src 内文件后判层；外部包只做禁入矩阵（three）。
  * 纪律：只读扫描，不改任何源码；白名单写死并注明「待哪张票消除」——只允许收紧，不允许新增。
@@ -67,6 +68,7 @@ export function layerOf(rel) {
   if (rel.startsWith('src/core/')) return 'core';
   // T-52：src/shared/ 为独立纯逻辑公共工具层（零 src 依赖、禁 three/DOM），非白名单例外
   if (rel.startsWith('src/shared/')) return 'shared';
+  if (rel.startsWith('src/denoise/')) return 'denoise';
   if (rel.startsWith('src/ai/')) return 'ai';
   if (rel.startsWith('src/im/')) return 'im';
   if (rel.startsWith('src/render/')) return 'render';
@@ -81,15 +83,16 @@ const ALLOW = {
   core: ['core', 'shared'],
   ai: ['ai', 'core', 'shared'],
   render: ['render', 'core', 'shared'],
-  audio: ['audio', 'shared'],
-  net: ['net', 'core', 'shared'],
-  ui: ['ui', 'core', 'im', 'shared'], // ui 可用 im 纯逻辑（如 voiceClip 编解码），不得直连 root
-  im: ['im', 'core', 'net', 'shared'],
+  audio: ['audio', 'shared', 'denoise'],
+  net: ['net', 'core', 'shared', 'denoise'],
+  ui: ['ui', 'core', 'im', 'shared', 'denoise'], // ui 可用 im 纯逻辑（如 voiceClip 编解码），不得直连 root
+  im: ['im', 'core', 'net', 'shared', 'denoise'],
+  denoise: ['denoise', 'shared'], // 独立通用语音降噪层：零 DOM/three/玩法/IM 绑定
   root: WL.rootTargets,
   types: [],
   shared: [] // T-52：公共工具层零 src 依赖
 };
-const THREE_BAN = new Set(['core', 'ai', 'audio', 'net', 'im', 'root', 'shared']); // 不得 import three / three/*
+const THREE_BAN = new Set(['core', 'ai', 'audio', 'net', 'im', 'root', 'shared', 'denoise']); // 不得 import three / three/*
 
 /** 去掉行注释与块注释的粗略近似（只为减少 JSDoc `import('...')` 噪声；不动字符串行） */
 function stripComments(text) {
@@ -171,8 +174,8 @@ export function analyze(files) {
       note(`${f.rel}（${fromLayer}）禁止 import ${tgt}（${toLayer}）`);
     }
 
-    // core / ai 禁 browser 全局（document./window.）
-    if (fromLayer === 'core' || fromLayer === 'ai' || fromLayer === 'shared') {
+    // core / ai / shared / denoise 禁 browser 全局（document./window.）
+    if (fromLayer === 'core' || fromLayer === 'ai' || fromLayer === 'shared' || fromLayer === 'denoise') {
       if (WL.coreDom.includes(f.rel)) { /* 白名单 */ }
       else {
         const code = stripComments(f.text);
@@ -446,6 +449,22 @@ ok('注入式负样本：src/shared/* 注入 core/net 依赖、three 或 DOM 全
   assert.throws(() => { const v = neg(base); assert.deepEqual(v, []); }, /three/);
   base[0].text = 'export const f = () => document.title;\n';
   assert.throws(() => { const v = neg(base); assert.deepEqual(v, []); }, /document/);
+});
+ok('注入式负样本：src/denoise/* 注入 ui/im 依赖、three 或 DOM 全局必须被拒', () => {
+  const base = [
+    { rel: 'src/denoise/denoisePort.ts', text: 'export const x = 1;\n' },
+    { rel: 'src/ui/hud.ts', text: 'export const y = 1;\n' },
+    { rel: 'src/im/chatSession.ts', text: 'export const z = 1;\n' }
+  ];
+  assert.deepEqual(neg(base), []);
+  const bad = (text) => {
+    const v = neg([{ ...base[0], text }, ...base.slice(1)]);
+    assert.deepEqual(v, [], `坏实现应被拒：${text.slice(0, 48)}`);
+  };
+  assert.throws(() => bad("import { y } from '../ui/hud.ts';\n"), /denoise/);
+  assert.throws(() => bad("import { z } from '../im/chatSession.ts';\n"), /denoise/);
+  assert.throws(() => bad("import * as THREE from 'three';\n"), /three/);
+  assert.throws(() => bad('export const f = () => window.innerWidth;\n'), /window/);
 });
 
 // ── T-53 / A-06：localStorage 键单一真源登记（core/storageKeys.ts）───────────

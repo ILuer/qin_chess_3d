@@ -3,7 +3,7 @@
  * run-gates.mjs —— 门禁分组运行器（T-06）
  *
  * 用法：
- *   node scripts/run-gates.mjs              # 全量（= check:contract，43 个门禁）
+ *   node scripts/run-gates.mjs              # 全量（= check:contract，44 个门禁）
  *   node scripts/run-gates.mjs im           # 仅 im 分组（= 旧 check:im 的 16 个脚本）
  *   node scripts/run-gates.mjs flip ui      # 多分组取并集（按清单顺序）
  *   node scripts/run-gates.mjs --list       # 只打印分组/清单，不执行

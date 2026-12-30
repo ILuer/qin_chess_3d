@@ -1,15 +1,17 @@
 /**
- * voiceRecorder.ts —— 按住说话录音 → 8kHz μ-law（零 HUD / 零玩法依赖，IM 主程可直接复用）
+ * voiceRecorder.ts —— 按住说话录音 → 16kHz 4-bit ADPCM（零 HUD / 零玩法依赖，IM 主程可直接复用）
  *
- * 采集约束走 voiceCaptureConstraints() 单一策略（只降噪不降音量），编码前统一电平归一化。
+ * 采集约束走 voiceCaptureConstraints() 单一策略（只降噪不降音量），编码前统一电平归一化；
+ * 降噪走 shared/denoise 通用端口（DTLN 优先、DSP 兜底），语音消息与未来语音通话同源。
  * DOM/WebAudio 装配集中在此，HUD 只做事件接线与按钮反馈。
  */
 import { base64UrlToBytes } from '../../net/bin.ts';
 import {
   VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES,
-  downmixResampleToInt16, encodeAdpcmPcm16, adpcmToFloat32, normalizeVoiceChannels,
-  suppressVoiceNoisePcm
+  downmixResampleToInt16, encodeAdpcmPcm16, adpcmToFloat32, normalizeVoiceChannels
 } from '../../im/voiceClip.ts';
+import type { DenoiseService } from '../../denoise/denoiseService.ts';
+import { getSpeechDenoise } from './denoiseRuntime.ts';
 import {
   micErrorCopy, voiceCaptureConstraints, negotiateVoiceRecorder,
   markVoiceCancel, consumeVoiceDiscard, type VoiceCancelState
@@ -26,6 +28,8 @@ export interface VoiceRecorderDeps {
   /** 可选注入，便于 L1 门禁验证采集约束接线 */
   getMediaDevices?(): any;
   createContext?(): AudioContext | null;
+  /** 可选注入通用降噪服务，默认 DTLN→DSP 降级链 */
+  denoise?: DenoiseService;
 }
 
 export interface VoiceRecorder {
@@ -92,8 +96,8 @@ export function createVoiceRecorder(deps: VoiceRecorderDeps): VoiceRecorder {
       const ch = normalizeVoiceChannels(rawCh);
       const pcm = downmixResampleToInt16(ch, audioBuf.sampleRate, VOICE_MAX_MS);
       if (!pcm.length) { deps.toast('录音为空，请重试', 'warn', 2.0); return; }
-      // 本地频谱减：只削噪声分量，不强制压低人声电平（浏览器 NS/AGC/EC 均已关闭）
-      const clean = suppressVoiceNoisePcm(pcm, VOICE_SAMPLE_RATE);
+      // 通用降噪端口：DTLN(ONNX/WebGPU/WASM) 优先，失败自动降级 DSP；浏览器 NS/AGC/EC 均已关闭
+      const { pcm: clean } = await (deps.denoise ?? getSpeechDenoise()).enhance(pcm);
       const adpcm = encodeAdpcmPcm16(clean);
       const durMs = Math.max(1, Math.min(VOICE_MAX_MS, Math.round((pcm.length / VOICE_SAMPLE_RATE) * 1000)));
       deps.onSend(adpcm, durMs);

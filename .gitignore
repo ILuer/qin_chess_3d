@@ -49,4 +49,4 @@ tools/
 # ---- 模型源件（GLB spike 产物，不入库）----
 # 依据：B 方案下运行时几何由 src/render/procRig.ts 程序化生成，GLB 仅作 L1 切片留档。
 # glbAssembly.ts 的动态 import 默认关闭，缺此目录不影响构建与默认运行。
-assets/models/
+assets/models/*.glb
