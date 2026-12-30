@@ -1093,7 +1093,7 @@ ok('T-37 注入式负样本 6 · 快照式坏 getImChatInput 被禁言/getter �
 console.log('── T-38 · danmakuView 弹幕视图行为门禁（正样本 / 注入式负样本） ──');
 
 const { createDanmakuView } = await import('../src/ui/chat/danmakuView.ts');
-const { planDanmakuPlacement, danmakuMaxOnScreen, danmakuClearanceMs } = await import('../src/ui/chat/danmakuPolicy.ts');
+const { planDanmakuPlacement, danmakuMaxOnScreen, danmakuClearanceMs, planDanmakuRectCollision } = await import('../src/ui/chat/danmakuPolicy.ts');
 
 /** T-38 DOM 桩：复用 T36El 并补 createElementNS / classList.toggle / style / dataset / isConnected，零浏览器/零网络。 */
 function t38WithDom(fn, timers = []) {
@@ -1286,7 +1286,7 @@ function assertDanmakuViewContract(h) {
   assert.equal(items[items.length - 1].style.top, '64px', 'T-38 超限时选最久未用轨（第 2 轨）');
   assert.ok(items.every(el => el.style.animationDuration === `${9 + (Number(el.dataset.lane) % 3)}s`),
     'T-38 动画时长 9+(lane%3)');
-  items[0].dispatch('animationend');
+  items[0].dispatch('animationend', { target: items[0] });
   assert.equal(danmakuLayer.children.length, 29, 'T-38 animationend 移除');
 
   // ⑥ 移动端 2 轨错峰（上限 10）与平板 4 轨（上限 20）
@@ -1395,7 +1395,8 @@ ok('T-38 正样本 5 · 桌面 30 条上限与 animationend 交错滚动后仍�
     for (let i = 1; i <= 30; i++) push(i);
     assert.equal(h.danmakuLayer.children.length, 30, 'T-38 桌面同屏 30 条上限');
     assert.equal(h.danmakuLayer.querySelectorAll('.danmaku-item')[0].dataset.uid, 'u1', 'T-38 桌面 30 条上限');
-    h.danmakuLayer.querySelectorAll('.danmaku-item')[2].dispatch('animationend');
+    const third = h.danmakuLayer.querySelectorAll('.danmaku-item')[2];
+    third.dispatch('animationend', { target: third });
     push(31); push(32);
     assert.equal(h.danmakuLayer.children.length, 30, 'T-38 桌面同屏 30 条上限移除最早一条');
     assert.equal(h.danmakuLayer.querySelectorAll('.danmaku-item')[0].dataset.uid, 'u2', 'T-38 animationend 移除');
@@ -1542,6 +1543,60 @@ ok('T-38 注入式负样本 9 · 突发 6 条全立即入场（无碰撞排队�
     }
     assert.throws(() => assert.equal(h.danmakuLayer.children.length, 6, '坏实现：无碰撞排队'));
   });
+});
+
+ok('T-38 正样本 10 · 真实几何碰撞检测：按 getBoundingClientRect 右缘选最空轨并精确算等待', () => {
+  const p = planDanmakuRectCollision({
+    laneRights: [1290, 1300, 1320, 1285], laneSpeeds: [0.15, 0.15, 0.15, 0.15], layerRight: 1280
+  });
+  assert.equal(p.lane, 3, '选右缘最靠左（最空）的轨');
+  assert.equal(p.delayMs, Math.ceil((1285 + 8 - 1280) / 0.15), '最空轨仍越界时按真实速度算等待');
+  const free = planDanmakuRectCollision({
+    laneRights: [1100, 1300, 1320, 1285], laneSpeeds: [0.15, 0.15, 0.15, 0.15], layerRight: 1280
+  });
+  assert.equal(free.lane, 0, '已清空轨优先');
+  assert.equal(free.delayMs, 0, '无碰撞时零等待');
+});
+
+ok('T-38 注入式负样本 10 · 忽略真实右缘（恒零等待）必须被拒', () => {
+  const input = { laneRights: [1290, 1300, 1320, 1285], laneSpeeds: [0.15, 0.15, 0.15, 0.15], layerRight: 1280 };
+  assert.throws(() => assert.equal(planDanmakuRectCollision(input).delayMs, 0, '坏实现：忽略几何碰撞'));
+});
+
+ok('T-38 正样本 12 · 语音喇叭 animationend 冒泡不得提前移除弹幕本体', () => {
+  t38WithDom(() => {
+    const h = t38Harness();
+    const v = { from: 'host', uidShort: 'u1', nick: '甲', text: '', seq: 1, voiceMs: 1000, voiceData: 'AQ', mine: true };
+    h.view.pushDanmaku(v);
+    const item = h.danmakuLayer.querySelectorAll('.danmaku-item')[0];
+    item.dispatch('animationend', { target: { class: 'dm-horn' } });   // 冒泡的喇叭脉冲
+    assert.equal(h.danmakuLayer.children.length, 1, '喇叭动画结束不得移除弹幕');
+    item.dispatch('animationend', { target: item });                  // 本体 dm-fly 结束
+    assert.equal(h.danmakuLayer.children.length, 0, '本体动画结束才移除');
+  });
+});
+
+ok('T-38 正样本 11 · 视图层真实 rect 碰撞：同帧突发先占 4 轨，其余按真实右缘等待', () => {
+  const timers = [];
+  t38WithDom(() => {
+    const h = t38Harness({ deps: { getNow: () => h.rec.now } });
+    // 给容器与元素注入真实几何：容器右缘 1280，宽 1280；新入场元素右缘=1280+宽度
+    h.danmakuLayer.getBoundingClientRect = () => ({ right: 1280, width: 1280, left: 0 });
+    const origCreate = globalThis.document.createElement;
+    globalThis.document.createElement = (tag) => {
+      const el = origCreate(tag);
+      let w = 0;
+      el.getBoundingClientRect = () => ({ right: 1280 + w, width: w, left: 1280 });
+      const append = el.appendChild.bind(el);
+      el.appendChild = (child) => { if (child.className === 'dm-text') w = 60 + Math.min(60, child.textContent.length) * 13; return append(child); };
+      return el;
+    };
+    for (let i = 1; i <= 6; i++) {
+      h.view.pushDanmaku({ from: 'host', uidShort: 'u' + i, nick: '甲', text: '弹幕' + i, seq: i });
+    }
+    assert.equal(h.danmakuLayer.children.length, 4, '4 轨各放 1 条');
+    assert.equal(timers.filter(t => t.ms > 0).length, 2, '其余按真实几何等待，不硬塞重叠');
+  }, timers);
 });
 
 console.log(`\nCHAT: ${pass} passed`);

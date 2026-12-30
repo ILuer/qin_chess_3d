@@ -62,6 +62,43 @@ export function danmakuClearanceMs(tail: DanmakuLaneTail, viewportWidth: number)
   return (w / travel) * tail.durationSec * 1000 + DANMAKU_CLEARANCE_SAFETY_MS;
 }
 
+/** 视觉安全间距（px）：两条同轨弹幕右缘/左缘之间至少留此距离 */
+export const DANMAKU_COLLISION_GAP_PX = 8;
+
+export interface DanmakuRectCollisionInput {
+  /** 每轨最近一条弹幕当前真实右缘 x（px）；空轨用 -Infinity */
+  laneRights: readonly number[];
+  /** 每轨最近一条弹幕当前真实速度（px/ms）；空轨用 0 */
+  laneSpeeds: readonly number[];
+  /** 弹幕层右缘 x（＝新弹幕入场左缘） */
+  layerRight: number;
+  gapPx?: number;
+}
+
+export interface DanmakuRectPlacement {
+  lane: number;
+  /** 选中轨前一条右缘离开入场左缘 + 安全间距所需等待（ms） */
+  delayMs: number;
+}
+
+/**
+ * 真实几何碰撞避让：不依赖估算宽度 / 假时钟，直接依据已渲染元素的 getBoundingClientRect()。
+ * 选右缘最靠左（最空）的轨；若其右缘仍越过入场左缘，按该轨实际速度算出精确等待时长。
+ */
+export function planDanmakuRectCollision(input: DanmakuRectCollisionInput): DanmakuRectPlacement {
+  let lane = 0;
+  let bestRight = Infinity;
+  for (let i = 0; i < input.laneRights.length; i++) {
+    const r = input.laneRights[i] ?? -Infinity;
+    if (r < bestRight) { bestRight = r; lane = i; }
+  }
+  const gap = input.gapPx ?? DANMAKU_COLLISION_GAP_PX;
+  const overlapPx = bestRight + gap - input.layerRight;
+  const speed = input.laneSpeeds[lane] ?? 0;
+  const delayMs = overlapPx > 0 && speed > 0 ? Math.ceil(overlapPx / speed) : 0;
+  return { lane, delayMs };
+}
+
 export function planDanmakuPlacement(input: {
   viewportWidth: number;
   activeCount: number;

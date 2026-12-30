@@ -10,7 +10,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES,
-  encodeMuLawPcm, muLawToFloat32, downmixResampleToInt16, normalizeVoiceChannels, linearToMuLaw, muLawToLinear
+  encodeMuLawPcm, muLawToFloat32, downmixResampleToInt16, normalizeVoiceChannels,
+  suppressVoiceNoisePcm, linearToMuLaw, muLawToLinear
 } from '../src/im/voiceClip.ts';
 import { ChatSession } from '../src/im/chatSession.ts';
 import { ChatStore, decodeChatWire, encodeChatWire } from '../src/net/chat.ts';
@@ -297,10 +298,10 @@ function assertVoiceCapturePolicy(policy = voiceCaptureConstraints()) {
   const a = policy?.audio;
   assert.equal(a?.autoGainControl, false, 'AGC 必须显式关闭（1–2s 内自动压低人声）');
   assert.equal(a?.echoCancellation, false, '回声消除必须显式关闭（无其它音频仍会收敛压低人声）');
-  assert.equal(a?.noiseSuppression, true, '噪声抑制必须开启（只降噪不降音量，电平由归一化补偿）');
+  assert.equal(a?.noiseSuppression, false, '浏览器 NS 必须显式关闭（WebRTC NS 会强制压低人声）');
 }
 
-ok('录音采集约束：仅开噪声抑制、AGC/回声消除显式关闭（只降噪不降音量）', () => {
+ok('录音采集约束：AGC/EC/浏览器 NS 全部显式关闭（降噪改由本地噪声门限，不强制降音量）', () => {
   assertVoiceCapturePolicy();
 });
 okNeg('neg: AGC 仍开启必须被拒', () => {
@@ -309,8 +310,8 @@ okNeg('neg: AGC 仍开启必须被拒', () => {
 okNeg('neg: 回声消除仍开启必须被拒', () => {
   assert.throws(() => assertVoiceCapturePolicy({ audio: { autoGainControl: false, echoCancellation: true, noiseSuppression: false } }), /回声消除/);
 });
-okNeg('neg: 噪声抑制关闭（噪音过大）必须被拒', () => {
-  assert.throws(() => assertVoiceCapturePolicy({ audio: { autoGainControl: false, echoCancellation: false, noiseSuppression: false } }), /噪声抑制/);
+okNeg('neg: 浏览器噪声抑制开启（强制降音量回归）必须被拒', () => {
+  assert.throws(() => assertVoiceCapturePolicy({ audio: { autoGainControl: false, echoCancellation: false, noiseSuppression: true } }), /浏览器 NS/);
 });
 
 function assertVoiceNormalization(fn = normalizeVoiceChannels) {
@@ -349,6 +350,39 @@ ok('设置真源：语音音量 voiceVol 与弹幕速度 danmakuSpeed 有默认�
   assert.equal(s.danmakuSpeed, 1.5);
   assert.equal(normalizeSettings({ voiceVol: 2, danmakuSpeed: 0.1 }).voiceVol, 0.8, '越界语音音量回默认');
   assert.equal(normalizeSettings({ voiceVol: -1, danmakuSpeed: 9 }).danmakuSpeed, 1, '越界弹幕速度回默认');
+});
+
+function assertNoiseGateNoSpeechLoss(fn = suppressVoiceNoisePcm) {
+  const n = 8000, rms = (a, s, e) => {
+    let q = 0; for (let i = s; i < e; i++) q += a[i] * a[i];
+    return Math.sqrt(q / (e - s));
+  };
+  const pure = new Int16Array(n);
+  for (let i = 0; i < n; i++) pure[i] = Math.round(Math.sin(2 * Math.PI * 440 * i / 8000) * 8000);
+  const cleanPure = fn(pure);
+  assert.ok(Math.abs(rms(cleanPure, 0, n) / rms(pure, 0, n) - 1) < 0.02, '纯人声不得被整体降音量');
+  let seed = 1;
+  const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return (seed / 4294967296) * 2 - 1; };
+  const noisy = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    const s = (i >= 1600 && i < 3200) || (i >= 4800 && i < 6400)
+      ? Math.round(Math.sin(2 * Math.PI * 440 * i / 8000) * 8000) : 0;
+    noisy[i] = Math.max(-32768, Math.min(32767, s + Math.round(rand() * 1200)));
+  }
+  const out = fn(noisy);
+  assert.ok(Math.abs(rms(out, 1600, 3200) / rms(noisy, 1600, 3200) - 1) < 0.02, '语音帧电平必须保持不变');
+  assert.ok(rms(out, 0, 1200) < rms(noisy, 0, 1200) * 0.8, '停顿噪声帧必须被衰减');
+}
+
+ok('只降噪不降音量：噪声门限对语音帧增益 1.0、对停顿噪声帧衰减 ≥20%', () => {
+  assertNoiseGateNoSpeechLoss();
+});
+okNeg('neg: 降噪实现强制压低人声（整体增益衰减）必须被拒', () => {
+  assert.throws(() => assertNoiseGateNoSpeechLoss(pcm => {
+    const out = suppressVoiceNoisePcm(pcm);
+    for (let i = 0; i < out.length; i++) out[i] = Math.round(out[i] * 0.5);
+    return out;
+  }), /纯人声不得被整体降音量/);
 });
 
 console.log(`\nVOICE: ${pass} passed / ${neg} neg passed`);

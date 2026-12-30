@@ -85,6 +85,44 @@ export function normalizeVoiceChannels(
 }
 
 /**
+ * 只降噪不降音量：帧级噪声门限（20ms 帧，零全局增益衰减）。
+ * - 噪声底取能量最低 20% 帧 RMS；门限 = min(噪声底 × 1.8, 第 80 百分位 RMS × 0.9)。
+ * - 语音帧 RMS ≥ 门限时增益恒为 1.0（绝不压低人声）；仅噪声/静音帧按平方软门限衰减。
+ * - 纯人声时噪声底 ≈ 语音电平，门限自动低于语音帧，输出逐样本不变。
+ */
+export function suppressVoiceNoisePcm(
+  pcm: Int16Array,
+  _sampleRate: number = VOICE_SAMPLE_RATE,
+  factor = 1.8
+): Int16Array {
+  const FRAME = 160;   // 20ms @ 8kHz
+  const frames = Math.ceil(pcm.length / FRAME);
+  if (frames < 4 || factor <= 0) return new Int16Array(pcm);
+  const rms = new Float64Array(frames);
+  for (let f = 0; f < frames; f++) {
+    const s = f * FRAME, e = Math.min(pcm.length, s + FRAME);
+    let q = 0;
+    for (let i = s; i < e; i++) q += Math.pow(pcm[i]! / 32768, 2);
+    rms[f] = Math.sqrt(q / Math.max(1, e - s));
+  }
+  const sorted = Array.from(rms).sort((a, b) => a - b);
+  const floor = sorted[Math.floor(sorted.length * 0.2)] || 0;
+  const p80 = sorted[Math.floor(sorted.length * 0.8)] || 0;
+  const threshold = Math.min(floor * factor, p80 * 0.9);
+  const out = new Int16Array(pcm.length);
+  let prevGain = 1;
+  for (let f = 0; f < frames; f++) {
+    const r = rms[f]!;
+    const raw = r >= threshold ? 1 : Math.max(0, Math.pow(r / Math.max(1e-6, threshold), 2));
+    const gain = Math.max(raw, prevGain * 0.8);   // 快起慢落，避免帧边界咔哒声
+    prevGain = gain;
+    const s = f * FRAME, e = Math.min(pcm.length, s + FRAME);
+    for (let i = s; i < e; i++) out[i] = Math.round(pcm[i]! * gain);
+  }
+  return out;
+}
+
+/**
  * 任意声道/采样率的录音数据 → 8kHz 单声道 16-bit PCM（限长 maxMs）。
  * @param channels 每声道 Float32Array（AudioBuffer.getChannelData 的结果）
  */

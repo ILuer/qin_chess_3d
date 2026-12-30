@@ -7,7 +7,10 @@
  *       不持有 HUD 实例或 DOM 快照——所有可变局部（弹幕容器、开关、席位表、
  *       语音缓存、播放 key、点击回调、布局/无障碍判定）均通过 deps getter/回调实时读取。
  */
-import { danmakuLaneCount, planDanmakuPlacement, type DanmakuLaneTail } from './danmakuPolicy.ts';
+import {
+  danmakuLaneCount, danmakuMaxOnScreen, planDanmakuPlacement, planDanmakuRectCollision,
+  type DanmakuLaneTail
+} from './danmakuPolicy.ts';
 
 export interface DanmakuViewMessage {
   from: string;
@@ -105,51 +108,83 @@ export function createDanmakuView(deps: DanmakuViewDeps): DanmakuView {
       item.addEventListener('click', () => deps.highlightChatRecord(String(m.uidShort), typeof m.seq === 'number' ? m.seq : null));
     }
 
-    // 碰撞避让：按各轨最近一条弹幕真正离开右缘的时刻选最早空闲轨；
-    // 若全部轨道仍在碰撞窗口内，有界排队等待，绝不硬塞重叠。
+    // 真实几何碰撞避让：优先读已渲染元素的 getBoundingClientRect()，不靠估算宽度/假时钟。
     const laneCount = danmakuLaneCount(viewportWidth);
-    const laneLast: Array<DanmakuLaneTail | null> = Array.from({ length: laneCount }, () => null);
-    for (const el of Array.from(danmakuLayer.children) as HTMLElement[]) {
-      const lane = Number(el.dataset.lane);
-      const enteredAt = Number(el.dataset.enteredAt);
-      const durationSec = Number(el.dataset.durationSec);
-      const itemWidth = Number(el.dataset.itemWidth);
-      if (!Number.isInteger(lane) || lane < 0 || lane >= laneCount
-        || !Number.isFinite(enteredAt) || !Number.isFinite(durationSec) || !Number.isFinite(itemWidth)) continue;
-      const tail = { enteredAt, durationSec, itemWidth };
-      if (!laneLast[lane] || enteredAt > laneLast[lane]!.enteredAt) laneLast[lane] = tail;
+    const layerRect = danmakuLayer.getBoundingClientRect?.();
+    const speed = deps.getDanmakuSpeed();
+    const maxOnScreen = danmakuMaxOnScreen(viewportWidth);
+    const evictCount = Math.max(0, danmakuLayer.childElementCount - maxOnScreen + 1);
+    let lane: number;
+    let delayMs: number;
+    let durationSec: number;
+    let top: number;
+
+    if (layerRect && layerRect.width > 0) {
+      const laneRights = Array.from({ length: laneCount }, () => -Infinity);
+      const laneSpeeds = Array.from({ length: laneCount }, () => 0);
+      for (const el of Array.from(danmakuLayer.children) as HTMLElement[]) {
+        const l = Number(el.dataset.lane);
+        const r = el.getBoundingClientRect?.();
+        if (!Number.isInteger(l) || l < 0 || l >= laneCount || !r) continue;
+        if (r.right > laneRights[l]!) laneRights[l] = r.right;
+        const dur = Number(el.dataset.durationSec) || 9;
+        laneSpeeds[l] = (layerRect.width + r.width) / (dur * 1000);
+      }
+      const rectPlan = planDanmakuRectCollision({
+        laneRights, laneSpeeds, layerRight: layerRect.right
+      });
+      lane = rectPlan.lane;
+      delayMs = rectPlan.delayMs;
+      durationSec = Number(((9 + (lane % 3)) / speed).toFixed(2));
+      top = lane * 30 + 4;
+    } else {
+      // 无布局信息降级（L1 DOM 桩）：沿用时间窗口策略
+      const laneLast: Array<DanmakuLaneTail | null> = Array.from({ length: laneCount }, () => null);
+      for (const el of Array.from(danmakuLayer.children) as HTMLElement[]) {
+        const l = Number(el.dataset.lane);
+        const enteredAt = Number(el.dataset.enteredAt);
+        const d = Number(el.dataset.durationSec);
+        const w = Number(el.dataset.itemWidth);
+        if (!Number.isInteger(l) || l < 0 || l >= laneCount
+          || !Number.isFinite(enteredAt) || !Number.isFinite(d) || !Number.isFinite(w)) continue;
+        const tail = { enteredAt, durationSec: d, itemWidth: w };
+        if (!laneLast[l] || enteredAt > laneLast[l]!.enteredAt) laneLast[l] = tail;
+      }
+      const plan = planDanmakuPlacement({
+        viewportWidth, activeCount: danmakuLayer.childElementCount,
+        now: deps.getNow(), speed, laneLast
+      });
+      lane = plan.lane;
+      delayMs = plan.delayMs;
+      durationSec = plan.durationSec;
+      top = plan.top;
     }
-    const plan = planDanmakuPlacement({
-      viewportWidth,
-      activeCount: danmakuLayer.childElementCount,
-      now: deps.getNow(),
-      speed: deps.getDanmakuSpeed(),
-      laneLast
-    });
-    if (plan.delayMs > 0) {
+
+    if (delayMs > 0) {
       if (pending.length >= MAX_PENDING) return;
       const timer = setTimeout(() => {
         const idx = pending.findIndex(p => p.timer === timer);
         if (idx >= 0) pending.splice(idx, 1);
         pushNow(m);
-      }, plan.delayMs);
+      }, delayMs);
       pending.push({ m, timer });
       return;
     }
 
-    for (let i = 0; i < plan.evictCount; i++) danmakuLayer.firstElementChild?.remove();
-    item.style.top = `${plan.top}px`;
-    item.style.animationDuration = `${plan.durationSec}s`;
-    item.dataset.lane = String(plan.lane);
-    const now = deps.getNow();
-    item.dataset.enteredAt = String(now);
-    item.dataset.durationSec = String(plan.durationSec);
-    // 未入 DOM 时 offsetWidth=0，按字符数估算宽度（与 13px 字号同量级）
+    for (let i = 0; i < evictCount; i++) danmakuLayer.firstElementChild?.remove();
+    item.style.top = `${top}px`;
+    item.style.animationDuration = `${durationSec}s`;
+    item.dataset.lane = String(lane);
+    item.dataset.durationSec = String(durationSec);
+    item.dataset.enteredAt = String(deps.getNow());
     item.dataset.itemWidth = String((item as any).offsetWidth
       || Math.min(viewportWidth * 0.7, 60 + Math.min(60, full.length) * 13 + (isVoice ? 24 : 0)));
     item.dataset.uid = String(m.uidShort);
     if (typeof m.seq === 'number') item.dataset.seq = String(m.seq);
-    item.addEventListener('animationend', () => item.remove());
+    // 只响应弹幕自身 dm-fly 结束；语音喇叭 is-speaking 的 animationend 会冒泡，不得提前移除
+    item.addEventListener('animationend', (ev: Event) => {
+      if (ev.target === item) item.remove();
+    });
     danmakuLayer.appendChild(item);
     danmakuLayer.classList.add('is-visible');
   }

@@ -7,7 +7,8 @@
 import { base64UrlToBytes } from '../../net/bin.ts';
 import {
   VOICE_SAMPLE_RATE, VOICE_MAX_MS, VOICE_MAX_BYTES,
-  downmixResampleToInt16, encodeMuLawPcm, muLawToFloat32, normalizeVoiceChannels
+  downmixResampleToInt16, encodeMuLawPcm, muLawToFloat32, normalizeVoiceChannels,
+  suppressVoiceNoisePcm
 } from '../../im/voiceClip.ts';
 import {
   micErrorCopy, voiceCaptureConstraints, negotiateVoiceRecorder,
@@ -91,7 +92,9 @@ export function createVoiceRecorder(deps: VoiceRecorderDeps): VoiceRecorder {
       const ch = normalizeVoiceChannels(rawCh);
       const pcm = downmixResampleToInt16(ch, audioBuf.sampleRate, VOICE_MAX_MS);
       if (!pcm.length) { deps.toast('录音为空，请重试', 'warn', 2.0); return; }
-      const mulaw = encodeMuLawPcm(pcm);
+      // 本地频谱减：只削噪声分量，不强制压低人声电平（浏览器 NS/AGC/EC 均已关闭）
+      const clean = suppressVoiceNoisePcm(pcm, VOICE_SAMPLE_RATE);
+      const mulaw = encodeMuLawPcm(clean);
       const durMs = Math.max(1, Math.min(VOICE_MAX_MS, Math.round((pcm.length / VOICE_SAMPLE_RATE) * 1000)));
       deps.onSend(mulaw, durMs);
     } catch (e) {
