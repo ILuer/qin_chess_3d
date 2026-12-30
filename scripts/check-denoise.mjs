@@ -18,6 +18,7 @@ import {
 } from '../src/denoise/denoisePort.ts';
 import { createDenoiseService } from '../src/denoise/denoiseService.ts';
 import { createDtlnProvider } from '../src/denoise/dtlnDenoise.ts';
+import { createWorkerDenoiseService } from '../src/ui/voice/denoiseRuntime.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = [path.resolve(here, '..'), process.cwd(), path.resolve(process.cwd(), 'qin-chess-3d')]
@@ -163,12 +164,24 @@ await ok('资产合规：MIT 权重与 ORT 均在同源版本化目录且低于 
   assert.match(read(`vendor/ort-${ORT_VERSION}/LICENSE`), /MIT License/);
 });
 
-function assertDecoupling(voiceRecorderSrc, runtimeSrc) {
-  assert.match(voiceRecorderSrc, /\(deps\.denoise \?\? getSpeechDenoise\(\)\)\.enhance\(pcm\)/, '录音须走统一降噪端口');
-  assert.doesNotMatch(voiceRecorderSrc, /suppressVoiceNoisePcm|dtlnDenoise|InferenceSession/, '录音不得直连具体降噪后端');
-  assert.match(runtimeSrc, /await import\(spec\)/, 'ORT 须变量拼接动态 import 以避免打进首屏 bundle');
-  assert.doesNotMatch(runtimeSrc, /import\s+\*\s+as\s+ort\s+from/, 'ORT 不得静态 import');
-  assert.match(runtimeSrc, /requestAdapter\(\)/, '须显式探测 GPU 并打印探针');
+const SRC = {
+  recorder: read('src/ui/voice/voiceRecorder.ts'),
+  runtime: read('src/ui/voice/denoiseRuntime.ts'),
+  worker: read('src/ui/voice/denoiseWorker.ts'),
+  build: read('build.mjs')
+};
+
+function assertDecoupling(s = SRC) {
+  assert.match(s.recorder, /\(deps\.denoise \?\? getSpeechDenoise\(\)\)\.enhance\(pcm\)/, '录音须走统一降噪端口');
+  assert.doesNotMatch(s.recorder, /suppressVoiceNoisePcm|dtlnDenoise|InferenceSession/, '录音不得直连具体降噪后端');
+  // 主线程零 ONNX 计算，仅 Worker 消息收发
+  assert.match(s.runtime, /new Worker\(new URL\(WORKER_PATH, import\.meta\.url\), \{ type: 'module' \}\)/,
+    '主线程须创建独立 Worker');
+  assert.doesNotMatch(s.runtime, /InferenceSession|ort\.webgpu|requestAdapter/, '主线程不得执行 ONNX 或探测 GPU');
+  assert.match(s.worker, /await import\(spec\)/, 'ORT 须在 Worker 内变量拼接动态 import 以避免打进 bundle');
+  assert.doesNotMatch(s.worker, /import\s+\*\s+as\s+ort\s+from/, 'ORT 不得静态 import');
+  assert.match(s.worker, /requestAdapter\(\)/, 'Worker 内须显式探测 GPU 并打印探针');
+  assert.match(s.build, /outfile: path\.join\(OUTDIR, 'denoise-worker\.js'\)/, 'build.mjs 须显式产出 denoise-worker.js');
   for (const f of fs.readdirSync(path.join(ROOT, 'src/denoise'))) {
     const src = read(`src/denoise/${f}`);
     assert.doesNotMatch(src, /\b(?:flipRuntime|activeBehavior|modeRegistry|ModeSession|document\.|window\.)/,
@@ -176,19 +189,85 @@ function assertDecoupling(voiceRecorderSrc, runtimeSrc) {
   }
 }
 
-await ok('解耦与懒加载：录音只依赖端口、ORT 运行时按需加载、降噪层零玩法零 DOM', () => {
-  assertDecoupling(read('src/ui/voice/voiceRecorder.ts'), read('src/ui/voice/denoiseRuntime.ts'));
+await ok('线程解耦与懒加载：主线程零 ONNX、Worker 独立推理、ORT 按需加载、降噪层零玩法零 DOM', () => {
+  assertDecoupling();
+});
+
+/** 可控 mock Worker：验证 transfer 副本、结果回填与失败降级 */
+function makeMockWorker(behavior = 'ok') {
+  const listeners = {};
+  let created = 0;
+  const sent = [];
+  const factory = () => {
+    created++;
+    return {
+      addEventListener(t, fn) { (listeners[t] ||= []).push(fn); },
+      terminate() { listeners.terminated = true; },
+      postMessage(msg, transfer) {
+        sent.push({ msg, transfer });
+        queueMicrotask(() => {
+          if (behavior === 'error') {
+            for (const fn of listeners.error || []) fn({ message: 'mock worker crash' });
+            return;
+          }
+          const out = behavior === 'empty' ? new Int16Array(0) : new Int16Array(msg.pcm);
+          for (const fn of listeners.message || []) {
+            fn({ data: { type: 'result', id: msg.id, pcm: out, backend: 'dtln-wasm' } });
+          }
+        });
+      }
+    };
+  };
+  return { factory, sent, get created() { return created; }, get terminated() { return !!listeners.terminated; } };
+}
+
+await ok('Worker 桥接：transfer 副本、原 pcm 不 detach、结果回填且 Worker 懒创建', async () => {
+  const w = makeMockWorker('ok');
+  const dspCalls = [];
+  const svc = createWorkerDenoiseService({
+    createWorker: w.factory,
+    dspFallback: createDenoiseService({ loadDtln: async () => { throw new Error('unused'); } })
+  });
+  assert.equal(w.created, 0, '首次 enhance 前不得创建 Worker');
+  const pcm = new Int16Array(64).fill(1234);
+  const r = await svc.enhance(pcm);
+  assert.equal(w.created, 1);
+  assert.equal(r.backend, 'dtln-wasm');
+  assert.deepEqual([...r.pcm], [...pcm]);
+  assert.equal(pcm.length, 64, '原 pcm 不得被 detach（durMs 与降级依赖）');
+  assert.equal(w.sent[0].transfer.length, 1, '副本 buffer 须 transfer 给 Worker');
+  assert.equal(dspCalls.length, 0);
+  await svc.dispose();
+});
+
+await ok('Worker 故障降级：error / 空响应均回退主线程 DSP，绝不阻塞发送', async () => {
+  const mockDsp = {
+    id: 'dsp',
+    enhance: async (pcm) => ({ pcm: new Int16Array(pcm), backend: 'dsp' })
+  };
+  const w1 = makeMockWorker('error');
+  const svc1 = createWorkerDenoiseService({ createWorker: w1.factory, dspFallback: mockDsp });
+  const r1 = await svc1.enhance(new Int16Array(32).fill(7));
+  assert.equal(r1.pcm.length, 32, 'Worker 崩溃后须返回 DSP 结果');
+  assert.equal(w1.terminated, true, '故障 Worker 须被终止');
+  assert.equal(svc1.status().state, 'failed');
+
+  const w2 = makeMockWorker('empty');
+  const svc2 = createWorkerDenoiseService({ createWorker: w2.factory, dspFallback: mockDsp });
+  const r2 = await svc2.enhance(new Int16Array(32).fill(9));
+  assert.equal(r2.pcm.length, 32, 'Worker 空响应须回退 DSP');
+  await svc1.dispose();
+  await svc2.dispose();
 });
 
 okNeg('neg: 录音绕过端口直连 DSP 必须被拒', () => {
-  const bad = read('src/ui/voice/voiceRecorder.ts') + '\nconst clean = suppressVoiceNoisePcm(pcm);\n';
-  assert.throws(() => assertDecoupling(bad, read('src/ui/voice/denoiseRuntime.ts')), /不得直连具体降噪后端/);
+  const bad = { ...SRC, recorder: SRC.recorder + '\nconst clean = suppressVoiceNoisePcm(pcm);\n' };
+  assert.throws(() => assertDecoupling(bad), /不得直连具体降噪后端/);
 });
 
-okNeg('neg: 静态 import ORT 打进首屏 bundle 必须被拒', () => {
-  const bad = read('src/ui/voice/denoiseRuntime.ts')
-    + '\nimport * as ort from "./vendor/ort-1.20.1/ort.webgpu.bundle.min.mjs";\n';
-  assert.throws(() => assertDecoupling(read('src/ui/voice/voiceRecorder.ts'), bad), /不得静态 import/);
+okNeg('neg: 主线程直接 import ORT（不进 Worker）必须被拒', () => {
+  const bad = { ...SRC, runtime: SRC.runtime + '\nimport * as ort from "./vendor/ort-1.20.1/ort.webgpu.bundle.min.mjs";\n' };
+  assert.throws(() => assertDecoupling(bad), /主线程不得执行 ONNX/);
 });
 
 console.log(`\nDENOISE: ${pos} passed / ${neg} neg passed`);

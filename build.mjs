@@ -273,11 +273,26 @@ async function buildOnce() {
     plugins: [threeVendorPlugin]   // worker 不引 three，但保留插件以防御未来引入
   });
 
-  // 本次构建的真实产物集（两个 entry 的并集）
+  // DTLN 降噪专用 Worker：显式第三 entry → dist/denoise-worker.js。
+  // 与 denoiseRuntime.ts 的 WORKER_PATH='./denoise-worker.js' 精确对齐；ORT wasm 与
+  // ONNX 权重不内联，由 Worker 运行时按需从同源 vendor/ assets/ 加载。
+  const denoiseWorkerResult = await esbuild.build({
+    entryPoints: [resolveEntry('src/ui/voice/denoiseWorker.ts')],
+    bundle: true,
+    format: 'esm',
+    outfile: path.join(OUTDIR, 'denoise-worker.js'),
+    target: ['es2022'],
+    ...PROD,
+    metafile: true,
+    plugins: [threeVendorPlugin]
+  });
+
+  // 本次构建的真实产物集（三个 entry 的并集）
   const freshFiles = [
     ...new Set([
       ...outputJsFromMetafile(mainResult.metafile),
-      ...outputJsFromMetafile(workerResult.metafile)
+      ...outputJsFromMetafile(workerResult.metafile),
+      ...outputJsFromMetafile(denoiseWorkerResult.metafile)
     ])
   ].sort();
 
@@ -287,7 +302,8 @@ async function buildOnce() {
   // 才把源码泄露出去。这里直接以 metafile 为准判定。
   const emittedMaps = [
     ...Object.keys(mainResult.metafile?.outputs || {}),
-    ...Object.keys(workerResult.metafile?.outputs || {})
+    ...Object.keys(workerResult.metafile?.outputs || {}),
+    ...Object.keys(denoiseWorkerResult.metafile?.outputs || {})
   ].filter((p) => p.endsWith('.map'));
   if (emittedMaps.length) {
     throw new Error(
