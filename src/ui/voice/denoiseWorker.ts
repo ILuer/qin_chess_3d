@@ -1,5 +1,5 @@
 /**
- * denoiseWorker.ts —— DTLN 推理专用独立线程（build.mjs 显式第三 entry → dist/denoise-worker-v2.js）
+ * denoiseWorker.ts —— DTLN 推理专用独立线程（build.mjs 显式第三 entry → dist/denoise-worker-v3.js）
  *
  * 线程边界：ONNX Runtime 的 WASM / WebGPU 推理全部在本 Worker 内执行，主线程只做
  * Int16Array 零拷贝收发，15s 语音约 1875 hop 的 LSTM 计算不再阻塞 UI/渲染帧。
