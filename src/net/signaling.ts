@@ -524,7 +524,7 @@ export class SignalingSession {
    * acceptAnswer，会抛 ILLEGAL_TRANSITION 并停局。同一会话重复求同一份码，
    * 直接返回已缓存的 localCode —— 并发两次 netOffer 也安全。
    */
-  createOffer(sdp = ''): string {
+  createOffer(sdp = '', roomMode?: string): string {
     if (this.state === 'offerReady' && this.localCode) return this.localCode;
     this.transition('createOffer', 'offerReady');
     const msg: SignalMessage = {
@@ -534,7 +534,9 @@ export class SignalingSession {
       gameIndex: this.gameIndex,
       nickname: this.nickname,
       sessionId: this.sessionId,
-      sdp
+      sdp,
+      // 房间级玩法契约随 offer 码传递（手动贴码路径无房间链接，需由此同步房客玩法）
+      ...(roomMode ? { ext: { mode: roomMode } } : {})
     };
     this.localMessage = msg;
     this.localCode = encodeSignalMessage(msg);
@@ -933,11 +935,11 @@ export class NetPeer {
   }
 
   /** host：建数据通道（含独立 qin-chat，若启用）+ 生成 offer 连接码（同码/在途去重）。 */
-  async createOfferCode(): Promise<string> {
+  async createOfferCode(roomMode?: string): Promise<string> {
     if (this.offerCode) return this.offerCode;
     if (this.offerInFlight) return this.offerInFlight;
     this.offerInFlight = (async () => {
-      const code = this.session.createOffer(await this.localOfferSdp());
+      const code = this.session.createOffer(await this.localOfferSdp(), roomMode);
       this.offerCode = code;
       return code;
     })().finally(() => { this.offerInFlight = null; });

@@ -1883,6 +1883,8 @@ async function onAutoSignal(code: string): Promise<void> {
     }
 
     if (role === 'guest' && msg.kind === 'offer') {
+      const m = msg.ext?.mode;
+      flipRuntime?.applyRoomMode(typeof m === 'string' ? (m as GameModeId) : undefined);   // 自动信令同口径同步房主玩法
       await net.peer.acceptOfferCode(code);
       const answer = await net.peer.createAnswerCode();
       // 不用 retain：房主持续订阅，answer 直发即可；retained 旧 answer 会污染后续会话。
@@ -2748,7 +2750,7 @@ async function netOffer(): Promise<void> {
   if (!net.peer || net.halted) return;
   hud.setNetBusy(true);
   try {
-    const code = await net.peer.createOfferCode();
+    const code = await net.peer.createOfferCode(flipRuntime?.requestedMode ?? 'xiangqi');
     if (net.signalTransport) {
       // 快速房间：offer 码经加密帧自动发布；分享房间链接/二维码即可，无需手动贴码。
       // 幂等去重：建局时已发布过同一码（用户再点快速房间 / 并发 netOffer），
@@ -3090,6 +3092,10 @@ async function netAnswer(): Promise<void> {
     return;
   }
   if (net.modeRole === 'spectator') { await netJoinByInvite(code); return; }
+  // 🔴 手动贴码路径无房间链接 → 从 offer 码 ext.mode 同步房主玩法（缺省象棋），杜绝双端玩法分叉
+  const offerMode = decodeSignalMessage(code).ext?.mode;
+  try { flipRuntime?.applyRoomMode(typeof offerMode === 'string' ? (offerMode as GameModeId) : undefined); }
+  catch (e) { onNetError(e, '对局码无效或建连失败'); return; }
   try { await net.peer.acceptOfferCode(code); }
   catch (e) { onNetError(e, '对局码无效或建连失败'); return; }
   hud.setNetBusy(true);
@@ -3197,7 +3203,7 @@ async function netReconnect(): Promise<void> {
     hud.setNetBusy(true);
     if (role === 'host') {
       net.pendingSnapshot = ms.buildSnapshot(gs);
-      const code = await peer.createOfferCode();
+      const code = await peer.createOfferCode(flipRuntime?.requestedMode ?? 'xiangqi');
       if (viaSignal) {
         net.publishedOfferCode = code;
         net.signalTransport?.publish(code);

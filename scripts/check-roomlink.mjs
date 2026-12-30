@@ -12,6 +12,7 @@ import {
 } from '../src/net/roomLink.ts';
 import { encodeQr } from '../src/ui/qr/qr.ts';
 import { base64UrlToBytes } from '../src/net/bin.ts';
+import { SignalingSession, decodeSignalMessage } from '../src/net/signaling.ts';
 import {
   parseHashRoomLink, planRoomLinkEntry, planScannedTextRoute, scanAttachReject,
   buildRoomLinkPayload, planQuickRoomPanel, shouldApplyPreflightResult,
@@ -319,6 +320,24 @@ ok('T-34 注入负样本⑤：坏策略预检轮次守卫恒真必须报警', ()
 ok('T-34 注入负样本⑥：坏策略 payload 补默认 rid 漏检空字段必须报警', () => {
   const bad = { ...P, buildRoomLinkPayload: (b, f) => P.buildRoomLinkPayload(b, { ...f, rid: f.rid || rid }) };
   assert.throws(() => assertRoomEntryPolicy(bad), /null/);
+});
+
+// —— L3 手动贴码房间玩法同步：offer 码 ext.mode 传递契约 ——
+function assertOfferRoomMode(impl = SignalingSession.prototype.createOffer) {
+  for (const mode of ['flip', 'xiangqi']) {
+    const s = new SignalingSession({ role: 'host' });
+    const code = impl.call(s, 'v=0\r\nc=IN IP4 127.0.0.1\r\n', mode);
+    assert.equal(decodeSignalMessage(code).ext?.mode, mode, `offer 码须携带房间玩法 ${mode}`);
+  }
+  const plain = new SignalingSession({ role: 'host' });
+  assert.equal(decodeSignalMessage(impl.call(plain, 'v=0\r\nc=IN IP4 127.0.0.1\r\n')).ext?.mode, undefined,
+    '缺省不写 ext.mode（老码兼容）');
+}
+ok('L3 手动贴码玩法同步正样本：offer 码 ext.mode 携带 flip/xiangqi 且缺省留空', () => assertOfferRoomMode());
+ok('L3 注入负样本：offer 码忽略 roomMode 必须报警', () => {
+  assert.throws(() => assertOfferRoomMode(function (sdp) {
+    return SignalingSession.prototype.createOffer.call(this, sdp);
+  }), /offer 码须携带房间玩法/);
 });
 
 console.log(`\n✓ check-roomlink 通过：${pass} passed`);
