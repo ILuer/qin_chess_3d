@@ -282,17 +282,27 @@ okNeg('neg: 主线程直接 import ORT（不进 Worker）必须被拒', () => {
 });
 
 function assertOrtCsp(headers = read('_headers')) {
-  const csp = headers.split(/\r?\n/).map(l => l.trim())
-    .find(l => l.startsWith('Content-Security-Policy:'));
-  assert.ok(csp, '_headers 须有生效 CSP');
-  assert.match(csp, /script-src[^;]*'unsafe-eval'/,
-    'ORT-Web JSEP/WASM 编译需 unsafe-eval，否则 WebAssembly.instantiate 被 CSP 拦截、静默降级 DSP');
+  const lines = headers.split(/\r?\n/).map(l => l.trim());
+  const globalCsp = lines.find(l => l.startsWith('Content-Security-Policy:'));
+  assert.ok(globalCsp, '_headers 须有全局 CSP');
+  assert.doesNotMatch(globalCsp, /'unsafe-eval'/, '全局文档不得放行 unsafe-eval（须单点收敛到 Worker）');
+  const idx = lines.findIndex(l => l === '/dist/denoise-worker.js');
+  assert.ok(idx >= 0, '须有 /dist/denoise-worker.js 专用路径规则');
+  const workerCsp = lines.slice(idx + 1, idx + 4).find(l => l.startsWith('Content-Security-Policy:'));
+  assert.ok(workerCsp, 'Worker 规则须下发独立 CSP');
+  assert.match(workerCsp, /script-src 'self' 'unsafe-eval'/, 'Worker 须单点放行 ORT-Web JSEP/WASM 编译');
+  assert.doesNotMatch(workerCsp, /'unsafe-inline'/, 'Worker 不得放行 unsafe-inline');
+  assert.match(workerCsp, /connect-src 'self'/, 'Worker 不得开放外部连接');
 }
 
-await ok('CSP 放行 ORT-Web WASM 编译（防 AI 降噪静默降级 DSP）', () => assertOrtCsp());
-okNeg('neg: CSP 移除 unsafe-eval（线上实测致 DTLN 从未启用）必须被拒', () => {
-  const bad = read('_headers').replace("'unsafe-inline' 'unsafe-eval'", "'unsafe-inline'");
-  assert.throws(() => assertOrtCsp(bad), /unsafe-eval/);
+await ok('CSP 可控 unsafe：全局无 unsafe-eval，仅 DTLN Worker 单点放行且无 unsafe-inline', () => assertOrtCsp());
+okNeg('neg: 全局 CSP 混入 unsafe-eval 必须被拒', () => {
+  const bad = read('_headers').replace("script-src 'self' 'unsafe-inline';", "script-src 'self' 'unsafe-inline' 'unsafe-eval';");
+  assert.throws(() => assertOrtCsp(bad), /全局文档不得放行/);
+});
+okNeg('neg: Worker CSP 缺 unsafe-eval（致 DTLN 静默降级 DSP）必须被拒', () => {
+  const bad = read('_headers').replace("script-src 'self' 'unsafe-eval'; style-src 'self';", "script-src 'self'; style-src 'self';");
+  assert.throws(() => assertOrtCsp(bad), /单点放行/);
 });
 
 console.log(`\nDENOISE: ${pos} passed / ${neg} neg passed`);
