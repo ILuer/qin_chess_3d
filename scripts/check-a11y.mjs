@@ -654,5 +654,30 @@ ok('主程解耦注入负样本 · 主程回退写死 flipRuntime?.active 早退
     /main\.ts 不得残留玩法布尔链式 if/);
 });
 
+ok('主程解耦 P0 回归门禁：inputGame 端口返回 null 不得 ?? 回退默认玩法（flipIndex 越界根因）', () => {
+  const src = read('src/main.ts').replace(/\/\*[\s\S]*?\*\//g, '');
+  const start = src.indexOf('const inputGame = {');
+  const end = src.indexOf('\n};', start);
+  assert.ok(start >= 0 && end > start, '找不到 inputGame 定义');
+  const body = src.slice(start, end);
+  assert.equal(/activeBehavior\(\)\?\.input\?\.[a-zA-Z]+\?\.\([^)]*\)\s*\?\?/.test(body), false,
+    '输入端口返回值不得用 ?? 回退（null 是合法棋盘外结果）');
+  assert.ok(body.includes('i?.fromWorld ? i.fromWorld(x, z) : fromWorld(x, z)'), 'fromWorld 须按端口存在性分派');
+  assert.ok(body.includes('i?.pieceAt ? i.pieceAt(f, r) : gs.pieceAt(f, r)'), 'pieceAt 须按端口存在性分派');
+  // 行为端口返回 null 时不得回退默认玩法实现
+  const registry = new ModeBehaviorRegistry();
+  registry.register({ id: 'xiangqi', input: { fromWorld: () => ({ file: 8, rank: 7 }), pieceAt: () => 'XIANGQI' } });
+  registry.register({ id: 'flip', input: { fromWorld: () => null, pieceAt: () => null } });
+  const flipInput = registry.active('flip').input;
+  assert.equal(flipInput.fromWorld(99, 99), null, '陷棋棋盘外点击必须原样返回 null');
+  assert.equal(flipInput.pieceAt(8, 7), null, '陷棋空格必须原样返回 null，不得回退 9×10');
+});
+
+ok('主程解耦 P0 注入负样本 · 输入端口 ?? 回退默认玩法必须被拒', () => {
+  const bad = 'fromWorld: (x, z): any => activeBehavior()?.input?.fromWorld?.(x, z) ?? fromWorld(x, z)';
+  assert.throws(() => assert.equal(/activeBehavior\(\)\?\.input\?\.[a-zA-Z]+\?\.\([^)]*\)\s*\?\?/.test(bad), false,
+    '输入端口返回值不得用 ?? 回退（null 是合法棋盘外结果）'), /不得用 \?\? 回退/);
+});
+
 console.log(`\nA11Y: ${pass} passed${process.exitCode ? ' / FAIL' : ' / 0 failed'} | 违规 ${violations.length}`);
 if (violations.length) for (const x of violations) console.error('  ❌ ' + x);

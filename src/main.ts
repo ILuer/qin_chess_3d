@@ -1402,16 +1402,24 @@ function restoreFromSave(save: any): { restored: boolean, full: boolean } {
 // 输入适配器（input.js 通过此对象回调，实现 Oil 交互）
 // ---------------------------------------------------------------------------
 
+/** 输入端口只判「方法是否存在」，绝不对返回值用 ??（null 是合法的棋盘外/空格结果） */
+const activeInput = () => activeBehavior()?.input;
+
 const inputGame = {
-  // 🔴 默认玩法必须回退 9×10 fromWorld：返回 null 会让 pickCell 恒失败（象棋点空格=取消选中）
-  fromWorld: (x: number, z: number): any =>
-    activeBehavior()?.input?.fromWorld?.(x, z) ?? fromWorld(x, z),
-  isLocked: (): boolean => activeBehavior()?.input?.isLocked?.()
-    ?? (reviewActive || animator.isBusy || aiBusy || gameOver
-    || (netMode() && (net.queue.length > 0 || net.halted || net.undoPending !== null))),
+  // 🔴 玩法返回 null 表示点击在棋盘外，必须原样返回；回退 9×10 fromWorld 会触发 flipIndex 越界崩溃
+  fromWorld: (x: number, z: number): any => {
+    const i = activeInput();
+    return i?.fromWorld ? i.fromWorld(x, z) : fromWorld(x, z);
+  },
+  isLocked: (): boolean => {
+    const i = activeInput();
+    if (i?.isLocked) return i.isLocked();
+    return reviewActive || animator.isBusy || aiBusy || gameOver
+      || (netMode() && (net.queue.length > 0 || net.halted || net.undoPending !== null));
+  },
   canControl: (side: string): boolean => {
-    const custom = activeBehavior()?.input?.canControl?.(side);
-    if (custom !== undefined) return custom;
+    const i = activeInput();
+    if (i?.canControl) return i.canControl(side);
     if (reviewActive || gameOver || aiBusy) return false;
     if (side !== gs.sideToMove) return false;
     if (netMode()) {
@@ -1420,15 +1428,30 @@ const inputGame = {
     }
     return !aiEnabled || side === humanSide;
   },
-  pieceAt: (f: number, r: number): any => activeBehavior()?.input?.pieceAt?.(f, r) ?? gs.pieceAt(f, r),
-  legalMoves: (f: number, r: number): any => activeBehavior()?.input?.legalMoves?.(f, r) ?? gs.getLegalMoves(f, r),
-  blockedPoints: (f: number, r: number): any => activeBehavior()?.input?.blockedPoints?.(f, r) ?? gs.getBlockedPoints(f, r),
-  whyIllegal: (from: any, to: any): any => activeBehavior()?.input?.whyIllegal?.(from, to) ?? gs.whyIllegal(from, to),
-  meshAt: (f: number, r: number): any => activeBehavior()?.input?.meshAt?.(f, r)
-    ?? (pieceMeshes[f] ? pieceMeshes[f]![r] : null),
+  pieceAt: (f: number, r: number): any => {
+    const i = activeInput();
+    return i?.pieceAt ? i.pieceAt(f, r) : gs.pieceAt(f, r);
+  },
+  legalMoves: (f: number, r: number): any => {
+    const i = activeInput();
+    return i?.legalMoves ? i.legalMoves(f, r) : gs.getLegalMoves(f, r);
+  },
+  blockedPoints: (f: number, r: number): any => {
+    const i = activeInput();
+    return i?.blockedPoints ? i.blockedPoints(f, r) : gs.getBlockedPoints(f, r);
+  },
+  whyIllegal: (from: any, to: any): any => {
+    const i = activeInput();
+    return i?.whyIllegal ? i.whyIllegal(from, to) : gs.whyIllegal(from, to);
+  },
+  meshAt: (f: number, r: number): any => {
+    const i = activeInput();
+    return i?.meshAt ? i.meshAt(f, r) : (pieceMeshes[f] ? pieceMeshes[f]![r] : null);
+  },
 
   onSelect: (sel: any): void => {
-    if (activeBehavior()?.input?.onSelect?.(sel) !== undefined) return;
+    const i = activeInput();
+    if (i?.onSelect) { i.onSelect(sel); return; }
     if (hoverMesh && hoverMesh === sel.mesh) { animator.unhover(hoverMesh); hoverMesh = null; }
     effects.highlightSelected(sel.mesh);          // 选中光环（Windex）
     effects.showMoveHints(sel.moves);             // 合法落点光圈 / 危险环
@@ -1440,7 +1463,8 @@ const inputGame = {
     SFX.play('select', { piece: sel.type, faction: sel.side });
   },
   onDeselect: (): void => {
-    if (activeBehavior()?.input?.onDeselect?.() !== undefined) return;
+    const i = activeInput();
+    if (i?.onDeselect) { i.onDeselect(); return; }
     effects.clearAllHints();
     if (hoverMesh) { animator.unhover(hoverMesh); hoverMesh = null; }
     if (followCam) {
@@ -1449,12 +1473,14 @@ const inputGame = {
     }
   },
   onMove: (from: any, to: any): void => {
-    if (activeBehavior()?.input?.onMove?.(from, to) !== undefined) return;
+    const i = activeInput();
+    if (i?.onMove) { i.onMove(from, to); return; }
     applyMove(from, to);
   },
   /** 联机态点不可控棋子时给明确 toast（canControl 只是判定，不负责提示） */
   onNoop: (_cell: any, piece: any): void => {
-    if (activeBehavior()?.input?.onNoop?.(_cell, piece) !== undefined) return;
+    const i = activeInput();
+    if (i?.onNoop) { i.onNoop(_cell, piece); return; }
     if (!netMode() || !piece || net.halted) return;
     if (net.undoPending) hud.showToast('悔棋请求处理中，暂不能落子', 'warn', 2.2);
     else if (net.mySeat === null) hud.showToast('观战模式下不可落子', 'warn', 2.2);
@@ -1462,13 +1488,15 @@ const inputGame = {
     else if (piece.side !== gs.sideToMove) hud.showToast('现在不是你的回合', 'warn', 2.2);
   },
   onIllegal: (from: any, to: any, reason: string, mesh: any): void => {
-    if (activeBehavior()?.input?.onIllegal?.(from, to, reason, mesh) !== undefined) return;
+    const i = activeInput();
+    if (i?.onIllegal) { i.onIllegal(from, to, reason, mesh); return; }
     if (mesh) animator.shakeMesh(mesh, 0.12, 0.3);
     SFX.play('illegal');
     hud.showToast(reason || '这步棋走不了', 'warn');
   },
   onHover: (mesh: any): void => {
-    if (activeBehavior()?.input?.onHover?.(mesh) !== undefined) return;
+    const i = activeInput();
+    if (i?.onHover) { i.onHover(mesh); return; }
     if (hoverMesh && hoverMesh !== mesh) { animator.unhover(hoverMesh); }
     const sel = input && input.getSelection();
     if (mesh && (!sel || sel.mesh !== mesh)) {

@@ -352,7 +352,7 @@ ok('设置真源：语音音量 voiceVol 与弹幕速度 danmakuSpeed 有默认�
   assert.equal(normalizeSettings({ voiceVol: -1, danmakuSpeed: 9 }).danmakuSpeed, 1, '越界弹幕速度回默认');
 });
 
-function assertNoiseGateNoSpeechLoss(fn = suppressVoiceNoisePcm) {
+function assertNoiseFilterNoSpeechLoss(fn = suppressVoiceNoisePcm) {
   const n = 8000, rms = (a, s, e) => {
     let q = 0; for (let i = s; i < e; i++) q += a[i] * a[i];
     return Math.sqrt(q / (e - s));
@@ -367,18 +367,20 @@ function assertNoiseGateNoSpeechLoss(fn = suppressVoiceNoisePcm) {
   for (let i = 0; i < n; i++) {
     const s = (i >= 1600 && i < 3200) || (i >= 4800 && i < 6400)
       ? Math.round(Math.sin(2 * Math.PI * 440 * i / 8000) * 8000) : 0;
-    noisy[i] = Math.max(-32768, Math.min(32767, s + Math.round(rand() * 1200)));
+    // 低频设备轰鸣（80Hz）+ 宽带白噪，覆盖常见麦克风底噪
+    const noise = Math.round(Math.sin(2 * Math.PI * 80 * i / 8000) * 3000 + rand() * 600);
+    noisy[i] = Math.max(-32768, Math.min(32767, s + noise));
   }
   const out = fn(noisy);
-  assert.ok(Math.abs(rms(out, 1600, 3200) / rms(noisy, 1600, 3200) - 1) < 0.02, '语音帧电平必须保持不变');
-  assert.ok(rms(out, 0, 1200) < rms(noisy, 0, 1200) * 0.8, '停顿噪声帧必须被衰减');
+  assert.ok(rms(out, 1600, 3200) >= rms(noisy, 1600, 3200) * 0.98, '语音帧电平不得被压低');
+  assert.ok(rms(out, 0, 1200) < rms(noisy, 0, 1200) * 0.8, '带外低频噪声必须被衰减 ≥20%');
 }
 
-ok('只降噪不降音量：噪声门限对语音帧增益 1.0、对停顿噪声帧衰减 ≥20%', () => {
-  assertNoiseGateNoSpeechLoss();
+ok('只降噪不降音量：带外过滤保持纯人声/语音帧电平、衰减低频轰鸣 ≥20%', () => {
+  assertNoiseFilterNoSpeechLoss();
 });
 okNeg('neg: 降噪实现强制压低人声（整体增益衰减）必须被拒', () => {
-  assert.throws(() => assertNoiseGateNoSpeechLoss(pcm => {
+  assert.throws(() => assertNoiseFilterNoSpeechLoss(pcm => {
     const out = suppressVoiceNoisePcm(pcm);
     for (let i = 0; i < out.length; i++) out[i] = Math.round(out[i] * 0.5);
     return out;

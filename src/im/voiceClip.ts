@@ -85,41 +85,57 @@ export function normalizeVoiceChannels(
 }
 
 /**
- * 只降噪不降音量：帧级噪声门限（20ms 帧，零全局增益衰减）。
- * - 噪声底取能量最低 20% 帧 RMS；门限 = min(噪声底 × 1.8, 第 80 百分位 RMS × 0.9)。
- * - 语音帧 RMS ≥ 门限时增益恒为 1.0（绝不压低人声）；仅噪声/静音帧按平方软门限衰减。
- * - 纯人声时噪声底 ≈ 语音电平，门限自动低于语音帧，输出逐样本不变。
+ * 只降噪不降音量：语音带外噪声过滤（120Hz–3400Hz 通带，零强制增益衰减）。
+ * - 二阶高/低通级联削掉低频轰鸣与高频嘶声，人声主频带完全不衰减；
+ * - 输出按「通带前 RMS / 通带后 RMS」补偿到原始电平（仅放大，封顶 1.5×），
+ *   保证纯人声与含噪语音的整体 RMS 均不低于原信号，绝不把人声压小。
+ * - 局限：与语音同频带的稳态噪声（风扇/环境底噪）无法在不伤及人声的前提下消除。
  */
 export function suppressVoiceNoisePcm(
   pcm: Int16Array,
-  _sampleRate: number = VOICE_SAMPLE_RATE,
-  factor = 1.8
+  sampleRate: number = VOICE_SAMPLE_RATE
 ): Int16Array {
-  const FRAME = 160;   // 20ms @ 8kHz
-  const frames = Math.ceil(pcm.length / FRAME);
-  if (frames < 4 || factor <= 0) return new Int16Array(pcm);
-  const rms = new Float64Array(frames);
-  for (let f = 0; f < frames; f++) {
-    const s = f * FRAME, e = Math.min(pcm.length, s + FRAME);
-    let q = 0;
-    for (let i = s; i < e; i++) q += Math.pow(pcm[i]! / 32768, 2);
-    rms[f] = Math.sqrt(q / Math.max(1, e - s));
+  const out = new Float64Array(pcm.length);
+  const hpX = [0, 0], hpY = [0, 0], lpX = [0, 0], lpY = [0, 0];
+  // 二阶 Butterworth 双二阶系数（RBJ），高通 120Hz / 低通 3400Hz
+  const biquad = (x: number, b: readonly number[], a: readonly number[], x1: number[], y1: number[]): number => {
+    const y = b[0]! * x + b[1]! * x1[0]! + b[2]! * x1[1]!
+      - a[1]! * y1[0]! - a[2]! * y1[1]!;
+    x1[1] = x1[0]!; x1[0] = x;
+    y1[1] = y1[0]!; y1[0] = y;
+    return y;
+  };
+  const coeffs = (freq: number, high: boolean) => {
+    const w0 = 2 * Math.PI * freq / sampleRate;
+    const cw = Math.cos(w0), sw = Math.sin(w0);
+    const alpha = sw / (2 * Math.SQRT1_2);
+    const a0 = 1 + alpha;
+    const b0 = (high ? (1 + cw) / 2 : (1 - cw) / 2) / a0;
+    const b1 = (high ? -(1 + cw) : (1 - cw)) / a0;
+    const b2 = b0;
+    const a1 = (-2 * cw) / a0, a2 = (1 - alpha) / a0;
+    return [[b0, b1, b2], [1, a1, a2]] as const;
+  };
+  const [hb, ha] = coeffs(120, true);
+  const [lb, la] = coeffs(Math.min(3400, sampleRate * 0.45), false);
+  for (let i = 0; i < pcm.length; i++) {
+    const v = pcm[i]! / 32768;
+    const h = biquad(v, hb, ha, hpX, hpY);
+    out[i] = biquad(h, lb, la, lpX, lpY);
   }
-  const sorted = Array.from(rms).sort((a, b) => a - b);
-  const floor = sorted[Math.floor(sorted.length * 0.2)] || 0;
-  const p80 = sorted[Math.floor(sorted.length * 0.8)] || 0;
-  const threshold = Math.min(floor * factor, p80 * 0.9);
-  const out = new Int16Array(pcm.length);
-  let prevGain = 1;
-  for (let f = 0; f < frames; f++) {
-    const r = rms[f]!;
-    const raw = r >= threshold ? 1 : Math.max(0, Math.pow(r / Math.max(1e-6, threshold), 2));
-    const gain = Math.max(raw, prevGain * 0.8);   // 快起慢落，避免帧边界咔哒声
-    prevGain = gain;
-    const s = f * FRAME, e = Math.min(pcm.length, s + FRAME);
-    for (let i = s; i < e; i++) out[i] = Math.round(pcm[i]! * gain);
+  const rms = (a: ArrayLike<number>): number => {
+    let q = 0; for (let i = 0; i < a.length; i++) q += a[i]! * a[i]!;
+    return Math.sqrt(q / Math.max(1, a.length));
+  };
+  const before = rms(pcm) / 32768;
+  const after = rms(out);
+  const gain = after > 1e-5 ? Math.min(1.5, Math.max(1, before / after)) : 1;
+  const pcmOut = new Int16Array(pcm.length);
+  for (let i = 0; i < pcm.length; i++) {
+    const s = Math.max(-1, Math.min(1, out[i]! * gain));
+    pcmOut[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
   }
-  return out;
+  return pcmOut;
 }
 
 /**
