@@ -65,6 +65,7 @@ import {
 import {
   resolvePickRadius, isXiangqiNetGameInProgress, planChainTipVerifier, planStartNetChainVerifiers
 } from '../src/core/flip/wiringPolicy.ts';
+import { planChainLifecycle, planChainVerifyFailure } from '../src/core/flip/chainLifecyclePolicy.ts';
 import { cellWorld, setCoordMapper } from '../src/core/constants.ts';
 import { planHintLayer, applyHintLayerToRoot } from '../src/render/hintLayerPolicy.ts';
 import {
@@ -1726,6 +1727,60 @@ okNegative('L3 注入负样本 3 · applyRoomMode 走异步转场（无 immediat
     this.setRequestedMode(target, false);
     if (this.active !== (target === 'flip')) this.switchMode(target);
   }), /immediate 立即装配/);
+});
+
+// —— L3 联机哈希链生命周期单一不变量（防入口顺序回归：离线先切陷棋再建房 / 通道未开发 tip / 跨局旧验证器） ——
+function assertChainLifecycle(impl = planChainLifecycle) {
+  const base = {
+    isNet: true, active: true, hasState: true, seat: 'host', peer: 'guest',
+    gameIndex: 1, myChainGameIndex: null, peerTipGameIndex: null,
+    publishedTip: null, selfTip: 'aa', channelOpen: false
+  };
+  const offlineFlipToNet = impl({ ...base, myChainGameIndex: null });
+  check(offlineFlipToNet.initChain && !offlineFlipToNet.publishTip && !offlineFlipToNet.keepPeerVerifier,
+    '离线先切陷棋再建房：无链时必须建链，通道未开不得误记已发布');
+  const iceOpen = impl({ ...base, myChainGameIndex: 1, selfTip: 'aa', publishedTip: null, channelOpen: true });
+  check(!iceOpen.initChain && iceOpen.publishTip, 'ICE 连通后必须补齐发布本机 chain-tip');
+  const readyIdempotent = impl({ ...base, myChainGameIndex: 1, selfTip: 'aa', publishedTip: 'aa', channelOpen: true });
+  check(!readyIdempotent.initChain && !readyIdempotent.publishTip, '同局同 tip 重复收敛不得重建链或重发风暴');
+  const nextGame = impl({ ...base, gameIndex: 2, myChainGameIndex: 1, peerTipGameIndex: 1, channelOpen: true });
+  check(nextGame.initChain && !nextGame.keepPeerVerifier && nextGame.publishTip,
+    '跨局必须重建链、丢弃上一局对端验证器并发布新局 chain-tip');
+  const spectator = impl({ ...base, seat: null, peer: null });
+  check(!spectator.initChain && !spectator.publishTip, '观众席位不得持有哈希链');
+}
+okPositive('L3 哈希链生命周期不变量：建链/ICE 补齐/幂等/跨局隔离/观众排除', () => assertChainLifecycle());
+okNegative('L3 链生命周期注入负样本 1 · 离线先切陷棋再建房不建链必须被拒', () => {
+  assert.throws(() => assertChainLifecycle(() => ({
+    initChain: false, publishTip: false, keepPeerVerifier: false
+  })), /无链时必须建链/);
+});
+okNegative('L3 链生命周期注入负样本 2 · 跨局保留旧对端验证器必须被拒', () => {
+  assert.throws(() => assertChainLifecycle(i => {
+    const initChain = i.myChainGameIndex !== i.gameIndex;
+    return {
+      initChain,
+      publishTip: i.channelOpen && (initChain || i.publishedTip !== i.selfTip || i.selfTip === null),
+      keepPeerVerifier: i.peerTipGameIndex !== null && i.peer !== null
+    };
+  }), /丢弃上一局对端验证器/);
+});
+okNegative('L3 链生命周期注入负样本 3 · 通道未开即标记已发布（tip 丢失不补发）必须被拒', () => {
+  assert.throws(() => assertChainLifecycle(i => ({
+    initChain: i.myChainGameIndex !== i.gameIndex,
+    keepPeerVerifier: false,
+    publishTip: i.channelOpen && i.publishedTip === i.selfTip
+  })), /ICE 连通后必须补齐发布/);
+});
+okPositive('L3 缺链尖判为同步未完成而非篡改（不误报链节校验失败）', () => {
+  check(planChainVerifyFailure({ hasHostVerifier: false, hasGuestVerifier: true,
+    hostCanVerify: false, guestCanVerify: true }) === 'resync', '缺验证器须走 resync');
+  check(planChainVerifyFailure({ hasHostVerifier: true, hasGuestVerifier: true,
+    hostCanVerify: false, guestCanVerify: true }) === 'tamper', '真链节不符须走 tamper');
+});
+okNegative('L3 注入负样本 4 · 缺验证器仍报篡改（冤枉对端作弊）必须被拒', () => {
+  const badImpl = () => 'tamper';   // 注入：不区分缺链尖与哈希篡改
+  assert.throws(() => check(badImpl() === 'resync', '缺验证器须走 resync'), /缺验证器须走 resync/);
 });
 
 console.log(`── 迷阵终局门禁：正样本 ${pos} / 负样本 ${neg} ──`);

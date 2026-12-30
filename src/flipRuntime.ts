@@ -67,6 +67,7 @@ import {
 import { planCommitPreHash, planCommitWire, applyFlipSelection } from './core/flip/commitPolicy.ts';
 // G-03b：chain-tip 验证器与复位保留纯策略
 import { planChainTipVerifier, planStartNetChainVerifiers } from './core/flip/wiringPolicy.ts';
+import { planChainLifecycle, planChainVerifyFailure } from './core/flip/chainLifecyclePolicy.ts';
 
 // 阶段 2d / T-48：27 hook 按职责收为 5 端口（结构兼容，调用点零改动）
 export interface FlipRuntimeHooks extends StagePort, CombatPort, NetPort, AiPort, UiPort {}
@@ -112,6 +113,13 @@ export class FlipRuntime implements GameModeRuntime {
 
   // —— 联机哈希链状态 ——
   private myChain: FlipChain | null = null;
+  /** 本局哈希链归属 gameIndex（幂等建链与跨局隔离的唯一真源） */
+  private myChainGameIndex: number | null = null;
+  /** 已收到的对端 chain-tip 归属 gameIndex（防跨局复用旧局验证器） */
+  private peerTipGameIndex: number | null = null;
+  /** 本局最后一次向对端发布过的链尖（通道打开时补齐重发判据） */
+  private publishedTip: string | null = null;
+  private publishedTipGi: number | null = null;
   private verifiers: { host: ChainVerifier | null; guest: ChainVerifier | null } = { host: null, guest: null };
   private tips: { host: string | null; guest: string | null } = { host: null, guest: null };
   private reveals = new Map<number, { host: string | null; guest: string | null }>();
@@ -525,7 +533,7 @@ export class FlipRuntime implements GameModeRuntime {
     this.state = new FlipState({ gameIndex: this.hooks.getNet()?.matchSession?.gameIndex ?? 0 });
     this.checkpoint();
     this.rebuildScene();
-    if (this.isNet()) this.startNetChain();
+    if (this.isNet()) this.resyncNetChain();
     this.updateHud();
     this.toast('陷棋开局：32 枚暗棋待翻，翻棋占用回合', 'info', 3.4);
   }
@@ -919,20 +927,62 @@ export class FlipRuntime implements GameModeRuntime {
     this.myChain = seed ? createFlipChain(seed) : createFlipChain();
     // 保存 c_0 种子（nodeAt(N) === nodes[0]），断线重连可复原同一条链
     try { sessionStorage.setItem(key, bytesToHex(this.myChain.nodeAt(this.myChain.length))); } catch { /* 忽略 */ }
+    this.myChainGameIndex = gi;
     this.reveals.clear();
     this.pendingIntents.clear();
-    // 🔴 转场途中可能已先收到对端 chain-tip：保留对端链尖/验证器，不随本次 startNetChain 清空
+    // 🔴 只保留同一 gameIndex 的对端链尖/验证器：跨局旧验证器会让新局首翻必报「链节校验失败」
+    const keepPeer = this.peerTipGameIndex === gi;
     const plan = planStartNetChainVerifiers({
       seat,
       selfTip: chainTipHex(this.myChain),
-      savedTips: this.tips,
-      savedVerifiers: this.verifiers,
+      savedTips: keepPeer ? this.tips : { host: null, guest: null },
+      savedVerifiers: keepPeer ? this.verifiers : { host: null, guest: null },
       createVerifier: bytes => new ChainVerifier(bytes),
       selfBytes: this.myChain.tip
     });
     this.tips = plan.tips;
     this.verifiers = plan.verifiers;
-    this.send({ t: 'chain-tip', gameIndex: gi, tip: chainTipHex(this.myChain), from: seat });
+    this.publishedTip = null;
+    this.publishedTipGi = null;
+    // 通道未开时不发送也不记为已发布：onNetIce('connected') 会 forcePublish 补齐
+    if (this.hooks.getNet()?.peer?.isOpen) this.publishChainTip();
+  }
+
+  /** 发布本机链尖（同局同 tip 幂等；数据通道关闭时不记为已发布，供 onNetIce 补齐） */
+  private publishChainTip(): void {
+    const seat = this.mySeatOf();
+    const gi = this.myChainGameIndex;
+    if (!seat || gi === null || !this.myChain) return;
+    const tip = this.tips[seat];
+    if (!tip) return;
+    if (this.publishedTipGi === gi && this.publishedTip === tip) return;
+    this.send({ t: 'chain-tip', gameIndex: gi, tip, from: seat });
+    this.publishedTipGi = gi;
+    this.publishedTip = tip;
+  }
+
+  /**
+   * 联机链生命周期唯一收敛点：netBegin / 入房立即装配 / ICE connected / 新局 / 翻棋缺链尖
+   * 全部走同一纯策略，消除「离线先切陷棋再建房」「chain-tip 早于通道打开发出即丢失」等入口顺序回归。
+   */
+  resyncNetChain(forcePublish = false): void {
+    const seat = this.mySeatOf();
+    const peer: 'host' | 'guest' | null = seat === 'host' ? 'guest' : seat === 'guest' ? 'host' : null;
+    const gi = this.hooks.getNet()?.matchSession?.gameIndex ?? 1;
+    const selfTip = this.myChainGameIndex === gi && seat ? (this.tips[seat] ?? null) : null;
+    const plan = planChainLifecycle({
+      isNet: this.isNet(),
+      active: this.active,
+      hasState: !!this.state,
+      seat, peer, gameIndex: gi,
+      myChainGameIndex: this.myChainGameIndex,
+      peerTipGameIndex: this.peerTipGameIndex,
+      publishedTip: forcePublish ? null : (this.publishedTipGi === gi ? this.publishedTip : null),
+      selfTip,
+      channelOpen: !!this.hooks.getNet()?.peer?.isOpen
+    });
+    if (plan.initChain) { this.startNetChain(); return; }
+    if (plan.publishTip) this.publishChainTip();
   }
 
   private send(w: FlipWire): void {
@@ -978,6 +1028,16 @@ export class FlipRuntime implements GameModeRuntime {
     // 双源验链：先非破坏性预检两条链，全部合法才推进 verifier 状态（避免单方成功造成漂移）
     const vA = this.verifiers.host;
     const vB = this.verifiers.guest;
+    // 缺链尖/缺验证器是「同步未完成」，须补齐并重发，不得误报「链节校验失败」冤枉对端作弊
+    if (planChainVerifyFailure({
+      hasHostVerifier: !!vA, hasGuestVerifier: !!vB,
+      hostCanVerify: !!vA && vA.canVerify(flipNo, nodeA),
+      guestCanVerify: !!vB && vB.canVerify(flipNo, nodeB)
+    }) === 'resync') {
+      this.resyncNetChain(true);
+      this.toast('等待对方链尖同步，请稍候重试', 'warn', 3);
+      return;
+    }
     if (!vA || !vB || !vA.canVerify(flipNo, nodeA) || !vB.canVerify(flipNo, nodeB)) {
       this.toast('链节校验失败，已拒绝本次翻牌', 'error', 5);
       return;
@@ -1084,6 +1144,7 @@ export class FlipRuntime implements GameModeRuntime {
         if (!tipPlan) return;
         this.tips[seat] = w.tip;
         this.verifiers[seat] = new ChainVerifier(tipPlan.bytes);
+        this.peerTipGameIndex = gi;
         // 🔴 回发本机 chain-tip 促成双向补齐：抵御 flip-next / chain-tip 乱序或丢帧。
         //    对端收到相同 tip 时会在开头 return，不构成消息风暴。
         const self = this.mySeatOf();

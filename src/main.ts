@@ -2379,6 +2379,7 @@ function resetBoardForMatch(side: string, ms: MatchSession): void {
     net.historyBaseline = netReset.historyBaseline;
     net.halted = netReset.halted;
     flipRuntime!.resetLocalGame();
+    flipRuntime!.resyncNetChain();
     return;
   }
   gs = new GameState(undefined, plan.side);
@@ -2491,6 +2492,9 @@ function onNetIce(kind: 'connected' | 'failed', detail: string): void {
     const wasReady = net.ready;
     net.ready = true;
     net.disconnected = false;
+    // 🔴 数据通道打开后强制收敛陷棋哈希链：入房期早于 ICE 发出的 chain-tip 可能已丢失，
+    //    且「离线先切陷棋再建房」时 startNetChain 从未被触发 ⇒ 首次翻棋报「链节校验失败」（L3 回归根治）
+    flipRuntime?.resyncNetChain(true);
     // T-05：自动重连成功（或首次连通）→ 计数清零，下次断线重新给自救机会
     autoReconnectAttempts = 0;
     autoReconnectExhaustedNotified = false;
