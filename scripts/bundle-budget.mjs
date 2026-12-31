@@ -3,10 +3,10 @@
  *
  * 口径：gz 一律为 gzipSync(buf)（node zlib **默认级别 = level 6**，与 build.mjs 写 manifest 的压缩一致）后的字节数，
  * 来自 build.mjs 写入 assets-manifest.json 的 sizes。历史注释曾误写 level 9（G7，已订正）。
- * 预算按 2026-12-31 实测基线设置并留余量：
- *   首屏关键 JS gz ≈ 475KB（main.js 285 + three 静态 chunk 188）→ 预算 560KB；
- *   main.js 单文件 gz 预算 340KB；任意静态 chunk 单文件 gz 预算 210KB；
- *   懒加载 chunk 单文件 gz 预算 260KB（three.webgpu ≈ 184KB）；
+ * 预算按 2027-01-01 P4 方案 A（统一 three/webgpu 单引擎）实测基线设置并留余量：
+ *   首屏关键 JS gz ≈ 580KB（main.js 295.6 + 统一 three chunk 281.2 + 小 chunk）→ 预算 660KB；
+ *   main.js 单文件 gz 预算 340KB；任意静态 chunk 单文件 gz 预算 320KB（原 210KB：统一引擎把 core+webgpu 合为一块）；
+ *   懒加载 chunk 单文件 gz 预算 260KB（qrScan 等；three.webgpu 懒加载块在 P4-A 后已不存在）；
  *   SW 预缓存总量 gz 预算 700KB（不含 three.webgpu / qrScan / GLTFLoader / SkeletonUtils 懒加载块与 denoise-worker）；
  *   外壳 HTML+CSS（index.html + styles/main.css）gz 合计预算 40KB（P6：此前账本只算 JS）。
  *
@@ -14,9 +14,9 @@
  *    （check-sw-cache 行为断言与 check-bundle-budget 分类断言双向核对）。
  */
 export const BUDGETS = Object.freeze({
-  criticalGzipBytes: 560 * 1024,
+  criticalGzipBytes: 660 * 1024,
   mainGzipBytes: 340 * 1024,
-  chunkGzipBytes: 210 * 1024,
+  chunkGzipBytes: 320 * 1024,
   lazyChunkGzipBytes: 260 * 1024,
   precacheGzipBytes: 700 * 1024,
   htmlCssGzipBytes: 40 * 1024

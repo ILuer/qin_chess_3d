@@ -124,9 +124,11 @@ export function shadowRecoveryPolicy(): ShadowBackendAction {
   return 'disable-webgpu';
 }
 
-/** 唯一后端分支点：把「需要更新」分发到对应控制面。 */
-export function markShadowNeedsUpdatePolicy(backend: string): ShadowMarkTarget {
-  return backend === 'webgpu' ? 'per-light' : 'global-shadowmap';
+/** 唯一后端分支点：把「需要更新」分发到对应控制面。
+ *  P4 方案 A（统一 three/webgpu 单引擎）后，WebGL 也由 WebGPURenderer（WebGL2 backend）渲染，
+ *  renderer.shadowMap 只是配置对象（写 autoUpdate 静默无效），两后端一律走 per-light 控制面。 */
+export function markShadowNeedsUpdatePolicy(_backend: string): ShadowMarkTarget {
+  return 'per-light';
 }
 
 /** WebGPU 后端与已自愈会话永不重开投影（切档 / 重开 / 下一局 / 切玩法）。 */

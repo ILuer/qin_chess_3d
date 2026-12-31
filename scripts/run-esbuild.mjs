@@ -37,7 +37,8 @@ const esbuild = require(path.join(ROOT, 'node_modules', 'esbuild'));
 const threeVendorPlugin = {
   name: 'three-vendor',
   setup(build) {
-    build.onResolve({ filter: /^three$/ }, () => ({ path: path.join(VENDOR, 'three.module.js'), namespace: 'file' }));
+    // P4 方案 A：与 build.mjs 同源 —— three 也解析到 three.webgpu.js（单引擎，门禁与产物一致）
+    build.onResolve({ filter: /^three$/ }, () => ({ path: path.join(VENDOR, 'three.webgpu.js'), namespace: 'file' }));
     build.onResolve({ filter: /^three\/webgpu$/ }, () => ({ path: path.join(VENDOR, 'three.webgpu.js'), namespace: 'file' }));
     build.onResolve({ filter: /^three\/addons\// }, args => {
       const rel = args.path.slice('three/addons/'.length);

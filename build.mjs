@@ -72,11 +72,13 @@ const threeVendorPlugin = {
       const rel = args.path.slice('three/addons/'.length);
       return { path: path.join(VENDOR, 'addons', rel), namespace: 'file' };
     });
+    // P4 方案 A（统一 three/webgpu 单引擎）：three 与 three/webgpu 都解析到 three.webgpu.js，
+    // 全站（含 addons 的 import 'three'）共用同一份 WebGPU 构建 → 单引擎、无多实例、无动态 chunk。
     build.onResolve({ filter: /^three\/webgpu$/ }, () => {
       return { path: path.join(VENDOR, 'three.webgpu.js'), namespace: 'file' };
     });
     build.onResolve({ filter: /^three$/ }, () => {
-      return { path: path.join(VENDOR, 'three.module.js'), namespace: 'file' };
+      return { path: path.join(VENDOR, 'three.webgpu.js'), namespace: 'file' };
     });
   }
 };

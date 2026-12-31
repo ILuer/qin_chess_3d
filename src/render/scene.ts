@@ -191,38 +191,35 @@ function webgpuAllowedByDevice(): boolean {
 }
 
 /**
- * 创建渲染器：WebGPU 可用且设备档位允许 → await import('three/webgpu') 用 WebGPURenderer
- * （r185 双后端，标准材质/阴影/色调映射与本项目使用面完全兼容）；否则 WebGLRenderer（主 bundle 内联）。
- * WebGL 浏览器不下载 webgpu chunk（动态 import 按需加载）；移动端即使支持 WebGPU 也默认跳过该 chunk。
- * 例外：设备完全没有 WebGL（极少数仅 WebGPU 环境）时仍放行 WebGPU，避免两端都不可用。
+ * 创建渲染器（P4 方案 A：统一 three/webgpu 单引擎）。
+ * 全站只 import 一份 three.webgpu.js（含 core）：
+ *   - WebGPU 可用且设备允许 → WebGPURenderer（WebGPU backend）
+ *   - 否则                  → WebGPURenderer({ forceWebGL: true })（WebGL2 backend）
+ * backend 字符串仍区分 'webgpu' / 'webgl'（阴影策略、统计口径按它分流）。
  */
 async function createRenderer(): Promise<{ renderer: any, backend: string }> {
   const allowWebgpu = allowWebgpuForRenderer(webgpuAllowedByDevice(), probeWebGL().any);
-  if (allowWebgpu && await webgpuAvailable()) {
-    try {
-      const mod = await import('three/webgpu');
-      if (mod && mod.WebGPURenderer) {
-        const renderer = new mod.WebGPURenderer({ antialias: true, alpha: false, stencil: false });
-        if (typeof renderer.init === 'function') await renderer.init();
-        return { renderer, backend: 'webgpu' };
-      }
-    } catch (e) {
-      console.warn('[RENDER:scene] WebGPU 初始化失败，回退 WebGL', { message: (e as Error)?.message }, e);
+  const tryWebgpu = allowWebgpu && await webgpuAvailable();
+  const make = async (forceWebGL: boolean) => {
+    const renderer = new THREE.WebGPURenderer({
+      antialias: true, alpha: false, stencil: false, powerPreference: 'high-performance',
+      forceWebGL
+    } as any);
+    if (typeof renderer.init === 'function') await renderer.init();
+    const isGl = renderer.backend?.isWebGLBackend === true;
+    return { renderer, backend: isGl ? 'webgl' : 'webgpu' };
+  };
+  if (tryWebgpu) {
+    try { return await make(false); }
+    catch (e) {
+      console.warn('[RENDER:scene] WebGPU 初始化失败，回退 WebGL2 backend', { message: (e as Error)?.message }, e);
     }
   }
   try {
-    return {
-      renderer: new THREE.WebGLRenderer({
-        antialias: true,
-        alpha: false,
-        powerPreference: 'high-performance',
-        stencil: false
-      }),
-      backend: 'webgl'
-    };
+    return await make(true);
   } catch (e) {
     // 两个后端都失败：给 boot 的门限一个可诊断的错误，而不是让 THREE 抛模糊信息。
-    console.error('[RENDER:scene] WebGL 渲染器创建失败', { message: (e as Error)?.message }, e);
+    console.error('[RENDER:scene] WebGL2(WebGPURenderer) 渲染器创建失败', { message: (e as Error)?.message }, e);
     throw new Error(`WebGPU 与 WebGL 均无法初始化（${(e as Error)?.message || '未知原因'}）`);
   }
 }
@@ -312,12 +309,15 @@ export class SceneSystem {
     this._initial = { pixelRatio: initialPR, shadows: initialShadows, shadowSize };
     this.basePixelRatio = initialPR;   // 保留旧字段名（外部可能读取）
 
-    // —— 渲染器（L5：createSceneSystem 异步工厂注入；直接 new 时回退 WebGL）——
-    const renderer = opts.renderer || new THREE.WebGLRenderer({
+    // —— 渲染器（L5：createSceneSystem 异步工厂注入；直接 new 时回退 WebGL2 backend）——
+    // P4 方案 A：统一 WebGPURenderer（forceWebGL=true ⇒ WebGL2 backend）。注：直接 new 路径不 await init，
+    // 生产/测试的真实入口是 createSceneSystem（已 await init）；此回退仅服务诊断性直接构造。
+    const renderer = opts.renderer || new THREE.WebGPURenderer({
       antialias: true,
       alpha: false,
       powerPreference: 'high-performance',
-      stencil: false
+      stencil: false,
+      forceWebGL: true
     });
     renderer.setPixelRatio(initialPR);
     renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
@@ -455,8 +455,13 @@ export class SceneSystem {
         //    WebGL 仍保持完整阴影；保留 per-light 分支供策略与门禁校验。
         this._disableShadowProjection();
       } else if (action === 'freeze-webgl') {
-        this.renderer.shadowMap.autoUpdate = false;
-        this.renderer.shadowMap.needsUpdate = true;
+        // P4 方案 A：统一 three/webgpu 后 'webgl' 也是 WebGPURenderer（WebGL2 backend），
+        // renderer.shadowMap 只是配置对象（写 autoUpdate 无效）→ 与 WebGPU 同走 per-light 控制面。
+        const lights = this._shadowCastingLights();
+        for (let i = 0; i < lights.length; i++) {
+          lights[i].shadow.autoUpdate = false;
+          lights[i].shadow.needsUpdate = true;
+        }
       }
     } catch (e) {
       // 老版本/异常构造器：降级为旧行为，不影响主循环

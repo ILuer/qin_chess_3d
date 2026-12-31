@@ -244,8 +244,10 @@ async function main() {
       });
     }
     const gl = states[0], gpu = states[1];
-    ok('D7a WebGL 写 renderer.shadowMap.needsUpdate',
-       gl.gl.need === true && gl.gl.auto === false, JSON.stringify(gl.gl));
+    // P4 方案 A：统一 three/webgpu 后 'webgl' 也是 WebGPURenderer(WebGL2 backend) →
+    // 两后端都走 per-light 控制面，均不得写 renderer.shadowMap.autoUpdate/needsUpdate（对 WebGPURenderer 无效）
+    ok('D7a WebGL(WebGL2 backend) 同走 per-light shadow.needsUpdate（不写 renderer 全局）',
+       gl.gpu === true && gl.gl.need !== true, 'perLight=' + gl.gpu + ' rendererNeed=' + gl.gl.need);
     ok('D7b WebGPU 写 per-light shadow.needsUpdate（不碰 renderer 全局）',
        gpu.gpu === true && gpu.gl.need === false, `perLight=${gpu.gpu} rendererNeed=${gpu.gl.need}`);
     ok('D7c 双后端策略计数/ caster 判定一致',
@@ -297,12 +299,13 @@ async function main() {
        b.action === 'skip-no-casters' && b.nextIdleTimer === 0,
        `dirty→${a.action} idle→${b.action}`);
   }
-  ok('S7 后端分支保留（WebGPU per-light / WebGL 全局）',
+  ok('S7 后端分支保留（P4-A 统一引擎后两后端均 per-light；WebGPU 阴影仍禁）',
      P.initShadowAutoUpdatePolicy('webgpu', true) === 'disable-webgpu' &&
      P.initShadowAutoUpdatePolicy('webgl', true) === 'freeze-webgl' &&
      P.initShadowAutoUpdatePolicy('webgl', false) === 'keep-default' &&
      P.markShadowNeedsUpdatePolicy('webgpu') === 'per-light' &&
-     P.markShadowNeedsUpdatePolicy('webgl') === 'global-shadowmap' &&
+     // P4 方案 A：WebGL 也由 WebGPURenderer(WebGL2 backend) 渲染 → 两后端同走 per-light 控制面
+     P.markShadowNeedsUpdatePolicy('webgl') === 'per-light' &&
      P.shouldAllowShadowEnable(true, 'webgpu', false) === false &&
      P.shouldAllowShadowEnable(true, 'webgl', true) === false &&
      P.shouldAllowShadowEnable(true, 'webgl', false) === true &&
