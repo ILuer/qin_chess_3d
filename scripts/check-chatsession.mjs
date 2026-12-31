@@ -544,4 +544,46 @@ ok('C7: 真实握手双方 SAS 仍一致（两侧用同一身份绑定派生）'
   assert.equal(host.sasCode, guest.sasCode);
 });
 
+ok('C7: hello 带一次性 nonce、kem 回显该 nonce；重放/串接的旧 kem 被发起方拒绝', () => {
+  const host = make({ role: 'host', identity: idHost, initiator: true });
+  const guest = make({ role: 'guest', identity: idGuest, initiator: false });
+  const hHello = host.start().wires[0];
+  const n1 = decodeChatWire(hHello).n;
+  assert.equal(typeof n1, 'string', 'C7：hello 必须携带握手 nonce');
+  assert.ok(n1.length >= 8, 'nonce 长度下限');
+  const gOut = guest.onWire(hHello);
+  const gHello = gOut.wires.find(w => decodeChatWire(w).t === 'hello');
+  const gKem = gOut.wires.find(w => decodeChatWire(w).t === 'kem');
+  assert.equal(decodeChatWire(gKem).n, n1, 'C7：kem 必须原样回显 hello 的 nonce');
+  host.onWire(gHello);
+  const done = host.onWire(gKem);
+  assert.equal(host.isReady && guest.isReady, true, 'nonce 匹配时握手应成功');
+  assert.ok(done.events.some(e => e.kind === 'ready'), '发起方应收到 ready 事件');
+  // 新发起方（不同 nonce）收到旧 kem：必须拒绝且不就绪
+  const host2 = make({ role: 'host', identity: idHost, initiator: true });
+  const guest2 = make({ role: 'guest', identity: idGuest, initiator: false });
+  const h2Hello = host2.start().wires[0];
+  const n2 = decodeChatWire(h2Hello).n;
+  assert.notEqual(n2, n1, 'C7：每次握手 nonce 必须不同');
+  const g2Out = guest2.onWire(h2Hello);
+  const g2Hello = g2Out.wires.find(w => decodeChatWire(w).t === 'hello');
+  host2.onWire(g2Hello);
+  const replay = host2.onWire(gKem); // 旧 kem（n=n1）投给新握手（n=n2）
+  assert.equal(host2.isReady, false, 'C7：重放旧 kem 不得就绪');
+  assert.ok(replay.events.some(e => /nonce|不匹配/.test(e.text)), 'C7：nonce 不匹配须给出提示');
+});
+ok('C7: decodeChatWire 校验 nonce 字段格式并拒收未知字段/超长 nonce', () => {
+  const mkHello = (n) => JSON.stringify({ v: 1, t: 'hello', from: 'host', uid: 'a'.repeat(32), nick: '房主', sp: 'AAAA', kp: 'AAAA', sig: 'AAAA', ...(n === undefined ? {} : { n }) });
+  assert.ok(decodeChatWire(mkHello('abcdefgh')), '合法 nonce（>=8 字符）可解码');
+  assert.equal(decodeChatWire(mkHello('short')), null, '过短 nonce 拒收');
+  assert.equal(decodeChatWire(mkHello('A'.repeat(65))), null, '过长 nonce 拒收');
+  assert.equal(decodeChatWire(mkHello('bad+char!')), null, '非 base64url 字符拒收');
+  const extra = JSON.stringify({ v: 1, t: 'hello', from: 'host', uid: 'a'.repeat(32), nick: '房主', sp: 'AAAA', kp: 'AAAA', sig: 'AAAA', zzz: 1 });
+  assert.equal(decodeChatWire(extra), null, 'hello 夹带未知字段必须拒收');
+  const kemOk = JSON.stringify({ v: 1, t: 'kem', from: 'guest', ct: 'AQID', n: 'abcdefgh' });
+  assert.equal(decodeChatWire(kemOk).n, 'abcdefgh', 'kem 可带 nonce');
+  const relayWithN = JSON.stringify({ v: 1, t: 'relay', from: 'spectator', ct: 'AQID', n: 'abcdefgh' });
+  assert.equal(decodeChatWire(relayWithN), null, 'relay 不得夹带 nonce 字段');
+});
+
 console.log(`\nCHATSESSION: ${pass} passed`);

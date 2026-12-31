@@ -70,6 +70,10 @@ export class ChatSession {
    */
   private cachedHello: string | null = null;
   private cachedKem: string | null = null;
+  /** C7：本次握手的一次性 nonce（发起方随 hello 发出并校验 kem 回显） */
+  private helloNonce: string | null = null;
+  /** C7：对端 hello 带来的 nonce（被动方在 kem 中回显） */
+  private peerHelloNonce: string | null = null;
   /** R-06：入站消息令牌桶（仅对 chat/voice/relay 计数；握手帧不挤占） */
   private readonly inboundLimiter: InboundRateLimiter = createInboundRateLimiter(5, 5);
   private lastRateNoticeAt = 0;
@@ -299,11 +303,18 @@ export class ChatSession {
 
   private helloWire(): ChatWire {
     const id = this.opt.identity!;
+    // C7：每次握手生成一次性 nonce（随 hello 发出，由对方 kem 回显；发起方据此拒绝重放/串接的旧 kem）
+    if (!this.helloNonce) {
+      const b = new Uint8Array(16);
+      (globalThis.crypto as Crypto).getRandomValues(b);
+      this.helloNonce = bytesToBase64Url(b);
+    }
     const payload = utf8Encode(`${id.uid}|${bytesToBase64Url(id.signPk)}|${bytesToBase64Url(id.kemPk)}`);
     const sig = signMessage(id, payload);
     return {
       v: 1, t: 'hello', from: this.opt.role, uid: id.uid, nick: this.opt.nick,
-      sp: bytesToBase64Url(id.signPk), kp: bytesToBase64Url(id.kemPk), sig: bytesToBase64Url(sig)
+      sp: bytesToBase64Url(id.signPk), kp: bytesToBase64Url(id.kemPk), sig: bytesToBase64Url(sig),
+      n: this.helloNonce
     };
   }
 
@@ -320,6 +331,8 @@ export class ChatSession {
         return out;
       }
       this.peer = { uid: w.uid, nick: w.nick, signPk: sp, kemPk: kp };
+      // C7：记下发起方 hello 的 nonce，本端 kem 原样回显（绑定「kem 应答的是这次握手」）
+      this.peerHelloNonce = w.n ?? null;
     } catch (e) {
       out.events.push({ kind: 'notice', text: '对方身份数据非法，已拒绝' });
       return out;
@@ -361,7 +374,10 @@ export class ChatSession {
       const est = establishSession(this.peer.kemPk, binding);
       this.sessionKey = est.sessionKey;
       this.sas = est.sas;
-      this.cachedKem = encodeChatWire({ v: 1, t: 'kem', from: this.opt.role, ct: bytesToBase64Url(est.kemCt) });
+      this.cachedKem = encodeChatWire({
+        v: 1, t: 'kem', from: this.opt.role, ct: bytesToBase64Url(est.kemCt),
+        ...(this.peerHelloNonce ? { n: this.peerHelloNonce } : {})
+      });
       this.state = 'ready';
       const trusted = this.isVerified;
       out.events.push({
@@ -380,6 +396,11 @@ export class ChatSession {
     }
     // 发起方在 await-kem 收到封装帧 → 解封装得同一共享密钥；被动方已就绪，忽略。
     if (this.state !== 'await-kem') return out;
+    // C7：kem 必须回显本次 hello 的 nonce（拒绝旧握手重放/串接的 kem；本端发起必带 nonce）
+    if (this.helloNonce && w.n !== this.helloNonce) {
+      out.events.push({ kind: 'notice', text: '会话密钥帧与本次握手不匹配（nonce 校验失败），已忽略' });
+      return out;
+    }
     try {
       const binding = sasBindingDigest([
         { uid: this.opt.identity.uid, signPk: this.opt.identity.signPk },

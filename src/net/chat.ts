@@ -32,8 +32,9 @@ export const CHAT_BLOCKLIST: ReadonlyArray<string> = ['广告', '赌博', '外�
 
 /** 线上帧（全部 base64url 携带二进制；文本已加密，ct 为密文）。 */
 export type ChatWire =
-  | { v: number; t: 'hello'; from: Role; uid: string; nick: string; sp: string; kp: string; sig: string }
-  | { v: number; t: 'kem'; from: Role; ct: string }
+  /** C7：hello 可带握手 nonce `n`（发起方生成）；kem 原样回显该 nonce，发起方据此拒绝重放的旧 kem */
+  | { v: number; t: 'hello'; from: Role; uid: string; nick: string; sp: string; kp: string; sig: string; n?: string }
+  | { v: number; t: 'kem'; from: Role; ct: string; n?: string }
   | { v: number; t: 'relay'; from: Role; ct: string }
   | { v: number; t: 'chat'; from: Role; uid: string; nick: string; seq: number; gameIndex: number; ts: number; ct: string }
   /** 语音消息：ct 是二进制 μ-law 8kHz 字节的 AES-GCM 密文（base64url）；durMs 为时长。 */
@@ -81,22 +82,41 @@ function normalizeChatWire(raw: unknown): ChatWire | null {
   if (!raw || typeof raw !== 'object') return null;
   const o = raw as Record<string, unknown>;
   if (Number(o.v) !== CHAT_VERSION || !isRole(o.from)) return null;
+  /** 键集合校验：必须字段齐全且不得夹带未知字段（可选字段白名单由调用方给出） */
+  const keysWithin = (obj: Record<string, unknown>, required: readonly string[], optional: readonly string[] = []): boolean => {
+    const keys = Object.keys(obj);
+    for (const k of required) if (!Object.prototype.hasOwnProperty.call(obj, k)) return false;
+    const allowed = new Set([...required, ...optional]);
+    return keys.every((k) => allowed.has(k));
+  };
   // base64url 严格性由 base64UrlToBytes 验证；这里先做字符集合法性预检。
   const b64ok = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]+$/.test(v);
   const uidOk = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{32}$/.test(v);
   switch (o.t) {
-    case 'hello':
+    case 'hello': {
+      // C7：hello 可选带握手 nonce n（base64url 8–64 字符）；键集合须恰为已知字段（防夹带未知字段）
+      if (!keysWithin(o, ['v', 't', 'from', 'uid', 'nick', 'sp', 'kp', 'sig'], ['n'])) return null;
       if (!uidOk(o.uid) || typeof o.nick !== 'string' || !b64ok(o.sp) || !b64ok(o.kp) || !b64ok(o.sig)) return null;
       if (o.nick.length > 40) return null;
+      if (o.n !== undefined && (typeof o.n !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(o.n))) return null;
       // C5：身份字段定长上限（超长 sp/kp/sig 在验签前就拒收，不再让超长帧进入 ML-DSA 验签）
       if (o.sp.length > CHAT_MAX_HELLO_SP_LEN || o.kp.length > CHAT_MAX_HELLO_KP_LEN
         || o.sig.length > CHAT_MAX_HELLO_SIG_LEN) return null;
-      return { v: CHAT_VERSION, t: 'hello', from: o.from, uid: o.uid, nick: o.nick, sp: o.sp, kp: o.kp, sig: o.sig };
-    case 'kem':
-    case 'relay':
-      // R-06：base64url 定长有界（ML-KEM 密文/文本密文均远小于 4KB）
+      return { v: CHAT_VERSION, t: 'hello', from: o.from, uid: o.uid, nick: o.nick, sp: o.sp, kp: o.kp, sig: o.sig,
+        ...(o.n !== undefined ? { n: o.n as string } : {}) };
+    }
+    case 'kem': {
+      // R-06：base64url 定长有界；C7：kem 可回显 nonce n（发起方校验）
+      if (!keysWithin(o, ['v', 't', 'from', 'ct'], ['n'])) return null;
       if (!b64ok(o.ct) || o.ct.length > CHAT_MAX_CT_LEN) return null;
-      return { v: CHAT_VERSION, t: o.t, from: o.from, ct: o.ct };
+      if (o.n !== undefined && (typeof o.n !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(o.n))) return null;
+      return { v: CHAT_VERSION, t: 'kem', from: o.from, ct: o.ct, ...(o.n !== undefined ? { n: o.n as string } : {}) };
+    }
+    case 'relay': {
+      if (!keysWithin(o, ['v', 't', 'from', 'ct'])) return null;
+      if (!b64ok(o.ct) || o.ct.length > CHAT_MAX_CT_LEN) return null;
+      return { v: CHAT_VERSION, t: 'relay', from: o.from, ct: o.ct };
+    }
     case 'chat':
       if (!uidOk(o.uid) || typeof o.nick !== 'string' || o.nick.length > 40) return null;
       if (!Number.isInteger(o.seq) || (o.seq as number) < 0) return null;

@@ -72,5 +72,7 @@ export const GATES = [
   // ── 深度分析二轮 C1/C2/C3（N3/N2/N5）：陷棋跨回合 flip-intent / 悔棋超时 / 链尖 force 重发 ──
   { file: 'check-flip-cheat.mjs', how: 'esbuild', groups: ['flip', 'net'] },
   // ── 北极星 ② 第一步（A6）：ImRuntime 隔离 + 会话工厂 + canSpeak 注入 + outbox ──
-  { file: 'check-imruntime.mjs', how: 'esbuild', groups: ['im', 'meta'] }
+  { file: 'check-imruntime.mjs', how: 'esbuild', groups: ['im', 'meta'] },
+  // ── G6 局部：真实双 FlipRuntime 经假传输对打的双端时序剧本（链尖握手/翻牌收敛/越权/换链/resync）──
+  { file: 'check-dual-timing.mjs', how: 'esbuild', groups: ['flip', 'net'] }
 ];

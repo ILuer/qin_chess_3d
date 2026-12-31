@@ -6,9 +6,22 @@
  * 每条判据配「同消息不同条件必须被接受」的对照（证明拒绝确实来自目标判据，而非无关原因恒拒）。
  */
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { FlipRuntime, FLIP_UNDO_REPLY_TIMEOUT_MS } from '../src/flipRuntime.ts';
 import { planFlipIntentGate, planChainRevealGate } from '../src/core/flip/wiringPolicy.ts';
 import { encodeFlipWire, decodeFlipWire } from '../src/net/flipWire.ts';
+
+const _here = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = [path.resolve(_here, '..'), process.cwd()].find(d => fs.existsSync(path.join(d, 'src', 'main.ts'))) ?? process.cwd();
+const _read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8').replace(/\r\n/g, '\n');
+/** A4 静态判据：运行时源码（去注释后）不得直连 document/window，DOM 只能走注入端口 */
+function assertNoDirectDom(src) {
+  const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  assert.equal(/\bdocument\s*\./.test(code), false, 'A4：flipRuntime 不得直连 document（须经 resolveFlipDom 端口）');
+  assert.equal(/\bwindow\s*\./.test(code), false, 'A4：flipRuntime 不得直连 window');
+}
 
 let pos = 0, neg = 0;
 function ok(name, fn) {
@@ -239,6 +252,37 @@ ok('N5/C3：resyncNetChain(true) 真正重发 chain-tip；非 force 仍幂等', 
     rt.resyncNetChain(true);
     assert.equal(tips(), 2, 'N5 force 重发必须真正发出第二次 chain-tip');
   });
+});
+
+// ── 6) A4：flipRuntime 零直连 DOM（DOM 收敛到 ui/flipDomView + hooks.getFlipDom 注入） ──
+ok('A4：flipRuntime 零直连 document/window，DOM 统一经 resolveFlipDom 端口', () => {
+  const rt = _read('src/flipRuntime.ts');
+  assertNoDirectDom(rt);
+  assert.match(rt, /resolveFlipDom\(this\.hooks\.getFlipDom\)/, 'DOM 须经 resolveFlipDom(hooks.getFlipDom) 解析');
+  const view = _read('src/ui/flipDomView.ts');
+  assert.match(view, /export const browserFlipDom/, 'ui/flipDomView 须提供浏览器缺省实现');
+  assert.match(view, /export function resolveFlipDom/, 'ui/flipDomView 须提供注入优先解析函数');
+  // 行为：注入假 DOM 端口后，enterFlipState/updateHud 写入的是注入元素（不依赖全局 document 桩）
+  const fake = {
+    btnMode: { textContent: '', hidden: false }, flipStatus: { textContent: '', hidden: false },
+    remainRow: { hidden: false }, turnLabel: { textContent: '' }, turnMeta: { textContent: '' }
+  };
+  const dom = {
+    getBtnMode: () => fake.btnMode, getFlipStatus: () => fake.flipStatus, getRemainRow: () => fake.remainRow,
+    getTurnLabel: () => fake.turnLabel, getTurnMeta: () => fake.turnMeta
+  };
+  withRuntime(({ rt: r }) => {
+    r.enterFlipState();
+    assert.match(fake.flipStatus.textContent, /陷棋/, 'updateHud 须把状态写进注入的 flipStatus');
+    assert.match(fake.turnLabel.textContent, /行动/, 'updateHud 须把回合写进注入的 turnLabel');
+    r.setRequestedMode('flip', false);
+    assert.match(fake.btnMode.textContent, /玩法：陷棋/, 'setRequestedMode 须更新注入的 btnMode');
+  }, { hookOverrides: { getFlipDom: () => dom } });
+});
+okNeg('A4 负样本（注入）：flipRuntime 源码出现 document.querySelector 必须被静态判据拒绝', () => {
+  const bad = _read('src/flipRuntime.ts') + "\nconst el = document.querySelector('#hud .turn-label');\n";
+  assert.throws(() => assertNoDirectDom(bad), /不得直连 document/);
+  assert.throws(() => assertNoDirectDom("const w = window.location.search;"), /不得直连 window/);
 });
 
 console.log(`\n[flip-cheat] PASS pos=${pos} neg=${neg}`);

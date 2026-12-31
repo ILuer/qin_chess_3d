@@ -6,6 +6,7 @@
  * 象棋棋盘恢复」成为可对工厂实例直接验证的行为契约。
  */
 import { restoreXiangqiBoard, isXiangqiBoardInitial, type XiangqiBoardRestoreDeps } from './xiangqiBoardRestore.ts';
+import type { FlipDomPort } from './flipDomPort.ts';
 
 export interface FlipRuntimeShellDeps {
   FILES: number;
@@ -50,6 +51,8 @@ export interface FlipRuntimeShellDeps {
   getCurrentLodFar(): any;
   setCurrentLodFar(v: any): void;
   createGameState(firstSide: string): any;
+  /** A4：陷棋 DOM 端口（可选注入；缺省由 flipRuntime 回退 ui/flipDomView 浏览器实现） */
+  getFlipDom?(): FlipDomPort | null | undefined;
 }
 
 /** 座位判定：只认 modeRole（host/guest），不把阵营色 r/b 当座位 */
@@ -160,6 +163,8 @@ export function createFlipRuntimeHooks(shell: FlipRuntimeShellDeps) {
     getAiEnabled: shell.getAiEnabled,
     getDifficulty: shell.getDifficulty,
     getHumanSide: shell.getHumanSide,
+    // A4：DOM 端口透传（宿主可选注入；缺省由 flipRuntime 回退 ui/flipDomView）
+    ...(shell.getFlipDom ? { getFlipDom: shell.getFlipDom } : {}),
     sendPeer: shell.sendPeer,
     fanoutSpectators: shell.fanoutSpectators,
     resetSharedStage: shell.resetSharedStage,

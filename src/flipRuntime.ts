@@ -49,6 +49,8 @@ import { undoConsensusFor } from './core/undoConsensus.ts';
 import { DEFAULT_MODE_ID, normalizeMode, type GameModeId } from './core/defaultMode.ts';
 // 阶段 2d / T-47：联机玩法协商浮层 DOM 归位 ui 层
 import { createConsentDialog, type ConsentDialog } from './ui/consentDialog.ts';
+import { resolveFlipDom } from './ui/flipDomView.ts';
+import type { FlipDomPort } from './core/flip/flipDomPort.ts';
 // A2-2 / D2=A：转场期间「按 Space 或点击跳过」轻量提示与监听
 import { attachTransitionSkip } from './ui/transitionSkip.ts';
 // 阶段 2d / T-48：统一玩法运行时 5 端口契约
@@ -73,7 +75,10 @@ import { planChainTipLock, planStartNetChainVerifiers, planFlipIntentGate, planC
 import { planChainLifecycle, planChainVerifyFailure } from './core/flip/chainLifecyclePolicy.ts';
 
 // 阶段 2d / T-48：27 hook 按职责收为 5 端口（结构兼容，调用点零改动）
-export interface FlipRuntimeHooks extends StagePort, CombatPort, NetPort, AiPort, UiPort {}
+export interface FlipRuntimeHooks extends StagePort, CombatPort, NetPort, AiPort, UiPort {
+  /** A4：陷棋 DOM 端口（可注入；缺省回退 ui/flipDomView 的浏览器实现，运行时不再直连 document） */
+  getFlipDom?(): FlipDomPort | null | undefined;
+}
 
 type Snapshot = { board: FlipBoard; captured: FlipPiece[]; sideToMove: FlipSide; actions: FlipAction[] };
 type FlipEndReason = { winner: FlipSide; loser: FlipSide; by: 'rout' | 'resign' };
@@ -210,9 +215,13 @@ export class FlipRuntime implements GameModeRuntime {
   // UI（textContent 渲染纪律，不改默认首屏结构）
   // -------------------------------------------------------------------------
 
+  /** A4：DOM 统一经端口取（hooks.getFlipDom 注入优先，缺省 ui/flipDomView 浏览器实现） */
+  private dom(): FlipDomPort { return resolveFlipDom(this.hooks.getFlipDom); }
+
   private initUI(): void {
-    this.btnMode = document.getElementById('btn-mode');
-    this.flipStatus = document.getElementById('flip-status');
+    const dom = this.dom();
+    this.btnMode = dom.getBtnMode() as any;
+    this.flipStatus = dom.getFlipStatus() as any;
     // 🔴 玩法按钮由全局菜单统一接线（modeRegistry.active().requestModeSwitch()），
     //    本模块只提供 requestModeSwitch()，不再自行抢绑 DOM 事件。
     this.consentDialog.init();
@@ -484,7 +493,7 @@ export class FlipRuntime implements GameModeRuntime {
       this.requestedMode = target;
       if (this.btnMode) this.btnMode.textContent = wantFlip ? '玩法：陷棋' : '玩法：象棋';
       if (this.flipStatus) this.flipStatus.hidden = !wantFlip;
-      const remainRow = document.getElementById('flip-remain-row');
+      const remainRow = this.dom().getRemainRow();
       if (remainRow) remainRow.hidden = !wantFlip;
       swapAtMidpoint(holder.children.slice(), true, false);
       finishTransition();
@@ -500,7 +509,7 @@ export class FlipRuntime implements GameModeRuntime {
     this.requestedMode = target;
     if (this.btnMode) this.btnMode.textContent = wantFlip ? '玩法：陷棋' : '玩法：象棋';
     if (this.flipStatus) this.flipStatus.hidden = !wantFlip;
-    const remainRow2 = document.getElementById('flip-remain-row');
+    const remainRow2 = this.dom().getRemainRow();
     if (remainRow2) remainRow2.hidden = !wantFlip;
 
     // 阶段②：象棋→陷棋 = 四周机械折叠收缩到陷棋台面尺寸；逆向 = 外翼机械展开回象棋台面
@@ -1676,8 +1685,9 @@ export class FlipRuntime implements GameModeRuntime {
   private updateHud(): void {
     if (!this.state) return;
     const hud = this.hooks.getHud();
-    const turnLabel = document.querySelector('#hud .turn-label');
-    const turnMeta = document.querySelector('#hud .turn-meta');
+    const dom = this.dom();
+    const turnLabel = dom.getTurnLabel();
+    const turnMeta = dom.getTurnMeta();
     if (turnLabel) turnLabel.textContent = `${sideName(this.state.sideToMove)}行动`;
     if (turnMeta) turnMeta.textContent = `第 ${Math.floor(this.state.actions.length / 2) + 1} 手`;
     const view = projectPublicView(this.state);
