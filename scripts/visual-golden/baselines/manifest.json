@@ -1,0 +1,36 @@
+{
+  "note": "视觉 golden 基线：同 GPU/驱动/视口下逐次可比；换环境需 --update 重建",
+  "viewport": {
+    "width": 1280,
+    "height": 720
+  },
+  "downscale": 2,
+  "thresholds": {
+    "meanAbs": 0.5,
+    "pctOver24": 0.05,
+    "blockMean": 2.5
+  },
+  "gpu": "nvidia/lovelace",
+  "base": "https://dev.chess.game.iluer.com/?webgpu=1&debug",
+  "updatedAt": "2026-12-31T22:28:03.250Z",
+  "shots": [
+    {
+      "name": "01-xiangqi-initial",
+      "status": "baseline-written",
+      "size": "1280x720 -> 640x360",
+      "bytes": 182314
+    },
+    {
+      "name": "02-xiangqi-move",
+      "status": "baseline-written",
+      "size": "1280x720 -> 640x360",
+      "bytes": 183077
+    },
+    {
+      "name": "03-flip-mode",
+      "status": "baseline-written",
+      "size": "1280x720 -> 640x360",
+      "bytes": 119406
+    }
+  ]
+}

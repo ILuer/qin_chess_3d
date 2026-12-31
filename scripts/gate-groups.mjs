@@ -78,5 +78,7 @@ export const GATES = [
   // ── S5/S6：sec v3 局级 epoch/轮换/保险箱 + 握手帧 ML-DSA-65 签名 ──
   { file: 'check-signal-v3.mjs', how: 'esbuild', groups: ['net', 'meta'] },
   // ── G6 剩余（逻辑部分）：象棋双端时序剧本（走子收敛/座位门禁/悔棋共识/轮红/观战同步）──
-  { file: 'check-dual-xiangqi.mjs', how: 'esbuild', groups: ['net', 'meta'] }
+  { file: 'check-dual-xiangqi.mjs', how: 'esbuild', groups: ['net', 'meta'] },
+  // ── G6 剩余（视觉 golden）：视觉基线工具纯逻辑门禁（PNG 往返/降采样/比对阈值/基线清单）──
+  { file: 'check-visual-golden.mjs', how: 'direct', groups: ['meta'] }
 ];
