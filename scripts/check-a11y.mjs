@@ -24,8 +24,9 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
 const real = {
-  html: read('index.html'),
-  css: read('styles/main.css'),
+  // 首屏样式已外置 styles/critical.css（零 unsafe-inline 收敛）
+  html: read('index.html') + '\n' + read('styles/critical.css'),
+  css: read('styles/critical.css') + '\n' + read('styles/main.css'),
   a11y: read('src/ui/a11y.ts'),
   motion: read('src/render/motionPrefs.ts'),
   effects: read('src/render/effects.ts'),
@@ -447,11 +448,11 @@ ok('T-51 注入负样本 3 · 折叠诊断 / 等待反馈撤掉必须被拒', ()
   assert.ok(evaluateT51({ ...t51, main: t51.main.replace('hud.showUndoWait({', 'void ({') }).some(x => x.includes('⑦')));
 });
 ok('T-51 注入负样本 4 · 协商 88/89 或 pointer-events:auto 被破坏必须被拒', () => {
-  assert.ok(evaluateT51({ ...t51, css: t51.css.replace('--z-negotiate-panel: 89;', '--z-negotiate-panel: 50;') }).some(x => x.includes('⑧')));
+  assert.ok(evaluateT51({ ...t51, css: t51.css.replaceAll('--z-negotiate-panel: 89;', '--z-negotiate-panel: 50;') }).some(x => x.includes('⑧')));
   assert.ok(evaluateT51({ ...t51, html: t51.html.replace('.mode-negotiate.is-visible { display: flex; pointer-events: auto; }', '.mode-negotiate.is-visible { display: flex; pointer-events: none; }') }).some(x => x.includes('⑧')));
 });
 ok('T-51 注入负样本 5 · touch token 撤掉或散点 z-index 回归必须被拒', () => {
-  assert.ok(evaluateT51({ ...t51, css: t51.css.replace('--touch-min: 44px;', '--touch-min: 20px;') }).some(x => x.includes('⑧')));
+  assert.ok(evaluateT51({ ...t51, css: t51.css.replaceAll('--touch-min: 44px;', '--touch-min: 20px;') }).some(x => x.includes('⑧')));
   assert.ok(evaluateT51({ ...t51, css: t51.css.replace('z-index: var(--z-toast);', 'z-index: 120;') }).some(x => x.includes('⑧')));
 });
 ok('T-51 注入负样本 6 · 协商浮层不倒计时/不取消必须被行为判据拒绝', () => {

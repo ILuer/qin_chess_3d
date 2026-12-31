@@ -91,7 +91,8 @@ const BATCH = read('src', 'render', 'flipSiloBatch.ts');
 const FLIP_ANIM = read('src', 'render', 'boardFlip.ts');
 const MOVE_ACTION = read('src', 'render', 'combat', 'MoveAction.ts');
 const CAPTURE_ACTION = read('src', 'render', 'combat', 'CaptureAction.ts');
-const HTML = read('index.html');
+// 首屏样式已外置 styles/critical.css（零 unsafe-inline 收敛）；门禁 CSS 断言同时覆盖外置样式
+const HTML = read('index.html') + '\n' + read('styles/critical.css') + '\n' + read('styles/main.css');
 const AI = read('src', 'ai', 'flipEngine.ts');
 
 let pos = 0, neg = 0;

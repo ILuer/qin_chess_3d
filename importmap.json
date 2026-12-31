@@ -1,0 +1,7 @@
+{
+    "imports": {
+      "three": "./vendor/three-r185/three.module.js",
+      "three/webgpu": "./vendor/three-r185/three.webgpu.js",
+      "three/addons/": "./vendor/three-r185/addons/"
+    }
+  }

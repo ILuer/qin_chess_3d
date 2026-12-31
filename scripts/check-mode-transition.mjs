@@ -39,7 +39,8 @@ const SRC = {
   stage: read('src/render/stageReset.ts'),
   skipUi: read('src/ui/transitionSkip.ts'),
   skipPolicy: read('src/core/flip/transitionSkipPolicy.ts'),
-  html: read('index.html')
+  // 首屏样式已外置 styles/critical.css（零 unsafe-inline 收敛）；CSS 断言同时覆盖外置样式
+  html: read('index.html') + '\n' + read('styles/critical.css') + '\n' + read('styles/main.css')
 };
 
 let pos = 0, neg = 0, fail = 0;

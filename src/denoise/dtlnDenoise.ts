@@ -13,6 +13,7 @@ import {
   DENOISE_SAMPLE_RATE, DTLN_BLOCK_LEN, DTLN_BLOCK_SHIFT, DTLN_BINS, DTLN_STATE_DIMS,
   type DenoiseBackend, type SpeechDenoiseProvider
 } from './denoisePort.ts';
+import { compensateSpeechLevel } from './speechLevelCompensator.ts';
 
 export interface OrtTensorLike {
   data: Float32Array;
@@ -202,7 +203,8 @@ export async function createDtlnProvider(
       const v = Math.max(-1, Math.min(1, collected[start + i] ?? 0));
       out[i] = v < 0 ? Math.round(v * 32768) : Math.round(v * 32767);
     }
-    return out;
+    // 有界语音帧电平补偿：只把被 DTLN 压低的说话帧补回原响度，停顿噪声帧不放大
+    return compensateSpeechLevel(pcm, out);
   }
 
   function reset(): void {

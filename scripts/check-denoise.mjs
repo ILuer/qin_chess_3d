@@ -292,16 +292,82 @@ function assertOrtCsp(headers = read('_headers')) {
   assert.doesNotMatch(csp, /'unsafe-eval'/, '不得放行裸 unsafe-eval（允许 eval/new Function）');
   assert.match(csp, /script-src[^;]*'wasm-unsafe-eval'/,
     '须放行 CSP3 wasm-unsafe-eval：仅允许 WASM 编译，GPU 优先死线不动且不放行 JS 动态执行');
+  assert.doesNotMatch(csp, /'unsafe-inline'/, '不得放行 unsafe-inline（防 inline script / on*= / style 属性注入）');
 }
 
-await ok('CSP 可控 unsafe：仅放行 wasm-unsafe-eval，禁止裸 unsafe-eval 与多头交集', () => assertOrtCsp());
+function assertNoInlineSources(html = read('index.html')) {
+  assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>/i, '不得残留 inline <script>（importmap 须外置）');
+  assert.doesNotMatch(html, /<style[\s>]/i, '不得残留 inline <style>（首屏样式须外置）');
+  assert.doesNotMatch(html, /\sstyle\s*=/i, '不得残留 HTML style 属性');
+  assert.doesNotMatch(html, /\son[a-z]+\s*=/i, '不得残留 on*= 事件属性');
+  assert.ok(fs.existsSync(path.join(ROOT, 'importmap.json')), 'importmap.json 须存在');
+  assert.ok(fs.existsSync(path.join(ROOT, 'styles/critical.css')), 'styles/critical.css 须存在');
+}
+
+await ok('CSP 可控 unsafe：仅放行 wasm-unsafe-eval，禁止裸 unsafe-eval / unsafe-inline / 多头交集', () => assertOrtCsp());
+await ok('零内联来源：importmap 与首屏 CSS 已外置，无 inline script/style/on*= 事件属性', () => assertNoInlineSources());
+okNeg('neg: 回退 inline <script> 或 style 属性必须被拒', () => {
+  assert.throws(() => assertNoInlineSources(read('index.html') + '\n<script>alert(1)</script>'), /inline <script>/);
+  assert.throws(() => assertNoInlineSources(read('index.html').replace('<body>', '<body style="color:red">')), /style 属性/);
+});
 okNeg('neg: 放宽为裸 unsafe-eval 必须被拒', () => {
-  const bad = read('_headers').replace("'unsafe-inline' 'wasm-unsafe-eval'", "'unsafe-inline' 'unsafe-eval'");
+  const bad = read('_headers').replace("script-src 'self' 'wasm-unsafe-eval'", "script-src 'self' 'unsafe-eval'");
   assert.throws(() => assertOrtCsp(bad), /不得放行裸 unsafe-eval/);
 });
 okNeg('neg: 移除 wasm-unsafe-eval（致 DTLN 静默降级 DSP）必须被拒', () => {
-  const bad = read('_headers').replace("'unsafe-inline' 'wasm-unsafe-eval';", "'unsafe-inline';");
+  const bad = read('_headers').replace("script-src 'self' 'wasm-unsafe-eval'", "script-src 'self'");
   assert.throws(() => assertOrtCsp(bad), /wasm-unsafe-eval/);
+});
+okNeg('neg: 回退 unsafe-inline 必须被拒', () => {
+  const bad = read('_headers').replace("script-src 'self' 'wasm-unsafe-eval'", "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'");
+  assert.throws(() => assertOrtCsp(bad), /不得放行 unsafe-inline/);
+});
+
+// —— DTLN 语音帧有界电平补偿（音量持恒，噪声帧不放大）——
+import { compensateSpeechLevel } from '../src/denoise/speechLevelCompensator.ts';
+
+function makeDenoiseSignal() {
+  const n = 16000, sr = 16000, rms = (a, s, e) => {
+    let q = 0; for (let i = s; i < e; i++) q += a[i] * a[i];
+    return Math.sqrt(q / (e - s));
+  };
+  let seed = 7;
+  const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return (seed / 4294967296) * 2 - 1; };
+  const input = new Int16Array(n), dtlnOut = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / sr;
+    const speech = (t > 0.3 && t < 0.7) ? Math.round(Math.sin(2 * Math.PI * 220 * t) * 5000) : 0;
+    const fan = Math.round(Math.sin(2 * Math.PI * 80 * t) * 1200 + rand() * 900);
+    const v = Math.max(-32768, Math.min(32767, speech + fan));
+    input[i] = v;
+    // 模拟线上真实 DTLN：停顿 -76%（×0.24）、说话 -13%（×0.87）
+    dtlnOut[i] = Math.round(v * (speech ? 0.87 : 0.24));
+  }
+  return { input, dtlnOut, rms };
+}
+
+function assertSpeechLevelHold(fn = compensateSpeechLevel) {
+  const { input, dtlnOut, rms } = makeDenoiseSignal();
+  const out = fn(input, dtlnOut);
+  assert.equal(out.length, input.length);
+  const speechRatio = rms(out, 4800, 11200) / rms(input, 4800, 11200);
+  const pauseRatio = rms(out, 0, 4000) / rms(input, 0, 4000);
+  assert.ok(speechRatio >= 0.98, `说话帧电平须持恒 ≥0.98（实测 ${speechRatio.toFixed(3)}）`);
+  assert.ok(pauseRatio <= 0.5, `停顿底噪帧不得被放大（实测 ${pauseRatio.toFixed(3)}）`);
+  // 身份映射：输出==输入时逐样本不变
+  const identity = fn(input, input);
+  let maxErr = 0;
+  for (let i = 0; i < input.length; i++) maxErr = Math.max(maxErr, Math.abs(identity[i] - input[i]));
+  assert.ok(maxErr <= 3, `身份映射最大误差须 ≤3 LSB（实测 ${maxErr}）`);
+}
+
+await ok('DTLN 语音帧有界电平补偿：说话帧 ≥0.98 持恒、停顿噪声不放大、身份映射不变', () => assertSpeechLevelHold());
+await okNeg('neg: 整帧无差别放大（把噪声帧也补回）必须被拒', () => {
+  assert.throws(() => assertSpeechLevelHold((input, output) => {
+    const out = compensateSpeechLevel(input, output);
+    for (let i = 0; i < out.length; i++) out[i] = Math.round(out[i] * 2.5);
+    return out;
+  }), /停顿底噪帧不得被放大/);
 });
 
 console.log(`\nDENOISE: ${pos} passed / ${neg} neg passed`);
