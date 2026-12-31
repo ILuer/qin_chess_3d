@@ -25,7 +25,7 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
 const real = {
   // 首屏样式已外置 styles/critical.css（零 unsafe-inline 收敛）
-  html: read('index.html') + '\n' + read('styles/critical.css'),
+  html: read('src/index.template.html') + '\n' + read('styles/critical.css'),
   css: read('styles/critical.css') + '\n' + read('styles/main.css'),
   a11y: read('src/ui/a11y.ts'),
   motion: read('src/render/motionPrefs.ts'),
@@ -597,7 +597,7 @@ ok('玩法 HUD 槽位注入负样本 · 共用壳按玩法布尔早退截断必�
 });
 ok('玩法 HUD 槽位接线锚点：HUD 无条件调用 applyHudSlots 且未来槽位已占位', () => {
   const hud = read('src/ui/hud.ts');
-  const html = read('index.html');
+  const html = read('src/index.template.html');
   assert.match(hud, /setRuleMode\(mode[^\n]*\{\s*this\.ruleMode[\s\S]{0,120}this\.applyHudSlots\(/,
     '玩法切换须无条件走统一槽位出口');
   assert.ok(html.includes('data-hud-slot="minimap"') && html.includes('data-hud-slot="movement"')

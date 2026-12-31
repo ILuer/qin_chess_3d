@@ -344,7 +344,7 @@ ok('MqttSignalTransport.activeBroker：仅实测 CONNACK 成功后返回当前 b
 });
 
 ok('DOM 契约：快速建房区含信令下拉 + 重新测速按钮 + 提示，且 HUD 用 DOM API 填充', () => {
-  const html = readFileSync(process.cwd() + '/index.html', 'utf8');
+  const html = readFileSync(process.cwd() + '/src/index.template.html', 'utf8');
   assert.ok(html.includes('id="net-signal-select"'), '缺少信令下拉 select');
   assert.ok(html.includes('id="btn-net-signal-probe"'), '缺少重新测速按钮');
   assert.ok(html.includes('id="net-signal-hint"'), '缺少测速提示');

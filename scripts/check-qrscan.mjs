@@ -10,7 +10,7 @@ import jsQR from 'jsqr';
 import { encodeQr } from '../src/ui/qr/qr.ts';
 import {
   encodeRoomLink, encodeRoomShortLink, createRoomSecret, parseRoomQrText,
-  SIGNAL_CODES, ROOM_LINK_VERSION, ROOM_CODE_PREFIX, encodeRoomCode, decodeRoomLink
+  SIGNAL_CODES, ROOM_LINK_VERSION, ROOM_CODE_PREFIX, ROOM_CODE_PREFIX_V2, encodeRoomCode, decodeRoomLink
 } from '../src/net/roomLink.ts';
 
 let pass = 0;
@@ -73,7 +73,7 @@ ok('观战邀请二维码：解出后 role=spectator（扫码仍进观战而非�
 ok('裸紧凑码二维码（Q1...）同样可识别解析', () => {
   const link = { v: ROOM_LINK_VERSION, rid, sec, g: 1, role: 'guest', sig: SIGNAL_CODES.e };
   const code = encodeRoomCode(link);
-  assert.ok(code && code.startsWith(ROOM_CODE_PREFIX));
+  assert.ok(code && code.startsWith(ROOM_CODE_PREFIX_V2), 'sec v2：紧凑码须发 Q2 前缀');
   const { data, px } = renderQrToRgba(code);
   const hit = jsQR(data, px, px);
   assert.ok(hit && hit.data === code);

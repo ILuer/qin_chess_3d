@@ -11,7 +11,7 @@ import {
   normalizeResumeRecord, resumeRecordToLink, planResumeEntry
 } from '../src/net/sessionResume.ts';
 import {
-  ROOM_LINK_VERSION, ROOM_LINK_HASH_KEY, SIGNAL_CODES, ROOM_CODE_PREFIX,
+  ROOM_LINK_VERSION, ROOM_LINK_HASH_KEY, SIGNAL_CODES, ROOM_CODE_PREFIX, ROOM_CODE_PREFIX_V2,
   createRoomSecret, normalizeRoomLink, encodeRoomLink, decodeRoomLink, roomIdFromLink,
   encodeRoomCode, decodeRoomCode, roomCodeToLink, encodeRoomShortLink
 } from '../src/net/roomLink.ts';
@@ -108,7 +108,7 @@ ok('roomIdFromLink 便捷提取；坏链返回 null', () => {
 ok('紧凑码往返：rid/sec/g/role/sig 全等（nick 不入码）', () => {
   const link = { v: ROOM_LINK_VERSION, rid, sec, g: 3, role: 'spectator', sig: SIGNAL_CODES.c };
   const code = encodeRoomCode(link);
-  assert.ok(code && code.startsWith(ROOM_CODE_PREFIX));
+  assert.ok(code && code.startsWith(ROOM_CODE_PREFIX_V2), 'P3/sec v2：紧凑码须发 Q2（QUERY）前缀');
   const out = decodeRoomCode(code);
   assert.deepEqual(out, link);
   // 紧凑码要短到能塞进 QR v5（M 级 data 86B → 约 114 base64url 字符）
@@ -133,18 +133,18 @@ ok('紧凑码→完整链接→RoomLink 一致', () => {
 ok('紧凑码负样本：自定义 sig / 坏前缀 / 坏长度 / 篡改 → null', () => {
   assert.equal(encodeRoomCode({ v: ROOM_LINK_VERSION, rid, sec, g: 1, role: 'guest', sig: 'wss://my.server/x' }), null);
   assert.equal(decodeRoomCode('X1abc'), null);
-  assert.equal(decodeRoomCode(ROOM_CODE_PREFIX + 'short'), null);
+  assert.equal(decodeRoomCode(ROOM_CODE_PREFIX_V2 + 'short'), null);
   const code = encodeRoomCode({ v: ROOM_LINK_VERSION, rid, sec, g: 1, role: 'guest' });
-  const flipped = ROOM_CODE_PREFIX + (code.slice(2, 3) === 'A' ? 'B' : 'A') + code.slice(3);
+  const flipped = ROOM_CODE_PREFIX_V2 + (code.slice(2, 3) === 'A' ? 'B' : 'A') + code.slice(3);
   assert.equal(decodeRoomCode(flipped)?.rid === rid, false, '篡改后 rid 不应保持');
 });
 
-ok('扫码短链是真实可点开的 URL，且 #qin=Q1 可被 currentRoomLink 解析', () => {
+ok('扫码短链是真实可点开的 URL，且 #qin=Q2 可被 currentRoomLink 解析', () => {
   const link = { v: ROOM_LINK_VERSION, rid, sec, g: 1, role: 'guest', sig: SIGNAL_CODES.c };
   const base = 'https://dev-chess.pages.dev/';
   const short = encodeRoomShortLink(base, link);
   assert.ok(short, '短链应生成成功');
-  assert.ok(short.startsWith('https://dev-chess.pages.dev/#qin=Q1'), '必须是站点 URL + #qin=Q1 紧凑码');
+  assert.ok(short.startsWith('https://dev-chess.pages.dev/#qin=Q2'), '必须是站点 URL + #qin=Q2 紧凑码');
   assert.equal(short.includes('#old'), false);
   // 模拟 currentRoomLink 的 fragment 兜底解析：取出 qin= 后的值喂 decodeRoomCode
   const part = short.slice(short.indexOf('#') + 1).split('&').find(p => p.startsWith(ROOM_LINK_HASH_KEY + '='));
@@ -181,8 +181,8 @@ const preventry = (role, modeRole) => P.planRoomLinkEntry({ ...hostLink, role },
 function assertHashParse(policy) {
   const frag = fullLink.slice(fullLink.indexOf('#'));
   assert.deepEqual(policy.parseHashRoomLink(frag), hostLink, 'direct #qin=<json> 必须解析');
-  assert.deepEqual(policy.parseHashRoomLink('#qin=' + compact), compactLink, '#qin=Q1 短链必须解析');
-  assert.deepEqual(policy.parseHashRoomLink('#code=' + compact), compactLink, '#code=Q1 紧凑码兜底必须解析');
+  assert.deepEqual(policy.parseHashRoomLink('#qin=' + compact), compactLink, '#qin=Q2 短链必须解析');
+  assert.deepEqual(policy.parseHashRoomLink('#code=' + compact), compactLink, '#code=Q2 紧凑码兜底必须解析');
   assert.deepEqual(policy.parseHashRoomLink('#foo=1&code=' + compact), compactLink, '多段 fragment 兜底必须解析');
   assert.deepEqual(policy.parseHashRoomLink('#foo&code=' + compact), compactLink, '无 = 段跳过，其余段仍可解析');
   // 注入式坏输入：非法 fragment 一律 null，不静默放行
@@ -190,7 +190,7 @@ function assertHashParse(policy) {
   assert.equal(policy.parseHashRoomLink('#other=1'), null);
   assert.equal(policy.parseHashRoomLink('#foo&bar=1'), null);
   assert.equal(policy.parseHashRoomLink('#qin=notbase64!!'), null);
-  assert.equal(policy.parseHashRoomLink('#code=Q1garbage'), null);
+  assert.equal(policy.parseHashRoomLink('#code=Q2garbage'), null);
 }
 
 function assertEntryPlan(policy) {
@@ -249,7 +249,7 @@ function assertLinkPayload(policy) {
 function assertQuickPanel(policy) {
   const quickGuest = policy.planQuickRoomPanel('guest', true, fullLink, true);
   assert.equal(quickGuest.qrTarget, encodeRoomShortLink(base, hostLink), '首选短链供二维码');
-  assert.ok(quickGuest.qrTarget.startsWith(base + '#qin=Q1'));
+  assert.ok(quickGuest.qrTarget.startsWith(base + '#qin=Q2'));
   assert.equal(quickGuest.statusText, '公共信令已开启：对方扫码/点链接即自动连接');
   assert.equal(quickGuest.panelRole, 'guest');
   assert.equal(quickGuest.quickEnabled, false, '已有信令 transport 时禁用快捷房间');
@@ -354,19 +354,34 @@ const RESUME_BASE = {
 
 function assertResumeRoundtrip(planFn = planResumeEntry) {
   const rec = createResumeRecord(RESUME_BASE);
+  // S5：v2 恢复记录只存坐标，绝不含明文 sec
+  assert.equal('sec' in rec, false, 'v2 恢复记录不得包含明文 sec');
+  const raw = JSON.stringify(rec);
+  assert.equal(raw.includes(RESUME_BASE.sec), false, '序列化后的 sessionStorage 记录不得出现 sec 明文');
   const p = planFn(rec, rec.savedAt + 1000);
   assert.equal(p.kind, 'resume', '有效记录须可恢复');
   assert.equal(p.role, 'host', '房主刷新后必须保留 host 身份（不经 host→guest 派生）');
-  assert.equal(p.link.rid, RESUME_BASE.rid);
-  assert.equal(p.link.sec, RESUME_BASE.sec);
-  assert.equal(p.link.sig, RESUME_BASE.sig);
-  assert.equal(p.link.mode, 'flip');
+  assert.equal(p.record.rid, RESUME_BASE.rid);
+  assert.equal(p.record.g, 1);
+  assert.equal(p.record.sig, RESUME_BASE.sig);
+  assert.equal(p.record.mode, 'flip');
+  // sec 由保险箱取回后重建链接
+  const link = resumeRecordToLink(p.record, RESUME_BASE.sec);
+  assert.equal(link.rid, RESUME_BASE.rid);
+  assert.equal(link.sec, RESUME_BASE.sec);
+  assert.equal(link.sig, RESUME_BASE.sig);
+  assert.equal(link.mode, 'flip');
+  assert.equal(link.v, ROOM_LINK_VERSION, '恢复链接须为当前链接版本 v2');
+  assert.equal(resumeRecordToLink(p.record, null), null, '无 sec 不得恢复链接（绝不回退明文来源）');
   assert.equal(planFn(rec, rec.savedAt + RESUME_MAX_AGE_MS + 1).kind, 'expired', '超龄记录须过期');
   assert.equal(planFn(null, rec.savedAt).kind, 'none', '空记录须忽略');
   assert.equal(planFn({ ...rec, role: 'other' }, rec.savedAt).kind, 'none', '非法角色须拒绝');
   assert.equal(normalizeResumeRecord({ ...rec, mnemonic: 'secret' })?.mnemonic, undefined, '私钥字段不得透传');
+  assert.equal(normalizeResumeRecord({ ...rec, sec: RESUME_BASE.sec }), null, 'S5：带明文 sec 的 v2 记录必须拒绝');
+  assert.equal(normalizeResumeRecord({ v: 1, rid: rec.rid, sec: RESUME_BASE.sec, g: 1, role: 'host', savedAt: rec.savedAt }), null,
+    'S5：旧 v1 明文记录不再读取');
 }
-ok('刷新恢复正样本：host 身份保留、房间坐标往返一致、超龄过期、坏数据拒绝', () => assertResumeRoundtrip());
+ok('刷新恢复正样本：host 身份保留、房间坐标往返一致、超龄过期、坏数据拒绝、无明文 sec', () => assertResumeRoundtrip());
 ok('刷新恢复负样本：把 host 派生为 guest 必须被拒', () => {
   const rec = createResumeRecord(RESUME_BASE);
   assert.throws(() => {
@@ -374,13 +389,31 @@ ok('刷新恢复负样本：把 host 派生为 guest 必须被拒', () => {
     assert.equal(bad.kind === 'resume' && bad.role, 'guest', '坏实现：房主刷新被降为房客');
   }, /房主刷新被降为房客/);
 });
-ok('刷新恢复接线锚点：主程入房写、离房清、启动读，且仅 URL 无 hash 时恢复', () => {
+ok('刷新恢复接线锚点：主程入房写坐标+包裹 sec、离房清、启动异步取保险箱、仅 URL 无 hash 时恢复', () => {
   const main = fs.readFileSync('src/main.ts', 'utf8');
   assert.match(main, /sessionStorage\.setItem\(RESUME_STORAGE_KEY/, '入房须持久化会话坐标');
   assert.match(main, /sessionStorage\.removeItem\(RESUME_STORAGE_KEY/, '主动离房须清除');
-  assert.match(main, /const incomingLink = currentRoomLink\(\);[\s\S]{0,120}else\s*\{[\s\S]{0,260}planResumeEntry/,
+  assert.match(main, /wrapSignalSecret\(/, '入房须把 sec 包裹进保险箱（不可导出密钥）');
+  assert.match(main, /const incomingLink = currentRoomLink\(\);[\s\S]{0,120}else\s*\{[\s\S]{0,600}planResumeEntry/,
     '启动须在无 hash 时从 sessionStorage 恢复');
-  assert.match(main, /enterFromRoomLink\(resume\.link, resume\.role\)/, '恢复须保留本机角色');
+  assert.match(main, /await unwrapSignalSecret\(/, '恢复须从保险箱异步取回 sec');
+  assert.match(main, /enterFromRoomLink\(link, resume\.role\)/, '恢复须保留本机角色');
+});
+
+// S5/sec v2：旧 Q1 紧凑码（版本字节=1）仍可解析（legacy 兼容）
+ok('S5 兼容：Q1 旧紧凑码（ver=1）仍可解析为 v1 链接', () => {
+  const rid = '0123456789abcdef0123456789abcdef';
+  const sec = createRoomSecret();
+  const secBytes = base64UrlToBytes(sec);
+  const ridBytes = Buffer.from(rid, 'hex');
+  const body = Buffer.concat([Buffer.from([1]), ridBytes, Buffer.from(secBytes), Buffer.from([1, 0, 0])]);
+  const oldCode = 'Q1' + body.toString('base64url');
+  const link = decodeRoomCode(oldCode);
+  assert.ok(link, '旧 Q1 码须可解析');
+  assert.equal(link.v, 1);
+  assert.equal(link.rid, rid);
+  assert.equal(link.sec, sec);
+  assert.equal(link.role, 'host');
 });
 
 console.log(`\n✓ check-roomlink 通过：${pass} passed`);

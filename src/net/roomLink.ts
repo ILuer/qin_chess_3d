@@ -16,7 +16,9 @@
 import { bytesToBase64Url, base64UrlToBytes, hexToBytes, concatBytes } from './bin.ts';
 import type { GameModeId } from '../core/defaultMode.ts';
 
-export const ROOM_LINK_VERSION = 1;
+export const ROOM_LINK_VERSION = 2;
+/** 旧版链接版本：仍可解析（新端以 legacy 模式跑信令/不强制帧签名），但新链接一律发 v2 */
+export const ROOM_LINK_LEGACY_VERSION = 1;
 /** fragment 参数名，避免与其它 hash 路由冲突。 */
 export const ROOM_LINK_HASH_KEY = 'qin';
 
@@ -37,6 +39,8 @@ export const SIGNAL_CODES: Record<string, string> = {
 };
 /** 紧凑码前缀（扫码用，避与完整链接混淆）。 */
 export const ROOM_CODE_PREFIX = 'Q1';
+/** v2 紧凑码前缀（v=2 链接）：旧端 Q1 解码器按版本字节拒收并提示刷新 */
+export const ROOM_CODE_PREFIX_V2 = 'Q2';
 
 export type RoomLinkRole = 'host' | 'guest' | 'spectator';
 
@@ -81,7 +85,7 @@ export function isAllowedSignalUrl(sig: unknown): sig is string {
 export function normalizeRoomLink(raw: unknown): RoomLink | null {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
-  if (r.v !== ROOM_LINK_VERSION) return null;
+  if (r.v !== ROOM_LINK_VERSION && r.v !== ROOM_LINK_LEGACY_VERSION) return null;
   if (!isRid(r.rid)) return null;
   if (typeof r.sec !== 'string') return null;
   try {
@@ -95,7 +99,7 @@ export function normalizeRoomLink(raw: unknown): RoomLink | null {
   let mode: GameModeId | undefined;
   if (r.mode === 'flip') mode = 'flip';
   return {
-    v: ROOM_LINK_VERSION, rid: r.rid, sec: r.sec, g: r.g as number, role: r.role,
+    v: r.v as number, rid: r.rid, sec: r.sec, g: r.g as number, role: r.role,
     ...(nick ? { nick } : {}), ...(sig ? { sig } : {}), ...(mode ? { mode } : {})
   };
 }
@@ -164,19 +168,21 @@ export function encodeRoomCode(link: RoomLink): string | null {
     new Uint8Array([clean.g, roleIdx, sigCode]),
     modeIdx > 0 ? new Uint8Array([modeIdx]) : new Uint8Array(0)
   );
-  return ROOM_CODE_PREFIX + bytesToBase64Url(body);
+  return ROOM_CODE_PREFIX_V2 + bytesToBase64Url(body);
 }
 
 /** 解码扫码紧凑码；格式/校验非法一律返回 null。 */
 export function decodeRoomCode(code: string): RoomLink | null {
   const s = String(code || '').trim();
-  if (!s.startsWith(ROOM_CODE_PREFIX)) return null;
+  const prefix = s.startsWith(ROOM_CODE_PREFIX_V2) ? ROOM_CODE_PREFIX_V2 : (s.startsWith(ROOM_CODE_PREFIX) ? ROOM_CODE_PREFIX : null);
+  if (!prefix) return null;
   try {
-    const body = base64UrlToBytes(s.slice(ROOM_CODE_PREFIX.length));
+    const body = base64UrlToBytes(s.slice(prefix.length));
     if (body.length !== 52 && body.length !== 53) return null; // 1+16+32+1+1+1 [+1 mode]
     let p = 0;
     const ver = body[p++]!;
-    if (ver !== ROOM_LINK_VERSION) return null;
+    const wantVer = prefix === ROOM_CODE_PREFIX_V2 ? ROOM_LINK_VERSION : ROOM_LINK_LEGACY_VERSION;
+    if (ver !== wantVer) return null;
     const ridBytes = body.subarray(p, p + 16); p += 16;
     const rid = Array.from(ridBytes).map(b => b.toString(16).padStart(2, '0')).join('');
     const sec = bytesToBase64Url(body.subarray(p, p + 32)); p += 32;
@@ -188,7 +194,7 @@ export function decodeRoomCode(code: string): RoomLink | null {
     if (sigCode >= 1 + SIG_CODES_ORDER.length) return null;
     if (!MODE_CODES[modeIdx]) return null;
     return normalizeRoomLink({
-      v: ROOM_LINK_VERSION, rid, sec, g, role: ROLE_CODES[roleIdx]!,
+      v: ver, rid, sec, g, role: ROLE_CODES[roleIdx]!,
       ...(sigCode > 0 ? { sig: SIGNAL_CODES[SIG_CODES_ORDER[sigCode - 1]!] } : {}),
       ...(modeIdx > 0 ? { mode: MODE_CODES[modeIdx] } : {})
     });
@@ -214,7 +220,7 @@ export function parseRoomQrText(raw: string): RoomLink | null {
   for (const part of frag.split('&')) {
     const eq = part.indexOf('=');
     const val = (eq >= 0 ? part.slice(eq + 1) : part).trim();
-    if (val.startsWith(ROOM_CODE_PREFIX)) {
+    if (val.startsWith(ROOM_CODE_PREFIX) || val.startsWith(ROOM_CODE_PREFIX_V2)) {
       const code = decodeRoomCode(val);
       if (code) return code;
     }

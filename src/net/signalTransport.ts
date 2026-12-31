@@ -118,6 +118,69 @@ export function decodeEnvelope(text: string): SignalEnvelope | null {
   } catch (e) { return null; }
 }
 
+// ── sec v3（S5）：局级 epoch 派生 + 结构化密文 + 严格信封（跨局/重放/超窗拒绝）──────────────
+const EPOCH_KEY_DOMAIN = 'qin-signal/v3/epoch';
+const EPOCH_TOPIC_DOMAIN = 'qin-signal/v3/topic';
+export const V3_MAX_SKEW_MS = 120_000;
+
+function u32be(n: number): Uint8Array {
+  return new Uint8Array([(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]);
+}
+function sha256Hex(text: string): string {
+  return Array.from(sha256(utf8Encode(text))).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** 局级帧密钥：HKDF(sec, salt="qin-signal/v3/epoch|rid|u32be(g)", info="frame-key") → 32B */
+export function deriveEpochKey(roomSecret: string, roomId: string, gameIndex: number): Uint8Array {
+  const seed = base64UrlToBytes(roomSecret);
+  if (seed.length < 16) throw new Error('房间密钥长度不足');
+  if (!/^[0-9a-f]{32}$/.test(roomId)) throw new Error('房间号非法');
+  if (!Number.isInteger(gameIndex) || gameIndex < 1) throw new Error('局号非法');
+  const salt = concatBytes(utf8Encode(EPOCH_KEY_DOMAIN + '|' + roomId + '|'), u32be(gameIndex));
+  return hkdf(sha256, seed, salt, utf8Encode('frame-key'), 32);
+}
+
+/** 局级 topic：'qin-chess/v3/' + sha256("qin-signal/v3/topic|rid|g")[:32]（跨局主题隔离） */
+export function epochTopic(roomId: string, gameIndex: number): string {
+  if (!/^[0-9a-f]{32}$/.test(roomId)) throw new Error('房间号非法');
+  if (!Number.isInteger(gameIndex) || gameIndex < 1) throw new Error('局号非法');
+  return 'qin-chess/v3/' + sha256Hex(EPOCH_TOPIC_DOMAIN + '|' + roomId + '|' + gameIndex).slice(0, 32);
+}
+
+export function epochAad(roomId: string, gameIndex: number, from: string, ts: number): Uint8Array {
+  return utf8Encode('qin-signal/v3|' + roomId + '|' + gameIndex + '|' + from + '|' + ts);
+}
+
+/** AES-GCM 密封结构化密文（AAD 绑定 rid/g/from/ts：跨局/改字段帧认证失败） */
+export function sealEpochPayload(key: Uint8Array, aad: Uint8Array, plaintext: string, rnd?: (n: number) => Uint8Array): string {
+  const nonce = rnd ? rnd(12) : (() => { const b = new Uint8Array(12); (globalThis.crypto as Crypto).getRandomValues(b); return b; })();
+  if (nonce.length !== 12) throw new Error('nonce 必须 12 字节');
+  const ct = gcm(key, nonce, aad).encrypt(utf8Encode(plaintext));
+  return bytesToBase64Url(concatBytes(nonce, ct));
+}
+
+export function openEpochPayload(key: Uint8Array, aad: Uint8Array, sealed: string): string {
+  const raw = base64UrlToBytes(sealed);
+  if (raw.length < 12 + 16) throw new Error('信令帧损坏');
+  let pt: Uint8Array;
+  try { pt = gcm(key, raw.subarray(0, 12), aad).decrypt(raw.subarray(12)); }
+  catch (e) { throw new Error('信令帧认证失败（密钥/局号/AAD 不符或被篡改）'); }
+  return utf8Decode(pt);
+}
+
+export interface EpochEnvelope { v: 3; from: string; g: number; ts: number; sealed: string; }
+export function encodeEnvelopeV3(e: EpochEnvelope): string {
+  return bytesToBase64Url(utf8Encode(JSON.stringify(e)));
+}
+export function decodeEnvelopeV3(text: string): EpochEnvelope | null {
+  try {
+    const o = JSON.parse(utf8Decode(base64UrlToBytes(text)));
+    if (!o || o.v !== 3 || typeof o.from !== 'string' || !Number.isInteger(o.g) || o.g < 1
+      || !Number.isFinite(o.ts) || typeof o.sealed !== 'string' || o.sealed.length > 65536) return null;
+    return { v: 3, from: o.from, g: o.g, ts: o.ts, sealed: o.sealed };
+  } catch (e) { return null; }
+}
+
 /** WebSocket → MqttSocket 适配（浏览器侧；node 测试注入假 socket）。 */
 export function wsSocketFactory(url: string): MqttSocket {
   const ws = new WebSocket(url, 'mqtt');
@@ -158,6 +221,10 @@ export class MqttSignalTransport {
    * 缓存在旧 MqttClient 里的帧会随之丢失 —— 队列放在 transport 层才不会丢。
    */
   private queuedFrames: Array<{ topic: string; payload: Uint8Array; retain: boolean }> = [];
+  /** sec v3：局号（null=legacy v1 模式，兼容旧端/旧单测）；非 null 时启用 epoch 派生+结构化密文 */
+  private readonly epochG: number | null;
+  /** 重放/重复投递去重（LRU 上限 512） */
+  private readonly replaySeen = new Map<string, number>();
 
   constructor(
     private readonly roomId: string,
@@ -165,9 +232,24 @@ export class MqttSignalTransport {
     role: string,
     private readonly events: SignalEnvelopeEvents,
     private readonly socketFactory: (url: string) => MqttSocket,
-    private readonly brokers: readonly string[] = DEFAULT_BROKERS
+    private readonly brokers: readonly string[] = DEFAULT_BROKERS,
+    epoch?: { gameIndex?: number }
   ) {
     this.selfId = clientNonce(roomId, role);
+    this.epochG = typeof epoch?.gameIndex === 'number' && Number.isInteger(epoch.gameIndex) && epoch.gameIndex >= 1
+      ? epoch.gameIndex : null;
+  }
+
+  /** 当前订阅主题（v3=局级 topic；legacy=v1 topic） */
+  private currentTopic(): string {
+    return this.epochG != null ? epochTopic(this.roomId, this.epochG) : roomTopic(this.roomId);
+  }
+
+  /** 清理过期重放记录，防止 Map 无界增长 */
+  private pruneReplay(now: number): void {
+    if (this.replaySeen.size < 256) return;
+    for (const [k, t] of this.replaySeen) if (now - t > V3_MAX_SKEW_MS) this.replaySeen.delete(k);
+    if (this.replaySeen.size >= 512) this.replaySeen.clear();
   }
 
   get self(): string { return this.selfId; }
@@ -203,7 +285,7 @@ export class MqttSignalTransport {
     }
     const tag = `[broker ${this.brokerIdx + 1}/${this.brokers.length} ${url}]`;
     this.events.onDebug?.(`${tag} 开始连接`);
-    const topic = roomTopic(this.roomId);
+    const topic = this.currentTopic();
     const socket = this.socketFactory(url);
     this.client = new MqttClient({
       socket,
@@ -231,6 +313,32 @@ export class MqttSignalTransport {
       },
       onPublish: (t, payload) => {
         if (t !== topic) return;
+        if (this.epochG != null) {
+          // sec v3：v3 信封 → 局号/时间窗 → AAD 解封 → 域校验 → 重放去重 → 结构化码
+          try {
+            const env = decodeEnvelopeV3(utf8Decode(payload));
+            if (!env || env.from === this.selfId) return;
+            if (env.g !== this.epochG) { this.events.onDebug?.(`${tag} 丢弃跨局帧（g=${env.g}）`); return; }
+            const now = Date.now();
+            if (Math.abs(now - env.ts) > V3_MAX_SKEW_MS) { this.events.onDebug?.(`${tag} 丢弃时间窗外的帧`); return; }
+            const key = deriveEpochKey(this.roomSecret, this.roomId, this.epochG);
+            const aad = epochAad(this.roomId, this.epochG, env.from, env.ts);
+            const plain = openEpochPayload(key, aad, env.sealed);
+            const body = JSON.parse(plain);
+            if (!body || body.v !== 3 || body.g !== this.epochG || body.from !== env.from
+              || typeof body.code !== 'string' || body.ts !== env.ts) {
+              this.events.onDebug?.(`${tag} 丢弃域不符帧`); return;
+            }
+            const dedupe = `${env.from}|${env.ts}|${env.sealed.slice(0, 48)}`;
+            if (this.replaySeen.has(dedupe)) return; // 重放/重复投递：幂等丢弃
+            this.pruneReplay(now);
+            this.replaySeen.set(dedupe, now);
+            this.events.onDebug?.(`${tag} 收到帧：${body.code === SIG_CTRL_HELLO ? 'HELLO' : body.code.slice(0, 16) + '…'}`);
+            if (body.code === SIG_CTRL_HELLO) this.events.onControl?.(SIG_CTRL_HELLO);
+            else this.events.onFrame(body.code);
+            return;
+          } catch (e) { this.events.onDebug?.(`${tag} 丢弃坏帧/错密钥`); return; }
+        }
         const env = decodeEnvelope(utf8Decode(payload));
         if (!env || env.from === this.selfId) return; // 忽略自己发的（broker 回环）
         try {
@@ -251,13 +359,22 @@ export class MqttSignalTransport {
    */
   publish(plainSignalCode: string, retain = false): boolean {
     if (this.stopped) return false;
-    const env: SignalEnvelope = {
-      from: this.selfId,
-      sealed: sealFrame(this.roomSecret, plainSignalCode),
-      ts: Date.now()
-    };
-    const topic = roomTopic(this.roomId);
-    const payload = utf8Encode(encodeEnvelope(env));
+    const topic = this.currentTopic();
+    let payload: Uint8Array;
+    if (this.epochG != null) {
+      const ts = Date.now();
+      const key = deriveEpochKey(this.roomSecret, this.roomId, this.epochG);
+      const body = JSON.stringify({ v: 3, g: this.epochG, from: this.selfId, ts, code: plainSignalCode });
+      const sealed = sealEpochPayload(key, epochAad(this.roomId, this.epochG, this.selfId, ts), body);
+      payload = utf8Encode(encodeEnvelopeV3({ v: 3, from: this.selfId, g: this.epochG, ts, sealed }));
+    } else {
+      const env: SignalEnvelope = {
+        from: this.selfId,
+        sealed: sealFrame(this.roomSecret, plainSignalCode),
+        ts: Date.now()
+      };
+      payload = utf8Encode(encodeEnvelope(env));
+    }
     const kind = plainSignalCode === SIG_CTRL_HELLO ? 'HELLO' : plainSignalCode.slice(0, 16) + '…';
     if (!this.client?.isReady) {
       // CONNECTING / 切换 broker 中：入 transport 层队列，跨节点切换不丢帧。

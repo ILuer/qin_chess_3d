@@ -64,7 +64,10 @@ export function audioGroupOf(rel) {
 }
 
 export function layerOf(rel) {
-  if (rel === 'src/main.ts' || rel === 'src/flipRuntime.ts') return 'entry';
+  // A4：flipRuntime 归独立 flip 层（禁 import render/ui/ai-外部等，仅允许 core/net/ai 纯逻辑/shared）；
+  // 舞台表现装配唯一入口 flipStageAssembly.ts 为 entry（唯一直接 import render/* 与 ui/* 的装配点）。
+  if (rel === 'src/main.ts' || rel === 'src/flipStageAssembly.ts') return 'entry';
+  if (rel === 'src/flipRuntime.ts') return 'flip';
   if (rel.startsWith('src/core/')) return 'core';
   // T-52：src/shared/ 为独立纯逻辑公共工具层（零 src 依赖、禁 three/DOM），非白名单例外
   if (rel.startsWith('src/shared/')) return 'shared';
@@ -90,9 +93,10 @@ const ALLOW = {
   denoise: ['denoise', 'shared'], // 独立通用语音降噪层：零 DOM/three/玩法/IM 绑定
   root: WL.rootTargets,
   types: [],
-  shared: [] // T-52：公共工具层零 src 依赖
+  shared: [], // T-52：公共工具层零 src 依赖
+  flip: ['flip', 'core', 'net', 'ai', 'shared', 'denoise'] // A4：陷棋运行时=编排层（舞台/界面经构造期注入，不直连 render/ui）
 };
-const THREE_BAN = new Set(['core', 'ai', 'audio', 'net', 'im', 'root', 'shared', 'denoise']); // 不得 import three / three/*
+const THREE_BAN = new Set(['core', 'ai', 'audio', 'net', 'im', 'root', 'shared', 'denoise', 'flip']); // 不得 import three / three/*
 
 /** 去掉行注释与块注释的粗略近似（只为减少 JSDoc `import('...')` 噪声；不动字符串行） */
 function stripComments(text) {
@@ -175,7 +179,7 @@ export function analyze(files) {
     }
 
     // core / ai / shared / denoise 禁 browser 全局（document./window.）
-    if (fromLayer === 'core' || fromLayer === 'ai' || fromLayer === 'shared' || fromLayer === 'denoise') {
+    if (fromLayer === 'core' || fromLayer === 'ai' || fromLayer === 'shared' || fromLayer === 'denoise' || fromLayer === 'flip') {
       if (WL.coreDom.includes(f.rel)) { /* 白名单 */ }
       else {
         const code = stripComments(f.text);
@@ -273,6 +277,29 @@ ok('负样本：动态 import 同样受检（render → net 被拒）', () => {
     { rel: 'src/net/b.ts', text: 'export const x = 1;\n' }
   ]);
   assert.ok(v.some((m) => m.includes('render/a.ts') && m.includes('net/b.ts')));
+});
+ok('A4 正样本：flip 层可 import core/net/ai/shared；entry 装配模块可 import render/ui', () => {
+  const v = neg([
+    { rel: 'src/flipRuntime.ts', text: "import { x } from './core/a.ts';\nimport { y } from './ai/b.ts';\nimport { z } from './net/c.ts';\n" },
+    { rel: 'src/flipStageAssembly.ts', text: "import { b } from './render/b.ts';\nimport { c } from './ui/c.ts';\n" },
+    { rel: 'src/core/a.ts', text: 'export const x = 1;\n' },
+    { rel: 'src/ai/b.ts', text: 'export const y = 1;\n' },
+    { rel: 'src/net/c.ts', text: 'export const z = 1;\n' },
+    { rel: 'src/render/b.ts', text: 'export const b = 1;\n' },
+    { rel: 'src/ui/c.ts', text: 'export const c = 1;\n' }
+  ]);
+  assert.deepEqual(v, []);
+});
+ok('A4 负样本：flipRuntime 直接 import render/ui/three 或访问 document 必须被拒', () => {
+  const v = neg([
+    { rel: 'src/flipRuntime.ts', text: "import { x } from './render/b.ts';\nimport { y } from './ui/c.ts';\nimport * as THREE from 'three';\nexport const d = document.title;\n" },
+    { rel: 'src/render/b.ts', text: 'export const x = 1;\n' },
+    { rel: 'src/ui/c.ts', text: 'export const y = 1;\n' }
+  ]);
+  assert.ok(v.some((m) => m.includes('flipRuntime.ts') && m.includes('render/b.ts')), 'flip→render 必须被拒');
+  assert.ok(v.some((m) => m.includes('flipRuntime.ts') && m.includes('ui/c.ts')), 'flip→ui 必须被拒');
+  assert.ok(v.some((m) => m.includes('three')), 'flip→three 必须被拒');
+  assert.ok(v.some((m) => m.includes('document')), 'flip 访问 document 必须被拒');
 });
 ok('负样本：net 直接 import ../im/voiceClip.ts 必须被拒（netRoot 清零，net→im 禁止）', () => {
   assert.equal(WL.netRoot.length, 0, 'netRoot 白名单必须为空');

@@ -94,7 +94,7 @@ function loadFile(rel) {
 }
 
 ok('DOM：net-quick 位于 net-panel 内、net-code-modal 之外', () => {
-  const html = loadFile('index.html');
+  const html = loadFile('src/index.template.html');
   const panel = html.indexOf('id="net-panel"');
   const quick = html.indexOf('id="net-quick"');
   const modal = html.indexOf('id="net-code-modal"');
@@ -106,14 +106,14 @@ ok('DOM：net-quick 位于 net-panel 内、net-code-modal 之外', () => {
 });
 
 ok('DOM：浮层内只保留对局码/发码区，不再含 net-quick', () => {
-  const html = loadFile('index.html');
+  const html = loadFile('src/index.template.html');
   const after = html.slice(html.indexOf('id="net-code-modal"'));
   assert.equal(after.includes('id="net-quick"'), false, '浮层内不得再嵌二维码区');
   assert.ok(after.includes('id="net-code-field"'), '浮层仍应保留贴码区用于手动换码');
 });
 
 ok('DOM：邀请类型切换（对战 / 观战）在 net-quick 内、二维码之前', () => {
-  const html = loadFile('index.html');
+  const html = loadFile('src/index.template.html');
   const quick = html.indexOf('id="net-quick"');
   const tabs = html.indexOf('id="net-room-role"');
   const qr = html.indexOf('id="net-qr-box"');
@@ -124,7 +124,7 @@ ok('DOM：邀请类型切换（对战 / 观战）在 net-quick 内、二维码�
 });
 
 ok('DOM：扫码加入按钮位于「加入对局」右侧，扫码浮层含视频与回退入口', () => {
-  const html = loadFile('index.html');
+  const html = loadFile('src/index.template.html');
   const roles = html.indexOf('id="net-roles"');
   const guest = html.indexOf('data-role="guest"');
   const scan = html.indexOf('id="btn-net-scan"');

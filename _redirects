@@ -1,23 +1,5 @@
-# Cloudflare Pages 重定向规则（发布面收口 · S2）
-# 语法：[source] [destination] [code]
-# 说明：CF Pages 的 _redirects 在静态资源之前匹配并「始终跟随」（即使同名资源存在），
-#       因此把仓库根的源码/脚本/清单/配置一律重定向出站，阻断「整个项目目录被公开下载」。
-#       注：CF Pages 的 _redirects 仅支持 3xx（rewrites/404 不支持），故用 302 指向首页；
-#       彻底改为 404 需在 CF 后台把输出目录改为仅产物目录（部署侧待办，见分析报告 S2）。
-#
-# 允许公开访问（不在此列）：/、/index.html、/404.html、/manifest.webmanifest、/sw.js、
-#   /importmap.json、/styles/*、/dist/*、/vendor/*、/assets/*、/icons/*、README/LICENSE/ATTRIBUTION
-#
-# 依赖清单 / 构建脚本 / TS 配置
-/package.json / 302
-/package-lock.json / 302
-/build.mjs / 302
-/tsconfig.json / 302
-# 源码 / 门禁脚本 / 工具目录
-/src/* / 302
-/scripts/* / 302
-/tools/* / 302
-# 仓库元数据
-/.github/* / 302
-/.gitignore / 302
-/.gitattributes / 302
+# Cloudflare Pages 重定向规则（P3 全面构建后已不需要）
+# 新模型：build.mjs 产出唯一部署目录 site/（生成的 index.html + dist/ + 静态白名单），
+# 仓库根的 package.json / build.mjs / src/* / scripts/* 不再被发布 → 敏感路径天然 404，
+# 因此移除旧版 302 收口规则（302 会把 404 变成跳转，反而掩盖真实状态）。
+# CF Pages 项目设置：Build command = node build.mjs，Build output directory = site。

@@ -58,7 +58,9 @@
 //     dist/assets-manifest.json 误判为「必须是 JS」而拒收，manifest 不入缓存且其驱动的 chunk 预缓存整体失效；
 //   - install 预缓存去重：PRECACHE_CORE 已包含的 URL（main.js/worker.js/assets-manifest.json）不再被
 //     manifest 清单二次 fetch（planManifestPrecache 纯函数，check-sw-cache 行为断言）。
-const __SHELL_VERSION__ = 'qin-chess-shell-v2.1.3-20261231';
+// v2.2.0-20261231（P3 全面构建）：构建产物改为唯一部署目录 site/（生成的 index.html + site/dist/*），
+//   预缓存清单与路由语义不变；版本递增确保旧缓存被清理并重新预缓存新站点的 index.html。
+const __SHELL_VERSION__ = 'qin-chess-shell-v2.2.0-20261231';
 const CACHE_NAME = __SHELL_VERSION__;
 
 // 稳定文件名的应用外壳（不含构建哈希 chunk）

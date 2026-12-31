@@ -924,11 +924,12 @@ ok('animatePieceFrame 正样本③：纯决策函数（索引/相位/lean/ramp/�
   assert.equal(shouldSkipPieceFrame(pm, ctx), null);
   // 接线锚点：主循环与 flipRuntime 共用同一 animatePieceFrame，迷阵态转场/崩解不覆写
   assert.ok(MAIN.includes('animatePieceFrame(pm, fc)'), '主循环须走 P5 复用上下文调用');
-  assert.ok(MAIN.includes('}), pieceFrameDeps);'), 'main 须把真实依赖注入 FlipRuntime');
-  assert.ok(RT.includes('animatePieceFrame(pm, buildPieceFrameContext({'));
+  assert.ok(MAIN.includes('}), buildFlipRuntimeDeps(), pieceFrameDeps);'), 'main 须把真实依赖注入 FlipRuntime（A4：构造期注入 stage/ui）');
+  assert.ok(RT.includes('this.stage.animatePieceFrame(pm, fc)') && RT.includes('this._pieceFrameCtx = this.stage.buildPieceFrameContext({'),
+    'A4/P5：迷阵态须经注入舞台调用 animatePieceFrame，并复用单帧上下文对象（零每帧分配）');
   assert.ok(RT.includes('if (!deps || this.transitioning || !this.pieceMeshes.size) return;'),
     '迷阵转场/终局崩解期间不得覆写残破骨骼');
-  assert.ok(RT.includes('selMesh, turnSide, board: null,'), '迷阵态须提供无 gs.board 的安全上下文');
+  assert.ok(RT.includes('selMesh: null, turnSide: null, board: null,') && RT.includes('fc.board = null;'), '迷阵态须提供无 gs.board 的安全上下文');
   assert.ok(!MAIN.includes('flipRuntime?.active ? 0 : FILES'), '主循环不得再按迷阵态跳过逐棋子动画');
   assert.ok(!RT.includes('全面沿用象棋 CombatDirector：步态接地'), '误导注释须订正');
 });

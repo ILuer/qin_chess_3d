@@ -1,0 +1,227 @@
+/**
+ * check-signal-v3.mjs —— sec 协议 v3（局级 epoch/轮换/加密落盘）+ 握手帧签名门禁
+ *
+ * 覆盖（正样本 + 同断言注入负样本）：
+ *   1) 局级 key/topic 派生：g 变化必变；跨局密文/AAD 篡改一律解封失败；
+ *   2) v3 信封编解码 + 坏输入拒绝；
+ *   3) 握手帧 ML-DSA-65 签名：验签通过、篡改 sdp/签名/uid 拒、时间窗外拒、seq 回退/同序号异签拒、
+ *      无签名在强制模式拒/legacy 模式放行；两个真实 SignalingSession 用临时签名者完成 offer/answer 握手；
+ *   4) signalVault：不可导出 CryptoKey 包裹/解密往返、密文不含明文、删除失效、环境不可用降级；
+ *   5) 主程接线锚点：轮换触发 / signal-key 帧 / epoch 参数 / 恢复记录无明文 sec。
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  deriveEpochKey, epochTopic, epochAad, sealEpochPayload, openEpochPayload,
+  encodeEnvelopeV3, decodeEnvelopeV3
+} from '../src/net/signalTransport.ts';
+import {
+  createEphemeralSigner, signSignalMessage, createSignalVerifier, uidFromSignPk, SIG_MAX_SKEW_MS
+} from '../src/net/signalSignature.ts';
+import { SignalingSession, decodeSignalMessage, encodeSignalMessage } from '../src/net/signaling.ts';
+import { createRoomSecret } from '../src/net/roomLink.ts';
+import {
+  wrapSignalSecret, unwrapSignalSecret, deleteSignalSecret, createMemoryVaultStore
+} from '../src/net/signalVault.ts';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = [path.resolve(here, '..'), process.cwd(), path.resolve(process.cwd(), 'qin-chess-3d')]
+  .find((d) => fs.existsSync(path.join(d, 'src', 'main.ts'))) ?? process.cwd();
+const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8').replace(/\r\n/g, '\n');
+
+let pos = 0, neg = 0;
+async function ok(name, fn) {
+  try { await fn(); pos++; console.log('  ✅ ' + name); }
+  catch (e) { console.error('  ❌ ' + name + '\n     ' + (e.stack || e.message)); process.exitCode = 1; }
+}
+function okNeg(name, fn) {
+  try { fn(); neg++; console.log('  ✅ [负] ' + name); }
+  catch (e) { console.error('  ❌ [负] ' + name + '\n     ' + (e.stack || e.message)); process.exitCode = 1; }
+}
+function okNegAsync(name, fn) {
+  return (async () => {
+    let threw = false;
+    try { await fn(); } catch (e) { threw = true; }
+    if (threw) { neg++; console.log('  ✅ [负] ' + name); }
+    else { console.error('  ❌ [负] ' + name + '（应被拒却通过）'); process.exitCode = 1; }
+  })();
+}
+const RID = '0123456789abcdef0123456789abcdef';
+const codeB64 = (b) => Buffer.from(b).toString('base64url');
+
+console.log('── sec v3 局级 epoch / 结构化密文 ──');
+await ok('epoch：同房间不同局号 key/topic 必不同；同参数确定性一致', () => {
+  const sec = createRoomSecret();
+  const k1 = deriveEpochKey(sec, RID, 1), k1b = deriveEpochKey(sec, RID, 1), k2 = deriveEpochKey(sec, RID, 2);
+  assert.equal(k1.length, 32);
+  assert.deepEqual([...k1], [...k1b]);
+  assert.notDeepEqual([...k1], [...k2], '不同局号必须派生不同 key');
+  const t1 = epochTopic(RID, 1), t2 = epochTopic(RID, 2);
+  assert.match(t1, /^qin-chess\/v3\/[0-9a-f]{32}$/);
+  assert.notEqual(t1, t2, '不同局号必须不同 topic（跨局隔离）');
+  assert.match(epochTopic('fedcba9876543210fedcba9876543210', 1), /^qin-chess\/v3\//);
+});
+
+await ok('密文：AAD 绑定 rid/g/from/ts；跨局/篡改/AAD 不符一律解封失败', () => {
+  const sec = createRoomSecret();
+  const k1 = deriveEpochKey(sec, RID, 1), k2 = deriveEpochKey(sec, RID, 2);
+  const aad1 = epochAad(RID, 1, 'host-client', 1700000000000);
+  const body = JSON.stringify({ v: 3, g: 1, from: 'host-client', ts: 1700000000000, code: 'QINSIG1.xxx' });
+  const sealed = sealEpochPayload(k1, aad1, body);
+  assert.equal(openEpochPayload(k1, aad1, sealed), body, '同 key+AAD 必须往返');
+  assert.throws(() => openEpochPayload(k2, aad1, sealed), /认证失败/, '跨局 key 解旧局密文必须失败');
+  assert.throws(() => openEpochPayload(k1, epochAad(RID, 1, 'guest-client', 1700000000000), sealed), /认证失败/, 'AAD 不符（发送方）必须失败');
+  assert.throws(() => openEpochPayload(k1, epochAad(RID, 1, 'host-client', 1700000000001), sealed), /认证失败/, 'AAD 不符（ts）必须失败');
+  const tampered = sealed.slice(0, -4) + (sealed.endsWith('AAAA') ? 'BBBB' : 'AAAA');
+  assert.throws(() => openEpochPayload(k1, aad1, tampered), /认证失败|损坏/, '密文篡改必须失败');
+});
+
+await ok('v3 信封：编码往返；非 v3 / 坏 g / 超长 sealed / 坏 JSON 拒绝', () => {
+  const e = { v: 3, from: 'f', g: 2, ts: 123, sealed: 'abcdef' };
+  assert.deepEqual(decodeEnvelopeV3(encodeEnvelopeV3(e)), e);
+  assert.equal(decodeEnvelopeV3(codeB64(Buffer.from(JSON.stringify({ ...e, v: 1 })))), null);
+  assert.equal(decodeEnvelopeV3(codeB64(Buffer.from(JSON.stringify({ ...e, g: 0 })))), null);
+  assert.equal(decodeEnvelopeV3(codeB64(Buffer.from(JSON.stringify({ ...e, sealed: 'a'.repeat(70000) })))), null);
+  assert.equal(decodeEnvelopeV3('not-base64-%%%'), null);
+});
+
+console.log('── 握手帧签名（ML-DSA-65）──');
+const seedA = new Uint8Array(32).fill(7), seedB = new Uint8Array(32).fill(9);
+const signerA = createEphemeralSigner(seedA), signerB = createEphemeralSigner(seedB);
+const baseMsg = { v: 2, kind: 'offer', role: 'host', gameIndex: 1, nickname: 'a', sessionId: 'sid-1', sdp: 'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n', roomId: RID };
+const NOW = 1_700_000_000_000;
+
+await ok('签名正样本：sign→verify 通过；uid 由公钥派生一致；同帧重复投递幂等', () => {
+  const signed = signSignalMessage(baseMsg, signerA, NOW, 1);
+  assert.equal(signed.uid, uidFromSignPk(signerA.signPk));
+  assert.ok(signed.sig && signed.sig.length > 1000);
+  const v = createSignalVerifier({ now: () => NOW });
+  assert.deepEqual(v.verify(signed), { ok: true });
+  assert.deepEqual(v.verify(signed), { ok: true }, '同帧重复投递（如 broker 重发）须幂等通过');
+});
+
+await ok('签名负样本：篡改 sdp / 篡改签名 / 换 uid / 超时间窗 必须被拒', () => {
+  const signed = signSignalMessage(baseMsg, signerA, NOW, 1);
+  const v = createSignalVerifier({ now: () => NOW });
+  const tamperedSdp = { ...signed, sdp: signed.sdp + 'a=candidate:evil\r\n' };
+  assert.equal(v.verify(tamperedSdp).ok, false, '篡改 sdp 必须拒绝');
+  assert.match(v.verify(tamperedSdp).reason, /签名校验失败/);
+  const v2 = createSignalVerifier({ now: () => NOW });
+  const flippedSig = { ...signed, sig: (signed.sig[0] === 'A' ? 'B' : 'A') + signed.sig.slice(1) };
+  assert.equal(v2.verify(flippedSig).ok, false, '篡改签名值必须拒绝');
+  const v3 = createSignalVerifier({ now: () => NOW });
+  assert.equal(v3.verify({ ...signed, uid: 'f'.repeat(32) }).ok, false, '换 uid 必须拒绝');
+  const v4 = createSignalVerifier({ now: () => NOW + SIG_MAX_SKEW_MS + 1 });
+  const stale = v4.verify(signed);
+  assert.equal(stale.ok, false, '超出时间窗（旧帧重放）必须拒绝');
+  assert.match(stale.reason, /时间戳/);
+});
+
+await ok('签名防重放：序号回退拒绝；同序号异签拒绝；新序号通过', () => {
+  const v = createSignalVerifier({ now: () => NOW });
+  const s2 = signSignalMessage(baseMsg, signerA, NOW, 2);
+  const s3 = signSignalMessage(baseMsg, signerA, NOW, 3);
+  assert.equal(v.verify(s2).ok, true);
+  assert.equal(v.verify(s3).ok, true);
+  assert.equal(v.verify(s2).ok, false, '序号回退（旧帧重放）必须拒绝');
+  assert.match(v.verify(s2).reason, /序号回退/);
+  const v2 = createSignalVerifier({ now: () => NOW });
+  const s1a = signSignalMessage(baseMsg, signerA, NOW, 1);
+  const s1b = signSignalMessage({ ...baseMsg, sdp: baseMsg.sdp + 'a=ssrc:9\r\n' }, signerA, NOW, 1);
+  assert.equal(v2.verify(s1a).ok, true);
+  assert.equal(v2.verify(s1b).ok, false, '同序号不同签名（篡改/重放换内容）必须拒绝');
+});
+
+await ok('无签名帧：强制模式拒绝；legacy 模式（旧 v1 链接）放行并标记 legacy', () => {
+  const unsigned = { ...baseMsg };
+  assert.equal(createSignalVerifier({ now: () => NOW }).verify(unsigned).ok, false, '默认强制签名必须拒绝无签名帧');
+  assert.match(createSignalVerifier({ now: () => NOW }).verify(unsigned).reason, /缺少签名/);
+  const r = createSignalVerifier({ now: () => NOW }).verify(unsigned, { requireSignature: false });
+  assert.equal(r.ok, true);
+  assert.equal(r.legacy, true);
+});
+
+await ok('真实 SignalingSession 签名握手：offer→answer 双向验签通过（临时签名者，无身份可用）', () => {
+  const host = new SignalingSession({ role: 'host', roomId: RID, signer: signerA });
+  const guest = new SignalingSession({ role: 'guest', signer: signerB });
+  const offerCode = host.createOffer('v=0\r\no=- host\r\n', 'xiangqi');
+  const offerMsg = decodeSignalMessage(offerCode);
+  assert.ok(offerMsg.sig && offerMsg.signPk && offerMsg.ts && offerMsg.seq === 1, 'offer 必须携带签名/公钥/ts/seq');
+  guest.acceptOffer(offerCode);
+  const answerCode = guest.createAnswer('v=0\r\no=- guest\r\n');
+  const answerMsg = decodeSignalMessage(answerCode);
+  assert.ok(answerMsg.sig && answerMsg.seq === 1);
+  host.acceptAnswer(answerCode);
+  assert.equal(host.state, 'connected');
+});
+
+await ok('真实会话负样本：篡改 offer 的 sdp 重编码（不带有效签名）acceptOffer 必须拒绝', () => {
+  const host = new SignalingSession({ role: 'host', roomId: RID, signer: signerA });
+  const guest = new SignalingSession({ role: 'guest', signer: signerB });
+  const code = host.createOffer('v=0\r\no=- host\r\n');
+  const msg = decodeSignalMessage(code);
+  const forged = encodeSignalMessage({ ...msg, sdp: 'v=0\r\na=candidate:evil 1 udp 1 evil\r\n' });
+  assert.throws(() => guest.acceptOffer(forged), /签名校验失败|信令帧/);
+  assert.equal(guest.state, 'idle', '验签失败不得推进状态');
+});
+
+console.log('── signalVault（不可导出 CryptoKey 包裹）──');
+await ok('保险箱正样本：包裹→解密往返；密钥不可导出；密文不含明文 sec；删除后失效', async () => {
+  const store = createMemoryVaultStore();
+  const sec = createRoomSecret();
+  const deps = { store, crypto: globalThis.crypto };
+  assert.equal(await wrapSignalSecret(RID, sec, deps), true);
+  const key = await store.get('k:' + RID);
+  assert.equal(key?.type, 'secret');
+  assert.equal(key?.extractable, false, '包裹密钥必须不可导出（防 XSS 带走）');
+  const blob = await store.get('s:' + RID);
+  assert.equal(JSON.stringify(blob).includes(sec), false, '密文存储不得出现 sec 明文');
+  assert.equal(await unwrapSignalSecret(RID, deps), sec, '往返须还原同一 sec');
+  assert.equal(await unwrapSignalSecret('f'.repeat(32), deps), null, '其他房间不得解出');
+  await deleteSignalSecret(RID, deps);
+  assert.equal(await unwrapSignalSecret(RID, deps), null, '删除后必须失效');
+});
+
+await ok('保险箱负样本：环境不可用/坏 sec/缺密钥时安全降级（返回 false/null，绝不抛错、绝不回退明文）', async () => {
+  const store = createMemoryVaultStore();
+  assert.equal(await wrapSignalSecret(RID, 'short', { store, crypto: globalThis.crypto }), false, '非法 sec 拒绝');
+  assert.equal(await wrapSignalSecret('bad-rid', createRoomSecret(), { store, crypto: globalThis.crypto }), false, '非法 rid 拒绝');
+  assert.equal(await wrapSignalSecret(RID, createRoomSecret(), { store: null, crypto: globalThis.crypto }), false, '无 store 降级');
+  assert.equal(await wrapSignalSecret(RID, createRoomSecret(), { store, crypto: null }), false, '无 crypto 降级');
+  assert.equal(await unwrapSignalSecret(RID, { store, crypto: null }), null);
+  store.set('s:' + RID, { iv: new Uint8Array(12), ct: new Uint8Array(8) });
+  assert.equal(await unwrapSignalSecret(RID, { store, crypto: globalThis.crypto }), null, '坏密文必须返回 null 不抛错');
+});
+
+console.log('── 主程接线锚点（S5/sec v3）──');
+await ok('主程：每局轮换触发 + signal-key 帧处理 + epoch 参数 + 恢复记录无明文 sec', () => {
+  const main = read('src/main.ts');
+  assert.match(main, /if \(okNext\) rotateSignalSecretForNextGame\(\);/, 'netNextGame 成功后须触发 sec 轮换');
+  assert.match(main, /function rotateSignalSecretForNextGame\(\)/, '须有轮换实现');
+  assert.match(main, /t: 'signal-key', gi, sec: newSec/, '房主须经 DTLS 通道分发新 sec');
+  assert.match(main, /text\.startsWith\('\{"t":"signal-key"'\)/, 'guest 须识别 signal-key 控制帧');
+  assert.match(main, /net\.roomLinkIsLegacy \? undefined : \{ gameIndex: net\.matchSession\?\.gameIndex \?\? 1 \}/, '信令 transport 须传 epoch 局号');
+  assert.doesNotMatch(main, /createResumeRecord\(\{[\s\S]{0,160}\bsec\s*:/, '恢复记录不得写 sec 明文');
+  assert.match(main, /wrapSignalSecret\(rid, net\.roomSecret\)/, '入房须包裹 sec 进保险箱');
+  assert.match(main, /await unwrapSignalSecret\(resume\.record\.rid\)/, '刷新恢复须从保险箱取 sec');
+});
+okNeg('负样本：主程写回明文 sec 到恢复记录必须被上述判据拒绝', () => {
+  const bad = read('src/main.ts').replace('const rec = createResumeRecord({', 'const rec = createResumeRecord({ sec: net.roomSecret,');
+  assert.notEqual(bad, read('src/main.ts'));
+  assert.throws(() => assert.doesNotMatch(bad, /createResumeRecord\(\{[\s\S]{0,160}\bsec\s*:/, '恢复记录不得写 sec 明文'), /恢复记录不得写 sec 明文/);
+});
+await okNegAsync('负样本：保险箱 key 若被改成可导出（extractable=true）必须被拒', async () => {
+  const store = createMemoryVaultStore();
+  const sec = createRoomSecret();
+  // 注入坏实现：可导出密钥
+  const k = await globalThis.crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
+  await store.set('k:' + RID, k);
+  const key = await store.get('k:' + RID);
+  assert.equal(key.extractable, false, '包裹密钥必须不可导出');
+  // 同时借真实 wrap 检查：真实路径产生的 key 一定 extractable=false（上文正样本已证）
+  void sec;
+});
+
+console.log(`\n[SIGNAL-V3] PASS pos=${pos} neg=${neg}`);

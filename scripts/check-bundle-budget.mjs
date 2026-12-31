@@ -21,7 +21,9 @@ import {
 
 const CWD = process.cwd();
 const ROOT = fs.existsSync(path.join(CWD, 'src/audio/data/sampleBank.ts')) ? CWD : path.resolve(CWD, 'qin-chess-3d');
-const DIST_DIR = path.join(ROOT, 'dist');
+// P3：构建产出 site/（site/index.html + site/dist/*）；预算/分类口径仍以 dist/* 站点相对路径计量
+const SITE_DIR = path.join(ROOT, process.env.BUILD_OUT || 'site');
+const DIST_DIR = path.join(SITE_DIR, 'dist');
 const MANIFEST = path.join(DIST_DIR, 'assets-manifest.json');
 const EPHEMERAL_REL = '.gate-budget-tmp';
 
@@ -37,11 +39,11 @@ function okNeg(name, fn) {
 
 console.log('── 构建体积 / 预缓存预算门禁（G3/G4）──');
 
-/** 外壳（HTML + CSS）gz 计量：index.html + styles/critical.css + styles/main.css */
-function shellSizes() {
-  const gz = (rel) => gzipSync(fs.readFileSync(path.join(ROOT, rel))).length;
-  const html = gz('index.html');
-  const css = gz('styles/critical.css') + gz('styles/main.css');
+/** 外壳（HTML + CSS）gz 计量：生成的 site/index.html（或隔离构建产物）+ styles/critical.css + styles/main.css */
+function shellSizes(htmlPath) {
+  const gz = (abs) => gzipSync(fs.readFileSync(abs)).length;
+  const html = gz(htmlPath);
+  const css = gz(path.join(ROOT, 'styles/critical.css')) + gz(path.join(ROOT, 'styles/main.css'));
   return { htmlGzipBytes: html, cssGzipBytes: css };
 }
 
@@ -49,45 +51,51 @@ function shellSizes() {
  * 干净 checkout 的现场隔离构建（G1）：产物写 .gate-budget-tmp（BUILD_OUT），
  * 读其 manifest 并把路径前缀归一化为 dist/* 后交同一 evaluateBudget 判定，判完删除临时目录。
  */
-function isolatedBuildManifest() {
+function isolatedBuild() {
   const outAbs = path.join(ROOT, EPHEMERAL_REL);
   try {
     const r = spawnSync(process.execPath, ['build.mjs'], {
       cwd: ROOT, encoding: 'utf8', timeout: 180_000,
-      env: { ...process.env, BUILD_OUT: EPHEMERAL_REL }
+      // MINIMAL：跳过 assets/vendor 大目录拷贝（临时目录只留 dist + styles/icons/外壳，判完清理不被批量守卫拦）
+      env: { ...process.env, BUILD_OUT: EPHEMERAL_REL, BUILD_MINIMAL: '1' }
     });
     if (r.status !== 0) {
       console.error((r.stdout || '').slice(-1500));
       console.error((r.stderr || '').slice(-1500));
       throw new Error(`隔离构建失败（exit=${r.status}${r.signal ? ', signal=' + r.signal : ''}）`);
     }
-    const mPath = path.join(outAbs, 'assets-manifest.json');
-    if (!fs.existsSync(mPath)) throw new Error('隔离构建未产出 assets-manifest.json');
-    const raw = JSON.parse(fs.readFileSync(mPath, 'utf8'));
-    const norm = (f) => (f.startsWith(EPHEMERAL_REL + '/') ? 'dist/' + f.slice(EPHEMERAL_REL.length + 1) : f);
-    return {
-      ...raw,
-      files: (raw.files || []).map(norm),
-      sizes: Object.fromEntries(Object.entries(raw.sizes || {}).map(([k, v]) => [norm(k), v]))
-    };
+    const mPath = path.join(outAbs, 'dist', 'assets-manifest.json');
+    if (!fs.existsSync(mPath)) throw new Error('隔离构建未产出 dist/assets-manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(mPath, 'utf8'));
+    // manifest.files 已是 dist/... 站点相对路径（无需前缀归一化）；外壳尺寸读生成的临时 index.html
+    const shell = shellSizes(path.join(outAbs, 'index.html'));
+    return { manifest, shell };
   } finally {
     try { fs.rmSync(outAbs, { recursive: true, force: true }); } catch (e) { /* 清理失败不掩盖主判据 */ }
   }
 }
 
 let manifest = null;
+let shell = null;
 let posture = 'built';
 if (fs.existsSync(MANIFEST)) {
   manifest = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'));
+  shell = shellSizes(path.join(SITE_DIR, 'index.html'));
 } else if (fs.existsSync(DIST_DIR)) {
-  console.error('  ❌ dist/ 目录存在但缺少 assets-manifest.json：构建态不完整（不是干净 checkout）→ 判红（G1）');
+  console.error('  ❌ site/dist 目录存在但缺少 assets-manifest.json：构建态不完整（不是干净 checkout）→ 判红（G1）');
+  process.exitCode = 1;
+} else if (fs.existsSync(SITE_DIR)) {
+  // site/ 存在但 dist 缺失：构建态被破坏（不是干净 checkout）
+  console.error('  ❌ site/ 目录存在但缺少 dist/ 产物：构建态不完整 → 判红（G1）');
   process.exitCode = 1;
 } else {
   // 干净 checkout（CI / CF Pages 构建前）：不 SKIP 假绿 —— 现场隔离构建实测同一套预算
   posture = 'prebuild-isolated';
   try {
-    manifest = isolatedBuildManifest();
-    console.log('  ℹ 无 dist/（干净 checkout）：已用 BUILD_OUT=' + EPHEMERAL_REL + ' 隔离构建实测预算（非 SKIP，判完已清理）');
+    const iso = isolatedBuild();
+    manifest = iso.manifest;
+    shell = iso.shell;
+    console.log('  ℹ 无 site/（干净 checkout）：已用 BUILD_OUT=' + EPHEMERAL_REL + ' 隔离构建实测预算（非 SKIP，判完已清理）');
   } catch (e) {
     console.error('  ❌ 干净 checkout 隔离构建失败，无法核证体积预算：' + (e.message || e));
     process.exitCode = 1;
@@ -100,8 +108,8 @@ if (manifest) {
     console.log(`     首屏关键 ${(r.totals.criticalGzipBytes / 1024).toFixed(1)}KB(gz) / 预缓存 ${(r.totals.precacheGzipBytes / 1024).toFixed(1)}KB(gz)`);
     assert.equal(r.ok, true, r.violations.join('；'));
   });
-  ok('P6 外壳预算：index.html + styles/*.css gz 合计在预算内（此前账本只算 JS）', () => {
-    const s = shellSizes();
+  ok('P6 外壳预算：生成的 index.html + styles/*.css gz 合计在预算内（此前账本只算 JS）', () => {
+    const s = shell;
     const r = evaluateShellBudget(s, BUDGETS);
     console.log(`     HTML ${(s.htmlGzipBytes / 1024).toFixed(1)}KB(gz) + CSS ${(s.cssGzipBytes / 1024).toFixed(1)}KB(gz) = ${(r.totals.htmlCssGzipBytes / 1024).toFixed(1)}KB(gz)`);
     assert.equal(r.ok, true, r.violations.join('；'));

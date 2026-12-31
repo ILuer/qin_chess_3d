@@ -23,10 +23,9 @@ export function webgpuQueryOverride(search: string | null | undefined): boolean 
 export function allowWebgpuByDevice(env: GpuDeviceEnv = {}): boolean {
   const forced = webgpuQueryOverride(env.search);
   if (forced !== null) return forced;
-  if (env.saveData) return false;
-  if (env.coarsePointer) return false;
-  const w = Number(env.viewportWidth || 0);
-  if (w > 0 && w < 768) return false;
+  // GPU 优先死线（2026-12-31 用户裁定）：只要浏览器能拿到 WebGPU adapter 就优先用 GPU，
+  // 不再按移动端/触屏/省流/窄屏把设备拦回 WebGL（那会让高性能机白白跑软件路径）；
+  // 真无 adapter 时由 scene.webgpuAvailable() 自动回退 WebGL；?webgpu=0 仍可强制降级。
   return true;
 }
 

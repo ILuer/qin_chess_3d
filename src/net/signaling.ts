@@ -12,6 +12,8 @@
  * 连不通统一落到 failed 态 + 明确错误码，供 T-002 的 UI 提示换网络。
  */
 
+import { createSignalVerifier, signSignalMessage, type SignalSigner } from './signalSignature.ts';
+
 // ---------------------------------------------------------------------------
 // 类型与常量（会在代码里定义，注释只写"为什么"，不写会漂移的数字）
 // ---------------------------------------------------------------------------
@@ -146,9 +148,11 @@ export interface SignalMessage {
   /** 稳定身份引用：完整 uid + 显示短码；未来好友/群关系以 uid 为唯一键。 */
   uid?: string;
   uidShort?: string;
-  /** 预留给 v2.x 签名邀请码：base64url(ML-DSA pk/sig)，当前不验签。 */
+  /** S6：握手帧签名（ML-DSA-65）：签名公钥 / 签名值 / 时间戳 / 每会话递增序号（base64url） */
   signPk?: string;
   sig?: string;
+  ts?: number;
+  seq?: number;
   /** 预留扩展位：ext.graph.scope = open|friends|group；解析时只做 JSON 白名单化。 */
   ext?: Record<string, unknown>;
 }
@@ -295,8 +299,11 @@ function normalizeMessage(raw: unknown): SignalMessage {
     ? r.capacity as number : undefined;
   const uid = typeof r.uid === 'string' && /^[0-9a-f]{32}$/.test(r.uid) ? r.uid : undefined;
   const uidShort = typeof r.uidShort === 'string' && r.uidShort.length <= 8 ? r.uidShort : undefined;
-  const signPk = typeof r.signPk === 'string' && r.signPk ? r.signPk : undefined;
-  const sig = typeof r.sig === 'string' && r.sig ? r.sig : undefined;
+  // S6：签名字段有界（防超长帧进入 ML-DSA 验签）；ts/seq 可选（无签名旧帧保持兼容字段缺省）
+  const signPk = typeof r.signPk === 'string' && r.signPk && r.signPk.length <= 8192 ? r.signPk : undefined;
+  const sig = typeof r.sig === 'string' && r.sig && r.sig.length <= 8192 ? r.sig : undefined;
+  const ts = typeof r.ts === 'number' && Number.isFinite(r.ts) && r.ts >= 0 ? r.ts : undefined;
+  const seq = typeof r.seq === 'number' && Number.isInteger(r.seq) && r.seq >= 0 ? r.seq : undefined;
   const ext = normalizeExt(r.ext);
 
   return {
@@ -313,6 +320,8 @@ function normalizeMessage(raw: unknown): SignalMessage {
     ...(uidShort ? { uidShort } : {}),
     ...(signPk ? { signPk } : {}),
     ...(sig ? { sig } : {}),
+    ...(ts !== undefined ? { ts } : {}),
+    ...(seq !== undefined ? { seq } : {}),
     ...(ext ? { ext } : {})
   };
 }
@@ -449,6 +458,12 @@ export class SignalingSession {
 
   private localMessage: SignalMessage | null = null;
   private listeners = new Map<SignalEvent, Set<(payload: unknown) => void>>();
+  /** S6：握手帧签名者（身份密钥或一次性房间密钥；null=不签，仅测试/旧兼容） */
+  private readonly signer: SignalSigner | null;
+  /** S6：是否强制要求对方帧带有效签名（旧版 v1 链接可降级为 false） */
+  private readonly requireSignature: boolean;
+  private readonly verifier = createSignalVerifier();
+  private sigSeq = 0;
 
   constructor(opts: {
     role: Role;
@@ -457,6 +472,8 @@ export class SignalingSession {
     sessionId?: string;
     roomId?: string;
     uid?: string;
+    signer?: SignalSigner | null;
+    requireSignature?: boolean;
   }) {
     if (opts.role !== 'host' && opts.role !== 'guest' && opts.role !== 'spectator') {
       throw new SignalError('INVALID_MESSAGE', '未知角色');
@@ -469,6 +486,21 @@ export class SignalingSession {
       ? opts.sessionId : newSessionId();
     this.roomId = typeof opts.roomId === 'string' && opts.roomId.trim() ? opts.roomId : null;
     this.uid = typeof opts.uid === 'string' && /^[0-9a-f]{32}$/.test(opts.uid) ? opts.uid : null;
+    this.signer = opts.signer ?? null;
+    this.requireSignature = opts.requireSignature ?? (opts.signer != null);
+  }
+
+  /** S6：给将要发出的握手帧附加签名（无 signer 原样返回；seq 单调递增） */
+  private signOutgoing(msg: SignalMessage): SignalMessage {
+    if (!this.signer) return msg;
+    this.sigSeq += 1;
+    return signSignalMessage(msg as any, this.signer, Date.now(), this.sigSeq) as SignalMessage;
+  }
+
+  /** S6：校验入站握手帧签名；失败抛 INVALID_MESSAGE（调用方 catch 后拒绝，不推进状态） */
+  private verifyIncoming(msg: SignalMessage): void {
+    const vr = this.verifier.verify(msg, { requireSignature: this.requireSignature });
+    if (!vr.ok) throw new SignalError('INVALID_MESSAGE', vr.reason || '信令帧签名校验失败');
   }
 
   // —— 语义事件（对外唯一出口） ——
@@ -538,17 +570,19 @@ export class SignalingSession {
       // 房间级玩法契约随 offer 码传递（手动贴码路径无房间链接，需由此同步房客玩法）
       ...(roomMode ? { ext: { mode: roomMode } } : {})
     };
-    this.localMessage = msg;
-    this.localCode = encodeSignalMessage(msg);
+    const signed = this.signOutgoing(msg);
+    this.localMessage = signed;
+    this.localCode = encodeSignalMessage(signed);
     return this.localCode;
   }
 
-  /** guest / spectator：粘贴 host 的 offer 码；先解码校验，成功才推进状态。 */
+  /** guest / spectator：粘贴 host 的 offer 码；先解码校验（含签名），成功才推进状态。 */
   acceptOffer(code: string): void {
     const msg = decodeSignalMessage(code);
     if (msg.kind !== 'offer' || msg.role !== 'host') {
       throw new SignalError('INVALID_MESSAGE', '这不是 host 的 offer 码');
     }
+    this.verifyIncoming(msg);
     this.transition('acceptOffer', 'offerReceived');
     this.remoteMessage = msg;
     // gameIndex / sessionId 仅透传：从 offer 继承，本轮不提供轮换 UI
@@ -570,17 +604,19 @@ export class SignalingSession {
       sessionId: this.sessionId,
       sdp
     };
-    this.localMessage = msg;
-    this.localCode = encodeSignalMessage(msg);
+    const signed = this.signOutgoing(msg);
+    this.localMessage = signed;
+    this.localCode = encodeSignalMessage(signed);
     return this.localCode;
   }
 
-  /** host：粘贴 guest/spectator 的 answer 码，校验会话配对后建连。 */
+  /** host：粘贴 guest/spectator 的 answer 码，校验签名与会话配对后建连。 */
   acceptAnswer(code: string): void {
     const msg = decodeSignalMessage(code);
     if (msg.kind !== 'answer' || (msg.role !== 'guest' && msg.role !== 'spectator')) {
       throw new SignalError('INVALID_MESSAGE', '这不是 guest/spectator 的 answer 码');
     }
+    this.verifyIncoming(msg);
     if (msg.sessionId !== this.sessionId || msg.gameIndex !== this.gameIndex) {
       throw new SignalError('INVALID_MESSAGE', 'answer 与本地会话不匹配');
     }
@@ -607,17 +643,19 @@ export class SignalingSession {
       roomId: this.roomId,
       ...(this.uid ? { uid: this.uid, uidShort: this.uid.slice(0, 8) } : {})
     };
-    this.localMessage = msg;
-    this.localCode = encodeSignalMessage(msg);
+    const signed = this.signOutgoing(msg);
+    this.localMessage = signed;
+    this.localCode = encodeSignalMessage(signed);
     return this.localCode;
   }
 
-  /** host：粘贴观众加入请求；校验 roomId 后把会话真源切到该观众。 */
+  /** host：粘贴观众加入请求；校验签名与 roomId 后把会话真源切到该观众。 */
   acceptJoinOffer(code: string): void {
     const msg = decodeSignalMessage(code);
     if (this.role !== 'host' || msg.kind !== 'join' || msg.role !== 'spectator') {
       throw new SignalError('INVALID_MESSAGE', '这不是观众的加入请求');
     }
+    this.verifyIncoming(msg);
     if (!msg.roomId || msg.roomId !== this.roomId) {
       throw new SignalError('INVALID_MESSAGE', '加入请求与房间不匹配');
     }
@@ -646,17 +684,19 @@ export class SignalingSession {
       roomId: remote.roomId!,
       ...(this.uid ? { uid: this.uid, uidShort: this.uid.slice(0, 8) } : {})
     };
-    this.localMessage = msg;
-    this.localCode = encodeSignalMessage(msg);
+    const signed = this.signOutgoing(msg);
+    this.localMessage = signed;
+    this.localCode = encodeSignalMessage(signed);
     return this.localCode;
   }
 
-  /** spectator：粘贴房主回执；房间/会话/局号三项全匹配才推进。 */
+  /** spectator：粘贴房主回执；校验签名且房间/会话/局号三项全匹配才推进。 */
   acceptJoinAnswer(code: string): void {
     const msg = decodeSignalMessage(code);
     if (this.role !== 'spectator' || msg.kind !== 'join-answer' || msg.role !== 'host') {
       throw new SignalError('INVALID_MESSAGE', '这不是房主发来的观战回执');
     }
+    this.verifyIncoming(msg);
     if (msg.roomId !== this.roomId || msg.sessionId !== this.sessionId || msg.gameIndex !== this.gameIndex) {
       throw new SignalError('INVALID_MESSAGE', '观战回执与本地会话不匹配');
     }

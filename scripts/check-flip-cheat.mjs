@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FlipRuntime, FLIP_UNDO_REPLY_TIMEOUT_MS } from '../src/flipRuntime.ts';
+import { buildFlipRuntimeDeps } from '../src/flipStageAssembly.ts';
 import { planFlipIntentGate, planChainRevealGate } from '../src/core/flip/wiringPolicy.ts';
 import { encodeFlipWire, decodeFlipWire } from '../src/net/flipWire.ts';
 
@@ -122,7 +123,7 @@ function withRuntime(fn, opts = {}) {
   };
   let rt = null;
   try {
-    rt = new FlipRuntime(hooks);
+    rt = new FlipRuntime(hooks, buildFlipRuntimeDeps());
     rt.enterFlipState();
     return fn({ rt, sent, toasts, hudCalls, net });
   } finally {

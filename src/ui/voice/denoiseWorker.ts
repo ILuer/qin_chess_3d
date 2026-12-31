@@ -7,7 +7,7 @@
  */
 import { createDenoiseService } from '../../denoise/denoiseService.ts';
 import {
-  ORT_MODULE_URL, ORT_WASM_DIR, DTLN_MODEL_1_URL, DTLN_MODEL_2_URL
+  ORT_WASM_DIR, DTLN_MODEL_1_URL, DTLN_MODEL_2_URL, planOrtRuntime
 } from '../../denoise/denoisePort.ts';
 import {
   normalizeVoiceChannels, downmixResampleToInt16, encodeAdpcmPcm16,
@@ -21,11 +21,6 @@ type WorkerRequest =
 
 /** 运行时变量拼接路径：避免把 ORT bundle 内联进 Worker 首包，wasm 与模型按需 fetch */
 async function loadOrtRuntime() {
-  const spec = ORT_MODULE_URL;
-  const ort = await import(spec);
-  ort.env.wasm.wasmPaths = ORT_WASM_DIR;
-  ort.env.logLevel = 'error';
-
   let webgpuReady = false;
   let vendor = 'none', architecture = 'none';
   try {
@@ -39,7 +34,13 @@ async function loadOrtRuntime() {
   } catch (e) {
     console.info('[VOICE:denoise][worker] WebGPU 不可用，降级 WASM：', String(e));
   }
-  console.info(`[VOICE:denoise][worker] GPU probe vendor=${vendor} architecture=${architecture} backend=${webgpuReady ? 'webgpu' : 'wasm'}`);
+  // P2：按设备能力选同源运行时（WebGPU → jsep 套件；否则 wasm-only 10.73MiB 套件）
+  const plan = planOrtRuntime(webgpuReady);
+  const spec = plan.moduleUrl;
+  const ort = await import(spec);
+  ort.env.wasm.wasmPaths = plan.wasmDir;
+  ort.env.logLevel = 'error';
+  console.info(`[VOICE:denoise][worker] GPU probe vendor=${vendor} architecture=${architecture} backend=${webgpuReady ? 'webgpu' : 'wasm'} runtime=${plan.label}`);
 
   return {
     webgpuReady,

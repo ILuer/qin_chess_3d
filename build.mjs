@@ -1,37 +1,50 @@
 /**
- * build.mjs —— esbuild 构建脚本（engineering-lead · T1.0 / H4 / L5）
+ * build.mjs —— 全面构建脚本（esbuild；P3：输出唯一部署目录 site/）
  *
- * 目标：渐进式迁移。当前阶段「零行为改变」：把 src/**（.js，未来 .ts）打包为
- * 浏览器可直接运行的 ES Module 产物，写入 dist/。
+ * 目标：一次构建产出可直接部署的完整站点（site/），仓库根不再作为发布目录：
+ *   1. 生成的 site/index.html ← src/index.template.html：注入入口 + 全部静态 chunk 的
+ *      modulepreload（由 esbuild metafile 的 import-statement 闭包得出），消除
+ *      「HTML → main.js → chunk」两级瀑布；同时移除仅调试用的 importmap 标签。
+ *   2. site/dist/：main.js / worker.js / denoise-worker-v8.js（固定名，must-revalidate）
+ *      + chunks/[name]-[hash].js（内容哈希，可 immutable）+ assets-manifest.json。
+ *   3. site/ 静态资源白名单拷贝（styles / icons / assets / vendor/ort-1.20.1 /
+ *      manifest.webmanifest / 404.html / _headers / sw.js）。源码、脚本、依赖清单一律不进 site。
  *
  * 关键设计：
- *  1. three 通过 vendor 别名解析到 vendor/three-r185/（A2 目录版本化）。
- *     three.module.js 内部相对 import './three.core.js'，esbuild 跟随并内联进 bundle，
- *     —— three.core.js 不再作为独立文件部署（vendor 瘦身由构建达成）。
- *  2. three/webgpu（L5 方案一：动态 import 双后端）由 esbuild 产出独立 chunk，
- *     仅在运行时 WebGPU 可用时 `await import()` 加载；WebGL 浏览器不下载该 chunk。
- *  3. --serve 启动本地静态服务器 + watch（dev 模式，无额外依赖）。
+ *  1. three 通过 vendor 别名解析到 vendor/three-r185/。three.module.js 内联进 bundle，
+ *     three/webgpu（仅 WebGPU 设备动态 import）拆为独立哈希 chunk。
+ *  2. --serve 为本地 watch 开发服务（先构建 site/ 再伺服；dev 档 sourcemap 只写 site/dist）。
+ *  3. 体积预算（首屏关键 / main / chunk / 预缓存 / HTML+CSS 外壳）在构建期硬断言，超限 throw。
  *
  * 用法：
- *    npm run build     —— 一次性构建到 dist/
- *    npm run dev       —— watch + 本地服务器 http://localhost:5173
+ *    npm run build     —— 一次性构建到 site/（CF Pages：Build command=node build.mjs，输出目录=site）
+ *    npm run dev       —— watch + 本地服务器 http://localhost:5173（伺服 site/）
  *    PORT=8080 npm run dev —— 自定义端口
+ *    BUILD_OUT=xxx node build.mjs —— 覆盖输出目录（门禁隔离构建用）
  */
 import * as esbuild from 'esbuild';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { existsSync, statSync, readdirSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, statSync, readdirSync as readdirSyncSync, writeFileSync, rmSync, mkdirSync, cpSync, readFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
-import { evaluateBudget } from './scripts/bundle-budget.mjs';
+import { evaluateBudget, evaluateShellBudget } from './scripts/bundle-budget.mjs';
+import {
+  SITE_OUTPUT_DEFAULT, STATIC_COPY_DIRS, STATIC_COPY_FILES, ENTRY_HREF, PRELOAD_MARKER,
+  stripImportmapTag, injectModulePreloads, collectStaticImportClosure, findForbiddenOutputs
+} from './scripts/site-build-plan.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = __dirname;
 const VENDOR = path.join(ROOT, 'vendor', 'three-r185');
-// 允许通过 BUILD_OUT 环境变量覆盖输出目录（如 BUILD_OUT=dist-sprint1），避免被预览进程锁定的 dist/ 无法写入；
-// 默认仍写 dist/，行为与历史一致。
-const OUTDIR = path.join(ROOT, process.env.BUILD_OUT || 'dist');
+// 唯一部署目录：site/（可用 BUILD_OUT 覆盖，如门禁隔离构建 BUILD_OUT=.gate-budget-tmp）
+const SITE_DIR = path.join(ROOT, process.env.BUILD_OUT || SITE_OUTPUT_DEFAULT);
+// esbuild 产物目录固定在 site/dist（保持 dist/* 路径语义与既有 SW/门禁契约一致）
+const OUTDIR = path.join(SITE_DIR, 'dist');
+// 隔离预算构建（check-bundle-budget）：跳过 assets/vendor 大目录拷贝，减少临时目录文件数
+const MINIMAL = process.env.BUILD_MINIMAL === '1';
+const TEMPLATE_PATH = path.join(ROOT, 'src', 'index.template.html');
 
 /** 常见 MIME（ES Module 必须 text/javascript，否则浏览器报 Strict MIME） */
 const MIME = {
@@ -70,8 +83,6 @@ const threeVendorPlugin = {
 
 /**
  * 解析源码入口：优先 .ts，其次 .js（T1.0 渐进式迁移）。
- * esbuild 原生支持 .ts，无需插件；后续波次把 src/** 逐个改为 .ts 后，
- * 入口自动切换到 .ts 版本，无需改动本文件。
  * @param {string} rel 相对仓库根的 .js 入口路径（如 'src/main.js'）
  * @returns {string} 实际存在的入口绝对路径
  */
@@ -83,16 +94,7 @@ function resolveEntry(rel) {
 
 /**
  * 构建参数（build 与 dev 共用的**结构**部分）。
- *
- * ⚠ 注意：`sourcemap` / `minify` **刻意不放在这里** —— 二者是生产与开发的
- * 分档项，必须显式在各档位（PROD / DEV）声明，避免「改一处同时影响另一端」：
- *
- *   - 生产（buildOnce）：sourcemap **false** + minify **true**
- *   - 开发（--serve）  ：sourcemap **true**  + minify **false**
- *
- * 历史教训：本字段原为 `sourcemap: true` 且无 `minify`，因 common 被两档共用，
- * 导致**生产环境同时暴露完整源码（dist/main.js.map 可下载、含 sourcesContent）
- * 且产物未压缩**（dist/main.js 1,232,565 B / 29,224 行）。详见下方 PROD 注释。
+ * ⚠ sourcemap / minify 刻意不放在这里（生产 PROD / 开发 DEV 各自声明）。
  */
 const common = {
   entryPoints: [resolveEntry('src/main.js')],
@@ -105,91 +107,60 @@ const common = {
   target: ['es2022'],
   legalComments: 'none',
   logLevel: 'info',
-  /**
-   * ★ S1 特性开关（M-08c）：`__HUMANOID_RIG__` —— 人形（P/A）spec 驱动路径。
-   *   经 `define` 注入为编译期常量：`true` → 常量折叠 + 死代码消除
-   *   （`pieceFactory` 内 `buildPawn/buildAdvisor` 的旧内联路径**不进产物**）；
-   *   `false` → 保留旧内联路径（`devtools/compare-humanoid-rig.mjs` 双档对拍用）。
-   *   默认 true（S1 上线态）；回滚只需把此处改为 'false' 重新构建。
-   */
+  /** S1 特性开关（M-08c）：人形（P/A）spec 驱动路径；true=常量折叠+死代码消除 */
   define: { __HUMANOID_RIG__: 'true' },
   plugins: [threeVendorPlugin]
 };
 
-/**
- * 生产档位构建参数。
- *
- * 【为什么 sourcemap 必须为 false】
- * 本项目的 dist/ 由 Cloudflare Pages 在构建时生成并**原样对外托管**，任何落到
- * dist/ 的文件都是公开可下载的。esbuild 的 sourcemap 内嵌 `sourcesContent`
- * （源文件全文），实测线上 `dist/main.js.map` 返回 HTTP 200 / 2,534,407 B，
- * 可 1:1 还原 33 个项目源文件（含 AI 搜索算法、音频合成配方、动作参数总表）。
- * 这类程序化建模/合成配方是本项目的核心技术资产，不得外泄。
- *
- * 【为什么 minify 必须为 true】
- * 未压缩产物为 1,232,565 B / 29,224 行，实测 minify 后可降至 ~1/2 量级，
- * 直接减少首屏传输。`legalComments: 'none'` 已在 common 中设置，规避许可注释膨胀。
- *
- * 【为什么用「删除残留 .map」而非只靠 sourcemap:false】
- * OUTDIR 可能残留上一次构建的 .map（例如本地 BUILD_OUT 切换、或历史产物未清理）。
- * 只置 false 不会删除既有文件，故 buildOnce 末尾统一清理 *.map 做**兜底**。
- */
+/** 生产档位：sourcemap 必须 false（site/dist 对外托管，.map 内嵌 sourcesContent）；minify 必须 true */
 const PROD = {
   sourcemap: false,
   minify: true
 };
 
-/** 开发档位：保留 sourcemap 与可读产物，便于断点调试 */
+/** 开发档位：保留 sourcemap 与可读产物（仅本地 --serve，不入库/不上线） */
 const DEV = {
   sourcemap: true,
   minify: false
 };
 
+/** 任意产物路径 → 站点相对路径（统一正斜杠，如 'dist/main.js'） */
+function toSiteRel(p) {
+  const abs = path.isAbsolute(p) ? p : path.resolve(ROOT, p);
+  return path.relative(SITE_DIR, abs).split(path.sep).join('/');
+}
+
 /**
- * 从 esbuild 的 `metafile.outputs` 提取**本次构建实际写出**的 JS 文件。
- *
- * 【为什么不能用「遍历 OUTDIR」代替】
- * esbuild **不会清理 outdir**：chunk 名带内容哈希（`chunks/[name]-[hash]`），
- * 每次构建哈希变化就会留下上一批旧 chunk。实测一次改动即残留 2 个旧 chunk
- * （1,734,482 B + 1,089,389 B ≈ 2.8 MB 死代码），且它们会被写进 SW 预缓存清单、
- * 被 CF Pages 一并对外托管。以 metafile 的 outputs 为准，才能反映「真实产物集」。
- *
- * @param {object} metafile esbuild 构建结果中的 metafile
- * @returns {string[]} 仓库相对路径数组（正斜杠），已排序
+ * 从 esbuild 的 `metafile.outputs` 提取本次构建实际写出的 JS（站点相对路径 dist/...）。
+ * esbuild 不清理 outdir：必须以 metafile 的真实产物集为准，避免陈旧哈希 chunk 混入清单。
  */
 function outputJsFromMetafile(metafile) {
   if (!metafile || !metafile.outputs) return [];
   return Object.keys(metafile.outputs)
     .filter((p) => p.endsWith('.js'))
-    .map((p) => {
-      const abs = path.isAbsolute(p) ? p : path.resolve(ROOT, p);
-      return path.relative(ROOT, abs).split(path.sep).join('/');
-    })
+    .map((p) => toSiteRel(p))
+    .filter((rel) => rel.startsWith('dist/'))
     .sort();
 }
 
+/** 找出 metafile 里入口 main 的输出键（'.../dist/main.js'） */
+function findMainOutputKey(metafile) {
+  const keys = Object.keys(metafile?.outputs || {});
+  return keys.find((k) => toSiteRel(k) === ENTRY_HREF) || null;
+}
+
 /**
- * 剔除 OUTDIR 下**不属于本次构建**的陈旧的 .js / .map（安全兜底）。
- *
- * 同时解决两类残留：
- *   ① 旧 chunk（哈希变化后遗留，见 outputJsFromMetafile 注释）；
- *   ② sourcemap（PROD.sourcemap=false 不会删除既有文件）。
- *
- * 只删除 `.js` / `.map`；`assets-manifest.json` 与任何非 JS 资源不受影响。
- * 传入的 keep 集合必须来自 metafile，否则有误删风险。
- *
- * @param {string[]} freshFiles 本次构建产出的仓库相对路径集合
- * @returns {string[]} 被删除文件的仓库相对路径
+ * 剔除 OUTDIR 下不属于本次构建的陈旧 .js / .map（安全兜底；keep 集合来自 metafile）。
  */
 function pruneStaleArtifacts(freshFiles) {
   const keep = new Set(freshFiles);
   const removed = [];
   const walk = (dir) => {
-    for (const n of readdirSync(dir)) {
+    for (const n of readdirSyncSync(dir)) {
       const fp = path.join(dir, n);
       if (statSync(fp).isDirectory()) walk(fp);
       else if (n.endsWith('.js') || n.endsWith('.map')) {
-        const rel = path.relative(ROOT, fp).split(path.sep).join('/');
+        const rel = toSiteRel(fp);
         if (keep.has(rel)) continue;
         try {
           rmSync(fp);
@@ -204,18 +175,14 @@ function pruneStaleArtifacts(freshFiles) {
   return removed.sort();
 }
 
-/**
- * 列出 OUTDIR 下所有指定扩展名的文件（仓库相对路径）。
- * @param {string} ext 扩展名，含点（如 '.map'）
- * @returns {string[]}
- */
+/** 列出 OUTDIR 下所有指定扩展名的文件（站点相对路径 dist/...） */
 function listFilesWithExt(ext) {
   const out = [];
   const walk = (dir) => {
-    for (const n of readdirSync(dir)) {
+    for (const n of readdirSyncSync(dir)) {
       const fp = path.join(dir, n);
       if (statSync(fp).isDirectory()) walk(fp);
-      else if (n.endsWith(ext)) out.push(path.relative(ROOT, fp).split(path.sep).join('/'));
+      else if (n.endsWith(ext)) out.push(toSiteRel(fp));
     }
   };
   if (existsSync(OUTDIR)) walk(OUTDIR);
@@ -223,21 +190,13 @@ function listFilesWithExt(ext) {
 }
 
 /**
- * 写 dist/assets-manifest.json —— SW 预缓存契约（release-ops-lead · sw.js v2）。
- * 契约：sw.js fetch('./dist/assets-manifest.json')，读 `json.files`（字符串数组）；
- * 路径为根相对（'dist/...'），sw.js 自行补 './' 前缀；three.webgpu-* 由 sw.js 过滤不预缓存。
- * sizes 为附加信息（sw.js 不读，供体积观测/QA 验收双口径）。
- *
- * ⚠ files 必须由调用方传入「本次构建真实产物」（metafile 口径）；禁止再遍历 OUTDIR，
- *   否则会把陈旧 chunk 重新混入预缓存清单（历史缺陷，见 outputJsFromMetafile 注释）。
- *
- * @param {string[]} files 本次构建产出的仓库相对路径集合
- * @returns {Promise<string>} 清单文件路径
+ * 写 dist/assets-manifest.json —— SW 预缓存契约（sw.js fetch('./dist/assets-manifest.json') 读 json.files）。
+ * files 为「本次构建真实产物」（dist/...，站点相对路径）；sizes 为附加观测口径。
  */
 async function writeManifest(files) {
   const sizes = {};
   for (const rel of files) {
-    const buf = await readFile(path.join(ROOT, rel));
+    const buf = await readFile(path.join(SITE_DIR, rel));
     sizes[rel] = { bytes: buf.length, gzipBytes: gzipSync(buf).length };
   }
   const manifest = {
@@ -251,31 +210,80 @@ async function writeManifest(files) {
   return outPath;
 }
 
-async function buildOnce() {
-  // 主 bundle：src/main.js → dist/main.js（three 内联；webgpu 动态 chunk）。
-  // metafile 用于精确获知本次写出的文件集（含哈希命名的 chunk）。
-  const mainResult = await esbuild.build({ ...common, ...PROD, metafile: true });
+/**
+ * 静态资源白名单拷贝进 site/（P3 发布面收口：仓库根不再对外）。
+ * 只拷 STATIC_COPY_DIRS / STATIC_COPY_FILES；src/scripts/package.json 等天然不在 site/。
+ * MINIMAL（隔离预算构建）跳过 assets/ 与 vendor/ort，避免临时目录塞进 80+ 文件。
+ */
+function copyStaticAssets() {
+  const copyDir = (rel) => {
+    if (MINIMAL && (rel === 'assets' || rel.startsWith('vendor/'))) return;
+    const src = path.join(ROOT, rel);
+    const dest = path.join(SITE_DIR, rel);
+    if (!existsSync(src)) throw new Error(`[build] 缺少静态资源目录：${rel}`);
+    mkdirSync(path.dirname(dest), { recursive: true });
+    cpSync(src, dest, { recursive: true, force: true });
+  };
+  for (const d of STATIC_COPY_DIRS) copyDir(d);
+  for (const f of STATIC_COPY_FILES) {
+    const src = path.join(ROOT, f);
+    if (!existsSync(src)) throw new Error(`[build] 缺少静态文件：${f}`);
+    const dest = path.join(SITE_DIR, f);
+    mkdirSync(path.dirname(dest), { recursive: true });
+    cpSync(src, dest, { force: true });
+  }
+}
 
-  // AI module worker：显式第二 entry → dist/worker.js。
-  // 注意：这里必须显式打包，不能依赖 esbuild 对 engine.ts 中
-  //   new Worker(new URL('./worker.js', import.meta.url)) 的「自动识别」——
-  //   实测 CF Pages 构建环境中 esbuild 的隐式 worker 打包不可靠（线上曾缺失
-  //   dist/worker.js，导致 Worker 加载失败降级为主线程）。显式 entry 保证
-  //   每次构建都产出 worker.js，与 engine.ts 的 URL './worker.js' 精确对齐，
-  //   也契合 sw.js PRECACHE_CORE 硬编码的 './dist/worker.js'。
+/**
+ * 生成 site/index.html：模板去 importmap + 注入静态 chunk 的 modulepreload（metafile 闭包）。
+ * 锚点缺失/入口标签缺失直接 throw（构建期硬失败）。
+ */
+function buildIndexHtml(mainMetafile, mainKey) {
+  if (!mainKey) throw new Error('[build] metafile 中找不到入口输出 ' + ENTRY_HREF);
+  const closureKeys = collectStaticImportClosure(mainMetafile, mainKey);
+  const hrefs = closureKeys.map((k) => toSiteRel(k)).filter((h) => h.startsWith('dist/') && h.endsWith('.js'));
+  const template = readFileSync(TEMPLATE_PATH, 'utf8');
+  const html = injectModulePreloads(stripImportmapTag(template), hrefs);
+  if (!new RegExp(`<script[^>]+type="module"[^>]+src="${ENTRY_HREF.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`).test(html)) {
+    throw new Error('[build] 生成的 index.html 缺少入口 module script：' + ENTRY_HREF);
+  }
+  if (html.includes(PRELOAD_MARKER)) throw new Error('[build] 预加载锚点未被替换（模板与注入器不一致）');
+  const outPath = path.join(SITE_DIR, 'index.html');
+  writeFileSync(outPath, html);
+  const injected = hrefs.filter((h) => h !== ENTRY_HREF).length;
+  return { preloadCount: injected, htmlBytes: Buffer.byteLength(html) };
+}
+
+/** 外壳（HTML+CSS）预算计量：读取已生成的 site/index.html 与 styles/*.css */
+function shellSizes() {
+  const gz = (abs) => gzipSync(readFileSync(abs)).length;
+  const html = gz(path.join(SITE_DIR, 'index.html'));
+  const css = gz(path.join(ROOT, 'styles/critical.css')) + gz(path.join(ROOT, 'styles/main.css'));
+  return { htmlGzipBytes: html, cssGzipBytes: css };
+}
+
+async function buildOnce({ profile = PROD } = {}) {
+  const isProdProfile = profile === PROD;
+  mkdirSync(OUTDIR, { recursive: true });
+
+  // 主 bundle：src/main.js → site/dist/main.js（three 内联；webgpu 动态 chunk）。
+  // metafile 用于精确获知本次写出的文件集（含哈希命名的 chunk）与静态导入闭包（preload 注入）。
+  const mainResult = await esbuild.build({ ...common, ...profile, metafile: true });
+
+  // AI module worker：显式第二 entry → site/dist/worker.js（固定名，避免 CF 构建隐式 worker 缺失）。
+  // 注意：不能依赖 esbuild 对 engine.ts 中 new Worker(new URL('./worker.js', import.meta.url)) 的自动识别。
   const workerResult = await esbuild.build({
     entryPoints: [resolveEntry('src/ai/worker.js')],
     bundle: true,
     format: 'esm',
     outfile: path.join(OUTDIR, 'worker.js'),
     target: ['es2022'],
-    ...PROD,
+    ...profile,
     metafile: true,
     plugins: [threeVendorPlugin]   // worker 不引 three，但保留插件以防御未来引入
   });
 
-  // DTLN 降噪专用 Worker：显式第三 entry → dist/denoise-worker-v8.js。
-  // 版本化文件名用于绕过 CF 边缘旧缓存（旧路径 14400s 缓存了不含专用 CSP 的响应头）；
+  // DTLN 降噪专用 Worker：显式第三 entry → site/dist/denoise-worker-v8.js。
   // 与 denoiseRuntime.ts 的 WORKER_PATH='./denoise-worker-v8.js' 精确对齐；ORT wasm 与
   // ONNX 权重不内联，由 Worker 运行时按需从同源 vendor/ assets/ 加载。
   const denoiseWorkerResult = await esbuild.build({
@@ -284,12 +292,12 @@ async function buildOnce() {
     format: 'esm',
     outfile: path.join(OUTDIR, 'denoise-worker-v8.js'),
     target: ['es2022'],
-    ...PROD,
+    ...profile,
     metafile: true,
     plugins: [threeVendorPlugin]
   });
 
-  // 本次构建的真实产物集（三个 entry 的并集）
+  // 本次构建的真实产物集（三个 entry 的并集，站点相对路径 dist/...）
   const freshFiles = [
     ...new Set([
       ...outputJsFromMetafile(mainResult.metafile),
@@ -298,21 +306,20 @@ async function buildOnce() {
     ])
   ].sort();
 
-  // 【第一道防线 · 配置回退即刻失败】
-  // 若生产档位被改回 sourcemap:true，esbuild 会**新生成** .map。此时必须立刻报错，
-  // 而不是依赖下方 prune 静默删掉——静默会掩盖配置回退，直到某次构建顺序变化
-  // 才把源码泄露出去。这里直接以 metafile 为准判定。
-  const emittedMaps = [
-    ...Object.keys(mainResult.metafile?.outputs || {}),
-    ...Object.keys(workerResult.metafile?.outputs || {}),
-    ...Object.keys(denoiseWorkerResult.metafile?.outputs || {})
-  ].filter((p) => p.endsWith('.map'));
-  if (emittedMaps.length) {
-    throw new Error(
-      `[build] 生产构建产出了 sourcemap，已阻止构建：${emittedMaps.join(', ')}\n` +
-      '        dist/ 是对外托管的公开目录，sourcemap 内嵌 sourcesContent，会泄露完整源码。\n' +
-      '        请检查 PROD.sourcemap 必须为 false。'
-    );
+  // 【第一道防线 · 配置回退即刻失败】生产档位若产出 .map，直接阻断构建
+  if (isProdProfile) {
+    const emittedMaps = [
+      ...Object.keys(mainResult.metafile?.outputs || {}),
+      ...Object.keys(workerResult.metafile?.outputs || {}),
+      ...Object.keys(denoiseWorkerResult.metafile?.outputs || {})
+    ].filter((p) => p.endsWith('.map'));
+    if (emittedMaps.length) {
+      throw new Error(
+        `[build] 生产构建产出了 sourcemap，已阻止构建：${emittedMaps.join(', ')}\n` +
+        '        site/dist 是对外托管的公开目录，sourcemap 内嵌 sourcesContent，会泄露完整源码。\n' +
+        '        请检查 PROD.sourcemap 必须为 false。'
+      );
+    }
   }
 
   // 兜底：剔除陈旧 chunk 与 sourcemap 残留（esbuild 不清理 outdir）
@@ -321,44 +328,57 @@ async function buildOnce() {
     console.log(`[build] 已清理陈旧产物 ${stale.length} 个：${stale.join(', ')}`);
   }
 
-  // 强制不变量：dist/ 下不得存在任何 sourcemap。
-  // 背景：dist/ 由 CF Pages 原样对外托管，任何 .map 都是公开可下载的完整源码
-  // （内嵌 sourcesContent）。此处把「不泄露」从注释升级为**构建期断言**——
-  // 若将来有人重新开启 sourcemap（或引入会产出 .map 的插件），构建会立即失败并
-  // 阻断部署，而不是静默把源码推到线上。
-  const leftoverMaps = listFilesWithExt('.map');
-  if (leftoverMaps.length) {
-    throw new Error(
-      `[build] 检测到 sourcemap 残留，已阻止构建：${leftoverMaps.join(', ')}\n` +
-      '        dist/ 是对外托管的公开目录，sourcemap 会泄露完整源码。\n' +
-      '        请检查 esbuild 的 sourcemap 配置（生产档位 PROD.sourcemap 必须为 false）。'
-    );
+  // 生产档位强制不变量：dist/ 下不得存在任何 sourcemap
+  if (isProdProfile) {
+    const leftoverMaps = listFilesWithExt('.map');
+    if (leftoverMaps.length) {
+      throw new Error(`[build] 检测到 sourcemap 残留，已阻止构建：${leftoverMaps.join(', ')}`);
+    }
   }
 
   // 构建产物清单（SW 预缓存契约）——严格以本次产物集为准
   const manifestPath = await writeManifest(freshFiles);
-  // G3/G4 体积预算硬断言：首屏关键 / main.js / 单 chunk / 懒加载 chunk / SW 预缓存，超限直接阻断构建
-  const budget = evaluateBudget(JSON.parse(await readFile(manifestPath, 'utf8')));
-  if (!budget.ok) {
-    throw new Error('[build] 体积预算超限，已阻止构建：\n        ' + budget.violations.join('\n        '));
+
+  // 静态白名单拷贝 + 生成 index.html（注入静态 chunk preload）
+  copyStaticAssets();
+  const mainKey = findMainOutputKey(mainResult.metafile);
+  const htmlInfo = buildIndexHtml(mainResult.metafile, mainKey);
+
+  // 发布面硬断言：部署目录产物不得含仓库敏感文件/源码/sourcemap
+  const siteFiles = [];
+  const walkSite = (dir) => {
+    for (const n of readdirSyncSync(dir)) {
+      const fp = path.join(dir, n);
+      if (statSync(fp).isDirectory()) walkSite(fp);
+      else siteFiles.push(path.relative(SITE_DIR, fp).split(path.sep).join('/'));
+    }
+  };
+  walkSite(SITE_DIR);
+  const forbidden = findForbiddenOutputs(siteFiles);
+  if (forbidden.length) {
+    throw new Error('[build] 部署目录 site/ 出现禁止发布的文件：' + forbidden.slice(0, 10).join(', '));
   }
-  console.log(`[build] 体积预算通过：首屏关键 ${(budget.totals.criticalGzipBytes / 1024).toFixed(1)}KB(gz) / 预缓存 ${(budget.totals.precacheGzipBytes / 1024).toFixed(1)}KB(gz)`);
-  console.log(`[build] 产物已写入 dist/（${freshFiles.length} 个 JS：${freshFiles.join(', ')}）`);
+
+  // 体积预算硬断言（生产档位；dev 档未压缩/含 sourcemap 不适用）
+  if (isProdProfile) {
+    const budget = evaluateBudget(JSON.parse(await readFile(manifestPath, 'utf8')));
+    if (!budget.ok) {
+      throw new Error('[build] 体积预算超限，已阻止构建：\n        ' + budget.violations.join('\n        '));
+    }
+    const shell = evaluateShellBudget(shellSizes());
+    if (!shell.ok) {
+      throw new Error('[build] 外壳体积预算超限，已阻止构建：\n        ' + shell.violations.join('\n        '));
+    }
+    console.log(`[build] 体积预算通过：首屏关键 ${(budget.totals.criticalGzipBytes / 1024).toFixed(1)}KB(gz) / 预缓存 ${(budget.totals.precacheGzipBytes / 1024).toFixed(1)}KB(gz) / HTML+CSS ${(shell.totals.htmlCssGzipBytes / 1024).toFixed(1)}KB(gz)`);
+  }
+  console.log(`[build] 产物已写入 ${path.relative(ROOT, SITE_DIR)}/（${freshFiles.length} 个 JS：${freshFiles.join(', ')}）`);
+  console.log(`[build] 生成 index.html：静态 chunk modulepreload ${htmlInfo.preloadCount} 条（+ 入口 ${ENTRY_HREF}），${htmlInfo.htmlBytes}B`);
   console.log(`[build] assets-manifest.json 已生成 -> ${manifestPath}`);
 }
 
 /**
- * dev 模式专用的「自注销 SW」（P4-DEV-NOSW）。
- *
- * 🔴 为什么要这个：sw.js 对 /dist/* 走 stale-while-revalidate，而它的 scope 是站点根
- *   ⇒ **在 node build.mjs --serve 的 dev 服务上同样生效**。后果：
- *   ① 改完代码普通刷新看不到变化（必须先硬刷/注销 SW）；
- *   ② 已造成多次误判：R "破损几何"（40 顶点/72 索引）、更早的 48B/40B 字节数、以及
- *      用户看到的那条 DrawIndexed(72) GPUValidationError，**极可能都是旧 bundle**。
- *
- * 做法：dev 下 /sw.js 不返回真实 SW，而是返回这个「装好即注销 + 清缓存」的 SW。
- *   比直接 404 更彻底 —— 已注册的旧 SW 遇到 404 会**继续留着**，遇到本文件才会卸载自己。
- * 只影响 --serve；生产打包产物与 sw.js 本身一个字节都不动。
+ * dev 模式专用的「自注销 SW」（P4-DEV-NOSW）：dev 下 /sw.js 返回该脚本，装好即注销 + 清缓存，
+ * 避免已注册的生产 SW 在本地 dev 服务上继续生效导致「改代码看不到变化」。
  */
 const DEV_SW_BODY = [
   "// dev-only self-unregistering SW (P4-DEV-NOSW) — 生产不走这里",
@@ -372,7 +392,7 @@ const DEV_SW_BODY = [
   ""
 ].join("\n");
 
-/** 极简静态服务器：只服务仓库根目录下的文件，杜绝路径穿越 */
+/** 极简静态服务器：只服务构建输出目录 site/，杜绝路径穿越 */
 function createStaticServer() {
   return http.createServer(async (req, res) => {
     const t0 = Date.now();
@@ -380,45 +400,31 @@ function createStaticServer() {
       let urlPath = decodeURIComponent((req.url || '/').split('?')[0].split('#')[0]);
       if (urlPath === '/' || urlPath === '') urlPath = '/index.html';
       // 心跳 + 身份端点：供本机常驻服务工具探测身份与端口占用（仅 dev 服务器）
-      // 响应体必须含 marker，否则工具的 is_ours() 无法识别本服务。
       if (urlPath === '/api/health') {
         const body = Buffer.from(JSON.stringify({
-          ok: true,
-          service: 'qin-chess-3d',
-          marker: process.env.HEALTH_MARKER || 'QinChess3D',
-          pid: process.pid,
-          port: Number(process.env.PORT || 5173),
-          uptimeSec: Math.floor(process.uptime()),
-          time: new Date().toISOString()
+          ok: true, service: 'qin-chess-3d', marker: process.env.HEALTH_MARKER || 'QinChess3D',
+          pid: process.pid, port: Number(process.env.PORT || 5173),
+          uptimeSec: Math.floor(process.uptime()), time: new Date().toISOString()
         }));
-        res.writeHead(200, {
-          'Content-Type': 'application/json; charset=utf-8',
-          'Cache-Control': 'no-store',
-          'Content-Length': body.length
-        });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': body.length });
         res.end(body);
         return;
       }
-      // 规范化并防止路径穿越
-      const filePath = path.normalize(path.join(ROOT, urlPath));
-      if (!filePath.startsWith(ROOT)) { res.writeHead(403); res.end('Forbidden'); return; }
+      const filePath = path.normalize(path.join(SITE_DIR, urlPath));
+      if (!filePath.startsWith(SITE_DIR)) { res.writeHead(403); res.end('Forbidden'); return; }
       if (!existsSync(filePath) || !statSync(filePath).isFile()) {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('404 Not Found: ' + urlPath);
         return;
       }
-      // 🔴 P4-DEV-NOSW：dev 下让浏览器拿不到可用 SW（见 DEV_SW_BODY 注释）
+      // P4-DEV-NOSW：dev 下让浏览器拿不到可用 SW
       if (urlPath === '/sw.js') {
-        res.writeHead(200, {
-          'Content-Type': 'text/javascript; charset=utf-8',
-          'Cache-Control': 'no-store, must-revalidate'
-        });
+        res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store, must-revalidate' });
         res.end(DEV_SW_BODY);
         return;
       }
       const ext = path.extname(filePath).toLowerCase();
       const body = await readFile(filePath);
-      // dev 下 dist/* 一律 no-store，杜绝第二次 stale-while-revalidate 假阴性
       const isDist = urlPath.startsWith('/dist/');
       res.writeHead(200, {
         'Content-Type': MIME[ext] || 'application/octet-stream',
@@ -439,25 +445,27 @@ function createStaticServer() {
 const isServe = process.argv.includes('--serve');
 
 if (isServe) {
-  // watch 模式：主 bundle 每次重建后刷新 assets-manifest.json（worker 为固定文件，
-  // 由完整 build 更新；dev 只保证 main/chunks 清单新鲜，与 sw.js 契约一致）
-  //
-  // 注意：dev **不做陈旧产物清理**——worker.js 不在 watch 的产物集里，
-  // 若在此剪枝会把 worker.js 一并删掉。清理只发生在完整 build（buildOnce）。
+  // 先做一次完整 dev 档构建（含 worker / 静态资源 / 生成的 index.html）
+  await buildOnce({ profile: DEV });
+
+  // watch 模式：主 bundle 每次重建后刷新 assets-manifest.json 与生成的 index.html（preload 跟随新哈希）
   const manifestPlugin = {
     name: 'write-assets-manifest',
     setup(build) {
       build.onEnd(async (result) => {
         try {
+          if (!result.metafile) return;
           const files = outputJsFromMetafile(result.metafile);
-          const workerRel = path.relative(ROOT, path.join(OUTDIR, 'worker.js')).split(path.sep).join('/');
-          if (existsSync(path.join(OUTDIR, 'worker.js')) && !files.includes(workerRel)) {
+          const workerRel = 'dist/worker.js';
+          if (existsSync(path.join(SITE_DIR, workerRel)) && !files.includes(workerRel)) {
             files.push(workerRel);
             files.sort();
           }
           await writeManifest(files);
+          const mainKey = findMainOutputKey(result.metafile);
+          if (mainKey) buildIndexHtml(result.metafile, mainKey);
         } catch (e) {
-          console.warn('[dev] assets-manifest.json 刷新失败：', e && e.message);
+          console.warn('[dev] manifest/index 刷新失败：', e && e.message);
         }
       });
     }
@@ -468,12 +476,11 @@ if (isServe) {
     metafile: true,
     plugins: [...common.plugins, manifestPlugin]
   });
-  // 启动即构建一次（产出 dist/main.js 供静态服务器消费），watch 随后接管
   await ctx.rebuild();
   await ctx.watch();
   const port = Number(process.env.PORT || 5173);
   createStaticServer().listen(port, () => {
-    console.log(`[dev] 本地服务器 http://localhost:${port}（watch 已开启）`);
+    console.log(`[dev] 本地服务器 http://localhost:${port}（watch 已开启，伺服 ${path.relative(ROOT, SITE_DIR)}/）`);
   });
 } else {
   await buildOnce();

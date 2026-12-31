@@ -75,6 +75,7 @@ import {
 import { createFlipChain, chainTipHex, hexToBytes, ChainVerifier } from '../src/net/flipChain.ts';
 // C4：真实 FlipRuntime 与上述全部纯模块由 run-esbuild.mjs 打进同一 ESM 图（单一实例，零副本）
 import { FlipRuntime } from '../src/flipRuntime.ts';
+import { buildFlipRuntimeDeps } from '../src/flipStageAssembly.ts';
 import { flipToWorld } from '../src/core/flip/constants.ts';
 import { computePreMoveHash } from '../src/core/flip/moveHash.ts';
 import { decodeFlipWire } from '../src/net/flipWire.ts';
@@ -92,7 +93,7 @@ const FLIP_ANIM = read('src', 'render', 'boardFlip.ts');
 const MOVE_ACTION = read('src', 'render', 'combat', 'MoveAction.ts');
 const CAPTURE_ACTION = read('src', 'render', 'combat', 'CaptureAction.ts');
 // 首屏样式已外置 styles/critical.css（零 unsafe-inline 收敛）；门禁 CSS 断言同时覆盖外置样式
-const HTML = read('index.html') + '\n' + read('styles/critical.css') + '\n' + read('styles/main.css');
+const HTML = read('src/index.template.html') + '\n' + read('styles/critical.css') + '\n' + read('styles/main.css');
 const AI = read('src', 'ai', 'flipEngine.ts');
 
 let pos = 0, neg = 0;
@@ -850,7 +851,7 @@ function withRealRuntime(calls, hookOverrides, fn) {
   globalThis.document = { getElementById: getEl, querySelector: () => null };
   let rt = null;
   try {
-    rt = new FlipRuntime({ ...makeRtSpyHooks(calls), ...hookOverrides });
+    rt = new FlipRuntime({ ...makeRtSpyHooks(calls), ...hookOverrides }, buildFlipRuntimeDeps());
     return fn({ rt, els, bound, getEl });
   } finally {
     rt?.consentDialog?.clearTimer();   // 清协商等待 interval，避免 Node 进程挂起

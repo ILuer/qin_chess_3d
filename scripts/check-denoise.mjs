@@ -8,13 +8,14 @@
  *  - 资产/许可证/体积/CF Pages 单文件上限均实测文件，不凭记忆。
  */
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   DENOISE_SAMPLE_RATE, DTLN_BLOCK_LEN, DTLN_BLOCK_SHIFT, DTLN_BINS, DTLN_STATE_DIMS,
-  ORT_VERSION, ORT_MODULE_URL, ORT_WASM_DIR, DTLN_MODEL_1_URL, DTLN_MODEL_2_URL,
-  planDenoiseBackend, shouldLoadDtln
+  ORT_VERSION, ORT_MODULE_URL, ORT_WASM_ONLY_MODULE_URL, ORT_WASM_DIR, DTLN_MODEL_1_URL, DTLN_MODEL_2_URL,
+  planDenoiseBackend, planOrtRuntime, shouldLoadDtln
 } from '../src/denoise/denoisePort.ts';
 import { createDenoiseService } from '../src/denoise/denoiseService.ts';
 import { createDtlnProvider } from '../src/denoise/dtlnDenoise.ts';
@@ -68,8 +69,8 @@ function identityOrtPort() {
 
 function assertDenoiseContract(c = {
   DENOISE_SAMPLE_RATE, DTLN_BLOCK_LEN, DTLN_BLOCK_SHIFT, DTLN_BINS, DTLN_STATE_DIMS,
-  ORT_VERSION, ORT_MODULE_URL, ORT_WASM_DIR, DTLN_MODEL_1_URL, DTLN_MODEL_2_URL,
-  planDenoiseBackend, shouldLoadDtln
+  ORT_VERSION, ORT_MODULE_URL, ORT_WASM_ONLY_MODULE_URL, ORT_WASM_DIR, DTLN_MODEL_1_URL, DTLN_MODEL_2_URL,
+  planDenoiseBackend, planOrtRuntime, shouldLoadDtln
 }) {
   assert.equal(c.DENOISE_SAMPLE_RATE, 16000, 'DTLN 模型固定 16kHz');
   assert.equal(c.DTLN_BLOCK_LEN, 512, 'DTLN 32ms block');
@@ -79,7 +80,14 @@ function assertDenoiseContract(c = {
   assert.equal(c.ORT_VERSION, '1.20.1', 'ORT 版本化目录');
   assert.ok(c.ORT_MODULE_URL.startsWith('/vendor/ort-') && c.ORT_MODULE_URL.endsWith('ort.webgpu.bundle.min.mjs'),
     'ORT 须站点根绝对路径（Worker 位于 /dist/，相对路径会 404）');
+  assert.ok(c.ORT_WASM_ONLY_MODULE_URL.startsWith('/vendor/ort-') && c.ORT_WASM_ONLY_MODULE_URL.endsWith('ort.wasm.min.mjs'),
+    'wasm-only 运行时须站点根同源绝对路径');
   assert.ok(c.ORT_WASM_DIR.startsWith('/vendor/ort-'), 'WASM 同源版本化目录须站点根绝对路径');
+  // P2 分流：WebGPU 可用走 jsep/WebGPU 套件；否则走 wasm-only 套件（同 wasm 目录）
+  const pGpu = c.planOrtRuntime(true), pWasm = c.planOrtRuntime(false);
+  assert.equal(pGpu.runtime, 'webgpu'); assert.equal(pGpu.moduleUrl, c.ORT_MODULE_URL);
+  assert.equal(pWasm.runtime, 'wasm-only'); assert.equal(pWasm.moduleUrl, c.ORT_WASM_ONLY_MODULE_URL);
+  assert.equal(pGpu.wasmDir, c.ORT_WASM_DIR); assert.equal(pWasm.wasmDir, c.ORT_WASM_DIR);
   assert.ok(c.DTLN_MODEL_1_URL.startsWith('/assets/') && c.DTLN_MODEL_2_URL.startsWith('/assets/'),
     '模型 URL 须站点根绝对路径（不得相对 /dist/denoise-worker-v8.js 解析）');
   assert.ok(c.DTLN_MODEL_1_URL.includes('dtln/model_1.onnx') && c.DTLN_MODEL_2_URL.includes('dtln/model_2.onnx'));
@@ -96,16 +104,16 @@ await ok('端口契约：DTLN 帧参数 + 降级链 + 单次加载策略', () =>
 okNeg('neg: 篡改 hop 或降级策略必须被拒', () => {
   assert.throws(() => assertDenoiseContract({ ...{
     DENOISE_SAMPLE_RATE, DTLN_BLOCK_LEN, DTLN_BLOCK_SHIFT, DTLN_BINS, DTLN_STATE_DIMS,
-    ORT_VERSION, ORT_MODULE_URL, ORT_WASM_DIR, DTLN_MODEL_1_URL, DTLN_MODEL_2_URL,
-    planDenoiseBackend, shouldLoadDtln
+    ORT_VERSION, ORT_MODULE_URL, ORT_WASM_ONLY_MODULE_URL, ORT_WASM_DIR, DTLN_MODEL_1_URL, DTLN_MODEL_2_URL,
+    planDenoiseBackend, planOrtRuntime, shouldLoadDtln
   }, DTLN_BLOCK_SHIFT: 256 }), /8ms hop/);
 });
 
 okNeg('neg: 资产 URL 退回相对路径（Worker 内解析成 /dist/vendor 404、静默降级 DSP）必须被拒', () => {
   assert.throws(() => assertDenoiseContract({ ...{
     DENOISE_SAMPLE_RATE, DTLN_BLOCK_LEN, DTLN_BLOCK_SHIFT, DTLN_BINS, DTLN_STATE_DIMS,
-    ORT_VERSION, ORT_MODULE_URL, ORT_WASM_DIR, DTLN_MODEL_1_URL, DTLN_MODEL_2_URL,
-    planDenoiseBackend, shouldLoadDtln
+    ORT_VERSION, ORT_MODULE_URL, ORT_WASM_ONLY_MODULE_URL, ORT_WASM_DIR, DTLN_MODEL_1_URL, DTLN_MODEL_2_URL,
+    planDenoiseBackend, planOrtRuntime, shouldLoadDtln
   }, ORT_MODULE_URL: './vendor/ort-1.20.1/ort.webgpu.bundle.min.mjs' }), /站点根绝对路径/);
 });
 
@@ -156,12 +164,53 @@ await ok('降噪统一入口：DTLN 就绪时走 DTLN 且被调用方零感知',
   await svc.dispose();
 });
 
-await ok('资产合规：MIT 权重与 ORT 均在同源版本化目录且低于 CF Pages 单文件上限', () => {
+const ORT_VENDOR_FILES = [
+  'ort.webgpu.bundle.min.mjs', 'ort-wasm-simd-threaded.jsep.wasm',
+  'ort.wasm.min.mjs', 'ort-wasm-simd-threaded.mjs', 'ort-wasm-simd-threaded.wasm', 'LICENSE'
+];
+/** 同一断言函数：正样本跑真实 vendor 目录；负样本注入坏 SHA256SUMS/缺文件必须被拒。 */
+function assertOrtVendorCompliance(v) {
+  const base = `vendor/ort-${ORT_VERSION}/`;
+  const m = fs.existsSync(v.dir) ? fs.readdirSync(v.dir) : [];
+  for (const f of v.files) {
+    const rel = base + f;
+    if (!v.exists(rel)) throw new Error(`缺少资产 ${rel}`);
+    if (!v.size(rel)) throw new Error(`资产为空 ${rel}`);
+    if (/\.wasm$/.test(f) && v.size(rel) >= 25 * 1024 * 1024) throw new Error('单文件须低于 CF Pages 25MiB 上限：' + f);
+  }
+  if (!m.includes('SHA256SUMS')) throw new Error('缺少 SHA256SUMS（同源同步校验清单）');
+  const sums = v.sums();
+  const registered = new Map();
+  for (const line of sums.split(/\r?\n/)) {
+    const mm = line.trim().match(/^([0-9a-f]{64})\s+(.+)$/);
+    if (mm) registered.set(mm[2], mm[1]);
+  }
+  for (const f of v.files) {
+    const expect = registered.get(f);
+    if (!expect) throw new Error('SHA256SUMS 未登记 ' + f);
+    if (v.sha256(f) !== expect) throw new Error('SHA256 不符：' + f);
+  }
+  if (registered.size !== v.files.length) throw new Error('SHA256SUMS 含未登记文件');
+  if (!/MIT License/.test(v.read(base + 'LICENSE'))) throw new Error('ORT LICENSE 须为 MIT');
+}
+await ok('资产合规（同源 ORT + SHA256SUMS）：两套运行时文件齐全、逐文件 sha256 一致、MIT LICENSE、<25MiB 单文件', () => {
+  const dir = path.join(ROOT, `vendor/ort-${ORT_VERSION}`);
+  assertOrtVendorCompliance({
+    dir, files: ORT_VENDOR_FILES,
+    exists: (rel) => fs.existsSync(path.join(ROOT, rel)),
+    size: (rel) => fs.statSync(path.join(ROOT, rel)).size,
+    read: (rel) => read(rel),
+    sums: () => read(`vendor/ort-${ORT_VERSION}/SHA256SUMS`),
+    sha256: (f) => crypto.createHash('sha256').update(fs.readFileSync(path.join(dir, f))).digest('hex')
+  });
   const files = [
     'assets/models/dtln/model_1.onnx', 'assets/models/dtln/model_2.onnx',
     'assets/models/dtln/LICENSE',
     `vendor/ort-${ORT_VERSION}/ort.webgpu.bundle.min.mjs`,
     `vendor/ort-${ORT_VERSION}/ort-wasm-simd-threaded.jsep.wasm`,
+    `vendor/ort-${ORT_VERSION}/ort.wasm.min.mjs`,
+    `vendor/ort-${ORT_VERSION}/ort-wasm-simd-threaded.mjs`,
+    `vendor/ort-${ORT_VERSION}/ort-wasm-simd-threaded.wasm`,
     `vendor/ort-${ORT_VERSION}/LICENSE`
   ];
   for (const rel of files) {
@@ -169,13 +218,38 @@ await ok('资产合规：MIT 权重与 ORT 均在同源版本化目录且低于 
     assert.ok(fs.existsSync(p), `缺少资产 ${rel}`);
     assert.ok(fs.statSync(p).size > 0, `资产为空 ${rel}`);
   }
-  const wasm = fs.statSync(path.join(ROOT, `vendor/ort-${ORT_VERSION}/ort-wasm-simd-threaded.jsep.wasm`)).size;
-  assert.ok(wasm < 25 * 1024 * 1024, '单文件须低于 CF Pages 25MiB 上限');
   const m1 = fs.statSync(path.join(ROOT, DTLN_MODEL_1_URL.slice(1))).size;
   const m2 = fs.statSync(path.join(ROOT, DTLN_MODEL_2_URL.slice(1))).size;
   assert.ok(m1 + m2 < 5 * 1024 * 1024, 'DTLN 双模型合计 <5MB');
   assert.match(read('assets/models/dtln/LICENSE'), /MIT License/);
-  assert.match(read(`vendor/ort-${ORT_VERSION}/LICENSE`), /MIT License/);
+  // 零三方引用：端口与 Worker 内不得出现 http(s) 外部 URL
+  assert.doesNotMatch(read('src/denoise/denoisePort.ts'), /https?:\/\//, 'ORT 运行时 URL 不得引用外域');
+  assert.doesNotMatch(read('src/ui/voice/denoiseWorker.ts'), /https?:\/\//, 'Worker 不得引用外域');
+});
+okNeg('neg: SHA256SUMS 被篡改（哈希不符）必须被拒', () => {
+  const dir = path.join(ROOT, `vendor/ort-${ORT_VERSION}`);
+  const realSums = read(`vendor/ort-${ORT_VERSION}/SHA256SUMS`);
+  const badSums = realSums.replace(/^[0-9a-f]{64}/m, '0'.repeat(64));
+  assert.notEqual(badSums, realSums);
+  assert.throws(() => assertOrtVendorCompliance({
+    dir, files: ORT_VENDOR_FILES,
+    exists: (rel) => fs.existsSync(path.join(ROOT, rel)),
+    size: (rel) => fs.statSync(path.join(ROOT, rel)).size,
+    read: (rel) => read(rel),
+    sums: () => badSums,
+    sha256: (f) => crypto.createHash('sha256').update(fs.readFileSync(path.join(dir, f))).digest('hex')
+  }), /SHA256 不符/);
+});
+okNeg('neg: 缺少 wasm-only 运行时文件必须被拒', () => {
+  const dir = path.join(ROOT, `vendor/ort-${ORT_VERSION}`);
+  assert.throws(() => assertOrtVendorCompliance({
+    dir, files: ORT_VENDOR_FILES,
+    exists: (rel) => rel.endsWith('ort-wasm-simd-threaded.wasm') ? false : fs.existsSync(path.join(ROOT, rel)),
+    size: (rel) => fs.statSync(path.join(ROOT, rel)).size,
+    read: (rel) => read(rel),
+    sums: () => read(`vendor/ort-${ORT_VERSION}/SHA256SUMS`),
+    sha256: (f) => crypto.createHash('sha256').update(fs.readFileSync(path.join(dir, f))).digest('hex')
+  }), /缺少资产/);
 });
 
 const SRC = {
@@ -195,6 +269,8 @@ function assertDecoupling(s = SRC) {
     '主线程须创建独立 Worker');
   assert.doesNotMatch(s.runtime, /InferenceSession|ort\.webgpu|requestAdapter/, '主线程不得执行 ONNX 或探测 GPU');
   assert.match(s.worker, /await import\(spec\)/, 'ORT 须在 Worker 内变量拼接动态 import 以避免打进 bundle');
+  assert.match(s.worker, /const plan = planOrtRuntime\(webgpuReady\)/, 'P2：Worker 须按 GPU 能力选同源运行时');
+  assert.match(s.worker, /const spec = plan\.moduleUrl/, 'P2：动态 import 须取所选运行时的 moduleUrl');
   assert.doesNotMatch(s.worker, /import\s+\*\s+as\s+ort\s+from/, 'ORT 不得静态 import');
   assert.match(s.worker, /requestAdapter\(\)/, 'Worker 内须显式探测 GPU 并打印探针');
   assert.match(s.build, /outfile: path\.join\(OUTDIR, 'denoise-worker-v8\.js'\)/, 'build.mjs 须显式产出版本化 denoise-worker-v8.js');
@@ -297,7 +373,7 @@ function assertOrtCsp(headers = read('_headers')) {
   assert.doesNotMatch(csp, /'unsafe-inline'/, '不得放行 unsafe-inline（防 inline script / on*= / style 属性注入）');
 }
 
-function assertNoInlineSources(html = read('index.html')) {
+function assertNoInlineSources(html = read('src/index.template.html')) {
   assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>/i, '不得残留 inline <script>（importmap 须外置）');
   assert.doesNotMatch(html, /<style[\s>]/i, '不得残留 inline <style>（首屏样式须外置）');
   assert.doesNotMatch(html, /\sstyle\s*=/i, '不得残留 HTML style 属性');
@@ -309,8 +385,8 @@ function assertNoInlineSources(html = read('index.html')) {
 await ok('CSP 可控 unsafe：仅放行 wasm-unsafe-eval，禁止裸 unsafe-eval / unsafe-inline / 多头交集', () => assertOrtCsp());
 await ok('零内联来源：importmap 与首屏 CSS 已外置，无 inline script/style/on*= 事件属性', () => assertNoInlineSources());
 okNeg('neg: 回退 inline <script> 或 style 属性必须被拒', () => {
-  assert.throws(() => assertNoInlineSources(read('index.html') + '\n<script>alert(1)</script>'), /inline <script>/);
-  assert.throws(() => assertNoInlineSources(read('index.html').replace('<body>', '<body style="color:red">')), /style 属性/);
+  assert.throws(() => assertNoInlineSources(read('src/index.template.html') + '\n<script>alert(1)</script>'), /inline <script>/);
+  assert.throws(() => assertNoInlineSources(read('src/index.template.html').replace('<body>', '<body style="color:red">')), /style 属性/);
 });
 okNeg('neg: 放宽为裸 unsafe-eval 必须被拒', () => {
   const bad = read('_headers').replace("script-src 'self' 'wasm-unsafe-eval'", "script-src 'self' 'unsafe-eval'");

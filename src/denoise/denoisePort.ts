@@ -23,10 +23,31 @@ export const DTLN_STATE_DIMS = [1, 2, 128, 2] as const;
 export const ORT_VERSION = '1.20.1';
 export const ORT_MODULE_URL = `/vendor/ort-${ORT_VERSION}/ort.webgpu.bundle.min.mjs`;
 export const ORT_WASM_DIR = `/vendor/ort-${ORT_VERSION}/`;
+/** 无 WebGPU 时的同源 wasm-only 运行时（10.73MiB wasm，较 jsep 版省 ~48% 下载；见 planOrtRuntime） */
+export const ORT_WASM_ONLY_MODULE_URL = `/vendor/ort-${ORT_VERSION}/ort.wasm.min.mjs`;
 export const DTLN_MODEL_1_URL = '/assets/models/dtln/model_1.onnx';
 export const DTLN_MODEL_2_URL = '/assets/models/dtln/model_2.onnx';
 
 export type DenoiseBackend = 'dtln-webgpu' | 'dtln-wasm' | 'dsp' | 'bypass';
+
+export interface OrtRuntimePlan {
+  runtime: 'webgpu' | 'wasm-only';
+  moduleUrl: string;
+  wasmDir: string;
+  label: string;
+}
+
+/**
+ * P2/P4-ORT：按设备能力选同源 ORT 运行时（安全第一：两套均来自官方包 + SHA256SUMS 校验 + 站点根同源）。
+ *   - WebGPU 可用：jsep 套件（ort.webgpu.bundle.min.mjs + ort-wasm-simd-threaded.jsep.wasm）→ WebGPU EP 优先；
+ *   - 无 WebGPU  ：wasm-only 套件（ort.wasm.min.mjs + ort-wasm-simd-threaded.wasm，10.73MiB）。
+ * 1.20.1 官方无独立非线程 wasm；无 COOP/COEP 时线程版自动单线程执行（不阻塞正确性）。
+ */
+export function planOrtRuntime(webgpuReady: boolean): OrtRuntimePlan {
+  return webgpuReady
+    ? { runtime: 'webgpu', moduleUrl: ORT_MODULE_URL, wasmDir: ORT_WASM_DIR, label: 'ort.webgpu+jsep' }
+    : { runtime: 'wasm-only', moduleUrl: ORT_WASM_ONLY_MODULE_URL, wasmDir: ORT_WASM_DIR, label: 'ort.wasm' };
+}
 
 export interface DenoiseResult {
   pcm: Int16Array;

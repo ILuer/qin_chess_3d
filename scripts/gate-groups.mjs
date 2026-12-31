@@ -74,5 +74,9 @@ export const GATES = [
   // ── 北极星 ② 第一步（A6）：ImRuntime 隔离 + 会话工厂 + canSpeak 注入 + outbox ──
   { file: 'check-imruntime.mjs', how: 'esbuild', groups: ['im', 'meta'] },
   // ── G6 局部：真实双 FlipRuntime 经假传输对打的双端时序剧本（链尖握手/翻牌收敛/越权/换链/resync）──
-  { file: 'check-dual-timing.mjs', how: 'esbuild', groups: ['flip', 'net'] }
+  { file: 'check-dual-timing.mjs', how: 'esbuild', groups: ['flip', 'net'] },
+  // ── S5/S6：sec v3 局级 epoch/轮换/保险箱 + 握手帧 ML-DSA-65 签名 ──
+  { file: 'check-signal-v3.mjs', how: 'esbuild', groups: ['net', 'meta'] },
+  // ── G6 剩余（逻辑部分）：象棋双端时序剧本（走子收敛/座位门禁/悔棋共识/轮红/观战同步）──
+  { file: 'check-dual-xiangqi.mjs', how: 'esbuild', groups: ['net', 'meta'] }
 ];

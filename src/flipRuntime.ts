@@ -11,22 +11,11 @@
  *  - 默认 boot 不进入本模块，不触发转场；默认场景逐项不变。
  *  - 井盖网格不携带 type/side/id；公开视图是 AI / 观众 / 快照唯一入口。
  */
-// 阶段 3 / T-50（D1=A）：迷阵明棋与象棋共用逐棋子帧动画（待机 / 步态 / 朝向 / _busy 死手保险）
-import {
-  animatePieceFrame, buildPieceFrameContext, pieceFrameIndex,
-  type PieceFrameDeps, type PieceFrameTiming
-} from './render/animatePieceFrame.ts';
-import { createPieceMesh } from './render/pieceFactory.ts';
-import { animator, Easing } from './render/animator.ts';
-import { createBoard } from './render/boardMesh.ts';
-import { createFlipBoard } from './render/flipBoardMesh.ts';
-import { createFlipSiloBatch, type FlipSiloBatch, type FlipSiloHandle } from './render/flipSiloBatch.ts';
-import { playBoardFlip, isBoardFlipping, isBoardFlippingAlive, abortBoardFlip } from './render/boardFlip.ts';
-import { playBoardContractTransition, playBoardExpandTransition, abortBoardFold, isBoardFoldAlive } from './render/boardFold.ts';
-import {
-  playPieceExit, playSiloRowsDrop, playFlipExit, playPieceEnter,
-  finishModeTransitionTweens, MODE_TRANSITION
-} from './render/modeTransition.ts';
+// A4：舞台/界面实现经构造期注入（flipStagePort 端口），本文件不再 import render/* 或 ui/* 模块
+import type {
+  FlipRuntimeDeps, FlipStageDeps, FlipUiDeps, FlipConsentDialog,
+  FlipPieceFrameTiming, FlipPieceFrameContext, FlipSiloBatch, FlipSiloHandle
+} from './core/flip/flipStagePort.ts';
 import { decideFlipAction } from './ai/flipEngine.ts';
 import { createFlipChain, chainTipHex, hexToBytes, bytesToHex, ChainVerifier, type FlipChain } from './net/flipChain.ts';
 import { encodeFlipWire, decodeFlipWire, isFlipWireText, flipWireSeat, type FlipWire } from './net/flipWire.ts';
@@ -47,12 +36,7 @@ import { FlipState, type FlipAction } from './core/flip/state.ts';
 import { checkUndoFloor, maxUndoSteps } from './core/flip/undo.ts';
 import { undoConsensusFor } from './core/undoConsensus.ts';
 import { DEFAULT_MODE_ID, normalizeMode, type GameModeId } from './core/defaultMode.ts';
-// 阶段 2d / T-47：联机玩法协商浮层 DOM 归位 ui 层
-import { createConsentDialog, type ConsentDialog } from './ui/consentDialog.ts';
-import { resolveFlipDom } from './ui/flipDomView.ts';
 import type { FlipDomPort } from './core/flip/flipDomPort.ts';
-// A2-2 / D2=A：转场期间「按 Space 或点击跳过」轻量提示与监听
-import { attachTransitionSkip } from './ui/transitionSkip.ts';
 // 阶段 2d / T-48：统一玩法运行时 5 端口契约
 import type { StagePort, CombatPort, NetPort, AiPort, UiPort, GameModeRuntime } from './core/gameModeRuntime.ts';
 // G-03 / T-21：终局/认输/重开/第二回合纯策略（行为断言取代源码文本扫描）
@@ -146,18 +130,30 @@ export class FlipRuntime implements GameModeRuntime {
   // —— UI 元素 ——
   private btnMode: HTMLElement | null = null;
   private flipStatus: HTMLElement | null = null;
-  private consentDialog: ConsentDialog;
+  private consentDialog: FlipConsentDialog;
+  /** A4：舞台/界面依赖（构造期注入一次；热路径 this.stage.xxx 单态调用） */
+  private readonly stage: FlipStageDeps;
+  private readonly ui: FlipUiDeps;
+  /** P5 同款：陷棋态逐子帧上下文对象复用（每帧只改 file/rank/index 与共享时间片，零对象分配） */
+  private _pieceFrameCtx: FlipPieceFrameContext | null = null;
+  /** 复用默认时间片对象（timing 缺省时不再每帧新建） */
+  private readonly _defaultTiming: FlipPieceFrameTiming = { tIdle: 0, idleFrame: 0, charDt: 0, effectiveDt: 0, farView: false, routHold: false, routOwned: null };
+  /** 预计算 index → { file, rank, frameIndex }（每帧每子不再重复 flipFromIndex/pieceFrameIndex） */
+  private _coordTable: Array<{ file: number; rank: number; frameIndex: number }> = [];
   /** G-03a / T-G03a：终局/认输/重开/下一局动作委托 */
   private readonly endgame: FlipEndgameActions;
 
   /** 逐棋子帧动画真实渲染依赖（由 main.ts 装配后注入，与象棋态共用同一实例） */
-  pieceFrameDeps: PieceFrameDeps | null = null;
+  pieceFrameDeps: any = null;
   private pieceIdleFrame = 0;
 
-  constructor(hooks: FlipRuntimeHooks, pieceFrameDeps?: PieceFrameDeps) {
+  constructor(hooks: FlipRuntimeHooks, deps: FlipRuntimeDeps, pieceFrameDeps?: any) {
+    if (!deps || !deps.stage || !deps.ui) throw new Error('FlipRuntime 需要注入 FlipRuntimeDeps（stage/ui）');
     this.hooks = hooks;
+    this.stage = deps.stage;
+    this.ui = deps.ui;
     this.pieceFrameDeps = pieceFrameDeps ?? null;
-    this.consentDialog = createConsentDialog({
+    this.consentDialog = this.ui.createConsentDialog({
       onAccept: () => this.respondModeProposal(true),
       onReject: () => this.respondModeProposal(false)
     });
@@ -206,8 +202,8 @@ export class FlipRuntime implements GameModeRuntime {
       projectView: s => projectPublicView(s),
       encodeWire: w => encodeFlipWire(w),
       createState: gi => new FlipState({ gameIndex: gi }),
-      isBoardFlipping,
-      abortBoardFlip
+      isBoardFlipping: () => this.stage.isBoardFlipping(),
+      abortBoardFlip: () => this.stage.abortBoardFlip()
     };
   }
 
@@ -216,7 +212,7 @@ export class FlipRuntime implements GameModeRuntime {
   // -------------------------------------------------------------------------
 
   /** A4：DOM 统一经端口取（hooks.getFlipDom 注入优先，缺省 ui/flipDomView 浏览器实现） */
-  private dom(): FlipDomPort { return resolveFlipDom(this.hooks.getFlipDom); }
+  private dom(): FlipDomPort { return this.ui.resolveFlipDom(this.hooks.getFlipDom); }
 
   private initUI(): void {
     const dom = this.dom();
@@ -307,10 +303,10 @@ export class FlipRuntime implements GameModeRuntime {
   /** 补间被 killAll / 终局 worldDt=0 冻结后，_flipping / transitioning 残留 ⇒ 自愈 */
   private recoverStuckTransition(): void {
     const plan = runStuckTransitionRecovery(this, {
-      boardFlipping: isBoardFlipping(),
-      boardFlippingAlive: isBoardFlippingAlive(),
-      boardFoldAlive: isBoardFoldAlive()
-    }, { abortBoardFlip });
+      boardFlipping: this.stage.isBoardFlipping(),
+      boardFlippingAlive: this.stage.isBoardFlippingAlive(),
+      boardFoldAlive: this.stage.isBoardFoldAlive()
+    }, { abortBoardFlip: () => this.stage.abortBoardFlip() });
     if (plan.clearTransitioning) { this.detachTransitionSkip?.(); this.detachTransitionSkip = null; }
   }
 
@@ -318,7 +314,7 @@ export class FlipRuntime implements GameModeRuntime {
   private ensureSiloBatch(): FlipSiloBatch {
     if (this.siloBatch && this.siloBatch.root.parent) return this.siloBatch;
     if (this.siloBatch) this.siloBatch.dispose();
-    this.siloBatch = createFlipSiloBatch();
+    this.siloBatch = this.stage.createFlipSiloBatch();
     this.siloGroup = this.siloBatch.root;
     this.hooks.getBoardGroup()?.add(this.siloBatch.root);
     return this.siloBatch;
@@ -372,9 +368,9 @@ export class FlipRuntime implements GameModeRuntime {
     // G-03b：切玩法接线决策走纯策略（转场文本与原字面保持不变，供 G-07/G-08 共用锚点）
     const switchPlan = planSwitchMode({
       transitioning: this.transitioning,
-      boardFlipping: isBoardFlipping(),
-      boardFlippingAlive: isBoardFlippingAlive(),
-      boardFoldAlive: isBoardFoldAlive(),
+      boardFlipping: this.stage.isBoardFlipping(),
+      boardFlippingAlive: this.stage.isBoardFlippingAlive(),
+      boardFoldAlive: this.stage.isBoardFoldAlive(),
       wantFlip,
       active: this.active
     });
@@ -404,8 +400,8 @@ export class FlipRuntime implements GameModeRuntime {
     const holder = this.hooks.getBoardGroup();
     const sceneSys = this.hooks.getSceneSys();
     if (!holder || !sceneSys) return;
-    if (isBoardFlipping()) abortBoardFlip();
-    abortBoardFold();   // 清掉任何残留折页代理（含被 killAll 截断的旧转场）
+    if (this.stage.isBoardFlipping()) this.stage.abortBoardFlip();
+    this.stage.abortBoardFold();   // 清掉任何残留折页代理（含被 killAll 截断的旧转场）
     holder.rotation.x = 0;
     // killAll 后显式清本玩法瞬态，防新局锁盘
     this.flipBusy = false;
@@ -469,8 +465,8 @@ export class FlipRuntime implements GameModeRuntime {
         this.hooks.clearXiangqiVisualCache();
         this.enterFlipState();
         // 折叠展开全程保持「空棋盘」：井盖与井口环全部隐藏待落，直到阶段③逐格盖落
-        if (emptyBoard) this.ensureSiloBatch().setDropAll(MODE_TRANSITION.siloDropHeight);
-        return mountBoard(this.flipBoardCache || createFlipBoard());
+        if (emptyBoard) this.ensureSiloBatch().setDropAll(this.stage.MODE_TRANSITION.siloDropHeight);
+        return mountBoard(this.flipBoardCache || this.stage.createFlipBoard());
       }
       setCoordMapper();
       this.hooks.getEffects()?.setHintLayer?.();
@@ -483,7 +479,7 @@ export class FlipRuntime implements GameModeRuntime {
       this.gameOverReported = false;
       this.hooks.onGameReset();
       this.hooks.resetXiangqiBoard(this.xiangqiCache?.pieces);
-      return mountBoard(this.xiangqiCache?.boards?.[0] || createBoard());
+      return mountBoard(this.xiangqiCache?.boards?.[0] || this.stage.createBoard());
     };
 
     // 入房握手期 / 房间契约同步（immediate）：纯状态装配，不锁输入、不播演出、不挂跳过提示；
@@ -504,7 +500,7 @@ export class FlipRuntime implements GameModeRuntime {
     if (presentation.lockInput) this.hooks.getInput()?.setEnabled?.(false);
     // D2=A：默认完整播；仅转场期间挂 Space / 点击画布跳过，快进同一补间链汇入同一 settle
     if (presentation.attachSkipHint)
-      this.detachTransitionSkip = attachTransitionSkip(() => { finishModeTransitionTweens(animator); });
+      this.detachTransitionSkip = this.ui.attachTransitionSkip(() => { this.stage.finishModeTransitionTweens(this.stage.animator); });
     this.clearSelection();
     this.requestedMode = target;
     if (this.btnMode) this.btnMode.textContent = wantFlip ? '玩法：陷棋' : '玩法：象棋';
@@ -516,17 +512,17 @@ export class FlipRuntime implements GameModeRuntime {
     const startFold = () => {
       if (wantFlip && !this.active) {
         let oldBoard = holder.children.find((c: any) => c.name === 'board') || holder.children[0];
-        if (!oldBoard) { oldBoard = createBoard(); holder.add(oldBoard); }
-        playBoardContractTransition({
+        if (!oldBoard) { oldBoard = this.stage.createBoard(); holder.add(oldBoard); }
+        this.stage.playBoardContractTransition({
           holder,
           oldBoard,
           onMidpoint: () => swapAtMidpoint([oldBoard], true, true),
-          onComplete: () => playSiloRowsDrop(this.siloBatch, finishTransition)
+          onComplete: () => this.stage.playSiloRowsDrop(this.siloBatch, finishTransition)
         });
         return;
       }
       const oldBoards = holder.children.slice();
-      const sourceBoard = this.xiangqiCache?.boards?.[0] || createBoard();
+      const sourceBoard = this.xiangqiCache?.boards?.[0] || this.stage.createBoard();
       let enteringPieces: any[] = [];
       let enterStarted = false;
       let expandDone = false;
@@ -536,9 +532,9 @@ export class FlipRuntime implements GameModeRuntime {
       const beginEnter = () => {
         if (enterStarted) return;
         enterStarted = true;
-        playPieceEnter(enteringPieces, () => { enterDone = true; settle(); });
+        this.stage.playPieceEnter(enteringPieces, () => { enterDone = true; settle(); });
       };
-      playBoardExpandTransition({
+      this.stage.playBoardExpandTransition({
         holder,
         sourceBoard,
         onMidpoint: () => {
@@ -549,7 +545,7 @@ export class FlipRuntime implements GameModeRuntime {
           return b;
         },
         onProgress: (t: number) => {
-          if (t >= MODE_TRANSITION.enterOverlapAt) beginEnter();
+          if (t >= this.stage.MODE_TRANSITION.enterOverlapAt) beginEnter();
         },
         onComplete: () => {
           expandDone = true;
@@ -561,8 +557,8 @@ export class FlipRuntime implements GameModeRuntime {
 
     // 阶段①：象棋→陷棋播棋子退场；陷棋→象棋按当下棋子/井盖状态退场
     //（终局：破败明棋先原地崩解，再井盖飞离；非终局：明棋与井盖同步飞离消隐）
-    if (leavingXiangqi) playPieceExit(exitPieces, isEndgame, startFold);
-    else if (leavingFlip) playFlipExit(this.siloBatch, closedCells, exitPieces, isEndgame, startFold);
+    if (leavingXiangqi) this.stage.playPieceExit(exitPieces, isEndgame, startFold);
+    else if (leavingFlip) this.stage.playFlipExit(this.siloBatch, closedCells, exitPieces, isEndgame, startFold);
     else startFold();
   }
 
@@ -647,7 +643,7 @@ export class FlipRuntime implements GameModeRuntime {
         batch.hideSlot(c.file, c.rank);
       }
       if (cell.k === 'open' || cell.k === 'stack') {
-        const mesh = createPieceMesh(cell.p.type, cell.p.side);
+        const mesh = this.stage.createPieceMesh(cell.p.type, cell.p.side);
         mesh.position.set(w.x, 0, w.z);
         mesh.userData.cell = c;
         pg.add(mesh);
@@ -676,7 +672,7 @@ export class FlipRuntime implements GameModeRuntime {
       this.silos.set(idx, silo);
     }
     if (cell.k === 'open' || cell.k === 'stack') {
-      const mesh = createPieceMesh(cell.p.type, cell.p.side);
+      const mesh = this.stage.createPieceMesh(cell.p.type, cell.p.side);
       mesh.position.set(w.x, 0, w.z);
       mesh.userData.cell = c;
       pg?.add(mesh);
@@ -695,7 +691,7 @@ export class FlipRuntime implements GameModeRuntime {
     return {
       fromWorld: (x: number, z: number) => this.active ? flipFromWorld(x, z) : null,
       pickRadius: 0.48,   // 4×8 格距 1.0，默认 0.7 粗筛球会跨格误拾
-      isLocked: () => this.transitioning || this.flipBusy || animator.isBusy || this.aiBusy || this.isGameOver()
+      isLocked: () => this.transitioning || this.flipBusy || this.stage.animator.isBusy || this.aiBusy || this.isGameOver()
         || (this.isNet() && (!this.hooks.getNet()?.ready || this.hooks.getNet()?.halted)),
       canControl: (side: string) => {
         if (!this.state || this.isGameOver() || this.aiBusy) return false;
@@ -747,7 +743,7 @@ export class FlipRuntime implements GameModeRuntime {
         if (this.isNet() && this.hooks.getMySeat() === null) this.toast('观战模式下不可落子', 'warn', 2.2);
       },
       onIllegal: (_from: any, _to: any, reason: string, mesh: any) => {
-        if (mesh) animator.shakeMesh(mesh, 0.12, 0.3);
+        if (mesh) this.stage.animator.shakeMesh(mesh, 0.12, 0.3);
         this.toast(reason || '这步棋走不了', 'warn');
       },
       onHover: (mesh: any) => {
@@ -763,7 +759,7 @@ export class FlipRuntime implements GameModeRuntime {
 
   private canActNow(side: FlipSide): boolean {
     if (!this.state || this.state.sideToMove !== side) return false;
-    if (this.transitioning || this.flipBusy || animator.isBusy || this.isGameOver()) return false;
+    if (this.transitioning || this.flipBusy || this.stage.animator.isBusy || this.isGameOver()) return false;
     if (this.isNet()) {
       const seat = this.hooks.getMySeat();
       return !!seat && this.hooks.getSeatColor(seat) === side
@@ -809,15 +805,15 @@ export class FlipRuntime implements GameModeRuntime {
       }
     };
     const w = flipToWorld(cell.file, cell.rank);
-    const mesh = createPieceMesh(piece.type, piece.side);
+    const mesh = this.stage.createPieceMesh(piece.type, piece.side);
     mesh.position.set(w.x, -0.55, w.z);
     mesh.userData.cell = cell;
     this.hooks.getSceneSys()?.piecesGroup?.add(mesh);
     this.pieceMeshes.set(idx, mesh);
     // 棋子升起与井盖对开同帧起步（0.42s 略长于 0.38s 掀盖）：
     // 升起过程中井盖完整掀开，井口环随盖瓣一并收没。
-    animator.add({
-      duration: 0.42, lock: true, easing: Easing.easeOutCubic,
+    this.stage.animator.add({
+      duration: 0.42, lock: true, easing: this.stage.Easing.easeOutCubic,
       onUpdate: (t: number) => { mesh.position.y = -0.55 * (1 - t); },
       onComplete: done
     });
@@ -875,7 +871,7 @@ export class FlipRuntime implements GameModeRuntime {
 
   /** 悔棋（单机与联机共用下限；不跨越最近翻棋） */
   requestUndo(stepsWanted: number): boolean {
-    if (!this.state || this.transitioning || animator.isBusy || this.flipBusy || this.aiBusy) return false;
+    if (!this.state || this.transitioning || this.stage.animator.isBusy || this.flipBusy || this.aiBusy) return false;
     const g = checkUndoFloor(this.state.actions, stepsWanted);
     if (!g.ok) { this.toast(g.reason || UNDO_FLOOR_TOAST, 'warn'); return false; }
     const steps = Math.min(stepsWanted, g.maxSteps);
@@ -899,7 +895,7 @@ export class FlipRuntime implements GameModeRuntime {
   /** 悔棋下限（§1.4）：可执行性统一判据（动画/演出/转场中一律不可回退） */
   private canUndoNow(): { ok: boolean; reason?: string } {
     if (!this.state) return { ok: false, reason: '陷棋尚未就绪' };
-    if (this.transitioning || animator.isBusy || this.flipBusy || this.aiBusy) {
+    if (this.transitioning || this.stage.animator.isBusy || this.flipBusy || this.aiBusy) {
       return { ok: false, reason: '当前演出未结束，暂时不能悔棋' };
     }
     return { ok: true };
@@ -1545,7 +1541,7 @@ export class FlipRuntime implements GameModeRuntime {
         this.silos.set(i, silo);
       }
       if (cell?.k === 'open') {
-        const mesh = createPieceMesh(cell.p.type, cell.p.side);
+        const mesh = this.stage.createPieceMesh(cell.p.type, cell.p.side);
         mesh.position.set(w.x, 0, w.z);
         mesh.userData.cell = c;
         pg.add(mesh);
@@ -1616,43 +1612,57 @@ export class FlipRuntime implements GameModeRuntime {
    * 转场/终局崩解期间（this.transitioning）与 GroupBeat 持有（routHold/routOwned）一律跳过，
    * 绝不覆写崩解残破骨骼（见 switchMode 终局摘引用守卫）。
    */
-  private animateOpenPieces(dt: number, timing?: PieceFrameTiming): void {
+  private animateOpenPieces(dt: number, timing?: FlipPieceFrameTiming): void {
     const deps = this.pieceFrameDeps;
     if (!deps || this.transitioning || !this.pieceMeshes.size) return;
-    const frame = timing ?? {
-      tIdle: performance.now() / 1000,
-      idleFrame: ++this.pieceIdleFrame,
-      charDt: dt,
-      effectiveDt: dt,
-      farView: false,
-      routHold: false,
-      routOwned: null
-    };
+    let frame: FlipPieceFrameTiming;
+    if (timing) frame = timing;
+    else {
+      // 复用同一默认时间片对象：timing 缺省时不再每帧新建对象
+      const d = this._defaultTiming;
+      d.tIdle = performance.now() / 1000;
+      d.idleFrame = ++this.pieceIdleFrame;
+      d.charDt = dt; d.effectiveDt = dt; d.farView = false; d.routHold = false; d.routOwned = null;
+      frame = d;
+    }
     const selMesh = this.selected?.mesh ?? null;
     const turnSide = this.state?.sideToMove ?? this.spectatorView?.sideToMove ?? null;
     const farView = timing ? timing.farView : !!(this.hooks.getSceneSys()?.farView);
-    for (const [idx, pm] of this.pieceMeshes) {
-      const c = flipFromIndex(idx);
-      animatePieceFrame(pm, buildPieceFrameContext({
-        file: c.file, rank: c.rank, index: pieceFrameIndex(c.file, c.rank, 8, true),
-        selMesh, turnSide, board: null,
-        tIdle: frame.tIdle, idleFrame: frame.idleFrame,
-        charDt: frame.charDt, effectiveDt: frame.effectiveDt,
-        farView, routHold: frame.routHold, routOwned: frame.routOwned,
+    // P5 同款：复用单个帧上下文对象（只改 file/rank/index 与共享时间片），消除每帧 × 明棋数 的对象分配
+    if (!this._pieceFrameCtx) {
+      this._pieceFrameCtx = this.stage.buildPieceFrameContext({
+        file: 0, rank: 0, index: 0, selMesh: null, turnSide: null, board: null,
+        tIdle: 0, idleFrame: 0, charDt: 0, effectiveDt: 0, farView: false, routHold: false, routOwned: null,
         deps
-      }));
+      });
+    }
+    const fc = this._pieceFrameCtx;
+    fc.selMesh = selMesh; fc.turnSide = turnSide; fc.board = null;
+    fc.tIdle = frame.tIdle; fc.idleFrame = frame.idleFrame;
+    fc.charDt = frame.charDt; fc.effectiveDt = frame.effectiveDt;
+    fc.farView = farView; fc.routHold = frame.routHold; fc.routOwned = frame.routOwned;
+    fc.deps = deps;
+    for (const [idx, pm] of this.pieceMeshes) {
+      let c = this._coordTable[idx];
+      if (!c) {
+        const pos = flipFromIndex(idx);
+        c = { file: pos.file, rank: pos.rank, frameIndex: this.stage.pieceFrameIndex(pos.file, pos.rank, 8, true) };
+        this._coordTable[idx] = c;
+      }
+      fc.file = c.file; fc.rank = c.rank; fc.index = c.frameIndex;
+      this.stage.animatePieceFrame(pm, fc);
     }
   }
 
   /** 主循环每帧调用（仅陷棋态执行） */
-  tick(dt: number, timing?: PieceFrameTiming): void {
+  tick(dt: number, timing?: FlipPieceFrameTiming): void {
     if (!this.active) return;
     this.orientSilos();
     this.animateOpenPieces(dt, timing);
     if (!this.state || this.transitioning) return;
     if (this.isNet() || !this.hooks.getAiEnabled() || this.isGameOver()) return;
     if (this.state.sideToMove !== flipOpposite(this.hooks.getHumanSide() as FlipSide)) return;
-    if (animator.isBusy || this.flipBusy || this.aiBusy) { this.aiCooldown = 0.18; return; }
+    if (this.stage.animator.isBusy || this.flipBusy || this.aiBusy) { this.aiCooldown = 0.18; return; }
     this.aiCooldown -= dt;
     if (this.aiCooldown > 0) return;
     this.aiCooldown = 0.18;

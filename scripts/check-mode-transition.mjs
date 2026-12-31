@@ -26,11 +26,13 @@ const FOLD_TAG = 'board-fold';
 const ROOT = [path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), process.cwd()]
   .find(d => fs.existsSync(path.join(d, 'src', 'main.ts'))) ?? process.cwd();
 const read = p => fs.readFileSync(path.join(ROOT, p), 'utf8').replace(/\r\n/g, '\n');
+/** A4：flipRuntime 舞台/界面调用改经构造期注入（this.stage./this.ui.）；文本锚点门禁按注入前形态归一比对 */
+const normalizeRtDeps = (src) => String(src).replace(/this\.stage\./g, '').replace(/this\.ui\./g, '');
 const SRC = {
   trans: read('src/render/modeTransition.ts'),
   fold: read('src/render/boardFold.ts'),
   batch: read('src/render/flipSiloBatch.ts'),
-  rt: read('src/flipRuntime.ts'),
+  rt: normalizeRtDeps(read('src/flipRuntime.ts')),
   main: read('src/main.ts'),
   pose: read('src/render/piecePose.ts'),
   rout: read('src/render/combat/routSequence.ts'),
@@ -40,7 +42,7 @@ const SRC = {
   skipUi: read('src/ui/transitionSkip.ts'),
   skipPolicy: read('src/core/flip/transitionSkipPolicy.ts'),
   // 首屏样式已外置 styles/critical.css（零 unsafe-inline 收敛）；CSS 断言同时覆盖外置样式
-  html: read('index.html') + '\n' + read('styles/critical.css') + '\n' + read('styles/main.css')
+  html: read('src/index.template.html') + '\n' + read('styles/critical.css') + '\n' + read('styles/main.css')
 };
 
 let pos = 0, neg = 0, fail = 0;

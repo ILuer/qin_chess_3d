@@ -27,6 +27,18 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const src = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
 const headers = readFileSync(path.join(ROOT, '_headers'), 'utf8');
+// P3：构建产物落在 site/（生成 index.html + site/dist/*）；干净 checkout 未构建时 index.html 回退读模板
+const SITE_DIR = path.join(ROOT, process.env.BUILD_OUT || 'site');
+function sitePath(rel) {
+  if (rel === 'index.html') {
+    const built = path.join(SITE_DIR, 'index.html');
+    return existsSync(built) ? built : path.join(ROOT, 'src/index.template.html');
+  }
+  if (rel.startsWith('dist/')) return path.join(SITE_DIR, rel);
+  return path.join(ROOT, rel);
+}
+const siteExists = (rel) => existsSync(sitePath(rel));
+const siteReadText = (rel) => readFileSync(sitePath(rel), 'utf8');
 
 /** 版本下限（基线 2026-12-25，随版本递增只上调不改低；非历史状态依赖） */
 const MIN_SW_VERSION = { major: 2, minor: 1, patch: 1, date: '20261225' };
@@ -147,8 +159,8 @@ function cacheControlFor(rules, urlPath) {
  */
 function assertSwReconciliation({
   swText, headersText,
-  exists = (rel) => existsSync(path.join(ROOT, rel)),
-  readText = (rel) => readFileSync(path.join(ROOT, rel), 'utf8')
+  exists = siteExists,
+  readText = siteReadText
 }) {
   parseShellVersion(swText); // 格式 + 日期段校验；版本递增仍由发布流程人工控制
   const core = parsePrecacheCore(swText);

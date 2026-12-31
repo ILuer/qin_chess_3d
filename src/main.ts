@@ -140,8 +140,9 @@ import {
 } from './net/roomEntryPolicy.ts';
 // 页面刷新后房间会话坐标恢复（sessionStorage；刷新保留、关标签清除）
 import {
-  RESUME_STORAGE_KEY, createResumeRecord, planResumeEntry
+  RESUME_STORAGE_KEY, LEGACY_RESUME_STORAGE_KEY, createResumeRecord, planResumeEntry, resumeRecordToLink
 } from './net/sessionResume.ts';
+import { wrapSignalSecret, unwrapSignalSecret, deleteSignalSecret } from './net/signalVault.ts';
 // T-35：大循环纯决策外迁（渲染调用顺序 / markOrder / 看门狗锚点均留在 main.ts）
 import {
   planFrameTiming, shouldSyncChatSeats, shouldDriveChatHandshake,
@@ -173,6 +174,8 @@ import { flipFromWorld } from './core/flip/constants.ts';
 import { isFlipWireText, decodeFlipWire, flipWireSeat } from './net/flipWire.ts';
 import type { GameModeId } from './core/defaultMode.ts';
 import { FlipRuntime } from './flipRuntime.ts';
+import { buildFlipRuntimeDeps } from './flipStageAssembly.ts';
+import { createIdentitySigner, createEphemeralSigner, type SignalSigner } from './net/signalSignature.ts';
 import { abortBoardFlip } from './render/boardFlip.ts';
 import { CombatDirector } from './render/combat/CombatDirector.ts';
 // 🔴 59 §7.1：终局 GroupBeat（溃散/弃械待缚/双方同退），与主循环 dt 拆通道接线。
@@ -282,6 +285,7 @@ interface NetRuntime {
   roomCapacity: number;               // 建议席位数（默认 10），非硬上限
   roomScope: RoomScope;               // open / friends / group：未来社交域扩展位
   roomSecret: string | null;          // 会话临时密钥 base64url（信令帧 AES-GCM，非用户私钥）
+  roomLinkIsLegacy: boolean;          // S6：v1 旧链接（兼容模式：允许对方无签名握手帧）
   signalUrl: string | null;           // 公共信令地址（wss://...）；null=离线手动换码
   preferredBroker: string | null;     // 用户在快速建房下拉里手动选的节点；null=跟随探测择优（默认最快）
   brokerProbes: BrokerProbe[] | null; // 最近一次网络质量探测结果（下拉菜单数据源）
@@ -341,6 +345,15 @@ im.attachTransport({
   roleOf: () => net.modeRole
 });
 
+/** S6：握手帧签名者 —— 有身份用长期身份密钥；无身份用一次性房间/会话密钥（首次使用时生成） */
+let _ephemeralSignalSigner: SignalSigner | null = null;
+function getSignalSigner(): SignalSigner {
+  const id = im.identity;
+  if (id) return createIdentitySigner({ uid: id.uid, signPk: id.signPk, signSk: id.signSk });
+  if (!_ephemeralSignalSigner) _ephemeralSignalSigner = createEphemeralSigner();
+  return _ephemeralSignalSigner;
+}
+
 const net: NetRuntime = {
   modeRole: null, session: null, peer: null, controller: null,
   // gameIndex 唯一真源在 matchSession；mySeat 必须是实时派生，不持有第二份缓存
@@ -349,7 +362,7 @@ const net: NetRuntime = {
   },
   ready: false, halted: false, queue: [], prevAiEnabled: true,
   matchSession: null, spectators: [], roomId: null, roomHostUid: null,
-  roomCapacity: DEFAULT_ROOM_CAPACITY, roomScope: 'open', roomSecret: null, signalUrl: null, preferredBroker: null, brokerProbes: null, probeAt: null, signalTransport: null, signalLiveBroker: null, publishedOfferCode: null, roomShareRole: 'guest', disconnected: false,
+  roomCapacity: DEFAULT_ROOM_CAPACITY, roomScope: 'open', roomSecret: null, roomLinkIsLegacy: false, signalUrl: null, preferredBroker: null, brokerProbes: null, probeAt: null, signalTransport: null, signalLiveBroker: null, publishedOfferCode: null, roomShareRole: 'guest', disconnected: false,
   pendingSnapshot: null, gameRecorded: false, lastScoreDigest: null, historyBaseline: 0,
   undoPending: null, undoTimer: null, undoWaitInterval: null, spectatorUndo: null,
   uiPhase: 'idle'
@@ -1751,17 +1764,22 @@ function currentRoomLink(): RoomLink | null {
 function saveResumeRecord(role: RoomLinkRole): void {
   try {
     if (!net.roomId || !net.roomSecret) return;
+    const rid = net.roomId;
+    // S5：sessionStorage 只存坐标（无 sec）；sec 交由不可导出 CryptoKey 包裹进 IndexedDB 保险箱
     const rec = createResumeRecord({
-      rid: net.roomId, sec: net.roomSecret, g: net.matchSession?.gameIndex ?? 1,
+      rid, g: net.matchSession?.gameIndex ?? 1,
       role, sig: net.signalUrl, mode: flipRuntime?.requestedMode,
       nick: net.session?.nickname, now: Date.now()
     });
     sessionStorage.setItem(RESUME_STORAGE_KEY, JSON.stringify(rec));
+    void wrapSignalSecret(rid, net.roomSecret);
   } catch (e) { /* 隐私模式或存储禁用时静默降级，不影响联机 */ }
 }
 
 function clearResumeRecord(): void {
-  try { sessionStorage.removeItem(RESUME_STORAGE_KEY); } catch (e) { /* 忽略 */ }
+  try { sessionStorage.removeItem(RESUME_STORAGE_KEY); sessionStorage.removeItem(LEGACY_RESUME_STORAGE_KEY); } catch (e) { /* 忽略 */ }
+  const rid = net.roomId;
+  if (rid) void deleteSignalSecret(rid);
 }
 
 function enterFromRoomLink(link: RoomLink, restoredRole?: RoomLinkRole): void {
@@ -1778,6 +1796,7 @@ function enterFromRoomLink(link: RoomLink, restoredRole?: RoomLinkRole): void {
     return;
   }
   const role = plan.role;
+  net.roomLinkIsLegacy = link.v === 1;
   netBegin(role);
   // 把链接里的房间号 / 局号 / 信令地址接入当前会话，供码校验与后续信令层使用。
   net.roomId = link.rid;
@@ -1865,6 +1884,7 @@ function attachRoomLinkToCurrent(link: RoomLink, target: 'guest' | 'spectator'):
     hud.showToast('该二维码是离线房间链接（无公共信令），仍需对方发对局码手动加入', 'warn', 4);
     return true;
   }
+  net.roomLinkIsLegacy = link.v === 1;
   net.roomId = link.rid;
   if (net.session) { net.session.roomId = link.rid; net.session.gameIndex = link.g; }
   net.roomSecret = link.sec;
@@ -1952,7 +1972,9 @@ function startSignalTransport(role: RoomLinkRole): void {
       }
     },
     wsSocketFactory,
-    brokers
+    brokers,
+    // S5/sec v3：局级 epoch 派生（rid+g → 新 topic/key）；旧 v1 链接走 legacy 兼容模式
+    net.roomLinkIsLegacy ? undefined : { gameIndex: net.matchSession?.gameIndex ?? 1 }
   );
   net.signalTransport.start();
 }
@@ -2022,7 +2044,8 @@ async function netAutoAcceptSpectator(code: string): Promise<void> {
   const session = new SignalingSession({
     role: 'host', gameIndex: msg.gameIndex, roomId: net.roomId,
     nickname: net.session?.nickname || ms.hostName,
-    sessionId: msg.sessionId, uid: im.identity?.uid
+    sessionId: msg.sessionId, uid: im.identity?.uid,
+    signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy
   });
   const specChat = im.createSpectatorSession({ nick: net.session?.nickname || ms.hostName, gameIndex: msg.gameIndex });
   const link: NetSpectator = {
@@ -2473,7 +2496,30 @@ function netNextGame(): void {
   if (gameOver && net.lastScoreDigest && net.lastScoreDigest !== ms.digest()) {
     hud.showToast('战绩摘要尚未对齐，暂不能开下一局', 'warn'); return;
   }
-  dispatchModeNextGame({ getModeRegistry: () => modeRegistry, getHud: () => hud });
+  const okNext = dispatchModeNextGame({ getModeRegistry: () => modeRegistry, getHud: () => hud });
+  if (okNext) rotateSignalSecretForNextGame();   // S5：房主开下一局 → 轮换 sec（新局新钥；旧链接失效）
+}
+
+/**
+ * S5：每局轮换 sec —— 新局号派生新 topic/key；在连 guest 经已认证 DTLS 通道接收新 sec；
+ * 房主重建信令传输订阅新局 topic，并刷新房间链接/二维码（旧链接对下一局既收不到也解不开）。
+ */
+function rotateSignalSecretForNextGame(): void {
+  if (net.modeRole !== 'host' || !net.roomId) return;
+  const gi = net.matchSession?.gameIndex ?? 1;
+  if (gi < 2) return;
+  const newSec = createRoomSecret();
+  net.roomSecret = newSec;
+  net.roomLinkIsLegacy = false;
+  saveResumeRecord('host');
+  try { if (net.peer?.isOpen) net.peer.send(JSON.stringify({ t: 'signal-key', gi, sec: newSec })); } catch (e) { /* 通道瞬断忽略 */ }
+  if (net.signalTransport) {
+    const shareRole = net.roomShareRole;
+    net.signalTransport.stop();
+    net.signalTransport = null;
+    if (net.signalUrl) startSignalTransport('host');
+    try { showQuickRoomPanel(shareRole, true); } catch (e) { /* UI 未就绪忽略 */ }
+  }
 }
 
 /** 象棋联机下一局：唯一真源 nextGame() → 正确 sideToMove 重开 → 广播新快照 */
@@ -2558,6 +2604,23 @@ function onNetWire(text: string): void {
 function handleNetWireText(text: string): void {
   const ms = net.matchSession;
   if (!ms || !net.controller) return;
+  // S5：房主开新局轮换 sec 的控制帧（经已认证 DTLS 通道；仅 guest 接受且 gi 必须等于当前局号）
+  if (text.startsWith('{"t":"signal-key"')) {
+    if (net.modeRole !== 'guest') return;
+    let k: any = null;
+    try { k = JSON.parse(text); } catch (e) { return; }
+    if (!k || k.t !== 'signal-key' || k.gi !== ms.gameIndex) return;
+    if (typeof k.sec !== 'string' || k.sec.length !== 43) return;
+    net.roomSecret = k.sec;
+    net.roomLinkIsLegacy = false;
+    saveResumeRecord('guest');
+    if (net.signalTransport) {
+      net.signalTransport.stop();
+      net.signalTransport = null;
+      if (net.signalUrl) startSignalTransport('guest');
+    }
+    return;
+  }
   // 迷阵协议（封闭联合白名单）：全部合法 FlipWire 均交 flipRuntime；
   // 🔴 chain-tip 会在棋盘翻转转场途中（active 尚未置真）到达，若按 active 过滤会丢链尖 ⇒ 双端「链节校验失败」。
   //    handleWire 内部对需要 state 的帧自有 state 判空，不会误处理。
@@ -2795,7 +2858,8 @@ function netBegin(role: Role): void {
   net.historyBaseline = gs.history.length;
   net.prevAiEnabled = aiEnabled;
   net.session = new SignalingSession({ role, gameIndex: net.matchSession.gameIndex, nickname,
-    uid: im.identity?.uid, roomId: net.roomId ?? undefined });
+    uid: im.identity?.uid, roomId: net.roomId ?? undefined,
+    signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy });
   net.controller = new MatchController(gs, {
     onAcceptedMove: (m: MovePayload) => applyMove(m.from, m.to, { fromRemote: true })
   });
@@ -3363,7 +3427,8 @@ async function netReconnect(): Promise<void> {
     // roomId 必须带进新会话：guest/spectator 的自动帧配对（answer/join-answer）都按房间号校验。
     const fresh = new SignalingSession({
       role, gameIndex: ms.gameIndex, nickname, sessionId,
-      roomId: inheritRoomId(net.roomId), uid: im.identity?.uid
+      roomId: inheritRoomId(net.roomId), uid: im.identity?.uid,
+      signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy
     });
     // T-IM：重连重建 E2EE 会话（双方重新握手，SAS 沿用信任表 TOFU）。
     im.createMainSession({ role, nick: nickname, gameIndex: ms.gameIndex, initiator: role === 'host' });
@@ -3486,7 +3551,8 @@ async function netAcceptJoin(): Promise<void> {
   const session = new SignalingSession({
     role: 'host', gameIndex: msg.gameIndex, roomId: net.roomId,
     nickname: net.session?.nickname || ms.hostName,
-    sessionId: msg.sessionId, uid: im.identity?.uid
+    sessionId: msg.sessionId, uid: im.identity?.uid,
+    signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy
   });
   const specChat = im.createSpectatorSession({ nick: net.session?.nickname || ms.hostName, gameIndex: ms.gameIndex });
   const link: NetSpectator = {
@@ -3550,6 +3616,7 @@ function netLeave(): void {
   net.roomId = null;
   net.roomHostUid = null;
   net.roomSecret = null;
+  net.roomLinkIsLegacy = false;
   net.signalUrl = null;
   net.preferredBroker = null;   // 离场清除手动选择，下次建房重新以探测择优为默认
   net.roomCapacity = DEFAULT_ROOM_CAPACITY;
@@ -4040,7 +4107,7 @@ async function boot(): Promise<void> {
       getCurrentLodFar: () => currentLodFar,
       setCurrentLodFar: (v: any) => { currentLodFar = v; },
       createGameState: (firstSide: string) => new GameState(undefined, firstSide)
-    }), pieceFrameDeps);
+    }), buildFlipRuntimeDeps(), pieceFrameDeps);
 
     // 注册玩法会话并接好功能菜单（全局菜单从此只依赖 ModeSession 契约）
     registerModeSessions();
@@ -4072,11 +4139,18 @@ async function boot(): Promise<void> {
     if (incomingLink) enterFromRoomLink(incomingLink);
     else {
       // 页面刷新恢复：URL hash 已被入房时消费，改从 sessionStorage 恢复房间坐标与本机角色
+      // S5：旧 v1 记录含明文 sec，直接丢弃；v2 记录无 sec，凭据从不可导出密钥保险箱异步取回
+      try { sessionStorage.removeItem(LEGACY_RESUME_STORAGE_KEY); } catch (e) { /* 忽略 */ }
       let resumeRaw: unknown = null;
       try { resumeRaw = JSON.parse(sessionStorage.getItem(RESUME_STORAGE_KEY) || 'null'); } catch (e) { /* 坏数据忽略 */ }
       const resume = planResumeEntry(resumeRaw, Date.now());
       if (resume.kind === 'expired') clearResumeRecord();
-      else if (resume.kind === 'resume') enterFromRoomLink(resume.link, resume.role);
+      else if (resume.kind === 'resume') {
+        const sec = await unwrapSignalSecret(resume.record.rid).catch(() => null);
+        const link = resumeRecordToLink(resume.record, sec);
+        if (link) enterFromRoomLink(link, resume.role);
+        else { clearResumeRecord(); hud.showToast('房间凭据已失效，请重新扫码或打开新链接', 'warn', 3.6); }
+      }
     }
 
     // 调试句柄
@@ -4392,7 +4466,8 @@ boot();
 if ('serviceWorker' in navigator) {
   // window 'load' 之后注册，避免与首屏资源争抢
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js', { scope: './' })
+    // S3 兜底：updateViaCache:'none' 让 SW 脚本与 importScripts 更新不使用 HTTP 缓存（配合 CF Respect Existing Headers / Bypass 规则）
+    navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' })
       .then((reg) => {
         // 仅调试可观察；正式可静默
         if (window.console && console.info) console.info('[MAIN:sw] registered, scope=', reg.scope);

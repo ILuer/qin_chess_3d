@@ -12,6 +12,7 @@
  */
 import assert from 'node:assert/strict';
 import { FlipRuntime } from '../src/flipRuntime.ts';
+import { buildFlipRuntimeDeps } from '../src/flipStageAssembly.ts';
 import { encodeFlipWire, decodeFlipWire } from '../src/net/flipWire.ts';
 import { createFlipChain, chainTipHex } from '../src/net/flipChain.ts';
 import { animator } from '../src/render/animator.ts';
@@ -76,7 +77,7 @@ function withPair(fn) {
       onGameReset: () => {},
       getFlipDom: () => domPort
     };
-    node.rt = new FlipRuntime(node.hooks);
+    node.rt = new FlipRuntime(node.hooks, buildFlipRuntimeDeps());
     return node;
   };
   const host = make('host');
@@ -191,7 +192,7 @@ okNeg('负样本：mock 对端伪造「未发链尖即翻牌」——请求方�
     sendPeer: (t) => { sent.push(decodeFlipWire(t)); return true; },
     fanoutSpectators: () => {}, onGameReset: () => {},
     getFlipDom: () => ({ getBtnMode: () => fakeEl(), getFlipStatus: () => fakeEl(), getRemainRow: () => fakeEl(), getTurnLabel: () => fakeEl(), getTurnMeta: () => fakeEl() })
-  });
+  }, buildFlipRuntimeDeps());
   try {
     rt.enterFlipState();
     assert.equal(rt.requestFlip({ file: 0, rank: 0 }), false, '未收到对端链尖不得翻牌');

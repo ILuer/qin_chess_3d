@@ -1,4 +1,7 @@
 # Cloudflare Pages 响应头配置
+# 🔴 CF 侧前置（S3，部署前必须保持）：zone 级 Caching → Browser Cache TTL = Respect Existing Headers；
+#   或对 /sw.js、/、/index.html、/styles/*、/dist/main.js、/dist/worker.js、/dist/denoise-worker* 建 Cache Rule
+#   （Bypass cache + Browser TTL=Respect origin）。否则 CF 默认 4h 的 Browser Cache TTL 仍会把下方 no-cache 改写成 14400。
 # 语法：路径匹配行顶格，头部行缩进两空格
 # 参考：https://developers.cloudflare.com/pages/configuration/headers/
 
