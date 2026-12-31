@@ -12,25 +12,25 @@
   },
   "gpu": "nvidia/lovelace",
   "base": "https://dev.chess.game.iluer.com/?webgpu=1&debug",
-  "updatedAt": "2026-12-31T22:28:03.250Z",
+  "updatedAt": "2026-12-31T23:37:43.730Z",
   "shots": [
     {
       "name": "01-xiangqi-initial",
       "status": "baseline-written",
       "size": "1280x720 -> 640x360",
-      "bytes": 182314
+      "bytes": 182149
     },
     {
       "name": "02-xiangqi-move",
       "status": "baseline-written",
       "size": "1280x720 -> 640x360",
-      "bytes": 183077
+      "bytes": 183081
     },
     {
       "name": "03-flip-mode",
       "status": "baseline-written",
       "size": "1280x720 -> 640x360",
-      "bytes": 119406
+      "bytes": 118785
     }
   ]
 }
