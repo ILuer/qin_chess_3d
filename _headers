@@ -29,12 +29,19 @@
   Permissions-Policy: camera=(self), microphone=(self), geolocation=()
   Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; connect-src 'self' wss://broker-cn.emqx.io:8084 wss://broker.emqx.io:8084 wss://mqtt.eclipseprojects.io:443 wss://broker.hivemq.com:8884 wss://broker.codenow.cn:8084; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; object-src 'none'; upgrade-insecure-requests
 
-# 入口 HTML 不缓存，保证部署后立即生效
+# 入口 HTML 不缓存，保证部署后立即生效。
+# no-transform（2027-01-01 决策：Bot Fight Mode 保持开启，不关闭）：
+#   CF 官方文档（JavaScript Detections）：源站响应带 Cache-Control: no-transform 时，
+#   Cloudflare 不会向 HTML 注入 /cdn-cgi/challenge-platform/scripts/jsd 脚本（js_detection.passed=missing）。
+#   这样既保留 zone 级 Bot Fight Mode（含未来后端 API 的启发式/挑战防护），又避免：
+#     ① 严格 CSP（零 unsafe-inline）拦截注入 inline 脚本产生的控制台违规；
+#     ② 线上 index.html 字节与本地构建不一致（核对口径失效）。
+#   no-transform 只加在 HTML 上：其它资源的 Cache-Control 规则保持独立（防多规则逗号拼接）。
 /index.html
-  Cache-Control: no-cache
+  Cache-Control: no-cache, no-transform
 
 /
-  Cache-Control: no-cache
+  Cache-Control: no-cache, no-transform
 
 # L1 PWA（release-ops-lead）：
 # - sw.js / manifest.webmanifest 必须 no-cache：sw.js 是版本切换入口，缓存旧版会导致「改了代码还是旧版」；
