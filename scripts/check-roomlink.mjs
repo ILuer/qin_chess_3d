@@ -236,9 +236,11 @@ function assertScanRoute(policy) {
 function assertLinkPayload(policy) {
   const withSig = policy.buildRoomLinkPayload(base, { rid, sec, g: 3, role: 'guest', sig, mode: 'flip' });
   assert.ok(withSig);
-  assert.deepEqual(decodeRoomLink(withSig), { v: 1, rid, sec, g: 3, role: 'guest', sig, mode: 'flip' });
+  // sec v3：新链接必须写 v2（v1 会让入房端走 legacy 信令 → 与新房主的 v3 局级 topic 错配，永远连不上）
+  assert.deepEqual(decodeRoomLink(withSig), { v: ROOM_LINK_VERSION, rid, sec, g: 3, role: 'guest', sig, mode: 'flip' });
+  assert.equal(ROOM_LINK_VERSION, 2);
   const offline = policy.buildRoomLinkPayload(base, { rid, sec, g: 1, role: 'spectator' });
-  assert.deepEqual(decodeRoomLink(offline), { v: 1, rid, sec, g: 1, role: 'spectator' });
+  assert.deepEqual(decodeRoomLink(offline), { v: ROOM_LINK_VERSION, rid, sec, g: 1, role: 'spectator' });
   // 注入式坏字段
   assert.equal(policy.buildRoomLinkPayload(base, { rid: '', sec, g: 1, role: 'guest' }), null);
   assert.equal(policy.buildRoomLinkPayload(base, { rid, sec: 'short', g: 1, role: 'guest' }), null);
@@ -325,6 +327,10 @@ ok('T-34 注入负样本⑤：坏策略预检轮次守卫恒真必须报警', ()
 ok('T-34 注入负样本⑥：坏策略 payload 补默认 rid 漏检空字段必须报警', () => {
   const bad = { ...P, buildRoomLinkPayload: (b, f) => P.buildRoomLinkPayload(b, { ...f, rid: f.rid || rid }) };
   assert.throws(() => assertRoomEntryPolicy(bad), /null/);
+});
+ok('T-34 注入负样本⑦：payload 仍写旧链接版本 v:1 必须报警（否则入房端走 legacy 信令连不上）', () => {
+  const bad = { ...P, buildRoomLinkPayload: (b, f) => encodeRoomLink(b, { v: 1, rid: f.rid, sec: f.sec, g: f.g, role: f.role }) };
+  assert.throws(() => assertLinkPayload(bad), /Array|object|toEqual|v/i);
 });
 
 // —— L3 手动贴码房间玩法同步：offer 码 ext.mode 传递契约 ——

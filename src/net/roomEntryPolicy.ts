@@ -11,7 +11,7 @@
  */
 
 import {
-  decodeRoomLink, decodeRoomCode, encodeRoomLink, encodeRoomShortLink,
+  decodeRoomLink, decodeRoomCode, encodeRoomLink, encodeRoomShortLink, ROOM_LINK_VERSION,
   parseRoomQrText,
   type RoomLink, type RoomLinkRole
 } from './roomLink.ts';
@@ -133,8 +133,10 @@ export interface RoomLinkPayloadFields {
 export function buildRoomLinkPayload(base: string, fields: RoomLinkPayloadFields): string | null {
   if (!fields.rid || !fields.sec) return null;
   try {
+    // 🔴 sec v3：新建房间链接必须写当前链接版本（v2）——写 v:1 会让入房端按旧链接走 legacy 信令（epochG=null），
+    //    与新端的 v3 局级 topic/密钥错配，表现为「建房后房客永远连不上」。
     return encodeRoomLink(base, {
-      v: 1, rid: fields.rid, sec: fields.sec,
+      v: ROOM_LINK_VERSION, rid: fields.rid, sec: fields.sec,
       g: fields.g, role: fields.role,
       ...(fields.sig ? { sig: fields.sig } : {}),
       ...(fields.mode === 'flip' ? { mode: 'flip' as const } : {})
@@ -145,7 +147,7 @@ export function buildRoomLinkPayload(base: string, fields: RoomLinkPayloadFields
 // ── 5) 快速房间面板状态决策 ────────────────────────────────────────────────
 
 export interface QuickRoomPanelPlan {
-  /** 二维码内容：首选短链（#qin=Q1...），自定义 sig 压不成短码则降级完整链接；无 link/坏 link 为 null。 */
+  /** 二维码内容：首选短链（#qin=Q2...），自定义 sig 压不成短码则降级完整链接；无 link/坏 link 为 null。 */
   qrTarget: string | null;
   statusText: string;
   panelRole: 'spectator' | 'guest';
