@@ -16,8 +16,11 @@ import {
   VOICE_MAX_MS, VOICE_SAMPLE_RATE
 } from '../../im/voiceClip.ts';
 
-/** 变量拼接路径：避免 esbuild 隐式识别为 worker entry（与 build.mjs 显式第三 entry 对齐） */
-const WORKER_PATH = './denoise-worker-v8.js';
+/** 变量拼接路径：避免 esbuild 隐式识别为 worker entry（与 build.mjs 显式第三 entry 对齐）。
+ *  🔴 COEP（require-corp）要求 Worker 脚本响应自带 COEP 头；旧缓存里的无头响应会被拦
+ *    （coep-frame-resource-needs-coep-header）。?v= 版本号改缓存键、强制回源拿新头；
+ *    以后改「影响 worker 响应头/内容的部署」时递增该版本号即可绕开旧缓存。 */
+const WORKER_PATH = './denoise-worker-v8.js?v=2';
 const WORKER_TIMEOUT_MS = 120000;
 
 export interface WorkerBridgeDeps {

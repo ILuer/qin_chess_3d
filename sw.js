@@ -60,7 +60,10 @@
 //     manifest 清单二次 fetch（planManifestPrecache 纯函数，check-sw-cache 行为断言）。
 // v2.2.0-20261231（P3 全面构建）：构建产物改为唯一部署目录 site/（生成的 index.html + site/dist/*），
 //   预缓存清单与路由语义不变；版本递增确保旧缓存被清理并重新预缓存新站点的 index.html。
-const __SHELL_VERSION__ = 'qin-chess-shell-v2.2.0-20261231';
+// v2.2.1-20270101（COEP 跨源隔离）：_headers 新增 COEP require-corp + CORP same-origin；
+//   页面进入 require-corp 后 Worker 脚本响应必须自带 COEP 头，旧缓存/SW 缓存里的无头响应会被拦，
+//   故 AI/降噪 Worker URL 加 ?v=2 版本号绕开旧缓存；本版本仅用于推动 SW 更新换代。
+const __SHELL_VERSION__ = 'qin-chess-shell-v2.2.1-20270101';
 const CACHE_NAME = __SHELL_VERSION__;
 
 // 稳定文件名的应用外壳（不含构建哈希 chunk）

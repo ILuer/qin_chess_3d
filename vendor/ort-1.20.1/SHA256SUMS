@@ -1,5 +1,6 @@
 86d19a9e9e9ecb51aaba1a4f33378c1738b6b0c2d582f8ba259caa800434f38d  ort.webgpu.bundle.min.mjs
 185b0861a6cd6cbdfb057289338090436483cc59e10a7bc83bd167b15531a51b  ort-wasm-simd-threaded.jsep.wasm
+2fb14505d39926e4c544de8c57fe59a2f2bc74caba6f71890be9afecc5046758  ort-wasm-simd-threaded.jsep.mjs
 f53ed4792e758e7232f779d479eb8931b97ff3ab2e3b9a33ee00d1251ffdaad6  ort.wasm.min.mjs
 745eb7c0ce6f18a6aa521971b2877babc7ffb27eecb58ab3bc6e5ef4692672e8  ort-wasm-simd-threaded.mjs
 207d02be4591c156b0a98f024f3d58005b5b04c92274d759fb390338c63559ea  ort-wasm-simd-threaded.wasm

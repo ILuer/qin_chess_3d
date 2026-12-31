@@ -107,7 +107,10 @@ export class AIEngine {
       // PRECACHE_CORE 硬编码的 './dist/worker.js' 对齐）。此处用变量拼接 workerPath，
       // 刻意让 esbuild **不**把 new URL 识别为隐式 worker entry（避免与手动 entry 双路
       // 冲突），运行时仍等价于 new Worker(new URL('./worker.js', import.meta.url))。
-      const workerPath = './worker.js';
+      // 🔴 COEP（require-corp）要求 Worker 脚本响应自带 COEP 头；旧缓存/SW 缓存里的无头响应会被拦
+      //    （coep-frame-resource-needs-coep-header）。加 ?v= 版本号使缓存键变更、立即回源拿新头；
+      //    每次「改了会影响 worker 响应头/内容的部署」时递增该版本号即可绕开所有旧缓存。
+      const workerPath = './worker.js?v=2';
       const w = new Worker(new URL(workerPath, import.meta.url), { type: 'module' });
       w.addEventListener('message', ev => this._onWorkerMessage(ev));
       w.addEventListener('error', err => {

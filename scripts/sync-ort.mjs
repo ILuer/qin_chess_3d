@@ -31,6 +31,7 @@ export const ORT_VENDOR_REL = `vendor/ort-${ORT_VERSION}`;
 export const ORT_FILES = Object.freeze([
   'ort.webgpu.bundle.min.mjs',
   'ort-wasm-simd-threaded.jsep.wasm',
+  'ort-wasm-simd-threaded.jsep.mjs',
   'ort.wasm.min.mjs',
   'ort-wasm-simd-threaded.mjs',
   'ort-wasm-simd-threaded.wasm',

@@ -165,7 +165,7 @@ await ok('降噪统一入口：DTLN 就绪时走 DTLN 且被调用方零感知',
 });
 
 const ORT_VENDOR_FILES = [
-  'ort.webgpu.bundle.min.mjs', 'ort-wasm-simd-threaded.jsep.wasm',
+  'ort.webgpu.bundle.min.mjs', 'ort-wasm-simd-threaded.jsep.wasm', 'ort-wasm-simd-threaded.jsep.mjs',
   'ort.wasm.min.mjs', 'ort-wasm-simd-threaded.mjs', 'ort-wasm-simd-threaded.wasm', 'LICENSE'
 ];
 /** 同一断言函数：正样本跑真实 vendor 目录；负样本注入坏 SHA256SUMS/缺文件必须被拒。 */
