@@ -67,7 +67,7 @@
 
 # DTLN Worker 代码随降噪修复迭代，禁止 CF 边缘长缓存（历史踩坑：旧头/旧代码滞留 14400s）
 # 放在 /dist/* 之后，靠后规则覆盖；后续改 Worker 无需再升版本号
-/dist/denoise-worker-*
+/dist/denoise-worker-v5.js
   Cache-Control: no-cache
 
 # 兜底：若因异常仍部署了 .map，至少禁止其被 CDN / 浏览器缓存
