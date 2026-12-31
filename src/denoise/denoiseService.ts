@@ -23,8 +23,17 @@ export interface DenoiseServiceDeps {
   onBackend?(result: DenoiseResult): void;
 }
 
+export interface SpeechEncodeResult {
+  bytes: Uint8Array;
+  durMs: number;
+  backend: DenoiseResult['backend'];
+  reason?: string;
+}
+
 export interface DenoiseService {
   enhance(pcm: Int16Array): Promise<DenoiseResult>;
+  /** 整条录音编码管线（归一化→抗混叠重采样→降噪→ADPCM）在 Worker 内执行，主线程零长任务 */
+  encodeSpeech?(channels: Float32Array[], sampleRate: number): Promise<SpeechEncodeResult>;
   status(): { state: 'idle' | 'loading' | 'ready' | 'failed'; backend: DenoiseResult['backend']; reason?: string };
   dispose(): Promise<void>;
 }

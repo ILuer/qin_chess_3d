@@ -1,17 +1,23 @@
 /**
  * denoiseRuntime.ts —— 主线程降噪代理（只做 Worker 消息收发，零 ONNX 计算）
  *
- * 线程边界：ORT / DTLN 推理全部在独立 Worker（dist/denoise-worker-v6.js）内执行；
+ * 线程边界：ORT / DTLN 推理全部在独立 Worker（dist/denoise-worker-v7.js）内执行；
  * 主线程零拷贝 transfer Int16Array，避免 15s 语音约 1875 hop 的 LSTM 计算阻塞 UI。
  *  Worker 加载/运行失败或超时 → 自动降级主线程 DSP，绝不阻塞语音发送。
  *
  * 业务侧（voiceRecorder / 未来语音通话）只依赖 shared/denoise 端口，接线零改动。
  */
-import { createDenoiseService, type DenoiseService } from '../../denoise/denoiseService.ts';
+import {
+  createDenoiseService, type DenoiseService, type SpeechEncodeResult
+} from '../../denoise/denoiseService.ts';
 import type { DenoiseResult } from '../../denoise/denoisePort.ts';
+import {
+  normalizeVoiceChannels, downmixResampleToInt16, encodeAdpcmPcm16,
+  VOICE_MAX_MS, VOICE_SAMPLE_RATE
+} from '../../im/voiceClip.ts';
 
 /** 变量拼接路径：避免 esbuild 隐式识别为 worker entry（与 build.mjs 显式第三 entry 对齐） */
-const WORKER_PATH = './denoise-worker-v6.js';
+const WORKER_PATH = './denoise-worker-v7.js';
 const WORKER_TIMEOUT_MS = 120000;
 
 export interface WorkerBridgeDeps {
@@ -20,10 +26,9 @@ export interface WorkerBridgeDeps {
   timeoutMs?: number;
 }
 
-interface Pending {
-  resolve(r: DenoiseResult): void;
-  timer: ReturnType<typeof setTimeout>;
-}
+type Pending =
+  | { kind: 'enhance'; resolve(r: DenoiseResult): void; timer: ReturnType<typeof setTimeout> }
+  | { kind: 'encode'; resolve(r: SpeechEncodeResult | null): void; timer: ReturnType<typeof setTimeout> };
 
 /**
  * 可注入的 Worker 桥接服务（供门禁用 mock Worker 验证消息协议与降级链）
@@ -38,7 +43,8 @@ export function createWorkerDenoiseService(deps: WorkerBridgeDeps = {}): Denoise
   function rejectAll(reason: string): void {
     for (const [, p] of pending) {
       clearTimeout(p.timer);
-      p.resolve({ pcm: new Int16Array(0), backend: 'dsp', reason });
+      if (p.kind === 'enhance') p.resolve({ pcm: new Int16Array(0), backend: 'dsp', reason });
+      else p.resolve(null);
     }
     pending.clear();
   }
@@ -56,11 +62,18 @@ export function createWorkerDenoiseService(deps: WorkerBridgeDeps = {}): Denoise
     if (!p) return;
     pending.delete(msg.id);
     clearTimeout(p.timer);
-    if (msg.type === 'result' && msg.pcm instanceof Int16Array) {
-      p.resolve({ pcm: msg.pcm, backend: msg.backend, reason: msg.reason });
+    if (p.kind === 'enhance') {
+      if (msg.type === 'result' && msg.pcm instanceof Int16Array) {
+        p.resolve({ pcm: msg.pcm, backend: msg.backend, reason: msg.reason });
+      } else {
+        p.resolve({ pcm: new Int16Array(0), backend: 'dsp', reason: msg?.reason || 'worker error' });
+      }
     } else {
-      // Worker 内部异常：单条降级 DSP，Worker 本身可继续复用
-      p.resolve({ pcm: new Int16Array(0), backend: 'dsp', reason: msg?.reason || 'worker error' });
+      if (msg.type === 'encode-result' && msg.bytes instanceof Uint8Array) {
+        p.resolve({ bytes: msg.bytes, durMs: msg.durMs, backend: msg.backend, reason: msg.reason });
+      } else {
+        p.resolve(null);
+      }
     }
   }
 
@@ -89,7 +102,7 @@ export function createWorkerDenoiseService(deps: WorkerBridgeDeps = {}): Denoise
     const id = ++seq;
     const result = await new Promise<DenoiseResult>((resolve) => {
       const timer = setTimeout(() => retireWorker('Worker 推理超时'), deps.timeoutMs ?? WORKER_TIMEOUT_MS);
-      pending.set(id, { resolve, timer });
+      pending.set(id, { kind: 'enhance', resolve, timer });
       try {
         // 传副本并 transfer 其 buffer：零拷贝传给 Worker，同时保留原 pcm 以便失败时可靠降级 DSP
         const copy = pcm.slice();
@@ -106,8 +119,40 @@ export function createWorkerDenoiseService(deps: WorkerBridgeDeps = {}): Denoise
     return result;
   }
 
+  async function encodeLocal(channels: Float32Array[], sampleRate: number, reason?: string): Promise<SpeechEncodeResult> {
+    const pcm = downmixResampleToInt16(normalizeVoiceChannels(channels), sampleRate, VOICE_MAX_MS);
+    const res = await fallback.enhance(pcm);
+    return {
+      bytes: encodeAdpcmPcm16(res.pcm),
+      durMs: Math.max(1, Math.min(VOICE_MAX_MS, Math.round((pcm.length / VOICE_SAMPLE_RATE) * 1000))),
+      backend: res.backend,
+      reason
+    };
+  }
+
+  async function encodeSpeech(channels: Float32Array[], sampleRate: number): Promise<SpeechEncodeResult> {
+    const w = ensureWorker();
+    if (!w) return encodeLocal(channels, sampleRate, 'Worker 不可用');
+    const id = ++seq;
+    const result = await new Promise<SpeechEncodeResult | null>((resolve) => {
+      const timer = setTimeout(() => retireWorker('Worker 编码超时'), deps.timeoutMs ?? WORKER_TIMEOUT_MS);
+      pending.set(id, { kind: 'encode', resolve, timer });
+      try {
+        const copies = channels.map(c => c.slice());
+        w.postMessage({ type: 'encode', id, channels: copies, sampleRate }, copies.map(c => c.buffer));
+      } catch (e) {
+        clearTimeout(timer);
+        pending.delete(id);
+        retireWorker('Worker postMessage 失败');
+        resolve(null);
+      }
+    });
+    return result ?? encodeLocal(channels, sampleRate, 'Worker 编码失败');
+  }
+
   return {
     enhance,
+    encodeSpeech,
     status: () => ({
       state: workerFailed ? 'failed' : worker ? 'ready' : 'idle',
       backend: workerFailed || !worker ? 'dsp' : 'dtln-wasm',

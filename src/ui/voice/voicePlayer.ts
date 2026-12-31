@@ -31,6 +31,9 @@ export interface VoicePlayerDeps {
 
 export interface VoicePlayer {
   play(m: VoiceMessageRef, mode?: VoicePlayMode): Promise<void>;
+  /** 录音优先级：暂停当前语音播放（保留队列与当前条目），录音结束后 resume() 续播 */
+  pause(): void;
+  resume(): void;
   stop(): void;
   /** 用户手势内解锁 AudioContext（避免自动播放策略静默拦掉语音） */
   unlock(): void;
@@ -47,6 +50,10 @@ export function createVoicePlayer(deps: VoicePlayerDeps): VoicePlayer {
   let playingKey: string | null = null;
   let finishActive: (() => void) | null = null;
   let draining = false;
+  let paused = false;
+  let resumeWait: (() => void) | null = null;
+  let activeItem: QueueItem | null = null;
+  let interruptedItem: QueueItem | null = null;
   const queue: QueueItem[] = [];
 
   function ensureCtx(): AudioContext | null {
@@ -74,8 +81,32 @@ export function createVoicePlayer(deps: VoicePlayerDeps): VoicePlayer {
     fin?.();   // 唤醒等待该条结束的队列循环
   }
 
+  function releaseResumeWait(): void {
+    const r = resumeWait;
+    resumeWait = null;
+    r?.();
+  }
+
+  function pause(): void {
+    if (paused) return;
+    paused = true;
+    if (playingKey && activeItem) interruptedItem = activeItem;
+    stopCurrent();   // 只停当前音源；drain 回到循环开头遇到 paused 会等待，不继续播队列
+  }
+
+  function resume(): void {
+    if (!paused) return;
+    paused = false;
+    if (interruptedItem) { queue.unshift(interruptedItem); interruptedItem = null; }
+    releaseResumeWait();
+    if (!draining) void drain();
+  }
+
   function stop(): void {
     queue.length = 0;
+    interruptedItem = null;
+    paused = false;
+    releaseResumeWait();
     stopCurrent();
   }
 
@@ -126,8 +157,11 @@ export function createVoicePlayer(deps: VoicePlayerDeps): VoicePlayer {
     draining = true;
     try {
       while (queue.length) {
+        if (paused) await new Promise<void>((r) => { resumeWait = r; });
         const item = queue.shift()!;
+        activeItem = item;
         await startOne(item);
+        activeItem = null;
       }
     } finally {
       draining = false;
@@ -138,7 +172,10 @@ export function createVoicePlayer(deps: VoicePlayerDeps): VoicePlayer {
     if (!m.voiceData) { deps.toast('该语音已过期（仅保留记录）', 'warn', 2.2); return; }
     const key = deps.keyOf(m);
     if (mode === 'manual') {
-      queue.length = 0;       // 手动优先：清空待播实时队列，播完不再蹦出旧语音
+      paused = false;         // 手动播放最高优先级：解除录音暂停态
+      releaseResumeWait();
+      queue.length = 0;       // 清空待播实时队列，播完不再蹦出旧语音
+      interruptedItem = null;
       stopCurrent();          // 中断正在播放的实时语音
       return startOne({ m, key });
     }
@@ -152,5 +189,5 @@ export function createVoicePlayer(deps: VoicePlayerDeps): VoicePlayer {
     if (ac && ac.state === 'suspended') { try { void ac.resume(); } catch (e) { /* 忽略 */ } }
   }
 
-  return { play, stop, unlock };
+  return { play, pause, resume, stop, unlock };
 }

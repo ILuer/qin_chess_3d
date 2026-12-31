@@ -97,4 +97,43 @@ await okNeg('neg: 实时消息退化为抢占式叠播必须被拒', async () =>
   await assert.rejects(() => assertQueueContract(badPlayerFactory), /后续实时语音必须排队/);
 });
 
+async function assertPauseResumeContract(make = harness) {
+  const h = make();
+  void h.player.play(msg(1), 'auto');
+  await tick();
+  assert.equal(h.started.length, 1, '首条实时语音播放中');
+  void h.player.play(msg(2), 'auto');
+  void h.player.play(msg(3), 'auto');
+  await tick();
+
+  h.player.pause();
+  await tick();
+  assert.ok(h.stopped.length >= 1, '录音开始须暂停当前播放');
+  assert.equal(h.started.length, 1, '暂停期间队列不得继续播');
+
+  h.player.resume();
+  await tick();
+  assert.equal(h.started.length, 2, '录音结束须从当前条目续播（不丢当前条）');
+  for (let i = 0; i < 10 && h.events.filter(e => e === 'u1:1:on').length < 2; i++) await tick();
+  assert.ok(h.events.filter(e => e === 'u1:1:on').length >= 2, '续播应重播被暂停的条目');
+  h.started[1].onended();
+  await tick();
+  assert.equal(h.started.length, 3, '续播完成后按序播队列');
+  h.started[2].onended();
+  await tick();
+  assert.equal(h.started.length, 4, '队列末条播完');
+  h.player.stop();
+}
+
+await ok('录音暂停/续播：pause 停当前且队列等待，resume 从当前条目续播不丢消息', () => assertPauseResumeContract());
+await okNeg('neg: pause 清空队列或停止不续播必须被拒', async () => {
+  const badFactory = () => {
+    const h = harness();
+    const origPause = h.player.pause;
+    h.player.pause = () => { origPause(); h.player.stop(); };  // 注入旧缺陷：暂停即清空队列
+    return h;
+  };
+  await assert.rejects(() => assertPauseResumeContract(badFactory), /录音结束须从当前条目续播/);
+});
+
 console.log(`\nVOICE-QUEUE: ${pos} passed / ${neg} neg passed`);

@@ -30,6 +30,9 @@ export interface VoiceRecorderDeps {
   createContext?(): AudioContext | null;
   /** 可选注入通用降噪服务，默认 DTLN→DSP 降级链 */
   denoise?: DenoiseService;
+  /** 录音优先级高于语音播放：录音开始暂停、录音结束续播 */
+  onRecordStart?(): void;
+  onRecordEnd?(): void;
 }
 
 export interface VoiceRecorder {
@@ -65,6 +68,7 @@ export function createVoiceRecorder(deps: VoiceRecorderDeps): VoiceRecorder {
   }
 
   async function finish(): Promise<void> {
+    deps.onRecordEnd?.();      // 录音结束（无论发送与否）恢复语音消息播放
     const discard = consumeVoiceDiscard(cancelState);
     const collected = chunks; chunks = [];
     const s = stream; stream = null;
@@ -93,11 +97,19 @@ export function createVoiceRecorder(deps: VoiceRecorderDeps): VoiceRecorder {
       }
       const rawCh: Float32Array[] = [];
       for (let c = 0; c < audioBuf.numberOfChannels; c++) rawCh.push(audioBuf.getChannelData(c));
+      const svc = deps.denoise ?? getSpeechDenoise();
+      if (svc.encodeSpeech) {
+        // 整条归一化→抗混叠重采样→DTLN→ADPCM 在 Worker 内执行，主线程零 173ms 长任务，
+        // 棋子待机动画不再被音频处理冻结（性能原因，非耦合）
+        const { bytes, durMs } = await svc.encodeSpeech(rawCh, audioBuf.sampleRate);
+        deps.onSend(bytes, durMs);
+        return;
+      }
+      // 仅注入式测试 mock 的兼容路径
       const ch = normalizeVoiceChannels(rawCh);
       const pcm = downmixResampleToInt16(ch, audioBuf.sampleRate, VOICE_MAX_MS);
       if (!pcm.length) { deps.toast('录音为空，请重试', 'warn', 2.0); return; }
-      // 通用降噪端口：DTLN(ONNX/WebGPU/WASM) 优先，失败自动降级 DSP；浏览器 NS/AGC/EC 均已关闭
-      const { pcm: clean } = await (deps.denoise ?? getSpeechDenoise()).enhance(pcm);
+      const { pcm: clean } = await svc.enhance(pcm);
       const adpcm = encodeAdpcmPcm16(clean);
       const durMs = Math.max(1, Math.min(VOICE_MAX_MS, Math.round((pcm.length / VOICE_SAMPLE_RATE) * 1000)));
       deps.onSend(adpcm, durMs);
@@ -155,6 +167,7 @@ export function createVoiceRecorder(deps: VoiceRecorderDeps): VoiceRecorder {
       return;
     }
     deps.onRecordingUI(true);
+    deps.onRecordStart?.();    // 录音开始：暂停语音消息播放（保留队列与当前条目）
     timer = setTimeout(() => stop(), VOICE_MAX_MS);
   }
 

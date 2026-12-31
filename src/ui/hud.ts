@@ -516,7 +516,9 @@ export class HUD {
       canRecord: () => !!this._chatEnabled && !!this._voiceAllowed,
       speechBlockReason: () => this.chatControls.speechBlockReason(),
       onSend: (bytes, durMs) => this.opts.onVoiceSend?.(bytes, durMs),
-      onRecordingUI: on => this.setVoiceRecordingUI(on)
+      onRecordingUI: on => this.setVoiceRecordingUI(on),
+      onRecordStart: () => this.voicePlayer.pause(),
+      onRecordEnd: () => this.voicePlayer.resume()
     });
     // 玩法 HUD 槽位注册表：新玩法只需注册 ModeHudDescriptor，共用壳零改动
     this.modeHud = new ModeHudRegistry();

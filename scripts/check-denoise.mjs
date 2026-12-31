@@ -81,7 +81,7 @@ function assertDenoiseContract(c = {
     'ORT 须站点根绝对路径（Worker 位于 /dist/，相对路径会 404）');
   assert.ok(c.ORT_WASM_DIR.startsWith('/vendor/ort-'), 'WASM 同源版本化目录须站点根绝对路径');
   assert.ok(c.DTLN_MODEL_1_URL.startsWith('/assets/') && c.DTLN_MODEL_2_URL.startsWith('/assets/'),
-    '模型 URL 须站点根绝对路径（不得相对 /dist/denoise-worker-v6.js 解析）');
+    '模型 URL 须站点根绝对路径（不得相对 /dist/denoise-worker-v7.js 解析）');
   assert.ok(c.DTLN_MODEL_1_URL.includes('dtln/model_1.onnx') && c.DTLN_MODEL_2_URL.includes('dtln/model_2.onnx'));
   assert.equal(c.planDenoiseBackend({ dtlnReady: true, webgpuReady: true }), 'dtln-webgpu');
   assert.equal(c.planDenoiseBackend({ dtlnReady: true, webgpuReady: false }), 'dtln-wasm');
@@ -186,8 +186,10 @@ const SRC = {
 };
 
 function assertDecoupling(s = SRC) {
-  assert.match(s.recorder, /\(deps\.denoise \?\? getSpeechDenoise\(\)\)\.enhance\(pcm\)/, '录音须走统一降噪端口');
+  assert.match(s.recorder, /const svc = deps\.denoise \?\? getSpeechDenoise\(\)/, '录音须走统一降噪端口');
   assert.doesNotMatch(s.recorder, /suppressVoiceNoisePcm|dtlnDenoise|InferenceSession/, '录音不得直连具体降噪后端');
+  assert.match(s.recorder, /svc\.encodeSpeech\(rawCh, audioBuf\.sampleRate\)/, '录音须走 Worker 整条编码管线（主线程零 173ms 长任务）');
+  assert.match(s.worker, /type === 'encode'/, 'Worker 须支持 encode 消息（归一化+重采样+DTLN+ADPCM 全在 Worker）');
   // 主线程零 ONNX 计算，仅 Worker 消息收发
   assert.match(s.runtime, /new Worker\(new URL\(WORKER_PATH, import\.meta\.url\), \{ type: 'module' \}\)/,
     '主线程须创建独立 Worker');
@@ -195,7 +197,7 @@ function assertDecoupling(s = SRC) {
   assert.match(s.worker, /await import\(spec\)/, 'ORT 须在 Worker 内变量拼接动态 import 以避免打进 bundle');
   assert.doesNotMatch(s.worker, /import\s+\*\s+as\s+ort\s+from/, 'ORT 不得静态 import');
   assert.match(s.worker, /requestAdapter\(\)/, 'Worker 内须显式探测 GPU 并打印探针');
-  assert.match(s.build, /outfile: path\.join\(OUTDIR, 'denoise-worker-v6\.js'\)/, 'build.mjs 须显式产出版本化 denoise-worker-v6.js');
+  assert.match(s.build, /outfile: path\.join\(OUTDIR, 'denoise-worker-v7\.js'\)/, 'build.mjs 须显式产出版本化 denoise-worker-v7.js');
   for (const f of fs.readdirSync(path.join(ROOT, 'src/denoise'))) {
     const src = read(`src/denoise/${f}`);
     assert.doesNotMatch(src, /\b(?:flipRuntime|activeBehavior|modeRegistry|ModeSession|document\.|window\.)/,
@@ -368,6 +370,33 @@ await okNeg('neg: 整帧无差别放大（把噪声帧也补回）必须被拒',
     for (let i = 0; i < out.length; i++) out[i] = Math.round(out[i] * 2.5);
     return out;
   }), /停顿底噪帧不得被放大/);
+});
+
+await ok('Worker 整条编码管线：encode 消息 transfer 原始声道并回传 ADPCM，原声道不 detach', async () => {
+  const sent = [];
+  const listeners = {};
+  const mockWorker = {
+    addEventListener(t, fn) { (listeners[t] ||= []).push(fn); },
+    terminate() {},
+    postMessage(msg, transfer) {
+      sent.push({ msg, transfer });
+      queueMicrotask(() => {
+        for (const fn of listeners.message || []) {
+          fn({ data: { type: 'encode-result', id: msg.id, bytes: new Uint8Array([1, 2, 3]), durMs: 1000, backend: 'dtln-webgpu' } });
+        }
+      });
+    }
+  };
+  const svc = createWorkerDenoiseService({ createWorker: () => mockWorker });
+  const ch = [new Float32Array(64).fill(0.1), new Float32Array(64).fill(0.1)];
+  const r = await svc.encodeSpeech(ch, 48000);
+  assert.equal(sent[0].msg.type, 'encode');
+  assert.equal(sent[0].transfer.length, 2, '原始声道 buffer 须 transfer 给 Worker');
+  assert.equal(ch[0].length, 64, '主线程声道副本不得被 detach');
+  assert.deepEqual([...r.bytes], [1, 2, 3]);
+  assert.equal(r.durMs, 1000);
+  assert.equal(r.backend, 'dtln-webgpu');
+  await svc.dispose();
 });
 
 console.log(`\nDENOISE: ${pos} passed / ${neg} neg passed`);

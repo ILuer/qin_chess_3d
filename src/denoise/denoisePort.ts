@@ -17,7 +17,7 @@ export const DTLN_STATE_DIMS = [1, 2, 128, 2] as const;
 
 /**
  * 模型与运行时均版本化目录，走同源静态托管，零外部 CDN、零现金成本。
- * 🔴 必须用站点根绝对路径（/vendor/...、/assets/...）：Worker 脚本位于 /dist/denoise-worker-v6.js，
+ * 🔴 必须用站点根绝对路径（/vendor/...、/assets/...）：Worker 脚本位于 /dist/denoise-worker-v7.js，
  *   相对路径 './vendor/...' 会被解析成 /dist/vendor/... → 404 → 静默降级 DSP（AI 降噪从未启用）。
  */
 export const ORT_VERSION = '1.20.1';
