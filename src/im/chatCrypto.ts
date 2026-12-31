@@ -14,7 +14,7 @@ import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { gcm } from '@noble/ciphers/aes.js';
-import { bytesToBase64Url, base64UrlToBytes, concatBytes } from '../net/bin.ts';
+import { bytesToBase64Url, base64UrlToBytes, concatBytes, bytesToHex } from '../net/bin.ts';
 
 const INFO_SESSION = 'qin-chat/v1/session';
 const SAS_BLOCKS = 4;
@@ -28,20 +28,31 @@ const defaultRandom: RandomSource = (len) => {
   return b;
 };
 
-/** A 用对方封装公钥建立会话：返回要发给对方的密文 + 本端会话 key + SAS。 */
-export function establishSession(peerKemPk: Uint8Array): {
+/**
+ * C7：SAS 身份绑定摘要 —— 把双方 (uid, 签名公钥) 摘要按字典序排序后散列（与顺序无关，两侧独立算得同一值）。
+ * 绑进 SAS 后，MITM 即使替换 KEM 公钥（换出不同 sharedSecret），SAS 也同时绑定「谁和谁在聊」，
+ * 人眼比对即可同时验证密钥与身份（此前 SAS 只绑 sharedSecret，对双方身份公钥无感知）。
+ */
+export function sasBindingDigest(identities: ReadonlyArray<{ uid: string; signPk: Uint8Array }>): Uint8Array {
+  const enc = new TextEncoder();
+  const items = identities.map(p => bytesToHex(sha256(concatBytes(enc.encode(p.uid), p.signPk)))).sort();
+  return sha256(concatBytes(enc.encode('qin-chat/v1/sas-bind'), enc.encode(items.join(':'))));
+}
+
+/** A 用对方封装公钥建立会话：返回要发给对方的密文 + 本端会话 key + SAS（可带身份绑定摘要）。 */
+export function establishSession(peerKemPk: Uint8Array, binding?: Uint8Array): {
   kemCt: Uint8Array; sessionKey: Uint8Array; sas: string;
 } {
   const { cipherText, sharedSecret } = ml_kem768.encapsulate(peerKemPk);
-  return { kemCt: cipherText, sessionKey: deriveSessionKey(sharedSecret), sas: deriveSas(sharedSecret) };
+  return { kemCt: cipherText, sessionKey: deriveSessionKey(sharedSecret), sas: deriveSas(sharedSecret, binding) };
 }
 
-/** B 用自己的封装私钥解出会话：返回 session key + SAS。 */
-export function acceptSession(kemCt: Uint8Array, kemSk: Uint8Array): {
+/** B 用自己的封装私钥解出会话：返回 session key + SAS（与发起方同一 binding 才得到同一 SAS）。 */
+export function acceptSession(kemCt: Uint8Array, kemSk: Uint8Array, binding?: Uint8Array): {
   sessionKey: Uint8Array; sas: string;
 } {
   const sharedSecret = ml_kem768.decapsulate(kemCt, kemSk);
-  return { sessionKey: deriveSessionKey(sharedSecret), sas: deriveSas(sharedSecret) };
+  return { sessionKey: deriveSessionKey(sharedSecret), sas: deriveSas(sharedSecret, binding) };
 }
 
 function deriveSessionKey(sharedSecret: Uint8Array): Uint8Array {
@@ -52,8 +63,11 @@ function deriveSessionKey(sharedSecret: Uint8Array): Uint8Array {
  * SAS：4 组 × 4 字符（等宽分组，防误读）。由 sharedSecret 派生，不依赖算法假设，
  * 人眼带外比对即可挡 MITM（量子计算无法加速"人比字符串"）。
  */
-export function deriveSas(sharedSecret: Uint8Array): string {
-  const digest = sha256(concatBytes(new TextEncoder().encode('qin-chat/v1/sas'), sharedSecret));
+/** C7：binding 可选（C7 会话传 sasBindingDigest；不传则退化为仅绑 sharedSecret，兼容旧单测）。 */
+export function deriveSas(sharedSecret: Uint8Array, binding?: Uint8Array): string {
+  const parts = [new TextEncoder().encode('qin-chat/v1/sas'), sharedSecret];
+  if (binding && binding.length) parts.push(binding);
+  const digest = sha256(concatBytes(...parts));
   const total = SAS_BLOCKS * SAS_CHARS_PER_BLOCK;
   const blocks: string[] = [];
   for (let g = 0; g < SAS_BLOCKS; g++) {

@@ -13,12 +13,15 @@ import {
   PIN_MIN_LEN, VAULT_STORAGE_KEY,
   isValidPin, derivePinKek, derivePrfKek, sealVault, openVault,
   encodeVault, decodeVault, hasVault, loadVault, saveVault, clearVault,
-  createIdentityVault, unlockIdentityVault
+  createIdentityVault, unlockIdentityVault,
+  readPinGuard, recordPinFailure, clearPinGuard, pinLockRemaining,
+  VAULT_PIN_GUARD_KEY, PIN_MAX_ATTEMPTS, PIN_LOCK_BASE_MS, PIN_LOCK_MAX_MS, isLegacyUnlockPin
 } from '../src/im/identityVault.ts';
 import { bytesToBase64Url, base64UrlToBytes } from '../src/net/bin.ts';
 import { gcm } from '@noble/ciphers/aes.js';
 import { utf8Encode } from '../src/net/bin.ts';
 import { createIdentityBridge } from '../src/im/identityBridge.ts';
+import { ImRuntime } from '../src/im/imRuntime.ts';
 
 let pass = 0;
 function ok(name, fn) {
@@ -47,16 +50,17 @@ console.log('── 身份保险箱门禁 ──');
 
 ok('PIN 合法性与边界', () => {
   assert.equal(isValidPin('12345'), false);
-  assert.equal(isValidPin('123456'), true);
-  assert.equal(isValidPin('  123456  '), true);
+  assert.equal(isValidPin('87654321'), false, 'C8: 纯数字 PIN 必须拒绝');
+  assert.equal(isValidPin('abc12345'), true, 'C8: ≥8 位且含非数字应接受');
+  assert.equal(isValidPin('  abc12345  '), true);
   assert.equal(isValidPin('a'.repeat(33)), false);
-  assert.equal(PIN_MIN_LEN, 6);
+  assert.equal(PIN_MIN_LEN, 8, 'C8: PIN 最短 8 位');
 });
 
 ok('PIN KEK 确定性 + 不同 PIN 不同 key', () => {
   const salt = new Uint8Array(32).fill(9);
-  const a = derivePinKek('123456', salt);
-  const b = derivePinKek('123456', salt);
+  const a = derivePinKek('abc12345', salt);
+  const b = derivePinKek('abc12345', salt);
   const c = derivePinKek('654321', salt);
   assert.equal(a.length, 32);
   assert.deepEqual(a, b);
@@ -72,7 +76,7 @@ ok('PRF KEK 域分离：裸输出与派生 key 不同', () => {
 
 ok('封箱→解封往返（PIN 模式）', () => {
   const salt = new Uint8Array(32).fill(2);
-  const kek = derivePinKek('123456', salt);
+  const kek = derivePinKek('abc12345', salt);
   const rec = sealVault(mnemonic, kek, { ...meta, kdf: 'pin', salt }, rnd(4));
   assert.equal(rec.kdf, 'pin');
   assert.equal(rec.uid, keys.uid);
@@ -83,7 +87,7 @@ ok('封箱→解封往返（PIN 模式）', () => {
 
 ok('错 PIN 解封被拒（GCM 认证失败）', () => {
   const salt = new Uint8Array(32).fill(2);
-  const kek = derivePinKek('123456', salt);
+  const kek = derivePinKek('abc12345', salt);
   const rec = sealVault(mnemonic, kek, { ...meta, kdf: 'pin', salt }, rnd(4));
   const wrong = derivePinKek('999999', salt);
   assert.throws(() => openVault(rec, wrong), /解锁失败/);
@@ -91,7 +95,7 @@ ok('错 PIN 解封被拒（GCM 认证失败）', () => {
 
 ok('密文篡改被拒（改一个字节即认证失败）', () => {
   const salt = new Uint8Array(32).fill(2);
-  const kek = derivePinKek('123456', salt);
+  const kek = derivePinKek('abc12345', salt);
   const rec = sealVault(mnemonic, kek, { ...meta, kdf: 'pin', salt }, rnd(4));
   const ct = base64UrlToBytes(rec.ct);
   ct[0] ^= 1;
@@ -103,7 +107,7 @@ ok('坏档 / 版本不符 / 非法 UID 一律 decode 为 null', () => {
   assert.equal(decodeVault('not json'), null);
   assert.equal(decodeVault(JSON.stringify({ v: 99, kdf: 'pin' })), null);
   const salt = new Uint8Array(32).fill(2);
-  const kek = derivePinKek('123456', salt);
+  const kek = derivePinKek('abc12345', salt);
   const rec = sealVault(mnemonic, kek, { ...meta, kdf: 'pin', salt }, rnd(4));
   assert.equal(decodeVault(JSON.stringify({ ...rec, uid: 'bad' })), null);
   assert.equal(decodeVault(JSON.stringify({ ...rec, kdf: 'unknown' })), null);
@@ -113,7 +117,7 @@ ok('存储层：has/load/save/clear + 隐私模式静默降级', () => {
   const s = memStorage();
   assert.equal(hasVault(s), false);
   const salt = new Uint8Array(32).fill(2);
-  const kek = derivePinKek('123456', salt);
+  const kek = derivePinKek('abc12345', salt);
   const rec = sealVault(mnemonic, kek, { ...meta, kdf: 'pin', salt }, rnd(4));
   assert.equal(saveVault(s, rec), true);
   assert.equal(s.has(s ? VAULT_STORAGE_KEY : ''), true);
@@ -153,11 +157,11 @@ await okAsync('生物识别可用 → 创建 PRF 保险箱并解锁', async () =
 await okAsync('生物识别不可用 → 自动降级 PIN', async () => {
   const s = memStorage();
   const res = await createIdentityVault(mnemonic, meta, {
-    storage: s, port: noBioPort(), pin: '123456'
+    storage: s, port: noBioPort(), pin: 'abc12345'
   }, rnd(6));
   assert.equal(res.kdf, 'pin');
   assert.equal(res.downgraded, true);
-  const unlocked = await unlockIdentityVault(s, { pin: '123456', port: noBioPort() });
+  const unlocked = await unlockIdentityVault(s, { pin: 'abc12345', port: noBioPort() });
   assert.equal(unlocked.mnemonic, normalizeMnemonic(mnemonic));
 });
 
@@ -206,10 +210,10 @@ function t29Harness(over = {}) {
       }
     }
   }));
-  const chatStore = {
-    setStorageKey(encKey, uid) { rec.storageKeys.push([encKey, uid]); }
-  };
-  const net = { identity: null, chatStore, chatSession: mainSession, spectators };
+  // A6：身份根/chatStore/主会话归真实 ImRuntime 所有（不再挂在 net 上）
+  const im = new ImRuntime({ storage: null, loadTrusted: () => new Set(), persistTrusted: () => {} });
+  im.chatSession = mainSession;
+  const net = { spectators };
   const hud = {
     setIdentityBadge(short) {
       if (over.badge) return over.badge(short);
@@ -222,6 +226,7 @@ function t29Harness(over = {}) {
   };
   const deps = {
     getNet: () => net,
+    getIm: () => im,
     getHud: () => hud,
     getStorage: () => storage,
     refreshChatGate: () => {
@@ -233,12 +238,12 @@ function t29Harness(over = {}) {
       rec.handshakes++;
     }
   };
-  return { bridge: createIdentityBridge(deps), deps, net, hud, storage, rec, over };
+  return { bridge: createIdentityBridge(deps), deps, net, im, hud, storage, rec, over };
 }
 
 /** 与正/负样本共享的同一判据函数：任何一项行为被破坏都会报警。 */
 async function assertBridgeContract(h) {
-  const { bridge, net, rec, storage, over } = h;
+  const { bridge, im, rec, storage, over } = h;
   const emptyVault = { has: false, kdf: null, unlocked: false, uidShort: null };
   const input = over.mnemonicInput ?? t29MessyMnemonic();
   assert.equal(isValidMnemonic(input), true, '规范化输入仍是合法恢复码');
@@ -246,10 +251,7 @@ async function assertBridgeContract(h) {
 
   // ① restore：校验 + 规范化暂存 + install 注入主会话/所有观众会话 + 驱动握手 + HUD + 门禁
   assert.equal(bridge.restore(input), t29Keys.uidShort, 'restore 返回短 UID');
-  assert.deepEqual(net.identity, t29Keys, 'net.identity 注入');
-  assert.equal(rec.storageKeys.length, 1, 'chatStore.setStorageKey 调用一次');
-  assert.deepEqual(rec.storageKeys[0][0], t29Keys.storageKey, 'storageKey 注入');
-  assert.equal(rec.storageKeys[0][1], t29Keys.uid, '按 uid 分片');
+  assert.deepEqual(im.identity, t29Keys, 'im.identity 注入（ImRuntime 持有）');
   assert.equal(rec.badges[0], t29Keys.uidShort, 'HUD 徽章设置');
   if (over.nullMainSession) assert.equal(rec.mainSet.length, 0, '主会话为空时安全跳过');
   else assert.deepEqual(rec.mainSet[0], t29Keys, '主会话注入 keys');
@@ -261,42 +263,42 @@ async function assertBridgeContract(h) {
   assert.deepEqual(rec.vaultStates[0], emptyVault, '初始保险箱快照');
 
   // ② remember 成功：用规范化恢复码封箱 + HUD 快照更新 + finally 清空暂存
-  const r = await bridge.remember('123456', false);
+  const r = await bridge.remember('abc12345', false);
   assert.deepEqual(r, { kdf: 'pin', downgraded: true }, 'PIN 降级返回');
-  const unlocked = await unlockIdentityVault(storage, { pin: '123456' });
+  const unlocked = await unlockIdentityVault(storage, { pin: 'abc12345' });
   assert.equal(unlocked.mnemonic, normalizeMnemonic(t29Mnemonic), '暂存的是规范化恢复码');
   assert.deepEqual(rec.vaultStates.at(-1), {
     has: true, kdf: 'pin', unlocked: true, uidShort: t29Keys.uidShort
   }, '记住后快照');
-  await assert.rejects(() => bridge.remember('123456', false), /恢复码仅暂存在本次设置流程中/, '成功路径清空暂存');
+  await assert.rejects(() => bridge.remember('abc12345', false), /恢复码仅暂存在本次设置流程中/, '成功路径清空暂存');
 
   // ③ remember 失败：坏 PIN 抛错，finally 仍清空暂存
   bridge.restore(input);
   await assert.rejects(() => bridge.remember('1', false), /PIN/, '坏 PIN 拒绝');
-  await assert.rejects(() => bridge.remember('123456', false), /恢复码仅暂存在本次设置流程中/, '失败路径清空暂存');
+  await assert.rejects(() => bridge.remember('abc12345', false), /恢复码仅暂存在本次设置流程中/, '失败路径清空暂存');
 
   // ④ quickUnlock：uid 校验通过后注入身份并驱动握手
   if (over.beforeQuickUnlock) over.beforeQuickUnlock(storage, rec);
   const handshakesBefore = rec.handshakes;
-  assert.equal(await bridge.quickUnlock('123456'), t29Keys.uidShort, '快速解锁返回短 UID');
-  assert.deepEqual(net.identity, t29Keys, '快速解锁注入身份');
+  assert.equal(await bridge.quickUnlock('abc12345'), t29Keys.uidShort, '快速解锁返回短 UID');
+  assert.deepEqual(im.identity, t29Keys, '快速解锁注入身份');
   assert.equal(rec.handshakes, handshakesBefore + 1, '快速解锁驱动握手');
 
   // ⑤ forget：清保险箱 + 清身份 + 清内存恢复码 + 徽章 + 快照 + 门禁
   const refreshesBefore = rec.refreshes;
   bridge.forget();
   assert.equal(hasVault(storage), false, '保险箱已清除');
-  assert.equal(net.identity, null, '内存身份已清除');
+  assert.equal(im.identity, null, '内存身份已清除');
   assert.equal(rec.badges.at(-1), null, '徽章清空');
   assert.deepEqual(rec.vaultStates.at(-1), emptyVault, '快照复位');
   assert.equal(rec.refreshes, refreshesBefore + 1, 'forget 刷新门禁');
-  await assert.rejects(() => bridge.remember('123456', false), /请先设置身份再记住本机/, 'forget 后身份为空');
+  await assert.rejects(() => bridge.remember('abc12345', false), /请先设置身份再记住本机/, 'forget 后身份为空');
 }
 
 /** 坏策略注入：保险箱记录 uid 与解出的助记词身份不一致 */
 function t29SeedMismatchVault(storage) {
   const salt = new Uint8Array(32).fill(3);
-  const kek = derivePinKek('123456', salt);
+  const kek = derivePinKek('abc12345', salt);
   const bad = sealVault(t29OtherMnemonic, kek, {
     uid: t29Keys.uid, uidShort: t29Keys.uidShort, kdf: 'pin', salt
   }, t29Rnd(4));
@@ -310,10 +312,12 @@ await okAsync('T-29 正样本 1 · 全项契约（install 主会话+所有观众
 await okAsync('T-29 正样本 2 · getter 跟随可变局部（无构造快照）：换 hud/net/storage 后同一判据仍成立', async () => {
   const h = t29Harness();
   let liveNet = h.net;
+  let liveIm = new ImRuntime({ storage: null, loadTrusted: () => new Set(), persistTrusted: () => {} });
   let liveHud = h.hud;
   let liveStorage = h.storage;
   const deps = {
     getNet: () => liveNet,
+    getIm: () => liveIm,
     getHud: () => liveHud,
     getStorage: () => liveStorage,
     refreshChatGate: () => h.rec.refreshes++,
@@ -321,15 +325,15 @@ await okAsync('T-29 正样本 2 · getter 跟随可变局部（无构造快照�
   };
   const bridge = createIdentityBridge(deps);
   const altStorage = memStorage();
-  liveNet = { ...h.net, identity: null };
   liveHud = { ...h.hud, setIdentityBadge: (s) => h.rec.badges.push('LIVE:' + s) };
   liveStorage = altStorage;
   bridge.restore(t29MessyMnemonic());
   assert.equal(h.rec.badges[0], 'LIVE:' + t29Keys.uidShort, '跟随新 hud');
-  assert.equal(liveNet.identity.uid, t29Keys.uid, '跟随新 net');
+  assert.equal(liveIm.identity.uid, t29Keys.uid, '跟随新 im（ImRuntime）');
   assert.equal(hasVault(altStorage), false, '跟随新 storage');
   const h2 = t29Harness();
   liveNet = h2.net;
+  liveIm = h2.im;
   liveHud = h2.hud;
   liveStorage = h2.storage;
   const deps2 = {
@@ -346,14 +350,14 @@ await okAsync('T-29 正样本 3 · 多观众 + 空主会话/空观众会话变�
 
 await okAsync('T-29 正样本 4 · 守卫边界与 install 直调（同一 keys 对象注入）', async () => {
   const h = t29Harness();
-  const { bridge, net, rec } = h;
+  const { bridge, im, rec } = h;
   assert.throws(() => bridge.restore('不是恢复码'), /恢复码无效/, '非法恢复码拒绝');
-  assert.equal(net.identity, null, '校验失败不注入身份');
+  assert.equal(im.identity, null, '校验失败不注入身份');
   assert.equal(rec.handshakes, 0, '校验失败不驱动握手');
-  await assert.rejects(() => bridge.remember('123456', false), /请先设置身份再记住本机/, '无身份不可记住');
-  await assert.rejects(() => bridge.quickUnlock('123456'), /本机没有已记住的身份/, '无保险箱不可快速解锁');
+  await assert.rejects(() => bridge.remember('abc12345', false), /请先设置身份再记住本机/, '无身份不可记住');
+  await assert.rejects(() => bridge.quickUnlock('abc12345'), /本机没有已记住的身份/, '无保险箱不可快速解锁');
   assert.equal(bridge.install(t29Keys), t29Keys.uidShort, 'install 返回短 UID');
-  assert.equal(net.identity, t29Keys, 'install 注入同一 keys 对象');
+  assert.equal(im.identity, t29Keys, 'install 注入同一 keys 对象');
   assert.equal(rec.mainSet[0], t29Keys, '主会话收到同一 keys');
   assert.equal(rec.spSet.length, 2, '所有观众会话收到 keys');
   assert.equal(rec.handshakes, 1, 'install 驱动握手');
@@ -462,7 +466,7 @@ function assertVaultPanelContract(h) {
   assert.equal(els.imVaultStatus.textContent, '仅本次有效：刷新后需重新输入恢复码。可记住本机，下次免输。', 'T-40 已解锁与仅本次有效状态文案');
   assert.equal(els.imVaultPinRow.hidden, false, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
   assert.equal(els.imVaultPin.hidden, false, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
-  assert.equal(els.imVaultPin.placeholder, '设置 PIN（6 位以上，可选）', 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultPin.placeholder, '设置 PIN（8 位以上且非纯数字，可选）', 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
   assert.equal(els.imVaultUnlock.hidden, true, 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
   assert.equal(els.imVaultRemember.hidden, false, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
   assert.equal(els.imVaultRemember.textContent, '记住本机（下次免输）', 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
@@ -480,7 +484,7 @@ function assertVaultPanelContract(h) {
   assert.equal(els.imVaultStatus.textContent, '本机已记住（PIN）· #a1b2c3d4 · 输入 PIN 解锁', 'T-40 已解锁与仅本次有效状态文案');
   assert.equal(els.imVaultPinRow.hidden, false, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
   assert.equal(els.imVaultPin.hidden, false, 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
-  assert.equal(els.imVaultPin.placeholder, '输入本机 PIN（6 位以上）', 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultPin.placeholder, '输入本机 PIN（8 位以上，非纯数字）', 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
   assert.equal(els.imVaultUnlock.hidden, false, 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
   assert.equal(els.imVaultUnlock.textContent, '输入 PIN 解锁', 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
   assert.equal(els.imVaultRemember.hidden, true, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
@@ -492,7 +496,7 @@ function assertVaultPanelContract(h) {
   assert.equal(els.imVaultStatus.textContent, '本机已记住（生物识别）· #a1b2c3d4 · 轻触下方按钮解锁', 'T-40 已解锁与仅本次有效状态文案');
   assert.equal(els.imVaultPinRow.hidden, false, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
   assert.equal(els.imVaultPin.hidden, true, 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
-  assert.equal(els.imVaultPin.placeholder, '输入本机 PIN（6 位以上）', 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultPin.placeholder, '输入本机 PIN（8 位以上，非纯数字）', 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
   assert.equal(els.imVaultUnlock.hidden, false, 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
   assert.equal(els.imVaultUnlock.textContent, '轻触解锁', 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
   assert.equal(els.imVaultRemember.hidden, true, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
@@ -509,7 +513,7 @@ function assertVaultPanelContract(h) {
   assert.equal(els.imVaultStatus.textContent, '已记住本机（生物识别）· #a1b2c3d4 · 已解锁', 'T-40 已解锁与仅本次有效状态文案');
   assert.equal(els.imVaultPinRow.hidden, true, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
   assert.equal(els.imVaultPin.hidden, false, 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
-  assert.equal(els.imVaultPin.placeholder, '设置 PIN（6 位以上，可选）', 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
+  assert.equal(els.imVaultPin.placeholder, '设置 PIN（8 位以上且非纯数字，可选）', 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
   assert.equal(els.imVaultUnlock.hidden, true, 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
   assert.equal(els.imVaultUnlock.textContent, '轻触解锁', 'T-40 prf 生物识别 vs pin 的 unlock 按钮文案与 PIN hidden');
   assert.equal(els.imVaultRemember.hidden, true, 'T-40 needUnlock/canRemember、pinRow 与 placeholder');
@@ -668,13 +672,13 @@ await okAsync('PRF 凭据失效时自动降级 PIN 备份（双 KDF，解锁不�
   };
   const created = await createIdentityVault(mnemonic,
     { uid: keys.uid, uidShort: keys.uidShort },
-    { storage, preferBiometric: true, pin: '12345678', port });
+    { storage, preferBiometric: true, pin: 'abcd1234', port });
   assert.equal(created.kdf, 'prf');
   assert.ok(created.record.pinBackup && created.record.pinBackup.ct, 'PRF 创建时须同时封存 PIN 备份');
   // 落盘往返须保留 pinBackup
   const reloaded = decodeVault(storage.getItem(VAULT_STORAGE_KEY));
   assert.ok(reloaded.pinBackup, 'decodeVault 须保留 PIN 备份');
-  const unlocked = await unlockIdentityVault(storage, { pin: '12345678', port });
+  const unlocked = await unlockIdentityVault(storage, { pin: 'abcd1234', port });
   assert.equal(unlocked.mnemonic, normalizeMnemonic(mnemonic), 'PRF 失效后须用 PIN 备份解锁');
 });
 
@@ -689,12 +693,77 @@ await okAsync('PRF 失效且无 PIN 备份时明确报错；错 PIN 不得解开
   };
   await createIdentityVault(mnemonic, { uid: keys.uid, uidShort: keys.uidShort },
     { storage, preferBiometric: true, port });
-  await assert.rejects(() => unlockIdentityVault(storage, { pin: '12345678', port }), /PIN 或恢复码/);
+  await assert.rejects(() => unlockIdentityVault(storage, { pin: 'abcd1234', port }), /PIN 或恢复码/);
   // 有备份但错 PIN 必须拒绝
   const storage2 = memStorage();
   await createIdentityVault(mnemonic, { uid: keys.uid, uidShort: keys.uidShort },
-    { storage: storage2, preferBiometric: true, pin: '12345678', port });
+    { storage: storage2, preferBiometric: true, pin: 'abcd1234', port });
   await assert.rejects(() => unlockIdentityVault(storage2, { pin: 'wrongpin', port }), /PIN 或恢复码|密钥错误/);
+});
+
+
+// ── C8：PIN 策略强化（≥8 位且非纯数字）+ 失败退避锁定（持久化计数） ──
+await okAsync('C8 正样本 · PIN 策略：纯数字/短 PIN 拒收；新设保险箱拒纯数字 PIN', async () => {
+  assert.equal(isValidPin('12345678'), false, '纯数字 8 位拒绝');
+  assert.equal(isValidPin('abc1234'), false, '7 位拒绝（<8）');
+  assert.equal(isValidPin('abc12345'), true, '≥8 且含字母接受');
+  const storage = memStorage();
+  await assert.rejects(() => createIdentityVault(t29Mnemonic, { uid: t29Keys.uid, uidShort: t29Keys.uidShort },
+    { storage, preferBiometric: false, pin: '12345678' }), /PIN/, '纯数字 PIN 不得创建保险箱');
+});
+
+await okAsync('C8 正样本 · 失败退避锁定：连续失败 5 次后锁定，锁定期内正确 PIN 也拒，过期后可解锁并清空计数', async () => {
+  const storage = memStorage();
+  const pin = 'abc12345';
+  await createIdentityVault(t29Mnemonic, { uid: t29Keys.uid, uidShort: t29Keys.uidShort },
+    { storage, preferBiometric: false, pin });
+  clearPinGuard(storage);
+  let now = 1_000_000;
+  // 前 4 次失败：只计数不锁定
+  for (let i = 0; i < PIN_MAX_ATTEMPTS - 1; i++) {
+    await assert.rejects(() => unlockIdentityVault(storage, { pin: 'wrongpin', now }), /解锁失败|密钥错误/);
+    assert.equal(pinLockRemaining(storage, now), 0, '未达阈值不应锁定');
+  }
+  const g4 = readPinGuard(storage, now);
+  assert.equal(g4.fails, PIN_MAX_ATTEMPTS - 1, '失败次数持久化');
+  // 第 5 次失败：触发锁定（30s 起）
+  await assert.rejects(() => unlockIdentityVault(storage, { pin: 'wrongpin', now }), /解锁失败|密钥错误/);
+  const remain = pinLockRemaining(storage, now);
+  assert.ok(remain >= PIN_LOCK_BASE_MS && remain <= PIN_LOCK_BASE_MS + 1000, '首次锁定约 30s（实得 ' + remain + 'ms）');
+  // 锁定期内即便正确 PIN 也先拒绝（且不消耗解密）
+  await assert.rejects(() => unlockIdentityVault(storage, { pin, now: now + 1000 }), /尝试过于频繁/);
+  // 锁定过期后正确 PIN 可解锁并清空计数
+  now += PIN_LOCK_BASE_MS + 1000;
+  const r = await unlockIdentityVault(storage, { pin, now });
+  assert.equal(r.mnemonic, normalizeMnemonic(t29Mnemonic), '锁定过期后正确 PIN 解锁成功');
+  assert.equal(storage.getItem(VAULT_PIN_GUARD_KEY), null, '解锁成功清空失败计数');
+  assert.equal(pinLockRemaining(storage, now), 0);
+  // 连续失败继续叠加退避（上限 PIN_LOCK_MAX_MS）
+  let t = now + 10;
+  for (let i = 0; i < PIN_MAX_ATTEMPTS + 20; i++) recordPinFailure(storage, t);
+  const g = readPinGuard(storage, t + 1);
+  assert.equal(g.lockedUntil - t, PIN_LOCK_MAX_MS, '退避封顶 15min');
+});
+
+await okAsync('C8 正样本 · 既有 6 位纯数字 PIN 保险箱仍可解锁（兼容口径 isLegacyUnlockPin）', async () => {
+  const storage = memStorage();
+  const salt = new Uint8Array(32).fill(9);
+  const legacyKek = derivePinKek('123456', salt);
+  saveVault(storage, sealVault(t29Mnemonic, legacyKek, { uid: t29Keys.uid, uidShort: t29Keys.uidShort, kdf: 'pin', salt }));
+  assert.equal(isLegacyUnlockPin('123456'), true);
+  const r = await unlockIdentityVault(storage, { pin: '123456', now: Date.now() });
+  assert.equal(r.mnemonic, normalizeMnemonic(t29Mnemonic), '旧 6 位 PIN 仍可解锁既有保险箱');
+});
+
+ok('C8 注入式负样本 · 伪造「永不锁定」的坏守卫记录必须被判据拒绝', () => {
+  const storage = memStorage();
+  storage.setItem(VAULT_PIN_GUARD_KEY, JSON.stringify({ v: 1, fails: 9, lockedUntil: 0 }));
+  assert.equal(pinLockRemaining(storage, Date.now()), 0, 'lockedUntil=0 的记录不锁（旧计数）；下一次失败立即重新锁定');
+  const g = recordPinFailure(storage, 5000);
+  assert.ok(g.lockedUntil > 5000, '仅靠计数也应重新锁定');
+  // 坏 JSON 不得崩
+  storage.setItem(VAULT_PIN_GUARD_KEY, '{bad json');
+  assert.deepEqual(readPinGuard(storage, 1000), { fails: 0, lockedUntil: 0 }, '坏记录回退空守卫');
 });
 
 console.log(`\n✓ check-identityvault 通过：${pass} passed`);

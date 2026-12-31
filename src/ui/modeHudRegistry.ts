@@ -39,3 +39,8 @@ export class ModeHudRegistry {
 }
 
 export const modeHudRegistry = new ModeHudRegistry();
+
+// A7：内建玩法默认槽位在注册表模块登记一次（hud.ts 不再私有 new / 二次注册）；
+// 新玩法接入时在自身模块调用 modeHudRegistry.register(...) 即可，共用壳零改动。
+modeHudRegistry.register({ modeId: 'xiangqi', slots: ['status', 'moveLog', 'actionBar', 'help'] });
+modeHudRegistry.register({ modeId: 'flip', slots: ['status', 'moveLog', 'actionBar', 'help'] });

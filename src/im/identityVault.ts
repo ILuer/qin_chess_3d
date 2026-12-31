@@ -31,8 +31,14 @@ import { STORAGE_KEYS } from '../core/storageKeys.ts';
 
 export const VAULT_STORAGE_KEY = STORAGE_KEYS.vault;
 export const VAULT_VERSION = 1;
-export const PIN_MIN_LEN = 6;
+// C8：新设 PIN 策略 —— ≥8 位且不能为纯数字（旧 6 位纯数字 PIN 仍可解锁既有保险箱，走 isLegacyUnlockPin 兼容）
+export const PIN_MIN_LEN = 8;
 export const PIN_MAX_LEN = 32;
+/** C8：PIN 失败退避（持久化计数）：连续失败达 PIN_MAX_ATTEMPTS 起按 2^n 退避锁定，上限 PIN_LOCK_MAX_MS */
+export const VAULT_PIN_GUARD_KEY = 'qin-vault-pin-guard-v1';
+export const PIN_MAX_ATTEMPTS = 5;
+export const PIN_LOCK_BASE_MS = 30_000;
+export const PIN_LOCK_MAX_MS = 15 * 60_000;
 
 const PBKDF2_ITERATIONS = 310_000;
 const SALT_BYTES = 32;
@@ -167,15 +173,69 @@ export function normalizePin(pin: unknown): string {
   return typeof pin === 'string' ? pin.trim() : '';
 }
 
+/** C8：新设 PIN 合法性 —— 长度 8–32、含非空白、且不能为纯数字 */
 export function isValidPin(pin: unknown): boolean {
   const p = normalizePin(pin);
-  return p.length >= PIN_MIN_LEN && p.length <= PIN_MAX_LEN && /\S/.test(p);
+  if (p.length < PIN_MIN_LEN || p.length > PIN_MAX_LEN) return false;
+  if (!/\S/.test(p)) return false;
+  if (/^\d+$/.test(p)) return false;
+  return true;
+}
+
+/** 兼容旧保险箱的解锁口径（历史 6 位纯数字 PIN）：只用于 derivePinKek / PRF 备份降级解锁，不用于新设 */
+export function isLegacyUnlockPin(pin: unknown): boolean {
+  const p = normalizePin(pin);
+  return p.length >= 6 && p.length <= PIN_MAX_LEN && /\S/.test(p);
+}
+
+export interface PinGuardState { fails: number; lockedUntil: number }
+
+/** 读取持久化失败计数（坏数据/无存储 → 空守卫）；过期锁不再生效但保留 fails 累积退避 */
+export function readPinGuard(storage: VaultStorage | null, now: number = Date.now()): PinGuardState {
+  let fails = 0, lockedUntil = 0;
+  try {
+    const raw = storage?.getItem(VAULT_PIN_GUARD_KEY);
+    if (raw) {
+      const o = JSON.parse(raw);
+      if (o && Number.isInteger(o.fails) && o.fails >= 0 && Number.isFinite(o.lockedUntil) && o.lockedUntil >= 0) {
+        fails = o.fails; lockedUntil = o.lockedUntil;
+      }
+    }
+  } catch { /* 坏数据 → 空守卫 */ }
+  return { fails, lockedUntil: lockedUntil > now ? lockedUntil : 0 };
+}
+
+/** 记录一次 PIN 失败：达阈值后锁定，连续失败按 2^n 退避（30s 起，上限 15min） */
+export function recordPinFailure(storage: VaultStorage | null, now: number = Date.now()): PinGuardState {
+  const prev = readPinGuard(storage, now);
+  const fails = prev.fails + 1;
+  let lockedUntil = 0;
+  if (fails >= PIN_MAX_ATTEMPTS) {
+    const over = Math.min(fails - PIN_MAX_ATTEMPTS, 10);
+    lockedUntil = now + Math.min(PIN_LOCK_MAX_MS, PIN_LOCK_BASE_MS * Math.pow(2, over));
+  }
+  try { storage?.setItem(VAULT_PIN_GUARD_KEY, JSON.stringify({ v: 1, fails, lockedUntil })); } catch { /* 静默 */ }
+  return { fails, lockedUntil };
+}
+
+/** 解锁成功 / 重设保险箱：清空失败计数 */
+export function clearPinGuard(storage: VaultStorage | null): void {
+  try { storage?.removeItem(VAULT_PIN_GUARD_KEY); } catch { /* 静默 */ }
+}
+
+/** 当前锁定剩余毫秒（0=未锁） */
+export function pinLockRemaining(storage: VaultStorage | null, now: number = Date.now()): number {
+  const g = readPinGuard(storage, now);
+  return g.lockedUntil > now ? g.lockedUntil - now : 0;
 }
 
 /** PIN 模式 KEK：PBKDF2-HMAC-SHA256(pin, salt, 310k) → 32B。 */
 export function derivePinKek(pin: unknown, salt: Uint8Array): Uint8Array {
   const p = normalizePin(pin);
-  if (!isValidPin(p)) throw new Error(`PIN 需 ${PIN_MIN_LEN}–${PIN_MAX_LEN} 位`);
+  // 新设走 C8 强化口径；解锁既有保险箱兼容旧口径（isLegacyUnlockPin）
+  if (!isValidPin(p) && !isLegacyUnlockPin(p)) {
+    throw new Error(`PIN 需 ${PIN_MIN_LEN}–${PIN_MAX_LEN} 位且不能为纯数字`);
+  }
   return pbkdf2(sha256, utf8Encode(p), salt, { c: PBKDF2_ITERATIONS, dkLen: 32 });
 }
 
@@ -327,26 +387,42 @@ export async function createIdentityVault(
         };
       }
       saveVault(opts.storage, record);
+      clearPinGuard(opts.storage);
       return { record, kdf: 'prf', downgraded: false };
     }
   }
-  if (!isValidPin(opts.pin)) throw new Error(`生物识别不可用，请设置 ${PIN_MIN_LEN}–${PIN_MAX_LEN} 位 PIN`);
+  if (!isValidPin(opts.pin)) throw new Error(`生物识别不可用，请设置 ${PIN_MIN_LEN}–${PIN_MAX_LEN} 位且非纯数字的 PIN`);
   const kek = derivePinKek(opts.pin, salt);
   const record = sealVault(mnemonic, kek, {
     uid: meta.uid, uidShort: meta.uidShort, kdf: 'pin', salt
   }, rnd);
   saveVault(opts.storage, record);
+  clearPinGuard(opts.storage);
   return { record, kdf: 'pin', downgraded: true };
 }
 
 /** 解锁保险箱：按记录 kdf 自动走 PRF（轻触）或 PIN，返回助记词由调用方 deriveIdentity。 */
 export async function unlockIdentityVault(
   storage: VaultStorage | null,
-  opts: { pin?: string; port?: WebAuthnPort } = {}
+  opts: { pin?: string; port?: WebAuthnPort; now?: number } = {}
 ): Promise<{ mnemonic: string; record: VaultRecord }> {
+  const now = Number.isFinite(opts.now) ? (opts.now as number) : Date.now();
   const record = loadVault(storage);
   if (!record) throw new Error('本机没有身份保险箱');
   const salt = base64UrlToBytes(record.salt);
+  // C8：PIN 尝试受持久化退避锁定约束（锁定期内即便 PIN 正确也先拒绝；PRF 生物识别路径不受影响）
+  const attemptPin = (rec: VaultRecord): string => {
+    const locked = pinLockRemaining(storage, now);
+    if (locked > 0) throw new Error(`PIN 尝试过于频繁，请 ${Math.ceil(locked / 1000)} 秒后再试`);
+    try {
+      const mnemonic = openVault(rec, derivePinKek(opts.pin, salt));
+      clearPinGuard(storage);
+      return mnemonic;
+    } catch (e) {
+      recordPinFailure(storage, now);
+      throw e;
+    }
+  };
   if (record.kdf === 'prf') {
     const credId = record.credId ? base64UrlToBytes(record.credId) : null;
     if (!credId) throw new Error('保险箱缺少凭据，请用恢复码重新绑定');
@@ -354,15 +430,12 @@ export async function unlockIdentityVault(
     const prf = await port.get(credId, salt);
     if (prf) return { mnemonic: openVault(record, derivePrfKek(prf)), record };
     // PRF 凭据失效 → 自动降级到创建时封存的 PIN 备份（若有）
-    if (record.pinBackup && isValidPin(opts.pin)) {
-      const kek = derivePinKek(opts.pin, salt);
-      const mnemonic = openVault({
-        ...record, nonce: record.pinBackup.nonce, ct: record.pinBackup.ct
-      }, kek);
+    if (record.pinBackup && (isValidPin(opts.pin) || isLegacyUnlockPin(opts.pin))) {
+      const mnemonic = attemptPin({ ...record, nonce: record.pinBackup.nonce, ct: record.pinBackup.ct });
       return { mnemonic, record };
     }
     throw new Error('生物识别未完成或凭据已失效，请用 PIN 或恢复码重新绑定');
   }
-  const kek = derivePinKek(opts.pin, salt);
-  return { mnemonic: openVault(record, kek), record };
+  const mnemonic = attemptPin(record);
+  return { mnemonic, record };
 }

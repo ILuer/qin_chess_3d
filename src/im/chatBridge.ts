@@ -43,11 +43,18 @@ export interface ChatBridgeNet {
   readonly peer: ChatBridgePeer | null;
   readonly ready: boolean;
   readonly halted: boolean;
-  readonly identity: unknown | null;
   readonly matchSession: unknown | null;
-  readonly gameRecorded: boolean;
   readonly spectators: ChatBridgeSpectator[];
+}
+
+/** IM 运行时视图（A6：identity/chatSession 归 ImRuntime 所有，chatBridge 只经此读，不读 net） */
+export interface ChatBridgeIm {
+  readonly identity: unknown | null;
   readonly chatSession: ChatBridgeSession | null;
+  /** 游戏侧发言许可（主程经 ImRuntime.registerCanSpeak 注入；IM 不读 gameOver/gameRecorded） */
+  canSpeak(): boolean;
+  /** 主链路出站统一出口（经 ImTransport；失败的非握手帧由 ImRuntime 记入 outbox） */
+  sendWires(wires: readonly string[]): { sent: number; failed: number };
 }
 
 export interface ChatBridgeHud {
@@ -61,6 +68,7 @@ export interface ChatBridgeHud {
 
 export interface ChatBridgeDeps {
   getNet(): ChatBridgeNet;
+  getIm(): ChatBridgeIm;
   getGameOver(): boolean;
   getHud(): ChatBridgeHud;
   refreshChatGate(): void;
@@ -99,14 +107,15 @@ export function createChatBridge(deps: ChatBridgeDeps): ChatBridge {
       connected: !!net.peer?.isOpen || net.spectators.some(s => s.ready),
       halted: net.halted,
       ready: net.ready,
-      inInterGame: !!ms && deps.getGameOver() && net.gameRecorded
+      // A6：局间发言窗口由游戏侧经 ImRuntime.registerCanSpeak 注入（IM 不再直读 gameOver/gameRecorded）
+      inInterGame: !!ms && deps.getIm().canSpeak()
     };
   }
 
   /** 把 ChatSession 产出的 wire 只发主链路（握手帧不扇出；观众各自有独立会话握手）。 */
   function flushChatWires(out: ChatSessionOut): void {
-    const net = deps.getNet();
-    for (const w of out.wires) net.peer?.sendChat(w);
+    if (!out.wires.length) return;
+    deps.getIm().sendWires(out.wires);
   }
 
   /**
@@ -116,10 +125,11 @@ export function createChatBridge(deps: ChatBridgeDeps): ChatBridge {
    */
   function driveChatHandshake(): void {
     const net = deps.getNet();
+    const im = deps.getIm();
     const hud = deps.getHud();
-    if (!net.identity) return;                 // 无身份：等 identityRestore 注入后再驱动
-    if (net.chatSession && !net.chatSession.isReady) {
-      const out = net.chatSession.kick();
+    if (!im.identity) return;                  // 无身份：等 identityRestore 注入后再驱动
+    if (im.chatSession && !im.chatSession.isReady) {
+      const out = im.chatSession.kick();
       handleChatEvents(out);
       flushChatWires(out);
     }
@@ -160,9 +170,10 @@ export function createChatBridge(deps: ChatBridgeDeps): ChatBridge {
     hud.appendChatMessage(m);
     hud.pushDanmaku(m);
     if (deps.getGameOver()) hud.appendGameoverChatLine(`${m.nick}（观战）：${m.text}`);
-    if (net.chatSession?.isReady) {
-      const toGuest = net.chatSession.relayChat(m);
-      if (toGuest) net.peer?.sendChat(toGuest);
+    const im = deps.getIm();
+    if (im.chatSession?.isReady) {
+      const toGuest = im.chatSession.relayChat(m);
+      if (toGuest) im.sendWires([toGuest]);
     }
     for (const sp of net.spectators) {
       if (sp === fromSp || !sp.ready || !sp.chatSession?.isReady) continue;
@@ -194,8 +205,9 @@ export function createChatBridge(deps: ChatBridgeDeps): ChatBridge {
   /** 收到 qin-chat 文本：只进聊天状态机，绝不进 MatchController。 */
   function onChatWire(text: string): void {
     const net = deps.getNet();
-    if (!net.chatSession) return;
-    const out = net.chatSession.onWire(text);
+    const im = deps.getIm();
+    if (!im.chatSession) return;
+    const out = im.chatSession.onWire(text);
     const hud = deps.getHud();
     handleChatEvents(out);
     for (const m of out.messages) {
@@ -212,9 +224,10 @@ export function createChatBridge(deps: ChatBridgeDeps): ChatBridge {
   /** 本地发送聊天（由 HUD 回调触发）。 */
   function netSendChat(raw: string): void {
     const net = deps.getNet();
+    const im = deps.getIm();
     const hud = deps.getHud();
-    if (!net.chatSession) { hud.showToast('请先进入联机对局', 'warn'); return; }
-    const out = net.chatSession.send(raw, chatGateCtx());
+    if (!im.chatSession) { hud.showToast('请先进入联机对局', 'warn'); return; }
+    const out = im.chatSession.send(raw, chatGateCtx());
     handleChatEvents(out);
     for (const m of out.messages) {
       hud.appendChatMessage(m);
@@ -228,9 +241,10 @@ export function createChatBridge(deps: ChatBridgeDeps): ChatBridge {
   /** 本地发送语音消息（HUD 按住说话录音 → μ-law 8kHz → ChatSession 加密上线）。 */
   function netSendVoice(pcm: Uint8Array, durMs: number): void {
     const net = deps.getNet();
+    const im = deps.getIm();
     const hud = deps.getHud();
-    if (!net.chatSession) { hud.showToast('请先进入联机对局', 'warn'); return; }
-    const out = net.chatSession.sendVoice(pcm, durMs, chatGateCtx());
+    if (!im.chatSession) { hud.showToast('请先进入联机对局', 'warn'); return; }
+    const out = im.chatSession.sendVoice(pcm, durMs, chatGateCtx());
     if (out.wires.length === 0) {
       const notice = out.events.find(e => e.kind === 'notice');
       if (notice) hud.showToast(notice.text, 'warn', 2.6);
@@ -246,13 +260,13 @@ export function createChatBridge(deps: ChatBridgeDeps): ChatBridge {
 
   /** 用户点「标记为已核验」：记 uid 入信任表，仅更新徽章；不影响收发。 */
   function netConfirmChatTrust(): void {
-    const net = deps.getNet();
-    if (!net.chatSession) return;
-    const ev = net.chatSession.confirmTrust();
+    const im = deps.getIm();
+    if (!im.chatSession) return;
+    const ev = im.chatSession.confirmTrust();
     deps.persistTrustedUids();
     const hud = deps.getHud();
     hud.appendChatNotice(ev.text);
-    hud.setChatSas(net.chatSession.sasCode || '', true);
+    hud.setChatSas(im.chatSession.sasCode || '', true);
     deps.refreshChatGate();
   }
 

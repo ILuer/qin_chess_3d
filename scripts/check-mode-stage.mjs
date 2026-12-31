@@ -209,8 +209,8 @@ ok('待机节流整组同进同退（行为断言 + 顺序锚点）', () => {
   assertThrottleIdle();
   // T-50 等价同步：逐棋子动画段外迁到共用 animatePieceFrame，原主循环锚点平移到共用模块
   const loop = MAIN.slice(MAIN.indexOf('function startLoop('));
-  assert.ok(loop.includes('animatePieceFrame(pm, buildPieceFrameContext({'),
-    '主循环须走共用 animatePieceFrame 入口');
+  assert.ok(loop.includes('animatePieceFrame(pm, fc)') && loop.includes('const fc = _pieceFrameCtx;'),
+    '主循环须走共用 animatePieceFrame 入口（P5：逐子复用同一帧上下文对象，零每帧分配）');
   assert.ok(PIECE_FRAME.includes('shouldThrottleIdle({'), '共用动画模块须走节流判据导出');
   assert.ok(PIECE_FRAME.indexOf('shouldThrottleIdle({') < PIECE_FRAME.indexOf('deps.tickIdle(pm, ctx.tIdle'),
     '节流判据必须在 tickIdle 之前，跳过时连 vignette 层一起跳过');
@@ -246,7 +246,8 @@ ok('RoutSequence 完整存档并回滚败方将/帅，且不动态抓错棋子�
   assert.ok(finish.includes('this.active = false'), 'finish 必须交还世界时间（active=false），否则后续切玩法补间永久冻结');
   assert.ok(ROUT.includes('get hold(): boolean'), '须有 hold 判据保住终态姿态而不冻结世界时间');
   assert.ok(MAIN.includes('const routHold = !!(routSequence && routSequence.hold)')
-    && MAIN.includes('routOwned: routHold ? (pm: any) => routSequence!.isOwned(pm) : null')
+    && MAIN.includes('const _routOwnedPiece = (p: any): boolean => !!routSequence && routSequence.isOwned(p)')
+    && MAIN.includes('routHold ? _routOwnedPiece : null')
     && PIECE_FRAME.includes('ctx.routHold && ctx.routOwned && ctx.routOwned(pm)'),
     '主循环须用 routHold 跳过 idle（经共用模块 isOwned 早退），用 routActive 拆 dt');
   assert.ok(read('src/render/boardFlip.ts').includes("_handle.tag = 'board-flip'")
@@ -620,7 +621,7 @@ function assertLoopFramePolicy(
     ['lastLoopErrAt = t;', 'lastLoopErrAt 回写须留在 main'],
     ["console.error('[MAIN:loop] 主循环单帧异常（已跳过该帧，循环继续）', { loopErrCount }, err);",
       '主循环异常日志文案须逐字不变'],
-    ['animatePieceFrame(pm, buildPieceFrameContext({', '主循环须委托共用 animatePieceFrame'],
+    ['animatePieceFrame(pm, fc)', '主循环须委托共用 animatePieceFrame（P5 复用帧上下文对象）'],
     ['shouldRecoverShadowOnLoopError(msg) && sceneSys', '阴影自愈分支须逐字保留']
   ]) assert.ok(loop.includes(needle), msg);
   // T-50 等价同步：节流/顺序锚点随逐棋子动画段平移至共用模块，判据强度不变
@@ -657,8 +658,8 @@ ok('loopFramePolicy 正样本⑤：渲染调用顺序与 shouldThrottleIdle / �
   // T-50 等价同步：主循环 → 共用 animatePieceFrame → 帧内顺序，相对顺序逐段守恒
   const anchors = [
     'planFrameTiming(', 'updateTweens(worldDt);',
-    'animatePieceFrame(pm, buildPieceFrameContext({',
-    'pumpAI(dt, {', 'tickFps(dt);', 'effects.update(envDt);',
+    'animatePieceFrame(pm, fc)',
+    'pumpAI(dt, _aiPumpTiming)', 'tickFps(dt);', 'effects.update(envDt);',
     'sceneSys.update(worldDt, dt);', 'sceneSys.render();', 'hud.updateTimer();'
   ];
   for (let i = 0; i < anchors.length - 1; i++) {
@@ -922,7 +923,7 @@ ok('animatePieceFrame 正样本③：纯决策函数（索引/相位/lean/ramp/�
   assert.equal(shouldSkipPieceFrame(pm, { ...ctx, routHold: true, routOwned: p => p === pm }), 'rout');
   assert.equal(shouldSkipPieceFrame(pm, ctx), null);
   // 接线锚点：主循环与 flipRuntime 共用同一 animatePieceFrame，迷阵态转场/崩解不覆写
-  assert.ok(MAIN.includes('animatePieceFrame(pm, buildPieceFrameContext({'));
+  assert.ok(MAIN.includes('animatePieceFrame(pm, fc)'), '主循环须走 P5 复用上下文调用');
   assert.ok(MAIN.includes('}), pieceFrameDeps);'), 'main 须把真实依赖注入 FlipRuntime');
   assert.ok(RT.includes('animatePieceFrame(pm, buildPieceFrameContext({'));
   assert.ok(RT.includes('if (!deps || this.transitioning || !this.pieceMeshes.size) return;'),

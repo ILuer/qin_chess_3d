@@ -19,7 +19,7 @@ import {
   type ChatWire, type ChatGateCtx, type ChatMessage, type ChatStore
 } from '../net/chat.ts';
 import {
-  establishSession, acceptSession, sealChat, openChat, sealBytes, openBytes
+  establishSession, acceptSession, sasBindingDigest, sealChat, openChat, sealBytes, openBytes
 } from './chatCrypto.ts';
 import { utf8Encode, bytesToBase64Url, base64UrlToBytes } from '../net/bin.ts';
 import { VOICE_MAX_MS, VOICE_MAX_BYTES } from '../core/voiceLimits.ts';
@@ -30,7 +30,8 @@ export interface ChatSessionOptions {
   /** 构造时可为空；setIdentity() 后注入（先进对局后设恢复码的真实时序）。 */
   identity: IdentityKeys | null;
   nick: string;
-  gameIndex: number;
+  /** 局内标签（IM 消息按会话键而非局号切分）；A6：gameIndex 可选，缺省按 1 记录 */
+  gameIndex?: number;
   /** 由谁先发 hello：host 侧 true；guest / spectator false。 */
   initiator: boolean;
   trustedUids: Set<string>;        // TOFU 信任表（调用方持有、持久化）
@@ -74,6 +75,9 @@ export class ChatSession {
   private lastRateNoticeAt = 0;
 
   constructor(private readonly opt: ChatSessionOptions) {}
+
+  /** 局内标签（可选；缺省 1，与 conversationId 解耦） */
+  private get gi(): number { return this.opt.gameIndex ?? 1; }
 
   /**
    * 身份后置注入：用户可先进对局、后设置恢复码。注入后由 kick() 续接握手。
@@ -217,7 +221,7 @@ export class ChatSession {
     const w: ChatWire = {
       v: 1, t: 'voice', from: this.opt.role,
       uid: this.opt.identity!.uid, nick: this.opt.nick,
-      seq: this.seq++, gameIndex: this.opt.gameIndex, ts: Date.now(),
+      seq: this.seq++, gameIndex: this.gi, ts: Date.now(),
       durMs: dur, ct
     };
     out.wires.push(encodeChatWire(w));
@@ -254,7 +258,7 @@ export class ChatSession {
       out.wires.push(encodeChatWire(w));
       const local: ChatMessage = {
         from: 'spectator', uid: this.opt.identity!.uid, uidShort: this.opt.identity!.uid.slice(0, 8),
-        nick: this.opt.nick, text, seq: this.seq++, gameIndex: this.opt.gameIndex,
+        nick: this.opt.nick, text, seq: this.seq++, gameIndex: this.gi,
         ts: Date.now(), mine: true
       };
       if (this.opt.store.add(local)) out.messages.push(local);
@@ -263,7 +267,7 @@ export class ChatSession {
     const w: ChatWire = {
       v: 1, t: 'chat', from: this.opt.role,
       uid: this.opt.identity!.uid, nick: this.opt.nick,
-      seq: this.seq++, gameIndex: this.opt.gameIndex, ts: Date.now(), ct
+      seq: this.seq++, gameIndex: this.gi, ts: Date.now(), ct
     };
     out.wires.push(encodeChatWire(w));
     const local = this.toMessage(w, text, true);
@@ -349,7 +353,12 @@ export class ChatSession {
     if (!this.opt.identity || !this.peer) return;
     if (!this.cachedHello) this.cachedHello = encodeChatWire(this.helloWire());
     if (!this.cachedKem) {
-      const est = establishSession(this.peer.kemPk);
+      // C7：SAS 绑定双方身份公钥（uid+signPk 摘要排序），MITM 换钥后两侧 SAS 不可能一致
+      const binding = sasBindingDigest([
+        { uid: this.opt.identity.uid, signPk: this.opt.identity.signPk },
+        { uid: this.peer.uid, signPk: this.peer.signPk }
+      ]);
+      const est = establishSession(this.peer.kemPk, binding);
       this.sessionKey = est.sessionKey;
       this.sas = est.sas;
       this.cachedKem = encodeChatWire({ v: 1, t: 'kem', from: this.opt.role, ct: bytesToBase64Url(est.kemCt) });
@@ -372,7 +381,11 @@ export class ChatSession {
     // 发起方在 await-kem 收到封装帧 → 解封装得同一共享密钥；被动方已就绪，忽略。
     if (this.state !== 'await-kem') return out;
     try {
-      const acc = acceptSession(wireBytes(w, 'ct'), this.opt.identity.kemSk);
+      const binding = sasBindingDigest([
+        { uid: this.opt.identity.uid, signPk: this.opt.identity.signPk },
+        { uid: this.peer.uid, signPk: this.peer.signPk }
+      ]);
+      const acc = acceptSession(wireBytes(w, 'ct'), this.opt.identity.kemSk, binding);
       this.sessionKey = acc.sessionKey;
       this.sas = acc.sas;
       this.state = 'ready';
@@ -468,7 +481,7 @@ export class ChatSession {
     if (!text) return out;
     const msg: ChatMessage = {
       from: 'spectator', uid: this.peer.uid, uidShort: this.peer.uid.slice(0, 8),
-      nick: this.peer.nick, text, seq: this.relaySeq++, gameIndex: this.opt.gameIndex,
+      nick: this.peer.nick, text, seq: this.relaySeq++, gameIndex: this.gi,
       ts: Date.now(), mine: false
     };
     if (this.opt.store.add(msg)) out.messages.push(msg);

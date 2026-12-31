@@ -16,7 +16,8 @@ import { createVoicePlayer } from './voice/voicePlayer.ts';
 import { createVoiceRecorder } from './voice/voiceRecorder.ts';
 import { createChatMessageView } from './chat/chatMessageView.ts';
 import { installOverlayDismiss, type OverlayDismissEntry } from './overlayDismiss.ts';
-import { modeHudRegistry, ModeHudRegistry } from './modeHudRegistry.ts';
+import { modeHudRegistry, type ModeHudRegistry } from './modeHudRegistry.ts';
+import { DEFAULT_MODE_ID, type GameModeId } from '../core/defaultMode.ts';
 import { createChatControls } from './chat/chatControls.ts';
 import { createDanmakuView } from './chat/danmakuView.ts';
 import { createVaultPanel } from './hud/vaultPanel.ts';
@@ -125,7 +126,7 @@ export class HUD {
   helpToggle: any;
   helpContent: any;
   /** 帮助面板当前玩法：切换玩法时规则内容随之切换 */
-  ruleMode: 'xiangqi' | 'flip' = 'xiangqi';
+  ruleMode: GameModeId = DEFAULT_MODE_ID;
   helpClose: any;
   helpBackdrop: any;
   /** 通配点击空白消隐：全部可消隐浮层登记于此，由单次 pointerdown 委托统一处理 */
@@ -520,10 +521,9 @@ export class HUD {
       onRecordStart: () => this.voicePlayer.pause(),
       onRecordEnd: () => this.voicePlayer.resume()
     });
-    // 玩法 HUD 槽位注册表：新玩法只需注册 ModeHudDescriptor，共用壳零改动
-    this.modeHud = new ModeHudRegistry();
-    this.modeHud.register({ modeId: 'xiangqi', slots: ['status', 'moveLog', 'actionBar', 'help'] });
-    this.modeHud.register({ modeId: 'flip', slots: ['status', 'moveLog', 'actionBar', 'help'] });
+    // 玩法 HUD 槽位注册表（A7）：全局单例 + 内建描述符已在 modeHudRegistry.ts 注册；
+    // 新玩法只需在各自模块 register 一份 ModeHudDescriptor，本文件零改动。
+    this.modeHud = modeHudRegistry;
     // T-40：身份徽章 / 本机保险箱面板；全部通过 getter/回调实时跟随 hud 可变局部，不快照 DOM。
     this.vaultPanel = createVaultPanel({
       getIdentityShort: () => this._identityShort,
@@ -1332,7 +1332,7 @@ export class HUD {
   // -------------------------------------------------------------------------
 
   /** 无条件统一出口：按当前激活玩法描述符刷新全部 HUD 槽位（零玩法 if/早退） */
-  applyHudSlots(modeId: string): void {
+  applyHudSlots(modeId: GameModeId): void {
     if (!this.modeHud) return;   // 无构造完整体（门禁薄壳）时静默跳过
     this.modeHud.applySlots(modeId, id => {
       if (id === 'status') return this.hud;
@@ -1343,7 +1343,7 @@ export class HUD {
   }
 
   /** 切换玩法时同步刷新 HUD 槽位与帮助面板规则 */
-  setRuleMode(mode: 'xiangqi' | 'flip'): void {
+  setRuleMode(mode: GameModeId): void {
     this.ruleMode = mode === 'flip' ? 'flip' : 'xiangqi';
     this.applyHudSlots(this.ruleMode);
     this.renderHelp();

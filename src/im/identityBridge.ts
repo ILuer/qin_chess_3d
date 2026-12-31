@@ -38,10 +38,14 @@ export interface IdentityBridgeChatStore {
 }
 
 export interface IdentityBridgeNet {
-  identity: IdentityKeys | null;
-  readonly chatStore: IdentityBridgeChatStore;
-  readonly chatSession: IdentityBridgeSession | null;
   readonly spectators: IdentityBridgeSpectator[];
+}
+
+/** IM 运行时视图（A6：身份根/chatStore/主会话归 ImRuntime 所有，本桥只经此读写） */
+export interface IdentityBridgeIm {
+  identity: IdentityKeys | null;
+  installIdentity(keys: IdentityKeys): void;
+  clearIdentity(): void;
 }
 
 export interface IdentityBridgeHud {
@@ -51,6 +55,7 @@ export interface IdentityBridgeHud {
 
 export interface IdentityBridgeDeps {
   getNet(): IdentityBridgeNet;
+  getIm(): IdentityBridgeIm;
   getHud(): IdentityBridgeHud;
   getStorage(): VaultStorage | null;
   refreshChatGate(): void;
@@ -81,13 +86,12 @@ export function createIdentityBridge(deps: IdentityBridgeDeps): IdentityBridge {
   function install(keys: IdentityKeys): string {
     const net = deps.getNet();
     const hud = deps.getHud();
-    net.identity = keys;
-    net.chatStore.setStorageKey(keys.storageKey, keys.uid); // C3：按 uid 分片重读加密历史（换身份先清空，防串历史）
-    hud.setIdentityBadge(keys.uidShort);
+    // 身份根 + 按 uid 分片重读加密历史 + 主会话 setIdentity 统一由 ImRuntime 承接（A6）；
     // 🔴 死锁根因：chatSession 在 netBegin 时构造，若当时无身份，构造快照 opt.identity 恒为 null，
     // 旧的 kick() 因此永远 return，"加密会话建立中"卡死。必须把身份注入到已存在的会话实例。
-    // 主会话 + 所有观战会话都注入（host 侧每条观众链路各持一个 ChatSession）。
-    if (net.chatSession) net.chatSession.setIdentity(keys);
+    deps.getIm().installIdentity(keys);
+    hud.setIdentityBadge(keys.uidShort);
+    // 观战链路会话仍挂在 net.spectators 上（host 侧每条观众链路各持一个 ChatSession），逐一注入。
     for (const sp of net.spectators) sp.chatSession?.setIdentity(keys);
     deps.driveChatHandshake();   // 身份就绪后立即驱动；通道未 open 也不丢（缓存帧由看门狗重发）
     hud.setVaultState(vaultStateSnapshot());
@@ -107,25 +111,25 @@ export function createIdentityBridge(deps: IdentityBridgeDeps): IdentityBridge {
   /** 保险箱状态：给 HUD 显示「本机已记住 / 可快速解锁 / 未记住」。 */
   function vaultStateSnapshot(): IdentityVaultState {
     const rec = loadVault(deps.getStorage());
-    const net = deps.getNet();
+    const id = deps.getIm().identity;
     return {
       has: !!rec,
       kdf: rec?.kdf ?? null,
-      unlocked: !!net.identity && !!rec && net.identity.uid === rec.uid,
+      unlocked: !!id && !!rec && id.uid === rec.uid,
       uidShort: rec?.uidShort ?? null
     };
   }
 
   /** 把当前（内存中的）身份写入本机保险箱：生物识别优先，无硬件降级 PIN。 */
   async function remember(pin: string, preferBiometric: boolean): Promise<{ kdf: VaultKdf; downgraded: boolean }> {
-    const net = deps.getNet();
+    const im = deps.getIm();
     const hud = deps.getHud();
-    if (!net.identity) throw new Error('请先设置身份再记住本机');
+    if (!im.identity) throw new Error('请先设置身份再记住本机');
     if (!identityMnemonicInMemory) throw new Error('恢复码仅暂存在本次设置流程中，请重新用恢复码设置身份后再记住本机');
     try {
       const res = await createIdentityVault(
         identityMnemonicInMemory,
-        { uid: net.identity.uid, uidShort: net.identity.uidShort },
+        { uid: im.identity.uid, uidShort: im.identity.uidShort },
         { storage: deps.getStorage(), pin, preferBiometric }
       );
       hud.setVaultState(vaultStateSnapshot());
@@ -148,10 +152,9 @@ export function createIdentityBridge(deps: IdentityBridgeDeps): IdentityBridge {
 
   /** 忘记本机：清除保险箱 + 内存身份（聊天历史密文留待下次身份重设时用新 key 解不开，自动为空）。 */
   function forget(): void {
-    const net = deps.getNet();
     const hud = deps.getHud();
     clearVault(deps.getStorage());
-    net.identity = null;
+    deps.getIm().clearIdentity();
     identityMnemonicInMemory = '';
     hud.setIdentityBadge(null);
     hud.setVaultState(vaultStateSnapshot());

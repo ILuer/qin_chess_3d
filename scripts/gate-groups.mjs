@@ -70,5 +70,7 @@ export const GATES = [
   // ── 深度分析二轮 S2/S7：发布面收口（_redirects/404.html）+ 安全响应头上提断言 ──
   { file: 'check-publish-surface.mjs', how: 'direct', groups: ['meta'] },
   // ── 深度分析二轮 C1/C2/C3（N3/N2/N5）：陷棋跨回合 flip-intent / 悔棋超时 / 链尖 force 重发 ──
-  { file: 'check-flip-cheat.mjs', how: 'esbuild', groups: ['flip', 'net'] }
+  { file: 'check-flip-cheat.mjs', how: 'esbuild', groups: ['flip', 'net'] },
+  // ── 北极星 ② 第一步（A6）：ImRuntime 隔离 + 会话工厂 + canSpeak 注入 + outbox ──
+  { file: 'check-imruntime.mjs', how: 'esbuild', groups: ['im', 'meta'] }
 ];

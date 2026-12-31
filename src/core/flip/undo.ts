@@ -6,6 +6,7 @@
  * 🔴 flipNo 单调递增、不随悔棋回退；牌池不变。
  */
 import type { FlipAction } from './state.ts';
+import { registerUndoConsensus, type UndoConsensus } from '../undoConsensus.ts';
 
 /** 最近一次翻棋在 actions 中的下标；不存在返回 -1 */
 export function lastFlipIndex(actions: readonly FlipAction[]): number {
@@ -114,3 +115,32 @@ export function planFlipUndoAck(i: {
   if (!i.executable) return { kind: 'halt', reason: '悔棋回退时本机仍在演出，状态无法收敛' };
   return { kind: 'apply' };
 }
+
+// ---------------------------------------------------------------------------
+// A3：统一悔棋共识接口（UndoConsensus）的陷棋实现 —— 注册进查表（modeId='flip'）
+// ---------------------------------------------------------------------------
+
+export const flipUndoConsensus: UndoConsensus = {
+  modeId: 'flip',
+  planRequest: (i) => planFlipUndoRequest({
+    hasState: i.hasState,
+    gameIndexOk: i.gameIndexOk,
+    baseLen: i.baseLen,
+    steps: i.steps,
+    actions: i.actions as readonly FlipAction[],
+    pending: i.pending as FlipUndoPendingShape | null,
+    requester: i.requester === 'guest' ? 'guest' : 'host',
+    executable: i.executable
+  }),
+  planAck: (i) => planFlipUndoAck({
+    pending: i.pending as FlipUndoPendingShape | null,
+    mySeat: i.mySeat === 'host' || i.mySeat === 'guest' ? i.mySeat : null,
+    from: i.from,
+    peer: i.peer === 'host' || i.peer === 'guest' ? i.peer : null,
+    baseLen: i.baseLen,
+    steps: i.steps,
+    actions: i.actions as readonly FlipAction[],
+    executable: i.executable
+  })
+};
+registerUndoConsensus(flipUndoConsensus);

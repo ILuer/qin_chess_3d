@@ -19,9 +19,11 @@ import { modeRegistry, type ModeSession } from './core/modeSession.ts';
 // 阶段 2 / T-24：全局菜单 ↔ ModeSession 装配点（从 main.ts 抽出）
 // G-03a / T-G03a：全局菜单动作分流
 import { installModeSessions, dispatchModeResign, dispatchModeRestart, dispatchModeNextGame } from './core/modeSessions.ts';
-import { modeBehaviorRegistry, type ModeBehavior } from './core/modeBehavior.ts';
+import { modeBehaviorRegistry, type ResolvedModeBehavior } from './core/modeBehavior.ts';
 import { createFlipModeBehavior } from './core/flip/modeBehaviorAdapter.ts';
 import { DEFAULT_MODE_ID } from './core/defaultMode.ts';
+import { undoConsensusFor } from './core/undoConsensus.ts';
+import './core/xiangqiUndoConsensus.ts';  // A3：注册象棋悔棋共识策略（查表键 'xiangqi'）
 import { presentFlipGameOver } from './core/flip/endgameRuntime.ts';
 import { ReviewController } from './core/reviewController.ts';   // L2：复盘状态机（纯逻辑）
 import { loadSave, writeSave, clearSave, buildSave } from './core/save.ts';   // M4 对局存档/恢复
@@ -58,7 +60,7 @@ import { resetPiecePresentation } from './render/piecePose.ts';
 import { resetSharedStageOnStage } from './render/stageReset.ts';
 // 阶段 3 / T-50（D1=A）：逐棋子帧动画共用入口（象棋态主循环与迷阵态 flipRuntime 共用）
 import {
-  animatePieceFrame, buildPieceFrameContext,
+  animatePieceFrame, buildPieceFrameContext, type PieceFrameContext,
   type PieceFrameDeps, type PieceFrameTiming
 } from './render/animatePieceFrame.ts';
 // 阶段 2 / T-22/T-23：象棋棋盘缓存复挂与 FlipRuntime hooks 装配（从 main 抽出）
@@ -152,7 +154,8 @@ import {
 // T-IM：P2P 即时通讯（身份根 + E2EE 会话 + 本地存储 + 双通道）
 import type { IdentityKeys } from './im/identity.ts';
 import { ChatSession } from './im/chatSession.ts';
-import { ChatStore, canChat, chatDisabledReason, CHAT_QUICK_PHRASES } from './net/chat.ts';
+import { ImRuntime } from './im/imRuntime.ts';
+import { canChat, chatDisabledReason, CHAT_QUICK_PHRASES } from './net/chat.ts';
 import { createChatBridge } from './im/chatBridge.ts';
 // T-29：身份胶水桥（getter 跟随 net/hud/storage 可变局部；薄壳函数一行委托）
 import { createIdentityBridge, type IdentityVaultState } from './im/identityBridge.ts';
@@ -245,7 +248,7 @@ let ambience: any = null;       // AmbienceSystem · 8 层战场环境音（T1 �
 let flipRuntime: FlipRuntime | null = null; // 迷阵玩法运行时（默认 null，boot 不触发转场）
 /** 主程唯一玩法分派入口：经 ModeRegistry 取当前激活玩法 id，再查行为注册表（零玩法 if/早退） */
 const activeModeId = (): GameModeId => (modeRegistry.active()?.id as GameModeId) || DEFAULT_MODE_ID;
-const activeBehavior = (): ModeBehavior | null => modeBehaviorRegistry.active(activeModeId());
+const activeBehavior = (): ResolvedModeBehavior => modeBehaviorRegistry.active(activeModeId());
 
 // ---------------------------------------------------------------------------
 // T-002 · P2P 联机会话状态（逻辑层只做预校验；唯一落子入口仍是 applyMove）
@@ -297,11 +300,7 @@ interface NetRuntime {
   undoWaitInterval: ReturnType<typeof setInterval> | null; // T-51 ⑦：等待倒计时刷新（与 undoTimer 同生命周期）
   spectatorUndo: { from: string; baseLen: number; steps: number } | null; // C4：观众端最近见证的 undo-req（仅同基准 ack 允许回退）
   uiPhase: NetPhase;                  // T-004：联机面板阶段（唯一交给 HUD 的刷新入参）
-  // —— T-IM：即时通讯 ——
-  identity: IdentityKeys | null;      // 用户自持身份根；仅内存，永不落盘（C1）
-  chatStore: ChatStore;               // 本机聊天记录（跨刷新保留，本机视图）
-  chatSession: ChatSession | null;    // host↔guest 的 E2EE 会话
-  trustedUids: Set<string>;           // SAS 首次确认后按 uid 记住（TOFU）
+  // A6：IM 字段（identity/chatStore/chatSession/trustedUids）已迁出至 src/im/imRuntime.ts（ImRuntime）
 }
 // —— T-IM：本机存储适配（隐私模式静默降级为内存态，游戏照常运行）——
 function imStorage(): Storage | null {
@@ -324,10 +323,23 @@ function loadTrustedUids(): Set<string> {
   } catch (e) { /* 坏数据 → 空信任表 */ }
   return out;
 }
-function persistTrustedUids(): void {
-  try { imStorage()?.setItem(TRUSTED_UIDS_KEY, JSON.stringify([...net.trustedUids])); }
-  catch (e) { /* 静默降级 */ }
-}
+/** 北极星 ②：IM 运行时（身份根/聊天记录/主会话/信任表/outbox 的唯一所有者，与游戏 NetRuntime 解耦） */
+const im = new ImRuntime({
+  storage: imStorage(),
+  loadTrusted: loadTrustedUids,
+  persistTrusted: (uids) => {
+    try { imStorage()?.setItem(TRUSTED_UIDS_KEY, JSON.stringify([...uids])); }
+    catch (e) { /* 静默降级 */ }
+  }
+});
+// 发言许可（局间窗口）：游戏侧回调注入，IM 自身不读 gameOver/net.gameRecorded
+im.registerCanSpeak(() => !!(gameOver && net.gameRecorded));
+// 发送通道适配器：主链路 qin-chat 经 NetPeer.sendChat（通道未开/发送失败由 ImRuntime 记入 outbox）
+im.attachTransport({
+  isOpen: () => !!net.peer?.isOpen,
+  sendRaw: (text) => { try { return !!net.peer?.sendChat(text); } catch (e) { return false; } },
+  roleOf: () => net.modeRole
+});
 
 const net: NetRuntime = {
   modeRole: null, session: null, peer: null, controller: null,
@@ -340,13 +352,12 @@ const net: NetRuntime = {
   roomCapacity: DEFAULT_ROOM_CAPACITY, roomScope: 'open', roomSecret: null, signalUrl: null, preferredBroker: null, brokerProbes: null, probeAt: null, signalTransport: null, signalLiveBroker: null, publishedOfferCode: null, roomShareRole: 'guest', disconnected: false,
   pendingSnapshot: null, gameRecorded: false, lastScoreDigest: null, historyBaseline: 0,
   undoPending: null, undoTimer: null, undoWaitInterval: null, spectatorUndo: null,
-  uiPhase: 'idle',
-  identity: null, chatStore: new ChatStore(imStorage()), chatSession: null,
-  trustedUids: loadTrustedUids()
+  uiPhase: 'idle'
 };
 /** T-29：身份胶水桥（getter 跟随 hud/net/storage 可变局部；薄壳函数一行委托） */
 const identityBridge = createIdentityBridge({
   getNet: () => net,
+  getIm: () => im,
   getHud: () => hud,
   getStorage: () => imStorage(),
   refreshChatGate: () => refreshChatGate(),
@@ -355,10 +366,11 @@ const identityBridge = createIdentityBridge({
 /** T-28：聊天胶水桥（getter 跟随 hud/gameOver/net 可变局部；薄壳函数一行委托） */
 const chatBridge = createChatBridge({
   getNet: () => net,
+  getIm: () => im,
   getGameOver: () => gameOver,
   getHud: () => hud,
   refreshChatGate: () => refreshChatGate(),
-  persistTrustedUids: () => persistTrustedUids()
+  persistTrustedUids: () => im.persistTrusted()
 });
 /** T-31：联机出帧桥（getter/回调跟随 net/gs/hud 可变局部；薄壳函数一行委托） */
 const matchWireBridge = createMatchWireBridge({
@@ -381,6 +393,10 @@ function netMode(): boolean { return net.modeRole !== null; }
 
 // C2（ADR-2）：AudioListener 每帧更新用的临时前向向量（复用避免每帧分配）
 const _listenerFwd = new THREE.Vector3();
+// P5：主循环逐子帧上下文 / 回合泵时间片对象复用（每帧 90 枚棋子不再各造对象 + 闭包；animatePieceFrame 同步只读不持有引用）
+let _pieceFrameCtx: PieceFrameContext | null = null;
+let _aiPumpTiming: PieceFrameTiming | null = null;
+const _routOwnedPiece = (p: any): boolean => !!routSequence && routSequence.isOwned(p);
 
 // L4b · 当前应用中的几何 LOD 档位（null=尚未评估；true=低模/远景）
 let currentLodFar: boolean | null = null;
@@ -704,7 +720,7 @@ const IDLE_SOUND_INTERVAL = 1.1; // 触发周期（秒）
 let idleSoundTimer = 0;          // 倒计时
 
 function pumpAI(dt: number, frameTiming?: PieceFrameTiming): void {
-  if (activeBehavior()?.tick?.(dt, frameTiming)) return;
+  if (activeBehavior().tick(dt, frameTiming)) return;
   if (netMode()) return;      // T-002：联机模式由远端走法驱动，AI 回合泵冻结
   if (reviewActive) return;   // L2：复盘期间 AI 回合泵停止
   if (!gs || !aiEnabled || gameOver || aiBusy) return;
@@ -718,7 +734,7 @@ function pumpAI(dt: number, frameTiming?: PieceFrameTiming): void {
 
 /** 异步请求 AI 思考；完成后落子 */
 async function requestAI(): Promise<void> {
-  if (activeBehavior()?.drivesOwnAI?.()) return;  // 玩法自驱 AI，不吃 FEN
+  if (activeBehavior().drivesOwnAI()) return;  // 玩法自驱 AI，不吃 FEN
   aiEngine?.ensureWorker();         // 首次 AI 回合才创建 Worker
   if (aiBusy) return;
   aiBusy = true;
@@ -776,7 +792,7 @@ function applyUndoSteps(steps: number, focusIndex?: number): void {
 
 function doUndo(): void {
   exitReviewIfActive();   // L2：E9/E10 —— 破坏性操作优先退出复盘再执行
-  if (activeBehavior()?.undo?.()) return;
+  if (activeBehavior().undo()) return;
   if (netMode()) { netRequestUndo(); return; }   // T-008：联机走双方共识，不在这里单边回退
   if (gameOver || animator.isBusy || aiBusy) return;
   if (!gs.canUndo()) return;
@@ -952,7 +968,7 @@ function toggleAI(): void {
 
 function setDifficulty(level: number): void {
   // D10：大师档（4）仅 worker 模式开放——controls 已灰显，此处兜底拦截
-  if (Number(level) === 4 && aiEngine && aiEngine.mode === 'sliced' && !activeBehavior()?.drivesOwnAI?.()) {
+  if (Number(level) === 4 && aiEngine && aiEngine.mode === 'sliced' && !activeBehavior().drivesOwnAI()) {
     hud.showToast('大师难度仅在 AI 独立线程模式可用（已保持当前难度）', 'warn', 2.4);
     syncControls();
     return;
@@ -1342,7 +1358,7 @@ function syncSharedControls(): void {
 /** 玩法专属控件同步：悔棋按钮可用性与文案、大师档可用性 */
 function syncModeControls(): void {
   if (!controls) return;
-  if (activeBehavior()?.syncControls?.()) return;
+  if (activeBehavior().syncControls()) return;
   if (aiEngine) controls.setMasterAvailable(aiEngine.mode !== 'sliced');
   // T-008：联机按钮不再一刀切禁用——可请求时放行，挂起且自己是请求方时变成「撤回请求」。
   const myUndoRequest = !!(net.undoPending && net.undoPending.requester === net.modeRole);
@@ -1420,7 +1436,7 @@ function restoreFromSave(save: any): { restored: boolean, full: boolean } {
 // ---------------------------------------------------------------------------
 
 /** 输入端口只判「方法是否存在」，绝不对返回值用 ??（null 是合法的棋盘外/空格结果） */
-const activeInput = () => activeBehavior()?.input;
+const activeInput = () => activeBehavior().input;
 
 const inputGame = {
   // 🔴 玩法返回 null 表示点击在棋盘外，必须原样返回；回退 9×10 fromWorld 会触发 flipIndex 越界崩溃
@@ -2006,13 +2022,9 @@ async function netAutoAcceptSpectator(code: string): Promise<void> {
   const session = new SignalingSession({
     role: 'host', gameIndex: msg.gameIndex, roomId: net.roomId,
     nickname: net.session?.nickname || ms.hostName,
-    sessionId: msg.sessionId, uid: net.identity?.uid
+    sessionId: msg.sessionId, uid: im.identity?.uid
   });
-  const specChat = new ChatSession({
-    role: 'host', identity: net.identity, nick: net.session?.nickname || ms.hostName,
-    gameIndex: msg.gameIndex, initiator: true,
-    trustedUids: net.trustedUids, store: net.chatStore
-  });
+  const specChat = im.createSpectatorSession({ nick: net.session?.nickname || ms.hostName, gameIndex: msg.gameIndex });
   const link: NetSpectator = {
     id: msg.sessionId, session, peer: null as unknown as NetPeer, ready: false,
     uid: msg.uid ?? null, uidShort: msg.uidShort ?? null, chatSession: specChat
@@ -2055,10 +2067,10 @@ function refreshChatGate(): void {
   const role = net.modeRole || 'spectator';
   let enabled = canChat(role, gate);
   let reason = chatDisabledReason(role, gate);
-  if (enabled && !net.identity) { enabled = false; reason = '请先设置身份（生成或恢复恢复码）'; }
+  if (enabled && !im.identity) { enabled = false; reason = '请先设置身份（生成或恢复恢复码）'; }
   // SAS 核验为可选，不再作为发言门槛（旧逻辑在此处常驻"请核对安全码"造成死锁）。
   // 会话密钥尚未建立时给准确状态，而不是让用户去找一个可能还没出现的安全码。
-  if (enabled && net.chatSession && !net.chatSession.isReady) {
+  if (enabled && im.chatSession && !im.chatSession.isReady) {
     enabled = false; reason = '加密会话建立中…';
   }
   // 语音按钮按角色开关：观战席仅支持文字；其余与发言门禁同源。
@@ -2298,7 +2310,9 @@ function netCompleteUndo(baseLen: number, steps: number): void {
 
 /** 四个悔棋帧的分派；观众只跟随 ack，任何上行在 onNetWire 已被丢弃。 */
 function handleUndoWire(wire: UndoWire, text: string): void {
-  if (activeBehavior()?.consumesUndoWire?.()) return;   // 玩法独立悔棋共识（含 floor 校验）
+  // A3：悔棋共识统一查表（UndoConsensus）—— 象棋策略由本函数消费；陷棋等自持玩法经同一接口在运行时处理
+  const consensus = undoConsensusFor(activeModeId());
+  if (!consensus || consensus.modeId !== 'xiangqi') return;
   const ms = net.matchSession;
   if (!ms || net.halted) return;
   if (wire.gameIndex !== ms.gameIndex) {
@@ -2335,31 +2349,29 @@ function handleUndoWire(wire: UndoWire, text: string): void {
   const p = net.undoPending;
   switch (wire.t) {
     case 'undo-req': {
-      if (wire.from === net.modeRole) { netHalt('收到自己发出的悔棋请求', 'DIVERGENCE'); return; }
-      if (p) {
-        if (p.requester === wire.from) return;   // 重发幂等
-        if (selfIsRequester(p)) {
-          // 双方同时请求：对称撤回，不比先后，避免出现两个基准
-          undoSend('undo-cancel', p.baseLen, p.steps, '双方同时请求');
-          netClearUndoPending();
-          hud.showToast('双方同时请求悔棋，已自动撤回，请稍后重试', 'info', 3);
-        } else {
-          undoSend('undo-nack', wire.baseLen, wire.steps, '已有悔棋请求');
-        }
-        return;
-      }
-      if (!verifyUndoBasis(gs, wire.baseLen)) {
-        undoSend('undo-nack', wire.baseLen, wire.steps, '回退基准不符');
-        hud.showToast('对方悔棋请求的时机与当前棋局不符，已拒绝', 'warn', 3);
-        return;
-      }
+      // A3：请求预检决策统一走 UndoConsensus.planRequest（象棋策略=xiangqiUndoConsensus，行为与旧内联逐字等价）
+      const basisOk = verifyUndoBasis(gs, wire.baseLen);
       // 批准方只判"能否安全批准"，不要求自己走过——对方可能一步未走却有权同意。
       // steps 一律采用请求方发来的 wire.steps：双方座位不同，各自算 undoTargetFor
       // 会得到不同步数，绝不能各算各的。
-      const gate = canApproveUndo(gs, wire.steps, undoRequestCtx());
-      if (!gate.ok) {
-        undoSend('undo-nack', wire.baseLen, wire.steps, gate.reason);
-        hud.showToast(gate.reason || '已拒绝对方的悔棋请求', 'warn', 3);
+      const approve = basisOk ? canApproveUndo(gs, wire.steps, undoRequestCtx()) : { ok: false, reason: '' };
+      const dReq = consensus.planRequest({
+        hasState: true, gameIndexOk: true, baseLen: wire.baseLen, steps: wire.steps,
+        actions: [], pending: p, requester: wire.from, mySeat: net.modeRole, executable: true,
+        basisOk, approveOk: basisOk ? approve.ok : true, approveReason: approve.ok ? '' : (approve.reason || '')
+      });
+      if (dReq.kind === 'ignore') return;
+      if (dReq.kind === 'halt') { netHalt(dReq.reason, 'DIVERGENCE'); return; }
+      if (dReq.kind === 'cancel-both') {
+        // 双方同时请求：对称撤回，不比先后，避免出现两个基准
+        undoSend('undo-cancel', p!.baseLen, p!.steps, dReq.reason);
+        netClearUndoPending();
+        hud.showToast(dReq.toast, 'info', 3);
+        return;
+      }
+      if (dReq.kind === 'nack') {
+        undoSend('undo-nack', wire.baseLen, wire.steps, dReq.reason);
+        if (dReq.toast) hud.showToast(dReq.toast, 'warn', 3);
         return;
       }
       // C4：校验全部通过后才扇出给观众（此前在验证前扇出，伪造/被拒帧会直达观众）
@@ -2390,14 +2402,16 @@ function handleUndoWire(wire: UndoWire, text: string): void {
       return;
     }
     case 'undo-ack': {
-      if (!p) { netHalt('收到未请求的悔棋同意', 'DIVERGENCE'); return; }
-      if (p.requester !== net.modeRole || wire.from !== otherSeat(p.requester)) {
-        netHalt('悔棋同意来自错误的座位', 'DIVERGENCE'); return;
-      }
-      if (wire.baseLen !== p.baseLen) { netHalt('悔棋回退基准不一致', 'DIVERGENCE'); return; }
-      if (wire.steps !== p.steps) { netHalt('悔棋回退步数不一致', 'DIVERGENCE'); return; }
+      // A3：同意校验统一走 UndoConsensus.planAck（无挂起/非本人请求/错席/基准或步数不符 → halt）
+      const dAck = consensus.planAck({
+        pending: p, mySeat: net.modeRole, from: wire.from,
+        peer: p ? otherSeat(p.requester) : null, baseLen: wire.baseLen, steps: wire.steps,
+        actions: [], executable: true
+      });
+      if (dAck.kind === 'ignore') return;
+      if (dAck.kind === 'halt') { netHalt(dAck.reason, 'DIVERGENCE'); return; }
       netFanoutToSpectators(text);   // C4：仅已通过校验的 ack 才转发给观众
-      netCompleteUndo(p.baseLen, p.steps);
+      netCompleteUndo(p!.baseLen, p!.steps);
       return;
     }
     case 'undo-nack': {
@@ -2476,7 +2490,7 @@ function doNetNextGameXiangqi(): void { matchWireBridge.nextGameXiangqi(); }
 function resetBoardForMatch(side: string, ms: MatchSession): void {
   resetSharedStage('net-match-reset');
   const plan = planMatchBoardReset({
-    flipActive: activeBehavior()?.matchResetKind?.() === 'flip',
+    flipActive: activeBehavior().matchResetKind() === 'flip',
     side,
     gameIndex: ms.gameIndex,
     redSeatName: seatOwnerName(ms.redSeat())
@@ -2566,7 +2580,7 @@ function handleNetWireText(text: string): void {
     if (haltReason) netHalt(haltReason, 'DIVERGENCE');
     return;
   }
-  if (activeBehavior()?.rejectsXiangqiWire?.()) return;   // 当前玩法拒绝象棋帧，避免串线
+  if (activeBehavior().rejectsXiangqiWire()) return;   // 当前玩法拒绝象棋帧，避免串线
   const wire = decodeMatchWire(text);
   if (!wire) {
     const legacy = decodeMoveWire(text);   // 兼容 T-001 老走法信封
@@ -2770,7 +2784,7 @@ function netBegin(role: Role): void {
   // 房间邀请码根：host 自建；观众从邀请码继承。跨下一局稳定，离场即弃。
   net.roomId = role === 'host' ? createRoomId() : null;
   // 房主 uid：有身份用真实 uid；无身份用临时会话 uid（与 roomId 同格式），供邀请码/关系域锚点使用。
-  net.roomHostUid = role === 'host' ? (net.identity?.uid || createRoomId()) : null;
+  net.roomHostUid = role === 'host' ? (im.identity?.uid || createRoomId()) : null;
   net.roomCapacity = DEFAULT_ROOM_CAPACITY;
   net.roomScope = 'open';
   net.roomShareRole = 'guest';
@@ -2781,23 +2795,19 @@ function netBegin(role: Role): void {
   net.historyBaseline = gs.history.length;
   net.prevAiEnabled = aiEnabled;
   net.session = new SignalingSession({ role, gameIndex: net.matchSession.gameIndex, nickname,
-    uid: net.identity?.uid, roomId: net.roomId ?? undefined });
+    uid: im.identity?.uid, roomId: net.roomId ?? undefined });
   net.controller = new MatchController(gs, {
     onAcceptedMove: (m: MovePayload) => applyMove(m.from, m.to, { fromRemote: true })
   });
   // T-IM：建立 host↔guest 的 E2EE 会话（host 先发 hello）。
-  net.chatSession = new ChatSession({
-    role, identity: net.identity, nick: nickname,
-    gameIndex: net.matchSession.gameIndex, initiator: role === 'host',
-    trustedUids: net.trustedUids, store: net.chatStore
-  });
+  im.createMainSession({ role, nick: nickname, gameIndex: net.matchSession.gameIndex, initiator: role === 'host' });
   net.peer = new NetPeer(net.session, {
     onMessage: onNetWire,
     onChatMessage: onChatWire,
     onChatOpen: () => {
       // chat 通道就绪：发起方开握手；被动方静默等对方 hello。
       // 用 kick（幂等）而非 start：身份若尚未就绪，等 identityRestore 后续接，不会漏发 hello。
-      if (net.chatSession) flushChatWires(net.chatSession.kick());
+      if (im.chatSession) flushChatWires(im.chatSession.kick());
     },
     onIce: onNetIce
     // 观战端必须收 host 的 qin-spectator 主通道；否则 label 不匹配会被 NetPeer 丢帧/误判未连接。
@@ -2813,7 +2823,7 @@ function netBegin(role: Role): void {
   hud.setNetBusy(false);
   hud.openNetPanel();
   hud.resetChat();                  // T-IM：新对局重置聊天视图（记录本身保留），并隐藏停靠面板
-  if (!net.identity) hud.setImTab('id');   // 未设身份：进入联机直达「身份」页（一屏只露"创建我的身份"）
+  if (!im.identity) hud.setImTab('id');   // 未设身份：进入联机直达「身份」页（一屏只露"创建我的身份"）
   hud.setQuickRoom({ visible: false }); // 新对局：旧房间二维码/链接失效
   hud.showDock(true);               // L1：仅联机态挂载停靠面板；单机态 DOM 不可见
   refreshChatGate();
@@ -3353,18 +3363,14 @@ async function netReconnect(): Promise<void> {
     // roomId 必须带进新会话：guest/spectator 的自动帧配对（answer/join-answer）都按房间号校验。
     const fresh = new SignalingSession({
       role, gameIndex: ms.gameIndex, nickname, sessionId,
-      roomId: inheritRoomId(net.roomId), uid: net.identity?.uid
+      roomId: inheritRoomId(net.roomId), uid: im.identity?.uid
     });
     // T-IM：重连重建 E2EE 会话（双方重新握手，SAS 沿用信任表 TOFU）。
-    net.chatSession = new ChatSession({
-      role, identity: net.identity, nick: nickname,
-      gameIndex: ms.gameIndex, initiator: role === 'host',
-      trustedUids: net.trustedUids, store: net.chatStore
-    });
+    im.createMainSession({ role, nick: nickname, gameIndex: ms.gameIndex, initiator: role === 'host' });
     const peer = new NetPeer(fresh, {
       onMessage: onNetWire,
       onChatMessage: onChatWire,
-      onChatOpen: () => { if (net.chatSession) flushChatWires(net.chatSession.kick()); },
+      onChatOpen: () => { if (im.chatSession) flushChatWires(im.chatSession.kick()); },
       onIce: onNetIce
     }, role === 'spectator' ? 'qin-spectator' : 'qin-move', true);
     // 换控制器 = 换一条干净的事件总线：避免重连后 net:move 监听器叠加导致重复发包
@@ -3441,7 +3447,7 @@ async function netRoomInvite(): Promise<void> {
     roomId: net.roomId,
     host: {
       uid: net.roomHostUid || undefined,
-      uidShort: net.identity?.uidShort,
+      uidShort: im.identity?.uidShort,
       nickname: net.session?.nickname || ms.hostName
     },
     gameIndex: ms.gameIndex,
@@ -3450,7 +3456,7 @@ async function netRoomInvite(): Promise<void> {
   });
   netRefreshPhase('host-await-join', '', invite);
   hud.showToast(
-    net.identity
+    im.identity
       ? `房间邀请码已生成（建议 ${net.roomCapacity} 席，不限人数）；可群发，收到加入请求后贴回浮层`
       : `观战邀请码已生成（未设身份：观众可看棋，聊天需房主先设置身份）`,
     'info', 4.5
@@ -3480,13 +3486,9 @@ async function netAcceptJoin(): Promise<void> {
   const session = new SignalingSession({
     role: 'host', gameIndex: msg.gameIndex, roomId: net.roomId,
     nickname: net.session?.nickname || ms.hostName,
-    sessionId: msg.sessionId, uid: net.identity?.uid
+    sessionId: msg.sessionId, uid: im.identity?.uid
   });
-  const specChat = new ChatSession({
-    role: 'host', identity: net.identity, nick: net.session?.nickname || ms.hostName,
-    gameIndex: ms.gameIndex, initiator: true,
-    trustedUids: net.trustedUids, store: net.chatStore
-  });
+  const specChat = im.createSpectatorSession({ nick: net.session?.nickname || ms.hostName, gameIndex: ms.gameIndex });
   const link: NetSpectator = {
     id: msg.sessionId, session, peer: null as unknown as NetPeer, ready: false,
     uid: msg.uid ?? null, uidShort: msg.uidShort ?? null, chatSession: specChat
@@ -3531,7 +3533,7 @@ async function netAcceptJoin(): Promise<void> {
 
 function netLeave(): void {
   clearResumeRecord();                    // 主动离房清除刷新恢复凭据
-  activeBehavior()?.leaveToDefault?.();   // 离场回到默认场景
+  activeBehavior().leaveToDefault();   // 离场回到默认场景
   netClearUndoPending();
   flipRuntime?.cancelNegotiations();
   preflightRound++;  // 作废在途预检回调，避免离场后浮层又冒出来
@@ -3556,7 +3558,7 @@ function netLeave(): void {
   netReconnecting = false;
   autoReconnectAttempts = 0;
   autoReconnectExhaustedNotified = false;
-  net.chatSession = null;           // T-IM：会话密钥仅内存，离开即弃
+  im.chatSession = null;           // T-IM：会话密钥仅内存，离开即弃
   hud.resetChat();
   hud.setChatEnabled(false, '请先进入联机对局并设置身份');
   hud.setQuickSayVisible(false, false, '');
@@ -4237,8 +4239,8 @@ function startLoop(): void {
       chatHandshakeAt = now;
       if (shouldDriveChatHandshake(now, handshakeLastAt, {
         modeRole: net.modeRole,
-        identity: net.identity,
-        chatSessionNotReady: !!(net.chatSession && !net.chatSession.isReady),
+        identity: im.identity,
+        chatSessionNotReady: !!(im.chatSession && !im.chatSession.isReady),
         anySpectatorChatNotReady: net.spectators.some(s => s.chatSession && !s.chatSession.isReady)
       })) driveChatHandshake();
     }
@@ -4257,19 +4259,26 @@ function startLoop(): void {
     idleFrame++;
     // 阶段 3 / T-50（D1=A）：逐棋子动画唯一真源在 animatePieceFrame。
     // 迷阵态由 flipRuntime.tick() 共用同一入口驱动 4×8 明棋；象棋态在此走 9×10 网格。
-    if (!activeBehavior()?.drivesOwnIdleFrame?.()) {
+    if (!activeBehavior().drivesOwnIdleFrame()) {
+      // P5：复用同一帧上下文对象（只改 file/rank/index 与共享时间片），消除每帧 ~90 次对象/闭包分配
+      if (!_pieceFrameCtx) {
+        _pieceFrameCtx = buildPieceFrameContext({
+          file: 0, rank: 0, index: 0, selMesh: null, turnSide: undefined, board: null,
+          tIdle: 0, idleFrame: 0, charDt: 0, effectiveDt: 0, farView: false, routHold: false, routOwned: null,
+          deps: pieceFrameDeps
+        });
+      }
+      const fc = _pieceFrameCtx;
+      fc.selMesh = selMesh; fc.turnSide = gs.sideToMove; fc.board = gs.board;
+      fc.tIdle = tIdle; fc.idleFrame = idleFrame; fc.charDt = charDt; fc.effectiveDt = effectiveDt;
+      fc.farView = sceneSys ? !!sceneSys.farView : false;
+      fc.routHold = routHold; fc.routOwned = routHold ? _routOwnedPiece : null; fc.deps = pieceFrameDeps;
       for (let f = 0; f < FILES; f++) {
         if (!pieceMeshes[f]) continue;
         for (let r = 0; r < RANKS; r++) {
           const pm = pieceMeshes[f]![r];
-          animatePieceFrame(pm, buildPieceFrameContext({
-            file: f, rank: r, index: f * RANKS + r,
-            selMesh, turnSide: gs.sideToMove, board: gs.board,
-            tIdle, idleFrame, charDt, effectiveDt,
-            farView: sceneSys ? !!sceneSys.farView : false,
-            routHold, routOwned: routHold ? (p: any) => routSequence!.isOwned(p) : null,
-            deps: pieceFrameDeps
-          }));
+          fc.file = f; fc.rank = r; fc.index = f * RANKS + r;
+          animatePieceFrame(pm, fc);
         }
       }
     }
@@ -4294,11 +4303,15 @@ function startLoop(): void {
     } else {
       idleSoundTimer = 0;
     }
-    pumpAI(dt, {
-      tIdle, idleFrame, charDt, effectiveDt,
-      farView: sceneSys ? !!sceneSys.farView : false,
-      routHold, routOwned: routHold ? (pm: any) => routSequence!.isOwned(pm) : null
-    });                       // 回合泵：rawDt（不冻回合泵）；迷阵态同帧时间片由此透传
+    // P5：回合泵时间片对象复用（同上，零每帧分配 + 稳定 routOwned 引用）
+    if (!_aiPumpTiming) {
+      _aiPumpTiming = { tIdle: 0, idleFrame: 0, charDt: 0, effectiveDt: 0, farView: false, routHold: false, routOwned: null };
+    }
+    _aiPumpTiming.tIdle = tIdle; _aiPumpTiming.idleFrame = idleFrame;
+    _aiPumpTiming.charDt = charDt; _aiPumpTiming.effectiveDt = effectiveDt;
+    _aiPumpTiming.farView = sceneSys ? !!sceneSys.farView : false;
+    _aiPumpTiming.routHold = routHold; _aiPumpTiming.routOwned = routHold ? _routOwnedPiece : null;
+    pumpAI(dt, _aiPumpTiming);                       // 回合泵：rawDt（不冻回合泵）；迷阵态同帧时间片由此透传
     pumpNetQueueFrame();              // T-006 兜底：无 done() 也能按帧消费对端来步队列
     // 协商看门狗：链路一旦不在线，立即撤销所有挂起的悔棋 / 玩法切换协商，不依赖断线事件必达
     if (netMode() && (net.undoPending || flipRuntime?.hasPendingNegotiation() || flipRuntime?.hasVisibleNegotiateUI())) {

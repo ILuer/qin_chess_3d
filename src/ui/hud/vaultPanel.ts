@@ -80,7 +80,7 @@ export function createVaultPanel(deps: VaultPanelDeps): VaultPanel {
         if (dom.imVaultPinRow) (dom.imVaultPinRow as HTMLElement).hidden = !(needUnlock || canRemember);
         if (dom.imVaultPin) {
           (dom.imVaultPin as HTMLElement).hidden = !!(needUnlock && v?.kdf === 'prf'); // 生物识别解锁无需 PIN 输入
-          (dom.imVaultPin as HTMLInputElement).placeholder = needUnlock ? '输入本机 PIN（6 位以上）' : '设置 PIN（6 位以上，可选）';
+          (dom.imVaultPin as HTMLInputElement).placeholder = needUnlock ? '输入本机 PIN（8 位以上，非纯数字）' : '设置 PIN（8 位以上且非纯数字，可选）';
         }
         if (dom.imVaultUnlock) {
           (dom.imVaultUnlock as HTMLElement).hidden = !needUnlock;

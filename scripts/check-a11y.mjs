@@ -488,7 +488,7 @@ function assertControlSyncPartition(src) {
   }
   for (const setter of mode) assert.ok(modeBody.includes(`controls.${setter}(`), `syncModeControls 负责 ${setter}`);
   assert.ok(!/flipRuntime/.test(sharedBody), 'syncSharedControls 不得含玩法分流或玩法早退');
-  assert.ok(modeBody.includes('activeBehavior()?.syncControls?.()'), 'syncModeControls 须经行为注册表分流（零玩法 if）');
+  assert.ok(modeBody.includes('activeBehavior().syncControls()'), 'syncModeControls 须经行为注册表分流（A6 默认实现+玩法覆盖，零玩法 if）');
   assert.ok(!/flipRuntime\?\.active/.test(modeBody), 'syncModeControls 不得含玩法布尔早退');
   assert.ok(entryBody.indexOf('syncSharedControls()') >= 0 && entryBody.indexOf('syncSharedControls()') < entryBody.indexOf('syncModeControls()'),
     'syncControls 必须先无条件调用 syncSharedControls 再调 syncModeControls');
@@ -609,6 +609,7 @@ ok('玩法 HUD 槽位接线锚点：HUD 无条件调用 applyHudSlots 且未来�
 // —— 主程玩法行为注册表（彻底消除 main.ts 写死链式 if） ——
 const { ModeBehaviorRegistry } = await import('../src/core/modeBehavior.ts');
 const { createFlipModeBehavior } = await import('../src/core/flip/modeBehaviorAdapter.ts');
+const awaitSupportedModes = await import('../src/core/defaultMode.ts');
 function assertModeBehaviorContract(registry = new ModeBehaviorRegistry()) {
   const calls = [];
   const rt = {
@@ -637,6 +638,21 @@ function assertModeBehaviorContract(registry = new ModeBehaviorRegistry()) {
   assert.equal(registry.active('action-trial').drivesOwnAI(), true, '第 3 玩法无需改主程');
   assert.equal(registry.active('action-trial').tick(0.016), true);
   assert.equal(registry.active('unknown').matchResetKind(), 'xiangqi', '未知玩法回退默认');
+  // A6：默认实现 + 玩法覆盖 —— xiangqi 只声明两项，其余端口必须由默认实现补齐且可无条件调用
+  const xq = registry.active('xiangqi');
+  assert.equal(xq.tick(0.016), false, 'A6 未声明 tick ⇒ 默认实现返回 false（交主程默认回合泵）');
+  assert.equal(xq.undo(), false, 'A6 未声明 undo ⇒ 默认实现返回 false');
+  assert.equal(xq.drivesOwnAI(), false, 'A6 未声明 drivesOwnAI ⇒ 默认实现 false');
+  assert.equal(xq.rejectsXiangqiWire(), false, 'A6 未声明 rejectsXiangqiWire ⇒ 默认实现 false');
+  assert.equal(xq.syncControls(), false, 'A6 未声明 syncControls ⇒ 默认实现 false');
+  assert.equal(xq.drivesOwnIdleFrame(), false);
+  assert.equal(xq.consumesUndoWire(), false);
+  assert.equal(typeof xq.leaveToDefault, 'function', 'A6 leaveToDefault 必有默认实现（可无条件调用）');
+  assert.equal(registry.active('no-such-mode') !== null, true, 'A6 未知玩法也返回完整默认行为（非 null，主程无需 ?.）');
+  // A5：注册表导出支持玩法枚举（注册新玩法即进入 SUPPORTED_MODES，非闭集）
+  const { SUPPORTED_MODES } = awaitSupportedModes;
+  assert.ok(SUPPORTED_MODES.includes('xiangqi') && SUPPORTED_MODES.includes('flip'), '内建玩法在列');
+  assert.ok(SUPPORTED_MODES.includes('action-trial'), 'A5：合成第 3 玩法注册后必须出现在 SUPPORTED_MODES');
 }
 ok('主程解耦：ModeBehaviorRegistry 行为表分派 + 合成第 3 玩法零改主程', () => assertModeBehaviorContract());
 
@@ -644,8 +660,9 @@ ok('主程解耦硬门禁：main.ts 代码零 flipRuntime?.active 链式 if（�
   const code = read('src/main.ts').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
   assert.equal(/flipRuntime\?\.active|flipRuntime\.active/.test(code), false,
     'main.ts 不得残留玩法布尔链式 if');
-  assert.ok(code.includes('activeBehavior()?.tick?.(dt, frameTiming)'), '帧驱动须走行为表');
-  assert.ok(code.includes('activeBehavior()?.syncControls?.()'), '控件分流须走行为表');
+  assert.ok(code.includes('activeBehavior().tick(dt, frameTiming)'), '帧驱动须走行为表（A6 无条件调用解析行为）');
+  assert.ok(code.includes('activeBehavior().syncControls()'), '控件分流须走行为表（A6 无条件调用解析行为）');
+  assert.equal(/activeBehavior\(\)\?\./.test(code), false, 'A6：main.ts 不得再出现 activeBehavior()?. 的早退式调用（默认实现由注册表补齐）');
   assert.ok(code.includes("modeBehaviorRegistry.register(createFlipModeBehavior"), '玩法行为须在唯一装配点注册');
 });
 

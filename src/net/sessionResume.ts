@@ -12,6 +12,7 @@
  * 安全边界：只存房间临时会话坐标（rid/sec/sig/g/role/mode/nick），绝不含身份私钥/助记词。
  */
 import { normalizeRoomLink, type RoomLink, type RoomLinkRole } from './roomLink.ts';
+import type { GameModeId } from '../core/defaultMode.ts';
 
 export const RESUME_STORAGE_KEY = 'qin-chess-session-resume-v1';
 export const RESUME_MAX_AGE_MS = 30 * 60 * 1000;   // 30 分钟未活动即过期，避免陈旧房间误恢复
@@ -23,7 +24,7 @@ export interface ResumeRecord {
   g: number;
   role: RoomLinkRole;            // 本机实际角色（host 刷新后仍为 host）
   sig?: string;
-  mode?: 'xiangqi' | 'flip';
+  mode?: GameModeId;
   nick?: string;
   savedAt: number;
 }
@@ -53,7 +54,7 @@ export function normalizeResumeRecord(raw: unknown): ResumeRecord | null {
   return {
     v: 1, rid: r.rid, sec: r.sec, g: r.g as number, role: r.role, savedAt: r.savedAt,
     ...(r.sig !== undefined ? { sig: r.sig as string } : {}),
-    ...(r.mode !== undefined ? { mode: r.mode as 'xiangqi' | 'flip' } : {}),
+    ...(r.mode !== undefined ? { mode: r.mode as GameModeId } : {}),
     ...(r.nick !== undefined ? { nick: r.nick as string } : {})
   };
 }
@@ -85,7 +86,7 @@ export function planResumeEntry(
 /** 构造持久化记录（仅由入房成功后调用） */
 export function createResumeRecord(input: {
   rid: string; sec: string; g: number; role: RoomLinkRole;
-  sig?: string | null; mode?: 'xiangqi' | 'flip'; nick?: string; now: number;
+  sig?: string | null; mode?: GameModeId; nick?: string; now: number;
 }): ResumeRecord {
   return {
     v: 1, rid: input.rid, sec: input.sec, g: input.g, role: input.role, savedAt: input.now,

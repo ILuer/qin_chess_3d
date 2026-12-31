@@ -10,7 +10,7 @@
 import { assertPublicView, type FlipPublicView } from '../core/flip/publicView.ts';
 import { FLIP_FILES, FLIP_RANKS, type FlipCoord } from '../core/flip/constants.ts';
 
-import type { GameModeId } from '../core/defaultMode.ts';
+import { SUPPORTED_MODES, type GameModeId } from '../core/defaultMode.ts';
 
 export type FlipWire =
   | { t: 'mode-propose'; mode: GameModeId; from: string }
@@ -58,7 +58,8 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 }
 
 function isMode(v: unknown): v is GameModeId {
-  return v === 'xiangqi' || v === 'flip';
+  // A5：玩法白名单由注册表导出的 SUPPORTED_MODES 判定（新玩法注册即受支持，不再硬编码两个字面量）
+  return typeof v === 'string' && SUPPORTED_MODES.includes(v);
 }
 
 function isSeat(v: unknown): v is string {

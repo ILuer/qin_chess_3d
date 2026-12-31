@@ -14,6 +14,7 @@
  */
 
 import { bytesToBase64Url, base64UrlToBytes, hexToBytes, concatBytes } from './bin.ts';
+import type { GameModeId } from '../core/defaultMode.ts';
 
 export const ROOM_LINK_VERSION = 1;
 /** fragment 参数名，避免与其它 hash 路由冲突。 */
@@ -49,7 +50,7 @@ export interface RoomLink {
   /** 可选信令地址（wss://...）；缺省表示走离线手动换码。 */
   sig?: string;
   /** 房间级玩法契约（迷阵新增）；缺省/老链接一律按 'xiangqi' 兼容。 */
-  mode?: 'xiangqi' | 'flip';
+  mode?: GameModeId;
 }
 
 type RandomSource = (len: number) => Uint8Array;
@@ -91,7 +92,7 @@ export function normalizeRoomLink(raw: unknown): RoomLink | null {
   const nick = typeof r.nick === 'string' ? r.nick.slice(0, 24) : undefined;
   let sig: string | undefined;
   if (typeof r.sig === 'string' && /^wss:\/\/[^\s]+$/i.test(r.sig)) sig = r.sig.slice(0, 512);
-  let mode: 'xiangqi' | 'flip' | undefined;
+  let mode: GameModeId | undefined;
   if (r.mode === 'flip') mode = 'flip';
   return {
     v: ROOM_LINK_VERSION, rid: r.rid, sec: r.sec, g: r.g as number, role: r.role,
@@ -138,7 +139,7 @@ export function roomIdFromLink(url: string): string | null {
 
 const SIG_CODES_ORDER = Object.keys(SIGNAL_CODES); // ['e','c','h']
 const ROLE_CODES: RoomLinkRole[] = ['host', 'guest', 'spectator'];
-const MODE_CODES: Array<'xiangqi' | 'flip'> = ['xiangqi', 'flip'];
+const MODE_CODES: GameModeId[] = ['xiangqi', 'flip'];
 
 /**
  * 编码为扫码紧凑码。nick 与自定义 sig 不进二维码（昵称展示用可省，自定义地址走完整链接）。

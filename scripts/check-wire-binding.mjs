@@ -18,7 +18,9 @@ import { planMatchWireRoute } from '../src/net/matchWireRouter.ts';
 import { MatchSession, decodeMatchWire, encodeMatchWire } from '../src/net/match.ts';
 import { GameState } from '../src/core/gameState.ts';
 import { planChainTipLock, planChainTipVerifier } from '../src/core/flip/wiringPolicy.ts';
-import { planFlipUndoRequest, planFlipUndoAck } from '../src/core/flip/undo.ts';
+import { planFlipUndoRequest, planFlipUndoAck, flipUndoConsensus } from '../src/core/flip/undo.ts';
+import { undoConsensusFor } from '../src/core/undoConsensus.ts';
+import { xiangqiUndoConsensus } from '../src/core/xiangqiUndoConsensus.ts';
 import { createFlipChain, chainTipHex, hexToBytes } from '../src/net/flipChain.ts';
 
 let pos = 0, neg = 0;
@@ -268,9 +270,10 @@ ok('flipRuntime：锁尖/悔棋预检/人工确认/ack 绑定全部接线', () =
   const rt = loadFile('src/flipRuntime.ts');
   assert.match(rt, /planChainTipLock\(\{/, 'chain-tip 必须走锁尖策略');
   assert.match(rt, /if \(tipPlan\.action === 'halt'\) \{ this\.signalHalt\(tipPlan\.reason\); return; \}/, '换尖必须 signalHalt');
-  assert.match(rt, /planFlipUndoRequest\(\{/, 'flip-undo-req 必须走预检策略');
+  assert.match(rt, /undoConsensusFor\('flip'\)/, 'A3：flip-undo-req/ack 必须查 UndoConsensus 策略表');
+  assert.match(rt, /consensus\.planRequest\(\{/, 'A3：flip-undo-req 走统一 UndoConsensus.planRequest');
   assert.match(rt, /this\.hooks\.getHud\(\)\?\.showUndoRequest\?\.\(\{/, 'flip-undo-req 必须弹人工确认浮层');
-  assert.match(rt, /planFlipUndoAck\(\{/, 'flip-undo-ack 必须校验 pending');
+  assert.match(rt, /consensus\.planAck\(\{/, 'A3：flip-undo-ack 走统一 UndoConsensus.planAck（校验 pending）');
   assert.match(rt, /if \(!peer \|\| !this\.tips\[peer\] \|\| !this\.verifiers\[peer\] \|\| this\.peerTipGameIndex !== gi\) \{/, '未收到对端链尖不得发 flip-intent');
   assert.match(rt, /if \(!canFlipDarkCell\(this\.state\.board\.get\(w\.cell\.file, w\.cell\.rank\)\)\)/, 'flip-intent 必须校验目标为暗棋');
   assert.match(rt, /if \(!this\.commitFlip\(cell, piece\)\) \{\s*this\.signalHalt\(/, '验证器推进后落子失败必须停局');
@@ -305,13 +308,78 @@ ok('C4：悔棋帧先校验后扇出 + 观众 undo-ack 必须绑定已见证 und
   assert.match(spect, /sp\.baseLen !== wire\.baseLen \|\| sp\.steps !== wire\.steps/, 'C4：观众 undo-ack 须比对基准/步数');
   assert.match(spect, /case 'undo-req':[\s\S]{0,160}net\.spectatorUndo = \{/, 'C4：观众须记录合法 undo-req 作为 ack 前置');
   const reqCase = rest.slice(rest.indexOf("case 'undo-req':"), rest.indexOf("case 'undo-ack':"));
-  const gateAt = reqCase.indexOf('const gate = canApproveUndo');
+  const gateAt = reqCase.indexOf('canApproveUndo(gs, wire.steps, undoRequestCtx())');
+  const planAt = reqCase.indexOf('consensus.planRequest({');
   const fanAt = reqCase.indexOf('netFanoutToSpectators(text)');
-  assert.ok(gateAt > 0 && fanAt > gateAt, 'C4：undo-req 须在 canApproveUndo 通过后才扇出');
+  assert.ok(gateAt > 0 && planAt > gateAt && fanAt > planAt, 'C4/A3：undo-req 须在 canApproveUndo + planRequest 通过（present 分支）后才扇出');
   const ackCase = rest.slice(rest.indexOf("case 'undo-ack':"), rest.indexOf("case 'undo-nack':"));
-  const ackCheck = ackCase.indexOf('wire.steps !== p.steps');
+  const ackPlan = ackCase.indexOf('consensus.planAck({');
   const ackFan = ackCase.indexOf('netFanoutToSpectators(text)');
-  assert.ok(ackCheck > 0 && ackFan > ackCheck, 'C4：undo-ack 须在全部校验通过后才扇出');
+  assert.ok(ackPlan > 0 && ackFan > ackPlan, 'C4/A3：undo-ack 须在 planAck 判定通过后才扇出');
+});
+
+
+console.log('[wire-binding] A3 悔棋共识策略表（UndoConsensus）：象棋/陷棋同一接口 + 查表');
+
+/** 同一断言函数：正样本跑真象棋策略，负样本注入坏策略必须被拒。 */
+function assertXiangqiUndoConsensus(c = xiangqiUndoConsensus) {
+  const base = {
+    hasState: true, gameIndexOk: true, baseLen: 10, steps: 2, actions: [],
+    pending: null, requester: 'guest', mySeat: 'host', executable: true, basisOk: true, approveOk: true
+  };
+  assert.equal(c.planRequest({ ...base, hasState: false }).kind, 'ignore', '无对局忽略');
+  assert.equal(c.planRequest({ ...base, gameIndexOk: false }).kind, 'ignore', '局号不符忽略');
+  assert.equal(c.planRequest({ ...base, requester: 'host' }).kind, 'halt', '收到自己的请求必须停局');
+  assert.equal(c.planRequest({ ...base, pending: { requester: 'guest', baseLen: 10, steps: 2 } }).kind, 'ignore', '重发幂等');
+  const both = c.planRequest({ ...base, pending: { requester: 'host', baseLen: 10, steps: 1 } });
+  assert.equal(both.kind, 'cancel-both', '双方同时请求对称撤回');
+  assert.equal(c.planRequest({ ...base, pending: { requester: 'other', baseLen: 9, steps: 1 } }).kind, 'nack', '第三方挂起必须 nack');
+  const basis = c.planRequest({ ...base, basisOk: false });
+  assert.equal(basis.kind, 'nack'); assert.match(basis.toast || '', /时机与当前棋局不符/);
+  const appr = c.planRequest({ ...base, approveOk: false, approveReason: '对方无权悔棋' });
+  assert.equal(appr.kind, 'nack'); assert.equal(appr.reason, '对方无权悔棋');
+  const pres = c.planRequest(base);
+  assert.equal(pres.kind, 'present'); assert.equal(pres.steps, 2);
+  const pMine = { requester: 'host', baseLen: 10, steps: 2 };
+  const ack = { pending: pMine, mySeat: 'host', from: 'guest', peer: 'guest', baseLen: 10, steps: 2, actions: [], executable: true };
+  assert.equal(c.planAck(ack).kind, 'apply');
+  assert.equal(c.planAck({ ...ack, pending: null }).kind, 'halt', '未请求的同意必须停局');
+  assert.equal(c.planAck({ ...ack, from: 'host' }).kind, 'halt', '错席同意必须停局');
+  assert.equal(c.planAck({ ...ack, baseLen: 9 }).kind, 'halt', '基准不一致停局');
+  assert.equal(c.planAck({ ...ack, steps: 1 }).kind, 'halt', '步数不一致停局');
+}
+
+ok('A3 策略表：xiangqi/flip 均注册且实现 planRequest/planAck，未注册玩法回退默认', () => {
+  const a = undoConsensusFor('xiangqi'), b = undoConsensusFor('flip');
+  assert.ok(a && a.modeId === 'xiangqi', '象棋策略已注册');
+  assert.ok(b && b.modeId === 'flip', '陷棋策略已注册');
+  assert.equal(typeof a.planRequest, 'function'); assert.equal(typeof a.planAck, 'function');
+  assert.equal(typeof b.planRequest, 'function'); assert.equal(typeof b.planAck, 'function');
+  assert.notEqual(a, b, '两玩法是不同策略实例');
+  assert.equal(undoConsensusFor('no-such-mode'), a, '未注册玩法回退默认玩法策略');
+});
+ok('A3 象棋策略（xiangqiUndoConsensus）：请求预检 9 种决策与同意 5 种决策逐项正确', () => assertXiangqiUndoConsensus());
+ok('A3 陷棋策略（flipUndoConsensus）与既有 planFlipUndoRequest/planFlipUndoAck 逐项等价', () => {
+  const acts = ACTIONS_OK;
+  const reqIn = { hasState: true, gameIndexOk: true, baseLen: 5, steps: 2, actions: acts,
+    pending: null, requester: 'guest', mySeat: 'host', executable: true };
+  const direct = planFlipUndoRequest({ hasState: true, gameIndexOk: true, baseLen: 5, steps: 2, actions: acts, pending: null, requester: 'guest', executable: true });
+  assert.deepEqual(flipUndoConsensus.planRequest(reqIn), direct, '请求决策等价');
+  assert.equal(flipUndoConsensus.planRequest({ ...reqIn, executable: false }).kind, 'nack', '不可执行仍 nack');
+  const ackIn = { pending: PENDING_MINE, mySeat: 'host', from: 'guest', peer: 'guest', baseLen: 5, steps: 2, actions: acts, executable: true };
+  const directAck = planFlipUndoAck({ pending: PENDING_MINE, mySeat: 'host', from: 'guest', peer: 'guest', baseLen: 5, steps: 2, actions: acts, executable: true });
+  assert.deepEqual(flipUndoConsensus.planAck(ackIn), directAck, '同意决策等价');
+  assert.equal(flipUndoConsensus.planAck({ ...ackIn, pending: null }).kind, 'ignore', '未请求的同意被忽略（陷棋口径）');
+  // 查表取到的就是同一策略
+  assert.equal(undoConsensusFor('flip'), flipUndoConsensus);
+});
+okNeg('neg: 象棋策略忽略基准校验（basisOk=false 仍 present）必须被拒', () => {
+  const leaky = { ...xiangqiUndoConsensus, planRequest: (i) => xiangqiUndoConsensus.planRequest({ ...i, basisOk: true }) };
+  assert.throws(() => assertXiangqiUndoConsensus(leaky), /时机与当前棋局不符|present/);
+});
+okNeg('neg: 象棋策略对未请求同意不 halt 必须被拒', () => {
+  const leaky = { ...xiangqiUndoConsensus, planAck: (i) => xiangqiUndoConsensus.planAck({ ...i, pending: i.pending ?? { requester: 'host', baseLen: 10, steps: 2 }, from: 'guest', peer: 'guest', baseLen: 10, steps: 2 }) };
+  assert.throws(() => assertXiangqiUndoConsensus(leaky), /未请求的同意必须停局/);
 });
 
 console.log(`[wire-binding] PASS pos=${pos} neg=${neg}`);

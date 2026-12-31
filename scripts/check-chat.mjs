@@ -262,10 +262,18 @@ function t28Harness(over = {}) {
   const net = {
     modeRole: 'host',
     peer: { isOpen: true, sendChat: (w) => rec.mainWires.push(w) },
-    ready: true, halted: false, identity: { uid: 'host' },
+    ready: true, halted: false,
     matchSession: { gameIndex: 3 }, gameRecorded: true,
-    spectators: [sp, otherSp], chatSession: mainSession,
+    spectators: [sp, otherSp],
     ...(over.net || {})
+  };
+  // A6：identity/chatSession 归 ImRuntime 所有；chatBridge 只经 getIm() 视图读取
+  const im = {
+    identity: { uid: 'host' },
+    chatSession: mainSession,
+    canSpeak: () => (over.gameOver !== undefined ? over.gameOver : true),
+    sendWires: (wires) => { for (const w of wires) rec.mainWires.push(w); return { sent: wires.length, failed: 0 }; },
+    ...(over.im || {})
   };
   const hud = {
     appendChatNotice: (t) => rec.notices.push(t),
@@ -277,12 +285,13 @@ function t28Harness(over = {}) {
   };
   const deps = {
     getNet: () => net,
+    getIm: () => im,
     getGameOver: () => (over.gameOver !== undefined ? over.gameOver : true),
     getHud: () => (over.hud || hud),
     refreshChatGate: over.refreshChatGate || (() => { rec.refreshes++; }),
     persistTrustedUids: over.persistTrustedUids || (() => { rec.persists++; })
   };
-  return { rec, net, hud, deps, sp, otherSp, mainSession, spSession, bridge: createChatBridge(deps) };
+  return { rec, net, im, hud, deps, sp, otherSp, mainSession, spSession, bridge: createChatBridge(deps) };
 }
 
 function t28Reset(rec) {
@@ -298,7 +307,7 @@ function t28Reset(rec) {
  *       relaySpectatorMessage 的 D-IM3 禁言兜底、lineFor 语音文案、onWire 派发并 flush wires。
  */
 function assertBridgeContract(h, expectInterGame = true) {
-  const { rec, deps, net, sp } = h;
+  const { rec, deps, net, im, sp } = h;
   const wrap = (patch) => createChatBridge({ ...deps, ...patch });
   const bridge = createChatBridge(deps);
   const host = wrap({ getNet: () => ({ ...net, modeRole: 'host' }) });
@@ -308,11 +317,11 @@ function assertBridgeContract(h, expectInterGame = true) {
   // ① gateCtx().inInterGame：仅「有 matchSession + 已终局 + 已记账」同时成立才开
   assert.equal(bridge.gateCtx().inInterGame, expectInterGame, 'gateCtx 终局+记账条件');
   assert.equal(wrap({ getNet: () => ({ ...net, matchSession: null }) }).gateCtx().inInterGame, false, '无 matchSession 不可开');
-  assert.equal(wrap({ getNet: () => ({ ...net, gameRecorded: false }) }).gateCtx().inInterGame, false, '未记账不可开');
-  assert.equal(wrap({ getGameOver: () => false }).gateCtx().inInterGame, false, '未终局不可开');
+  assert.equal(wrap({ getIm: () => ({ ...im, canSpeak: () => false }) }).gateCtx().inInterGame, false, 'canSpeak=false 不可开');
+  assert.equal(wrap({ getIm: () => ({ ...im, canSpeak: () => false }) }).gateCtx().inInterGame, false, '未终局不可开');
   assert.equal(
-    wrap({ getNet: () => ({ ...net, matchSession: {}, gameRecorded: true }), getGameOver: () => true })
-      .gateCtx().inInterGame, true, '三项齐备必须开'
+    wrap({ getNet: () => ({ ...net, matchSession: {} }), getIm: () => ({ ...im, canSpeak: () => true }) })
+      .gateCtx().inInterGame, true, '有会话且 canSpeak 通过必须开'
   );
 
   // ② fanoutToSpectators：host 且非语音才中转；relay 载荷不携带 voiceMs
@@ -328,7 +337,7 @@ function assertBridgeContract(h, expectInterGame = true) {
   t28Reset(rec);
 
   // ③ relaySpectatorMessage：D-IM3 上行扇出兜底（对局中禁言）
-  wrap({ getGameOver: () => false }).relaySpectatorMessage(t28Msg(), sp);
+  wrap({ getIm: () => ({ ...im, canSpeak: () => false }) }).relaySpectatorMessage(t28Msg(), sp);
   assert.equal(rec.messages.length + rec.mainWires.length + rec.otherSpWires.length, 0, '对局中观众禁言兜底');
   host.relaySpectatorMessage(t28Msg({ nick: '观众甲', text: '局间话' }), sp);
   if (expectInterGame) {
@@ -382,8 +391,10 @@ ok('T-28 正样本 4 · getter 跟随可变局部（无构造快照）：换 hud
   let liveHud = h.hud;
   let liveOver = true;
   let liveNet = h.net;
+  let liveIm = h.im;
   const deps = {
     getNet: () => liveNet,
+    getIm: () => ({ ...liveIm, canSpeak: () => liveOver }),
     getGameOver: () => liveOver,
     getHud: () => liveHud,
     refreshChatGate: () => { h.rec.refreshes++; },
@@ -393,7 +404,7 @@ ok('T-28 正样本 4 · getter 跟随可变局部（无构造快照）：换 hud
   liveHud = { ...h.hud, appendChatNotice: (t) => h.rec.notices.push('LIVE:' + t) };
   liveOver = false;
   liveNet = { ...h.net, modeRole: 'guest', gameRecorded: false };
-  assert.equal(bridge.chatGateCtx().inInterGame, false, '跟随新 gameOver/gameRecorded');
+  assert.equal(bridge.chatGateCtx().inInterGame, false, '跟随新 canSpeak（游戏侧注入）');
   t28Reset(h.rec);
   bridge.handleChatEvents({ wires: [], messages: [], events: [{ kind: 'notice', text: '切换后' }] });
   assert.deepEqual(h.rec.notices, ['LIVE:切换后'], '跟随新 hud，不写构造时快照');
@@ -444,9 +455,9 @@ ok('T-28 注入式负样本 1 · 坏 getGameOver（恒 true）被 gateCtx 判据
   assert.throws(() => assertBridgeContract(t28Harness({ gameOver: false })), /gateCtx 终局\+记账条件/);
 });
 
-ok('T-28 注入式负样本 2 · 坏 getNet 策略（未记账却已终局）被 gateCtx 判据拒绝', () => {
+ok('T-28 注入式负样本 2 · 坏 canSpeak 策略（游戏侧恒 false）被 gateCtx 判据拒绝', () => {
   assert.throws(
-    () => assertBridgeContract(t28Harness({ net: { gameRecorded: false } })),
+    () => assertBridgeContract(t28Harness({ im: { canSpeak: () => false } })),
     /gateCtx 终局\+记账条件/
   );
 });

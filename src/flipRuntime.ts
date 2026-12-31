@@ -44,7 +44,8 @@ import { computePreMoveHash, matchesPreMoveHash } from './core/flip/moveHash.ts'
 import { canFlipDarkCell, explainIllegalFlip, generateFlipMoves, type FlipMove } from './core/flip/rules.ts';
 import { isSpectatorReadOnly } from './core/flip/spectatorPolicy.ts';
 import { FlipState, type FlipAction } from './core/flip/state.ts';
-import { checkUndoFloor, maxUndoSteps, planFlipUndoRequest, planFlipUndoAck } from './core/flip/undo.ts';
+import { checkUndoFloor, maxUndoSteps } from './core/flip/undo.ts';
+import { undoConsensusFor } from './core/undoConsensus.ts';
 import { DEFAULT_MODE_ID, normalizeMode, type GameModeId } from './core/defaultMode.ts';
 // 阶段 2d / T-47：联机玩法协商浮层 DOM 归位 ui 层
 import { createConsentDialog, type ConsentDialog } from './ui/consentDialog.ts';
@@ -1351,7 +1352,10 @@ export class FlipRuntime implements GameModeRuntime {
         const mySeat = this.mySeatOf();
         if (!mySeat) return;
         const actions = this.state?.actions ?? [];
-        const decision = planFlipUndoRequest({
+        // A3：悔棋共识统一走 UndoConsensus 查表（陷棋策略注册在 core/flip/undo.ts，与象棋同一接口）
+        const consensus = undoConsensusFor('flip');
+        if (!consensus) return;
+        const decision = consensus.planRequest({
           hasState: !!this.state,
           gameIndexOk: w.gameIndex === gi,
           baseLen: w.baseLen,
@@ -1359,6 +1363,7 @@ export class FlipRuntime implements GameModeRuntime {
           actions,
           pending: this.flipUndoPending,
           requester: w.from,
+          mySeat,
           executable: this.canUndoNow().ok
         });
         if (decision.kind === 'ignore') return;
@@ -1382,7 +1387,9 @@ export class FlipRuntime implements GameModeRuntime {
         const mySeat = this.mySeatOf();
         if (!mySeat) return;
         const actions = this.state?.actions ?? [];
-        const decision = planFlipUndoAck({
+        const consensus = undoConsensusFor('flip');
+        if (!consensus) return;
+        const decision = consensus.planAck({
           pending: this.flipUndoPending,
           mySeat,
           from: w.from,

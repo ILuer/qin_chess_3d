@@ -6,6 +6,7 @@
  */
 import assert from 'node:assert/strict';
 import { ChatSession } from '../src/im/chatSession.ts';
+import { establishSession, acceptSession, sasBindingDigest } from '../src/im/chatCrypto.ts';
 import { deriveIdentity } from '../src/im/identity.ts';
 import { ChatStore, decodeChatWire, encodeChatWire, CHAT_MAX_CT_LEN } from '../src/net/chat.ts';
 import { createInboundRateLimiter, createBurstGuard } from '../src/shared/rateLimit.ts';
@@ -516,6 +517,31 @@ ok('C9: createBurstGuard 固定窗口突发闸（1s 窗口内超限即拒，跨�
   assert.equal(g.allow(300), false, '窗口内第 4 帧必须拒绝');
   assert.equal(g.allow(1000), true, '进入下一窗口重置计数');
   assert.equal(g.allow(NaN), false, '非法时间必须拒绝');
+});
+
+
+// ── C7：SAS 绑定双方身份公钥（防 MITM 换钥） ───────────────────────────────
+ok('C7: sasBindingDigest 顺序无关、随 uid/signPk 变化；绑定后 SAS 随之变化', () => {
+  const a = sasBindingDigest([{ uid: idHost.uid, signPk: idHost.signPk }, { uid: idGuest.uid, signPk: idGuest.signPk }]);
+  const b = sasBindingDigest([{ uid: idGuest.uid, signPk: idGuest.signPk }, { uid: idHost.uid, signPk: idHost.signPk }]);
+  assert.deepEqual(Array.from(a), Array.from(b), '与身份输入顺序无关（两侧独立排序一致）');
+  const c = sasBindingDigest([{ uid: idHost.uid, signPk: idHost.signPk }, { uid: idSpec.uid, signPk: idSpec.signPk }]);
+  assert.notDeepEqual(Array.from(a), Array.from(c), '换对端身份摘要必须变化');
+  // 同一 KEM 密文：带绑定 vs 不带绑定 vs 换绑定，SAS 必须不同
+  const est = establishSession(idGuest.kemPk);
+  const s0 = acceptSession(est.kemCt, idGuest.kemSk).sas;
+  const s1 = acceptSession(est.kemCt, idGuest.kemSk, a).sas;
+  const s2 = acceptSession(est.kemCt, idGuest.kemSk, c).sas;
+  assert.notEqual(s0, s1, 'C7: 绑定身份摘要后 SAS 必须变化（证明绑定进入 SAS）');
+  assert.notEqual(s1, s2, 'C7: 换身份绑定 SAS 必须不同');
+  assert.equal(acceptSession(est.kemCt, idGuest.kemSk, a).sas, s1, '同 binding 确定性一致');
+});
+ok('C7: 真实握手双方 SAS 仍一致（两侧用同一身份绑定派生）', () => {
+  const host = make({ role: 'host', identity: idHost, initiator: true });
+  const guest = make({ role: 'guest', identity: idGuest, initiator: false });
+  const log = pump(host, guest);
+  assert.ok(log.aSas && log.aSas === log.bSas, 'C7 绑定后双方 SAS 必须一致');
+  assert.equal(host.sasCode, guest.sasCode);
 });
 
 console.log(`\nCHATSESSION: ${pass} passed`);

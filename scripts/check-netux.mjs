@@ -765,7 +765,7 @@ ok('接线锚点：main.ts onNetWire 委托 planMatchWireRoute，收帧路由零
   assert.match(mainSrc, /const plan = planMatchWireRoute\(wire, \{/);
   assert.match(mainSrc, /hud\.showToast\('观战席位只读，已忽略该上行消息', 'warn', 2\)/);
   assert.match(mainSrc, /shouldRouteFlipWire\(text, modeBehaviorRegistry\.has\('flip'\), isFlipWireText\)/);
-  assert.match(mainSrc, /if \(activeBehavior\(\)\?\.rejectsXiangqiWire\?\.\(\)\) return;/);
+  assert.match(mainSrc, /if \(activeBehavior\(\).rejectsXiangqiWire\(\)\) return;/);
   assert.match(mainSrc, /decodeMoveWire\(text\)/);
   assert.equal((mainSrc.match(/if \(plan\.fanout && !net\.halted\) netFanoutToSpectators\(text\);/g) || []).length, 2,
     'move/resign 扇出须实时复读 net.halted（副作用可能停局）');

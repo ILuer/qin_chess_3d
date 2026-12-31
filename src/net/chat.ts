@@ -100,20 +100,21 @@ function normalizeChatWire(raw: unknown): ChatWire | null {
     case 'chat':
       if (!uidOk(o.uid) || typeof o.nick !== 'string' || o.nick.length > 40) return null;
       if (!Number.isInteger(o.seq) || (o.seq as number) < 0) return null;
-      if (!Number.isInteger(o.gameIndex) || (o.gameIndex as number) < 1) return null;
+      // A6：gameIndex 可选（IM 消息按对话而非局号切分；缺省归一为 1，老帧/新帧互操作）
+      if (o.gameIndex !== undefined && (!Number.isInteger(o.gameIndex) || (o.gameIndex as number) < 1)) return null;
       if (!Number.isFinite(o.ts) || (o.ts as number) < 0) return null;
       if (!b64ok(o.ct) || o.ct.length > CHAT_MAX_CT_LEN) return null;
       return { v: CHAT_VERSION, t: 'chat', from: o.from, uid: o.uid, nick: o.nick,
-        seq: o.seq as number, gameIndex: o.gameIndex as number, ts: o.ts as number, ct: o.ct };
+        seq: o.seq as number, gameIndex: o.gameIndex === undefined ? 1 : o.gameIndex as number, ts: o.ts as number, ct: o.ct };
     case 'voice':
       if (!uidOk(o.uid) || typeof o.nick !== 'string' || o.nick.length > 40) return null;
       if (!Number.isInteger(o.seq) || (o.seq as number) < 0) return null;
-      if (!Number.isInteger(o.gameIndex) || (o.gameIndex as number) < 1) return null;
+      if (o.gameIndex !== undefined && (!Number.isInteger(o.gameIndex) || (o.gameIndex as number) < 1)) return null;
       if (!Number.isFinite(o.ts) || (o.ts as number) < 0) return null;
       if (!Number.isInteger(o.durMs) || (o.durMs as number) < 1 || (o.durMs as number) > VOICE_MAX_MS) return null;
       if (!b64ok(o.ct) || o.ct.length > Math.ceil((VOICE_MAX_BYTES + 28) * 4 / 3) + 8) return null;
       return { v: CHAT_VERSION, t: 'voice', from: o.from, uid: o.uid, nick: o.nick,
-        seq: o.seq as number, gameIndex: o.gameIndex as number, ts: o.ts as number,
+        seq: o.seq as number, gameIndex: o.gameIndex === undefined ? 1 : o.gameIndex as number, ts: o.ts as number,
         durMs: o.durMs as number, ct: o.ct };
     default: return null;
   }

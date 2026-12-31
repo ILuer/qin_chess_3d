@@ -5,6 +5,7 @@
  * 不再出现 `if (flipRuntime?.active)` 链式耦合。
  */
 import type { ModeBehavior } from '../modeBehavior.ts';
+import type { GameModeId } from '../defaultMode.ts';
 
 export interface FlipRuntimeLike {
   readonly active: boolean;
@@ -13,7 +14,7 @@ export interface FlipRuntimeLike {
   requestNetUndo(): void;
   requestUndo(steps: number): void;
   undoFloor(): { maxSteps: number };
-  switchMode(target: 'xiangqi' | 'flip'): Promise<void> | void;
+  switchMode(target: GameModeId): Promise<void> | void;
   adapter: {
     isLocked(): boolean;
     canControl(side: string): boolean;
