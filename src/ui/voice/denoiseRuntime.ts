@@ -1,7 +1,7 @@
 /**
  * denoiseRuntime.ts —— 主线程降噪代理（只做 Worker 消息收发，零 ONNX 计算）
  *
- * 线程边界：ORT / DTLN 推理全部在独立 Worker（dist/denoise-worker-v7.js）内执行；
+ * 线程边界：ORT / DTLN 推理全部在独立 Worker（dist/denoise-worker-v8.js）内执行；
  * 主线程零拷贝 transfer Int16Array，避免 15s 语音约 1875 hop 的 LSTM 计算阻塞 UI。
  *  Worker 加载/运行失败或超时 → 自动降级主线程 DSP，绝不阻塞语音发送。
  *
@@ -17,7 +17,7 @@ import {
 } from '../../im/voiceClip.ts';
 
 /** 变量拼接路径：避免 esbuild 隐式识别为 worker entry（与 build.mjs 显式第三 entry 对齐） */
-const WORKER_PATH = './denoise-worker-v7.js';
+const WORKER_PATH = './denoise-worker-v8.js';
 const WORKER_TIMEOUT_MS = 120000;
 
 export interface WorkerBridgeDeps {
@@ -26,7 +26,14 @@ export interface WorkerBridgeDeps {
   timeoutMs?: number;
 }
 
+export type DenoiseWarmupStatus = {
+  state: 'idle' | 'loading' | 'ready' | 'failed';
+  backend: DenoiseResult['backend'];
+  reason?: string;
+};
+
 type Pending =
+  | { kind: 'warmup'; resolve(r: DenoiseWarmupStatus): void; timer: ReturnType<typeof setTimeout> }
   | { kind: 'enhance'; resolve(r: DenoiseResult): void; timer: ReturnType<typeof setTimeout> }
   | { kind: 'encode'; resolve(r: SpeechEncodeResult | null): void; timer: ReturnType<typeof setTimeout> };
 
@@ -38,12 +45,15 @@ export function createWorkerDenoiseService(deps: WorkerBridgeDeps = {}): Denoise
   let worker: Worker | null = null;
   let workerFailed = false;
   let seq = 0;
+  let warmupStatus: DenoiseWarmupStatus | null = null;
+  let warmupPromise: Promise<DenoiseWarmupStatus> | null = null;
   const pending = new Map<number, Pending>();
 
   function rejectAll(reason: string): void {
     for (const [, p] of pending) {
       clearTimeout(p.timer);
-      if (p.kind === 'enhance') p.resolve({ pcm: new Int16Array(0), backend: 'dsp', reason });
+      if (p.kind === 'warmup') p.resolve({ state: 'failed', backend: 'dsp', reason });
+      else if (p.kind === 'enhance') p.resolve({ pcm: new Int16Array(0), backend: 'dsp', reason });
       else p.resolve(null);
     }
     pending.clear();
@@ -62,7 +72,11 @@ export function createWorkerDenoiseService(deps: WorkerBridgeDeps = {}): Denoise
     if (!p) return;
     pending.delete(msg.id);
     clearTimeout(p.timer);
-    if (p.kind === 'enhance') {
+    if (p.kind === 'warmup') {
+      const st: DenoiseWarmupStatus = msg?.status ?? { state: 'failed', backend: 'dsp', reason: 'worker warmup error' };
+      warmupStatus = st;
+      p.resolve(st);
+    } else if (p.kind === 'enhance') {
       if (msg.type === 'result' && msg.pcm instanceof Int16Array) {
         p.resolve({ pcm: msg.pcm, backend: msg.backend, reason: msg.reason });
       } else {
@@ -94,6 +108,30 @@ export function createWorkerDenoiseService(deps: WorkerBridgeDeps = {}): Denoise
       workerFailed = true;
       return null;
     }
+  }
+
+  /** 幂等预热：同一会话只发一次 warmup，供 IM 身份就绪时后台提前加载 ORT/DTLN */
+  function warmup(): Promise<DenoiseWarmupStatus> {
+    if (warmupPromise) return warmupPromise;
+    const w = ensureWorker();
+    if (!w) {
+      warmupPromise = Promise.resolve({ state: 'failed', backend: 'dsp', reason: 'Worker 不可用' });
+      return warmupPromise;
+    }
+    const id = ++seq;
+    warmupPromise = new Promise<DenoiseWarmupStatus>((resolve) => {
+      const timer = setTimeout(() => retireWorker('Worker 预热超时'), deps.timeoutMs ?? WORKER_TIMEOUT_MS);
+      pending.set(id, { kind: 'warmup', resolve, timer });
+      try {
+        w.postMessage({ type: 'warmup', id });
+      } catch (e) {
+        clearTimeout(timer);
+        pending.delete(id);
+        retireWorker('Worker warmup postMessage 失败');
+        resolve({ state: 'failed', backend: 'dsp', reason: 'Worker warmup postMessage 失败' });
+      }
+    });
+    return warmupPromise;
   }
 
   async function enhance(pcm: Int16Array): Promise<DenoiseResult> {
@@ -153,21 +191,37 @@ export function createWorkerDenoiseService(deps: WorkerBridgeDeps = {}): Denoise
   return {
     enhance,
     encodeSpeech,
+    warmup,
     status: () => ({
       state: workerFailed ? 'failed' : worker ? 'ready' : 'idle',
-      backend: workerFailed || !worker ? 'dsp' : 'dtln-wasm',
-      reason: workerFailed ? 'Worker 不可用，已降级 DSP' : undefined
+      backend: workerFailed || !worker ? 'dsp' : (warmupStatus?.backend ?? 'dtln-wasm'),
+      reason: workerFailed ? 'Worker 不可用，已降级 DSP' : warmupStatus?.reason
     }),
     dispose: async () => {
       retireWorker('disposed');
+      warmupPromise = null;
+      warmupStatus = null;
       await fallback.dispose?.();
     }
   };
 }
 
-/** 单例惰性服务：首次录音才创建 Worker，首屏零 Worker / 零模型下载 */
+/** 单例服务：首屏零 Worker / 零模型下载，由 IM 身份就绪时主动预热 */
 let service: DenoiseService | null = null;
 export function getSpeechDenoise(): DenoiseService {
   if (!service) service = createWorkerDenoiseService();
   return service;
+}
+
+/**
+ * IM 身份就绪后后台预热 DTLN（ORT + 模型 + GPU pipeline），
+ * 不阻塞身份设置 UI；失败只打印诊断，首次录音仍可正常降级/重试。
+ */
+export function preloadSpeechDenoise(): void {
+  const svc = getSpeechDenoise();
+  void svc.warmup?.().then(st => {
+    console.info(`[VOICE:denoise] preload state=${st.state} backend=${st.backend}${st.reason ? ` reason=${st.reason}` : ''}`);
+  }).catch(e => {
+    console.info('[VOICE:denoise] preload failed：', String((e as { message?: string })?.message || e));
+  });
 }

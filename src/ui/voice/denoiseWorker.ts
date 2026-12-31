@@ -1,5 +1,5 @@
 /**
- * denoiseWorker.ts —— DTLN 推理专用独立线程（build.mjs 显式第三 entry → dist/denoise-worker-v7.js）
+ * denoiseWorker.ts —— DTLN 推理专用独立线程（build.mjs 显式第三 entry → dist/denoise-worker-v8.js）
  *
  * 线程边界：ONNX Runtime 的 WASM / WebGPU 推理全部在本 Worker 内执行，主线程只做
  * Int16Array 零拷贝收发，15s 语音约 1875 hop 的 LSTM 计算不再阻塞 UI/渲染帧。
@@ -15,6 +15,7 @@ import {
 } from '../../im/voiceClip.ts';
 
 type WorkerRequest =
+  | { type: 'warmup'; id: number }
   | { type: 'enhance'; id: number; pcm: Int16Array }
   | { type: 'encode'; id: number; channels: Float32Array[]; sampleRate: number };
 
@@ -60,6 +61,11 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
   const msg = ev.data;
   if (!msg) return;
   try {
+    if (msg.type === 'warmup') {
+      const status = await service.warmup?.();
+      (self as unknown as Worker).postMessage({ type: 'warmup-result', id: msg.id, status });
+      return;
+    }
     if (msg.type === 'enhance') {
       const res = await service.enhance(msg.pcm);
       const transfer: Transferable[] = res.pcm.buffer instanceof ArrayBuffer ? [res.pcm.buffer] : [];

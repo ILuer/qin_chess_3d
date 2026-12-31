@@ -5,6 +5,7 @@
  * 不感知底层是 DTLN(ONNX/WebGPU/WASM) 还是本地 DSP；DTLN 失败自动降级，绝不阻塞录音。
  */
 import {
+  DTLN_BLOCK_SHIFT,
   type DenoiseResult, type SpeechDenoiseProvider,
   shouldLoadDtln, planDenoiseBackend
 } from './denoisePort.ts';
@@ -34,6 +35,8 @@ export interface DenoiseService {
   enhance(pcm: Int16Array): Promise<DenoiseResult>;
   /** 整条录音编码管线（归一化→抗混叠重采样→降噪→ADPCM）在 Worker 内执行，主线程零长任务 */
   encodeSpeech?(channels: Float32Array[], sampleRate: number): Promise<SpeechEncodeResult>;
+  /** 预热：在 IM 身份就绪时提前加载 ORT / DTLN，避免首次录音等待 10–21s */
+  warmup?(): Promise<{ state: 'idle' | 'loading' | 'ready' | 'failed'; backend: DenoiseResult['backend']; reason?: string }>;
   status(): { state: 'idle' | 'loading' | 'ready' | 'failed'; backend: DenoiseResult['backend']; reason?: string };
   dispose(): Promise<void>;
 }
@@ -82,9 +85,28 @@ export function createDenoiseService(deps: DenoiseServiceDeps = {}): DenoiseServ
     return fallback;
   }
 
+  async function warmup() {
+    await ensureDtln();
+    // 跑一次 8ms 静音 hop 完成 ORT 图初始化与 GPU pipeline 预热，避免首条语音首帧卡顿
+    if (provider?.processHop) {
+      try {
+        await provider.processHop(new Float32Array(DTLN_BLOCK_SHIFT));
+        provider.reset?.();
+      } catch (e) {
+        state = 'failed';
+        reason = String((e as { message?: string })?.message || e);
+        provider = null;
+      }
+    }
+    return snapshot();
+  }
+
+  const snapshot = () => ({ state, backend: provider?.id ?? dsp.id, reason });
+
   return {
     enhance,
-    status: () => ({ state, backend: provider?.id ?? dsp.id, reason }),
+    warmup,
+    status: snapshot,
     dispose: async () => {
       await provider?.dispose?.();
       provider = null;

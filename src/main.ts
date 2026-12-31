@@ -155,6 +155,7 @@ import { createChatBridge } from './im/chatBridge.ts';
 // T-29：身份胶水桥（getter 跟随 net/hud/storage 可变局部；薄壳函数一行委托）
 import { createIdentityBridge, type IdentityVaultState } from './im/identityBridge.ts';
 import type { VaultKdf } from './im/identityVault.ts';
+import { preloadSpeechDenoise } from './ui/voice/denoiseRuntime.ts';
 import {
   MatchController, encodeMoveWire, decodeMoveWire, type MovePayload,
   MatchSession, encodeMatchWire, decodeMatchWire, normalizeSnapshot,
@@ -344,7 +345,8 @@ const identityBridge = createIdentityBridge({
   getHud: () => hud,
   getStorage: () => imStorage(),
   refreshChatGate: () => refreshChatGate(),
-  driveChatHandshake: () => driveChatHandshake()
+  driveChatHandshake: () => driveChatHandshake(),
+  onIdentityReady: () => preloadSpeechDenoise()
 });
 /** T-28：聊天胶水桥（getter 跟随 hud/gameOver/net 可变局部；薄壳函数一行委托） */
 const chatBridge = createChatBridge({

@@ -55,6 +55,8 @@ export interface IdentityBridgeDeps {
   getStorage(): VaultStorage | null;
   refreshChatGate(): void;
   driveChatHandshake(): void;
+  /** IM 身份就绪后的旁路回调（如预热语音降噪模型）；不阻塞身份注入 */
+  onIdentityReady?(): void;
 }
 
 export interface IdentityBridge {
@@ -90,6 +92,7 @@ export function createIdentityBridge(deps: IdentityBridgeDeps): IdentityBridge {
     deps.driveChatHandshake();   // 身份就绪后立即驱动；通道未 open 也不丢（缓存帧由看门狗重发）
     hud.setVaultState(vaultStateSnapshot());
     deps.refreshChatGate();
+    deps.onIdentityReady?.();   // IM 登录完成：后台预热语音降噪，不等首次录音
     return keys.uidShort;
   }
 

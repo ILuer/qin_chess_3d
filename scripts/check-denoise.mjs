@@ -81,7 +81,7 @@ function assertDenoiseContract(c = {
     'ORT 须站点根绝对路径（Worker 位于 /dist/，相对路径会 404）');
   assert.ok(c.ORT_WASM_DIR.startsWith('/vendor/ort-'), 'WASM 同源版本化目录须站点根绝对路径');
   assert.ok(c.DTLN_MODEL_1_URL.startsWith('/assets/') && c.DTLN_MODEL_2_URL.startsWith('/assets/'),
-    '模型 URL 须站点根绝对路径（不得相对 /dist/denoise-worker-v7.js 解析）');
+    '模型 URL 须站点根绝对路径（不得相对 /dist/denoise-worker-v8.js 解析）');
   assert.ok(c.DTLN_MODEL_1_URL.includes('dtln/model_1.onnx') && c.DTLN_MODEL_2_URL.includes('dtln/model_2.onnx'));
   assert.equal(c.planDenoiseBackend({ dtlnReady: true, webgpuReady: true }), 'dtln-webgpu');
   assert.equal(c.planDenoiseBackend({ dtlnReady: true, webgpuReady: false }), 'dtln-wasm');
@@ -197,7 +197,7 @@ function assertDecoupling(s = SRC) {
   assert.match(s.worker, /await import\(spec\)/, 'ORT 须在 Worker 内变量拼接动态 import 以避免打进 bundle');
   assert.doesNotMatch(s.worker, /import\s+\*\s+as\s+ort\s+from/, 'ORT 不得静态 import');
   assert.match(s.worker, /requestAdapter\(\)/, 'Worker 内须显式探测 GPU 并打印探针');
-  assert.match(s.build, /outfile: path\.join\(OUTDIR, 'denoise-worker-v7\.js'\)/, 'build.mjs 须显式产出版本化 denoise-worker-v7.js');
+  assert.match(s.build, /outfile: path\.join\(OUTDIR, 'denoise-worker-v8\.js'\)/, 'build.mjs 须显式产出版本化 denoise-worker-v8.js');
   for (const f of fs.readdirSync(path.join(ROOT, 'src/denoise'))) {
     const src = read(`src/denoise/${f}`);
     assert.doesNotMatch(src, /\b(?:flipRuntime|activeBehavior|modeRegistry|ModeSession|document\.|window\.)/,
@@ -396,6 +396,74 @@ await ok('Worker 整条编码管线：encode 消息 transfer 原始声道并回�
   assert.deepEqual([...r.bytes], [1, 2, 3]);
   assert.equal(r.durMs, 1000);
   assert.equal(r.backend, 'dtln-webgpu');
+  await svc.dispose();
+});
+
+/** IM 身份就绪预热契约：身份 install → onIdentityReady → preloadSpeechDenoise → Worker warmup */
+function assertIdentityPreloadWiring(bridgeSrc, mainSrc, runtimeSrc, workerSrc, serviceSrc) {
+  assert.match(bridgeSrc, /onIdentityReady\?\(\): void/, 'IdentityBridgeDeps 须暴露身份就绪旁路回调');
+  assert.match(bridgeSrc, /deps\.onIdentityReady\?\.\(\)/, 'install() 须在身份注入完成时触发预热');
+  assert.match(mainSrc, /onIdentityReady: \(\) => preloadSpeechDenoise\(\)/, 'main 须把身份就绪接到降噪预热');
+  assert.match(runtimeSrc, /export function preloadSpeechDenoise\(\)/, '须有独立预热入口');
+  assert.match(runtimeSrc, /svc\.warmup\?\.\(\)/, '预热入口须调用 warmup，而非首次录音才加载');
+  assert.match(workerSrc, /type === 'warmup'/, 'Worker 须支持 warmup 消息');
+  assert.match(serviceSrc, /provider\.processHop\(new Float32Array\(DTLN_BLOCK_SHIFT\)\)/, '预热须跑一次静音 hop 完成 ORT/GPU pipeline 初始化');
+}
+
+await ok('IM 身份就绪即预热 DTLN：install → preloadSpeechDenoise → Worker warmup 全链接线', () => {
+  assertIdentityPreloadWiring(
+    read('src/im/identityBridge.ts'), read('src/main.ts'),
+    read('src/ui/voice/denoiseRuntime.ts'), read('src/ui/voice/denoiseWorker.ts'),
+    read('src/denoise/denoiseService.ts')
+  );
+});
+
+okNeg('neg: 身份就绪不触发预热（退回首次录音才加载）必须被拒', () => {
+  const badBridge = read('src/im/identityBridge.ts').replace('deps.onIdentityReady?.();', '');
+  assert.throws(() => assertIdentityPreloadWiring(
+    badBridge, read('src/main.ts'), read('src/ui/voice/denoiseRuntime.ts'),
+    read('src/ui/voice/denoiseWorker.ts'), read('src/denoise/denoiseService.ts')
+  ), /install\(\) 须在身份注入完成时触发预热/);
+});
+
+await ok('预热服务：warmup 完成模型加载与一次 hop，后续 enhance 不再重复加载', async () => {
+  let loads = 0;
+  const svc = createDenoiseService({
+    loadDtln: async () => {
+      loads++;
+      return { webgpuReady: true, port: identityOrtPort() };
+    }
+  });
+  const st = await svc.warmup();
+  assert.equal(st.state, 'ready');
+  assert.equal(st.backend, 'dtln-webgpu');
+  assert.equal(loads, 1, '身份就绪时即完成 ORT/DTLN 加载');
+  await svc.enhance(new Int16Array(1024).fill(500));
+  assert.equal(loads, 1, '录音时模型已就绪，不再等待加载');
+  await svc.dispose();
+});
+
+await ok('Worker 预热协议：warmup 幂等，多次调用只发一次消息', async () => {
+  const sent = [];
+  const listeners = {};
+  const mockWorker = {
+    addEventListener(t, fn) { (listeners[t] ||= []).push(fn); },
+    terminate() {},
+    postMessage(msg) {
+      sent.push(msg);
+      queueMicrotask(() => {
+        for (const fn of listeners.message || []) {
+          fn({ data: { type: 'warmup-result', id: msg.id, status: { state: 'ready', backend: 'dtln-webgpu' } } });
+        }
+      });
+    }
+  };
+  const svc = createWorkerDenoiseService({ createWorker: () => mockWorker });
+  const [a, b] = await Promise.all([svc.warmup(), svc.warmup()]);
+  assert.equal(sent.length, 1, '幂等预热只发一条 warmup 消息');
+  assert.equal(sent[0].type, 'warmup');
+  assert.deepEqual([a.backend, b.backend], ['dtln-webgpu', 'dtln-webgpu']);
+  assert.equal(svc.status().backend, 'dtln-webgpu');
   await svc.dispose();
 });
 

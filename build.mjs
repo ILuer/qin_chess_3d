@@ -273,15 +273,15 @@ async function buildOnce() {
     plugins: [threeVendorPlugin]   // worker 不引 three，但保留插件以防御未来引入
   });
 
-  // DTLN 降噪专用 Worker：显式第三 entry → dist/denoise-worker-v7.js。
+  // DTLN 降噪专用 Worker：显式第三 entry → dist/denoise-worker-v8.js。
   // 版本化文件名用于绕过 CF 边缘旧缓存（旧路径 14400s 缓存了不含专用 CSP 的响应头）；
-  // 与 denoiseRuntime.ts 的 WORKER_PATH='./denoise-worker-v7.js' 精确对齐；ORT wasm 与
+  // 与 denoiseRuntime.ts 的 WORKER_PATH='./denoise-worker-v8.js' 精确对齐；ORT wasm 与
   // ONNX 权重不内联，由 Worker 运行时按需从同源 vendor/ assets/ 加载。
   const denoiseWorkerResult = await esbuild.build({
     entryPoints: [resolveEntry('src/ui/voice/denoiseWorker.ts')],
     bundle: true,
     format: 'esm',
-    outfile: path.join(OUTDIR, 'denoise-worker-v7.js'),
+    outfile: path.join(OUTDIR, 'denoise-worker-v8.js'),
     target: ['es2022'],
     ...PROD,
     metafile: true,
