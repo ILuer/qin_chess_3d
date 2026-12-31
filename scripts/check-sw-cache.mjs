@@ -139,14 +139,28 @@ function parseHeaderRules(headersText) {
   return rules;
 }
 
-/** Cloudflare Pages 多规则命中时以靠后者为准 */
-function cacheControlFor(rules, urlPath) {
-  let control = '';
+/** 命中某路径的全部规则（CF Pages 官方语义：多规则命中 = 继承全部头，同名头逗号拼接） */
+function cacheControlsFor(rules, urlPath) {
+  const hits = [];
   for (const r of rules) {
     const re = new RegExp('^' + r.pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$');
-    if (re.test(urlPath)) control = r.control;
+    if (re.test(urlPath)) hits.push(r);
   }
-  return control;
+  return hits;
+}
+
+/**
+ * 取某路径的**唯一** Cache-Control 值；若命中 >1 条设了 Cache-Control 的规则 → 判红。
+ * 依据（CF 官方文档 Headers）：命中多条规则时同名头用逗号拼接，Cache-Control 的 max-age
+ * 会变成两个冲突值（RFC 9111 取首值或判 stale）。2026-12-31 线上实测 /dist/chunks/* 被
+ * /dist/* + /dist/chunks/* 拼成 `…max-age=0, must-revalidate, public, max-age=31536000, immutable`。
+ */
+function singleCacheControlFor(rules, urlPath) {
+  const hits = cacheControlsFor(rules, urlPath).filter((r) => r.control);
+  assert.ok(hits.length <= 1,
+    `${urlPath} 同时命中 ${hits.length} 条 Cache-Control 规则（${hits.map((r) => r.pattern).join(' + ')}）：`
+    + 'CF Pages 会把同名头逗号拼接，max-age 重复成冲突指令（RFC 9111 取首值/判 stale）');
+  return hits.length ? hits[0].control : '';
 }
 
 /**
@@ -218,10 +232,23 @@ function assertSwReconciliation({
   assert.match(csp, /worker-src[^;]*'self'/, 'CSP worker-src 须放行同源 dist/worker.js');
 
   const rules = parseHeaderRules(headersText);
-  assert.equal(cacheControlFor(rules, '/sw.js'), 'no-cache', 'sw.js 必须 no-cache（版本切换入口）');
+  assert.equal(singleCacheControlFor(rules, '/sw.js'), 'no-cache', 'sw.js 必须 no-cache（版本切换入口）');
+  // 真实命中探针：dist 下每类产物各只能命中 1 条 Cache-Control 规则且语义正确（防重叠被 CF 拼成冲突头）
+  const PROBES = [
+    ['/dist/main.js', /must-revalidate/],
+    ['/dist/worker.js', /must-revalidate/],
+    ['/dist/assets-manifest.json', /must-revalidate/],
+    ['/dist/chunks/chunk-ABC123.js', /\bimmutable\b/],
+    ['/dist/denoise-worker-v8.js', /^no-cache$/],
+    ['/dist/main.js.map', /no-store/]
+  ];
+  for (const [p, re] of PROBES) {
+    const c = singleCacheControlFor(rules, p);
+    assert.match(c, re, `_headers 对 ${p} 的 Cache-Control 须匹配 ${re}，当前：${c}`);
+  }
   for (const entry of core) {
     const urlPath = entry === './' ? '/' : entry.slice(1);
-    const control = cacheControlFor(rules, urlPath);
+    const control = singleCacheControlFor(rules, urlPath);
     assert.doesNotMatch(control, /no-store/, `预缓存项 ${entry} 不得被 no-store 拒绝缓存`);
     const isImmutable = /\bimmutable\b/.test(control);
     if (isImmutable) {
@@ -270,6 +297,12 @@ okNegative('负样本（注入）：破坏 __SHELL_VERSION__ 格式（缺日期�
 
 okNegative('负样本（注入）：_headers 缓存策略与预缓存清单冲突（sw.js no-store）必须被拒', () => {
   const bad = headers.replace('/sw.js\n  Cache-Control: no-cache', '/sw.js\n  Cache-Control: no-store');
+  assert.notEqual(bad, headers, '负样本替换须生效');
+  assertSwReconciliation({ swText: src, headersText: bad });
+});
+
+okNegative('负样本（注入）：恢复 /dist/* 通用规则造成 Cache-Control 重叠（CF 拼接成冲突头）必须被拒', () => {
+  const bad = headers.replace('/dist/main.js\n', '/dist/*\n  Cache-Control: public, max-age=0, must-revalidate\n\n/dist/main.js\n');
   assert.notEqual(bad, headers, '负样本替换须生效');
   assertSwReconciliation({ swText: src, headersText: bad });
 });
