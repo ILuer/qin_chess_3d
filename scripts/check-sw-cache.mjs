@@ -268,4 +268,82 @@ okNegative('负样本（注入）：build.mjs 撤销 dist/worker.js 产出声明
   assertSwReconciliation({ swText: src, headersText: headers, readText: (rel) => rel === 'build.mjs' ? badBuild : readText(rel) });
 });
 
+// ── G4 / N1 / P1：Content-Type 守卫与预缓存去重的行为门禁（从 sw.js 提取纯函数真跑）──
+function loadSwPure(swText) {
+  const names = ['contentTypeAllowsCache', 'pickPrecacheFromManifest', 'planManifestPrecache'];
+  const fns = names.map((n) => {
+    const m = swText.match(new RegExp(`function ${n}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`));
+    assert.ok(m, `未找到纯函数 ${n}（行为门禁依赖）`);
+    return m[0];
+  });
+  const selfMock = { location: { origin: 'https://example.test' } };
+  return new Function('self', fns.join('\n') + `\nreturn { ${names.join(', ')} };`)(selfMock);
+}
+const mkResp = (ct) => ({ headers: { get: (k) => (k.toLowerCase() === 'content-type' ? ct : null) } });
+const mkUrl = (p) => 'https://example.test' + p;
+
+/** 同一断言函数：正样本跑真守卫，负样本注入 N1 旧实现（/dist/ 前缀当 JS）必须被拒。 */
+function assertContentTypeGuard(guard) {
+  // N1 回归：dist 下 JSON 清单必须允许入缓存（旧实现按 '/dist/' 前缀判 JS 而拒收 → manifest 与 chunk 预缓存整体失效）
+  assert.equal(guard(mkUrl('/dist/assets-manifest.json'), mkResp('application/json; charset=utf-8')), true,
+    'N1: /dist/assets-manifest.json（application/json）必须允许入缓存');
+  assert.equal(guard(mkUrl('/dist/main.js'), mkResp('text/javascript; charset=utf-8')), true, 'ESM JS 必须允许入缓存');
+  assert.equal(guard(mkUrl('/dist/chunks/chunk-ABC.js'), mkResp('text/javascript')), true, 'chunk JS 必须允许入缓存');
+  // 负：HTML fallback 冒充 JS/JSON/CSS 一律拒
+  assert.equal(guard(mkUrl('/dist/chunks/chunk-ABC.js'), mkResp('text/html; charset=utf-8')), false, 'HTML fallback 不得冒充 JS 入缓存');
+  assert.equal(guard(mkUrl('/dist/assets-manifest.json'), mkResp('text/html')), false, 'HTML fallback 不得冒充 JSON 入缓存');
+  assert.equal(guard(mkUrl('/dist/main.js'), mkResp('application/json')), false, 'JSON 不得冒充 JS 入缓存');
+  assert.equal(guard(mkUrl('/styles/main.css'), mkResp('text/css')), true, 'CSS 必须允许入缓存');
+  assert.equal(guard(mkUrl('/styles/main.css'), mkResp('text/html')), false, 'HTML 不得冒充 CSS 入缓存');
+  assert.equal(guard(mkUrl('/'), mkResp('text/html')), true, '根 HTML 必须允许入缓存');
+  assert.equal(guard(mkUrl('/some/spa/missing-path'), mkResp('text/html')), false, 'SPA fallback 200 HTML 不得被当资源缓存');
+}
+
+ok('G4/N1 行为：contentTypeAllowsCache 按扩展名判 JS，dist JSON 清单可缓存、HTML 伪 JS 拒收', () => {
+  const pure = loadSwPure(src);
+  assertContentTypeGuard(pure.contentTypeAllowsCache);
+  assert.match(src, /const isJs = \/\\\.m\?js\$\/\.test\(path\);/, 'N1: JS 判定必须按扩展名');
+});
+
+ok('G4/N1 负样本：注入旧实现（/dist/ 前缀当 JS）必须被同一断言拒绝', () => {
+  const buggy = (url, resp) => {
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    const path = new URL(url, 'https://example.test').pathname;
+    if (ct.includes('text/html')) return path === '/' || path.endsWith('/') || path.endsWith('/index.html');
+    const isJs = /\.(?:m?js)$/.test(path) || path.startsWith('/dist/') || path.startsWith('/src/');
+    if (isJs && !/\b(?:javascript|ecmascript)\b/.test(ct)) return false;
+    if (path.endsWith('.css')) return ct.includes('text/css');
+    if (path.endsWith('.json') || path.endsWith('manifest.webmanifest')) return ct.includes('json') || ct.includes('manifest');
+    return true;
+  };
+  assert.throws(() => assertContentTypeGuard(buggy), /N1/);
+});
+
+function assertPrecachePlan(plan) {
+  const core = ['./index.html', './dist/main.js', './dist/worker.js', './dist/assets-manifest.json'];
+  const files = [
+    'dist/main.js', 'dist/worker.js', 'dist/assets-manifest.json',
+    'dist/chunks/a-1.js', 'dist/chunks/chunk-B2.js',
+    'dist/chunks/three.webgpu-X.js', 'dist/chunks/qrScan-Y.js', 'dist/denoise-worker-v8.js',
+    'dist/chunks/GLTFLoader-G7APKN27.js', 'dist/chunks/SkeletonUtils-JKGUFNYO.js'
+  ];
+  const out = plan(core, files);
+  assert.deepEqual(out, ['./dist/chunks/a-1.js', './dist/chunks/chunk-B2.js'],
+    'P1: manifest 预缓存须排除 CORE 重叠项 / 懒加载块 / 版本化 worker，并统一 ./ 前缀');
+  const all = [...core, ...out];
+  assert.equal(new Set(all).size, all.length, 'P1: install 期每个 URL 只能 fetch 一次（无重复）');
+}
+
+ok('G4/P1 行为：planManifestPrecache 排除 CORE 重叠项与懒加载块，install 每个 URL 只 fetch 一次', () => {
+  const pure = loadSwPure(src);
+  assertPrecachePlan(pure.planManifestPrecache);
+  assert.match(src, /const toPrecache = planManifestPrecache\(PRECACHE_CORE, manifestFiles\);/,
+    'install 必须走 planManifestPrecache 去重');
+});
+
+ok('G4/P1 负样本：预缓存不去重（CORE 重叠项二次 fetch）必须被同一断言拒绝', () => {
+  const leaky = (_core, files) => files.filter(f => !f.startsWith('dist/chunks/three.webgpu-')).map(f => './' + f);
+  assert.throws(() => assertPrecachePlan(leaky), /P1/);
+});
+
 console.log(`\nSW-CACHE: ${pass} passed`);

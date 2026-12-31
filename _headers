@@ -3,7 +3,8 @@
 # 参考：https://developers.cloudflare.com/pages/configuration/headers/
 
 # 最小可行 CSP（Task #7 安全基线）：默认 'self'，仅按需放行公共信令 broker。
-# - script-src 需 'unsafe-inline'：importmap 与首屏兜底样式为 inline；
+# - script-src 零 'unsafe-inline'（importmap 外置 importmap.json、首屏样式外置 styles/critical.css，见下）；
+# - upgrade-insecure-requests（S7）：站点全 https、信令 broker 全 wss，强制子资源升级无副作用；
 # - worker-src 需 blob:：AI module worker（dist/worker.js，ESM worker）；
 # - img-src 需 data: blob:：CanvasTexture / 程序化贴图（data: 与 blob: 纹理）。
 # - connect-src 放行 DEFAULT_BROKERS 五个公共 MQTT over WSS 节点（可选快速房间）。
@@ -21,8 +22,9 @@
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   X-Frame-Options: SAMEORIGIN
+  Cross-Origin-Opener-Policy: same-origin
   Permissions-Policy: camera=(self), microphone=(self), geolocation=()
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; connect-src 'self' wss://broker-cn.emqx.io:8084 wss://broker.emqx.io:8084 wss://mqtt.eclipseprojects.io:443 wss://broker.hivemq.com:8884 wss://broker.codenow.cn:8084; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; object-src 'none'
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; connect-src 'self' wss://broker-cn.emqx.io:8084 wss://broker.emqx.io:8084 wss://mqtt.eclipseprojects.io:443 wss://broker.hivemq.com:8884 wss://broker.codenow.cn:8084; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; object-src 'none'; upgrade-insecure-requests
 
 # 入口 HTML 不缓存，保证部署后立即生效
 /index.html

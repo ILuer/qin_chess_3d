@@ -160,13 +160,17 @@ okNeg('负样本（注入）：缺文件清单必须被拒', () => {
     manifest: missing, maxBytes: MAX_SAMPLE_BYTES, measure: (p) => measureFile(p)
   }), /ENOENT|no such file/i);
 });
-okNeg('负样本：把门禁放宽成恒真（旧 37.6MB 账本不校验）必须被拒', () => {
-  const alwaysOk = (a, b) => { void a; void b; return true; };
-  assert.throws(() => {
-    const ok = alwaysOk(SAMPLE_MANIFEST, 1024);
-    if (ok) throw new Error('must reject');
-    assert.fail('unreachable');
-  }, /must reject/);
+okNeg('负样本（注入）：旧 37.6MB 账本（单条实测解码量注入 37.6MiB）必须被真判据拒绝', () => {
+  // G2：取代原「自造恒真函数断言自己 throw」的自证式假负样本 —— 真调用 assertAudioBudget，
+  // 用注入 measure 把一条采样的解码字节抬到 37.6MiB，真实越过 12MiB 预算，必须被拒。
+  const HUGE = Math.round(37.6 * 1048576);
+  const bigKey = 'foley.rook.idle';
+  const bigAbs = path.join(ROOT, SAMPLE_MANIFEST[bigKey]);
+  assert.throws(() => assertAudioBudget({
+    manifest: SAMPLE_MANIFEST,
+    maxBytes: MAX_SAMPLE_BYTES,
+    measure: (p) => (p === bigAbs ? HUGE : measureFile(p))
+  }), /超出预算/);
 });
 okNeg('负样本（注入）：WAV 头损坏必须被拒', () => {
   assert.throws(() => wavDecodedBytes(Buffer.from('not a wav file at all')), /不是合法 WAV/);

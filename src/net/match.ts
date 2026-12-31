@@ -85,8 +85,11 @@ export function encodeMoveWire(m: MovePayload, hash: string): string {
 
 /** 坏信封 / 其他类型返回 null，由调用方 toast 上报，绝不静默落子。 */
 export function decodeMoveWire(text: string): MoveWire | null {
+  const s = typeof text === 'string' ? text : String(text ?? '');
+  // C6：总长上限先于 JSON.parse（与 decodeMatchWire 的 B3 同口径）
+  if (s.length === 0 || s.length > MAX_MATCH_WIRE_CHARS) return null;
   let raw: unknown;
-  try { raw = JSON.parse(String(text ?? '')); }
+  try { raw = JSON.parse(s); }
   catch (e) { return null; }
   if (!raw || typeof raw !== 'object') return null;
   const o = raw as Record<string, unknown>;

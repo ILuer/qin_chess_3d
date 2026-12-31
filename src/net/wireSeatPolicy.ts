@@ -56,6 +56,19 @@ export function planWireSenderGate(
 }
 
 /**
+ * A1/A2：按「已从帧中取出的声明席位」做发送方门禁（象棋帧与陷棋帧共用同一道门）。
+ * declared === null 表示该帧无发送方字段（例：flip-public-state 仅房主扇出、仅观众接收），
+ * 由调用方路由层另行限定接收角色，这里放行。
+ */
+export function planDeclaredSeatGate(
+  declared: string | null,
+  ctx: { modeRole: Role | null | undefined }
+): WireSenderGate {
+  if (declared === null) return { action: 'accept' };
+  return planWireSenderGate({ t: '', from: declared as Role }, ctx);
+}
+
+/**
  * 走法发送方是否就是当前行棋方（A2）：发送方可写时，其席位颜色必须等于 sideToMove。
  * senderSeat 只能是已通过座位门禁的对端席位（旧版无 from 走法信封同样按对端席位判定）。
  */

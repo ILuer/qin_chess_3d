@@ -2,7 +2,9 @@
 /**
  * check-xiangqi-rules.mjs —— 核心象棋规则引擎门禁（深度分析 G1）
  *
- * 背景：check-flip-rules 只覆盖陷棋；core/rules.ts（554 行）与 core/board.ts 此前 0 自动化覆盖。
+ * 背景：check-flip-rules 只覆盖陷棋；core/rules.ts（554 行）与 core/board.ts 原先主要经
+ * check-pawnidle 的 5 例间接覆盖，缺少面向上层规则面（44 着/蹩腿/象眼/炮架/白脸将/将死/困毙/长将/重复判和）
+ * 的逐项独立期望着法表（G5 勘误：原注释「此前 0 自动化覆盖」不准确，已订正）。
  * 判据独立性：所有期望着法/局面均由本文件手写（独立期望着法表 + 手工构造局面），
  * 不从被测实现反推；每个判据配注入式负样本（坏规则实现必须被同一断言函数拒绝）。
  */
@@ -52,6 +54,21 @@ function assertInitialMoves(impl = { generateLegalMoves, generateAllLegalMoves, 
   assert.equal(fromFen.toFen(), gs.board.toFen(), 'INITIAL_FEN 往返应与初始棋盘逐字一致');
 }
 ok('初始局面：逐子着数（车2/马2/象2/仕1/帅1/炮12/兵1）与总着法 44 + FEN 往返', () => assertInitialMoves());
+okNeg('neg: 注入漏算初始着法（总着法只返回 43 着）必须被拒', () => {
+  const leaky = {
+    GameState, boardFromFen,
+    generateLegalMoves,
+    generateAllLegalMoves: (b, side) => generateAllLegalMoves(b, side).slice(0, 43)
+  };
+  assert.throws(() => assertInitialMoves(leaky), /44/);
+});
+okNeg('neg: 注入逐子着数算错（炮只算 10 着）必须被拒', () => {
+  const leaky = {
+    GameState, boardFromFen, generateAllLegalMoves,
+    generateLegalMoves: (b, f, r) => generateLegalMoves(b, f, r).slice(0, (f === 1 && r === 7) ? 10 : 99)
+  };
+  assert.throws(() => assertInitialMoves(leaky), /应为 12/);
+});
 
 // ── 2) 马：蹩马腿（4 方向各自被堵） + 蹩马腿说明 ─────────────────────────────
 function assertHorseBlock(impl = { generateLegalMoves, explainIllegal, getBlockers }) {
@@ -267,6 +284,20 @@ function assertRepetitionDraw() {
   assert.equal(gs.winner, null, '判和无胜方');
 }
 ok('普通三次重复（无将军）判和', () => assertRepetitionDraw());
+okNeg('neg: 注入无视普通三次重复（不判和仍对局进行）必须被拒', () => {
+  const saved = GameState.prototype._checkRepetition;
+  GameState.prototype._checkRepetition = () => null;
+  try {
+    assert.throws(() => assertRepetitionDraw(), /应判和|draw|对局已结束|Cannot read properties of null/);
+  } finally { GameState.prototype._checkRepetition = saved; }
+});
+okNeg('neg: 注入把普通重复误判长将（perpetual）必须被拒', () => {
+  const saved = GameState.prototype._checkRepetition;
+  GameState.prototype._checkRepetition = () => ({ kind: 'perpetual', winner: 'b' });
+  try {
+    assert.throws(() => assertRepetitionDraw(), /应判和|draw|对局已结束/);
+  } finally { GameState.prototype._checkRepetition = saved; }
+});
 okNeg('neg: 注入把长将判和必须被拒', () => {
   const saved = GameState.prototype._checkRepetition;
   GameState.prototype._checkRepetition = () => ({ kind: 'draw' });

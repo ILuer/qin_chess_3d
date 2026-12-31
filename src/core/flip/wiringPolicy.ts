@@ -116,8 +116,7 @@ export function planChainTipLock(input: {
   return { action: 'halt', reason: '对端在局中更换哈希链链尖（协议禁止换链）' };
 }
 
-/** G-03b：startNetChain 保留转场途中到的对端链尖/验证器，且为自身座位建验证器 */
-export function planStartNetChainVerifiers(input: {
+/** G-03b：startNetChain 保留转场途中到的对端链尖/验证器，且为自身座位建验证器 */export function planStartNetChainVerifiers(input: {
   seat: string;
   selfTip: string;
   savedTips: { host: string | null; guest: string | null };
@@ -139,4 +138,42 @@ export function planStartNetChainVerifiers(input: {
     verifiers[peer] = input.savedVerifiers[peer];
   }
   return { tips, verifiers };
+}
+
+/**
+ * C1/N3：翻牌请求（flip-intent）发送方必须是在行棋方席位的棋手（与 flip-move 同一口径）。
+ * 此前 flip-intent 只校验 gameIndex / flipNo / 目标暗格，不校验发件方=行棋方 ⟹ 对手可在你的回合
+ * 强发 flip-intent，你的端自动 reveal+resolve+commit，白送对手一个回合并偷走一手。
+ */
+export type FlipActorGate = { action: 'accept' } | { action: 'ignore'; reason: string };
+
+export function planFlipIntentGate(i: {
+  sender: string;
+  sideToMove: string;
+  seatColorOf(seat: 'host' | 'guest'): string | null;
+  flipNo: number;
+  expectedFlipNo: number;
+}): FlipActorGate {
+  if (i.flipNo !== i.expectedFlipNo) return { action: 'ignore', reason: 'flipNo 非当前待翻' };
+  if (i.sender !== 'host' && i.sender !== 'guest') return { action: 'ignore', reason: '非棋手席位' };
+  const color = i.seatColorOf(i.sender);
+  if (!color || color !== i.sideToMove) return { action: 'ignore', reason: '非行棋方席位不得发起翻牌' };
+  return { action: 'accept' };
+}
+
+/**
+ * C1/N3：链节揭示（chain-reveal）只接受「当前待翻 flipNo 且本端已登记翻牌意图」的揭示。
+ * 注：揭示由双方各自发出（行棋方发起、对端回应时同样 revealLocal），故不按行棋方限制发送席，
+ * 而是要求 flipNo === state.flipNo+1 且 pendingIntents 已含该 flipNo，阻断抢跑/预种揭示。
+ */
+export function planChainRevealGate(i: {
+  sender: string;
+  flipNo: number;
+  expectedFlipNo: number;
+  hasPendingIntent: boolean;
+}): FlipActorGate {
+  if (i.sender !== 'host' && i.sender !== 'guest') return { action: 'ignore', reason: '非棋手席位' };
+  if (i.flipNo !== i.expectedFlipNo) return { action: 'ignore', reason: 'flipNo 非当前待翻' };
+  if (!i.hasPendingIntent) return { action: 'ignore', reason: '无对应翻牌请求的链节揭示' };
+  return { action: 'accept' };
 }

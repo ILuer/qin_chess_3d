@@ -127,7 +127,8 @@ import {
 import { createMatchWireBridge } from './net/matchWireBridge.ts';
 // T-32：联机收帧路由纯决策外迁（副作用仍留在 onNetWire 薄壳）
 import { planMatchWireRoute } from './net/matchWireRouter.ts';
-import { planWireSenderGate, isMoveSenderOnTurn, peerSeatOf } from './net/wireSeatPolicy.ts';
+import { planWireSenderGate, planDeclaredSeatGate, isMoveSenderOnTurn, peerSeatOf } from './net/wireSeatPolicy.ts';
+import { createBurstGuard } from './shared/rateLimit.ts';
 // T-33：对局复位纯决策外迁（副作用仍留在 resetBoardForMatch 薄壳）
 import { planMatchBoardReset, planMatchNetResetFields } from './core/matchResetPolicy.ts';
 // T-34：入房/QR/预检胶水纯决策外迁（副作用仍留在 main 同名薄壳）
@@ -166,7 +167,7 @@ import {
   type SessionSnapshot, type Seat, type UndoPending, type UndoRequestCtx, type UndoWire
 } from './net/match.ts';
 import { flipFromWorld } from './core/flip/constants.ts';
-import { isFlipWireText, decodeFlipWire } from './net/flipWire.ts';
+import { isFlipWireText, decodeFlipWire, flipWireSeat } from './net/flipWire.ts';
 import type { GameModeId } from './core/defaultMode.ts';
 import { FlipRuntime } from './flipRuntime.ts';
 import { abortBoardFlip } from './render/boardFlip.ts';
@@ -294,6 +295,7 @@ interface NetRuntime {
   undoPending: UndoPending | null;    // T-008：悔棋挂起态唯一真源（不另存第二份）
   undoTimer: ReturnType<typeof setTimeout> | null; // 无应答兜底定时器（只服务于 undoPending）
   undoWaitInterval: ReturnType<typeof setInterval> | null; // T-51 ⑦：等待倒计时刷新（与 undoTimer 同生命周期）
+  spectatorUndo: { from: string; baseLen: number; steps: number } | null; // C4：观众端最近见证的 undo-req（仅同基准 ack 允许回退）
   uiPhase: NetPhase;                  // T-004：联机面板阶段（唯一交给 HUD 的刷新入参）
   // —— T-IM：即时通讯 ——
   identity: IdentityKeys | null;      // 用户自持身份根；仅内存，永不落盘（C1）
@@ -337,7 +339,7 @@ const net: NetRuntime = {
   matchSession: null, spectators: [], roomId: null, roomHostUid: null,
   roomCapacity: DEFAULT_ROOM_CAPACITY, roomScope: 'open', roomSecret: null, signalUrl: null, preferredBroker: null, brokerProbes: null, probeAt: null, signalTransport: null, signalLiveBroker: null, publishedOfferCode: null, roomShareRole: 'guest', disconnected: false,
   pendingSnapshot: null, gameRecorded: false, lastScoreDigest: null, historyBaseline: 0,
-  undoPending: null, undoTimer: null, undoWaitInterval: null,
+  undoPending: null, undoTimer: null, undoWaitInterval: null, spectatorUndo: null,
   uiPhase: 'idle',
   identity: null, chatStore: new ChatStore(imStorage()), chatSession: null,
   trustedUids: loadTrustedUids()
@@ -372,6 +374,8 @@ const matchWireBridge = createMatchWireBridge({
  * 不能让棋盘永久停在「双方都不能落子」的中间态。
  */
 const UNDO_REPLY_TIMEOUT_MS = 20_000;
+/** C9：非聊天联机帧入站突发闸（1s 窗口最多 120 帧；聊天帧走独立 qin-chat 通道不在此计） */
+const netWireBurstGuard = createBurstGuard(120, 1000);
 /** 是否处于联机模式（含握手大厅）：用于冻结 AI / 悔棋 / 重开等本地破坏性操作。 */
 function netMode(): boolean { return net.modeRole !== null; }
 
@@ -2301,10 +2305,32 @@ function handleUndoWire(wire: UndoWire, text: string): void {
     hud.showToast('收到上一局的悔棋消息，已忽略', 'warn', 2);
     return;
   }
-  netFanoutToSpectators(text);   // 观众跟随同一份 ack；其他帧同样转发，保持时序可见
+  // ── C4：观众端只跟随「与已见证 undo-req 同基准」的 ack；其余一律忽略 ─────────
+  // 此前观众对任意 undo-ack 直接 netCompleteUndo，一句伪造/乱序的 ack 即可把观众盘面单方面退回。
   if (net.modeRole === 'spectator') {
-    if (wire.t === 'undo-ack') netCompleteUndo(wire.baseLen, wire.steps);
-    return;                      // 观众不持有 pending，不请求 / 不批准
+    switch (wire.t) {
+      case 'undo-req':
+        if (wire.from !== 'host' && wire.from !== 'guest') return;
+        net.spectatorUndo = { from: wire.from, baseLen: wire.baseLen, steps: wire.steps };
+        return;
+      case 'undo-ack': {
+        const sp = net.spectatorUndo;
+        if (!sp || sp.baseLen !== wire.baseLen || sp.steps !== wire.steps
+          || (wire.from !== 'host' && wire.from !== 'guest') || wire.from === sp.from) {
+          hud.showToast('收到无对应请求的悔棋同意，已忽略', 'warn', 2);
+          return;
+        }
+        net.spectatorUndo = null;
+        netCompleteUndo(wire.baseLen, wire.steps);
+        return;
+      }
+      case 'undo-nack':
+      case 'undo-cancel':
+        net.spectatorUndo = null;
+        return;
+      default:
+        return;
+    }
   }
   const p = net.undoPending;
   switch (wire.t) {
@@ -2336,6 +2362,8 @@ function handleUndoWire(wire: UndoWire, text: string): void {
         hud.showToast(gate.reason || '已拒绝对方的悔棋请求', 'warn', 3);
         return;
       }
+      // C4：校验全部通过后才扇出给观众（此前在验证前扇出，伪造/被拒帧会直达观众）
+      netFanoutToSpectators(text);
       net.undoPending = { requester: wire.from as Seat, baseLen: wire.baseLen, steps: wire.steps };
       armUndoTimer();
       hud.showUndoRequest({
@@ -2368,6 +2396,7 @@ function handleUndoWire(wire: UndoWire, text: string): void {
       }
       if (wire.baseLen !== p.baseLen) { netHalt('悔棋回退基准不一致', 'DIVERGENCE'); return; }
       if (wire.steps !== p.steps) { netHalt('悔棋回退步数不一致', 'DIVERGENCE'); return; }
+      netFanoutToSpectators(text);   // C4：仅已通过校验的 ack 才转发给观众
       netCompleteUndo(p.baseLen, p.steps);
       return;
     }
@@ -2375,11 +2404,13 @@ function handleUndoWire(wire: UndoWire, text: string): void {
       if (!p || p.requester !== net.modeRole || wire.from !== otherSeat(p.requester)) {
         netHalt('悔棋拒绝来自错误的座位', 'DIVERGENCE'); return;
       }
+      netFanoutToSpectators(text);
       netClearUndoPending();
       hud.showToast('对方拒绝悔棋', 'warn', 2.6);
       return;
     }
     case 'undo-cancel': {
+      netFanoutToSpectators(text);   // C4：撤回帧转发给观众，用于清掉其见证的挂起请求
       if (!p || p.requester !== wire.from) {
         hud.showToast('对方已撤回请求', 'info', 2.2);
         return;
@@ -2451,6 +2482,7 @@ function resetBoardForMatch(side: string, ms: MatchSession): void {
     redSeatName: seatOwnerName(ms.redSeat())
   });
   const netReset = planMatchNetResetFields();
+  net.spectatorUndo = null;
   exitReviewIfActive();
   if (plan.kind === 'flip') {
     // 迷阵联机：棋盘与牌池由 flipRuntime 独占，不重建 9×10 GameState
@@ -2493,6 +2525,11 @@ function startNextGameLocal(): void {
 /** 收到线协议文本：按 t 分派；观众上行一律拒绝（只读）。 */
 function onNetWire(text: string): void {
   if (!netMode() || net.halted || !net.controller || !net.matchSession) return;
+  // C9：非聊天联机帧入站突发闸（1s 窗口 > 120 帧判刷帧违规停局），防对端刷帧造成弹幕护屏/主线程过载
+  if (!netWireBurstGuard.allow(Date.now())) {
+    netHalt('收到异常高频的联机帧（疑似刷帧），已停局', 'DIVERGENCE');
+    return;
+  }
   try {
     handleNetWireText(text);
   } catch (e) {
@@ -2510,7 +2547,21 @@ function handleNetWireText(text: string): void {
   // 迷阵协议（封闭联合白名单）：全部合法 FlipWire 均交 flipRuntime；
   // 🔴 chain-tip 会在棋盘翻转转场途中（active 尚未置真）到达，若按 active 过滤会丢链尖 ⇒ 双端「链节校验失败」。
   //    handleWire 内部对需要 state 的帧自有 state 判空，不会误处理。
+  // A1/A2：座位门禁统一前置到玩法路由之前 —— 陷棋帧与象棋帧共用同一道发送方席位门禁
+  //    （此前 flip 帧先 return、门禁只覆盖象棋分支）。flip 帧的声明席位由 net/flipWire.flipWireSeat 统一取值。
   if (shouldRouteFlipWire(text, modeBehaviorRegistry.has('flip'), isFlipWireText)) {
+    const flipWire = decodeFlipWire(text);
+    if (flipWire) {
+      const flipGate = planDeclaredSeatGate(flipWireSeat(flipWire), { modeRole: net.modeRole });
+      if (flipGate.action === 'ignore') {
+        hud.showToast('观战席位只读，已忽略该上行消息', 'warn', 2);
+        return;
+      }
+      if (flipGate.action === 'halt') {
+        netHalt(flipGate.reason, 'DIVERGENCE');
+        return;
+      }
+    }
     const haltReason = flipRuntime!.handleWire(text);
     if (haltReason) netHalt(haltReason, 'DIVERGENCE');
     return;

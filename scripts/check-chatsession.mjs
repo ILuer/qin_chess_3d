@@ -7,7 +7,9 @@
 import assert from 'node:assert/strict';
 import { ChatSession } from '../src/im/chatSession.ts';
 import { deriveIdentity } from '../src/im/identity.ts';
-import { ChatStore, decodeChatWire, encodeChatWire } from '../src/net/chat.ts';
+import { ChatStore, decodeChatWire, encodeChatWire, CHAT_MAX_CT_LEN } from '../src/net/chat.ts';
+import { createInboundRateLimiter, createBurstGuard } from '../src/shared/rateLimit.ts';
+import { decodeMoveWire, decodeMatchWire } from '../src/net/match.ts';
 import { Outbox, outboxKeyOf, outboxBackoffMs, DELIVERY_STATES } from '../src/im/outbox.ts';
 import { directConversationId, makeDirectConversation } from '../src/im/conversationModel.ts';
 
@@ -445,6 +447,75 @@ ok('B3 注入式负样本 4 · 坏持久化注入（接口不全 / 坏 JSON / �
     () => assertOutboxContract((s, k) => new Outbox({ ...s, setItem: () => {} }, k)),
     /注入式持久化跨实例恢复/
   );
+});
+
+// ── C5 / C6 / G4：聊天帧长度上限（hello 字段定长 + 总长上限）与入站令牌桶行为门禁 ──
+ok('C5: hello 身份字段超长（sp/kp/sig）必须在验签前拒收', () => {
+  const uid = 'a'.repeat(32);
+  const mk = (over) => JSON.stringify({
+    v: 1, t: 'hello', from: 'guest', uid, nick: '玩家',
+    sp: 'AAAA', kp: 'AAAA', sig: 'AAAA', ...over
+  });
+  assert.ok(decodeChatWire(mk({})), '正常长度的 hello 应可解码');
+  assert.equal(decodeChatWire(mk({ sp: 'A'.repeat(5000) })), null, 'sp 超长必须拒收');
+  assert.equal(decodeChatWire(mk({ kp: 'A'.repeat(3000) })), null, 'kp 超长必须拒收');
+  assert.equal(decodeChatWire(mk({ sig: 'A'.repeat(9000) })), null, 'sig 超长必须拒收');
+});
+
+ok('G4: CHAT_MAX_CT_LEN 行为断言 —— 密文 ct 超 4096 字符一律拒收（chat/voice/kem/relay）', () => {
+  const uid = 'c'.repeat(32);
+  const bigCt = 'A'.repeat(CHAT_MAX_CT_LEN + 1);
+  const okCt = 'A'.repeat(CHAT_MAX_CT_LEN);
+  assert.ok(decodeChatWire(JSON.stringify({ v: 1, t: 'kem', from: 'guest', ct: okCt })), '边界长度 ct 应可解码');
+  assert.equal(decodeChatWire(JSON.stringify({ v: 1, t: 'kem', from: 'guest', ct: bigCt })), null, 'kem ct 超限必须拒收');
+  assert.equal(decodeChatWire(JSON.stringify({ v: 1, t: 'chat', from: 'host', uid, nick: '玩家', seq: 1, gameIndex: 1, ts: 1, ct: bigCt })), null, 'chat ct 超限必须拒收');
+  const hugeVoiceCt = 'A'.repeat(200_000);
+  assert.equal(decodeChatWire(JSON.stringify({ v: 1, t: 'voice', from: 'host', uid, nick: '玩家', seq: 1, gameIndex: 1, ts: 1, durMs: 100, ct: hugeVoiceCt })), null, 'voice ct 超语音字节上限必须拒收');
+});
+
+ok('C6: decodeChatWire / decodeMoveWire / decodeMatchWire 超总长帧先拒后 parse', () => {
+  const huge = '{"v":1,"t":"chat","from":"host","x":"' + 'A'.repeat(600_000) + '"}';
+  assert.equal(decodeChatWire(huge), null, '聊天帧超总长必须拒收');
+  const moveHuge = '{"t":"move","m":{},"h":"' + 'A'.repeat(600_000) + '"}';
+  assert.equal(decodeMoveWire(moveHuge), null, '旧走法信封超总长必须拒收');
+  assert.equal(decodeMatchWire(moveHuge), null, '走法帧超总长必须拒收');
+  assert.equal(decodeMoveWire(''), null);
+  assert.equal(decodeChatWire(''), null);
+});
+
+ok('G4: createInboundRateLimiter 令牌桶行为（突发 5 / 每秒回 5 / 非法时间拒）', () => {
+  const lim = createInboundRateLimiter(5, 5);
+  for (let i = 0; i < 5; i++) assert.equal(lim.tryTake(1000), true, `第 ${i + 1} 帧应放行`);
+  assert.equal(lim.tryTake(1000), false, '突发额度用尽必须限流');
+  assert.equal(lim.tryTake(1200), true, '0.2s × 5/s = 1 令牌，应恢复 1 次');
+  assert.equal(lim.tryTake(1200), false, '仅恢复 1 次');
+  assert.equal(lim.tryTake(NaN), false, '非法时间必须拒绝');
+  const tight = createInboundRateLimiter(1, 0);
+  assert.equal(tight.tryTake(0), true);
+  assert.equal(tight.tryTake(999999), false, 'refill=0 不得恢复');
+});
+
+ok('C5: hello 握手帧同样计令牌（刷 hello 不再免费触发 ML-DSA 验签与转发放大）', () => {
+  const guest = make({ role: 'guest', identity: idGuest, initiator: false });
+  const uid = 'b'.repeat(32);
+  const hello = JSON.stringify({ v: 1, t: 'hello', from: 'host', uid, nick: '房主', sp: 'AAAA', kp: 'AAAA', sig: 'AAAA' });
+  const seen = [];
+  for (let i = 0; i < 6; i++) {
+    const out = guest.onWire(hello);
+    seen.push(out.events.map(e => e.text).join('|'));
+  }
+  assert.ok(!/限流/.test(seen[0]), '首帧不应被限流');
+  assert.ok(/限流/.test(seen[5]), '第 6 帧 hello 必须被令牌桶限流丢弃');
+});
+
+ok('C9: createBurstGuard 固定窗口突发闸（1s 窗口内超限即拒，跨窗口重置，非法时间拒）', () => {
+  const g = createBurstGuard(3, 1000);
+  assert.equal(g.allow(0), true);
+  assert.equal(g.allow(100), true);
+  assert.equal(g.allow(200), true);
+  assert.equal(g.allow(300), false, '窗口内第 4 帧必须拒绝');
+  assert.equal(g.allow(1000), true, '进入下一窗口重置计数');
+  assert.equal(g.allow(NaN), false, '非法时间必须拒绝');
 });
 
 console.log(`\nCHATSESSION: ${pass} passed`);

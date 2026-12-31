@@ -5,19 +5,25 @@
  * 判据与 build.mjs 共用 scripts/bundle-budget.mjs（同一套预算与分类函数）。
  * 姿态：
  *   - dist/assets-manifest.json 存在（本地已构建 / 门禁后置）→ 真实产物对账 + 负样本；
- *   - 不存在（干净 checkout，CI check:contract 在 build 之前）→ SKIP 并打印原因；
- *     此时预算仍由 build.mjs 构建期硬断言兜底（超限直接 throw 阻断构建）。
+ *   - 不存在（干净 checkout，CI / CF Pages 的 `check:contract` 在 build 之前）→ **不再 SKIP 假绿（G1）**：
+ *     dist/ 存在但清单缺失 ⇒ 构建态不完整，判红；dist/ 完全不存在 ⇒ 以 BUILD_OUT=.gate-budget-tmp
+ *     现场跑一次隔离构建（build.mjs，产物写临时目录、判完即删），对归一化后的清单跑同一套判据。
+ *     build.mjs 内仍有构建期硬断言兜底（超限直接 throw 阻断构建）。
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { gzipSync } from 'node:zlib';
 import {
-  BUDGETS, evaluateBudget, isLazyArtifact, isPrecacheArtifact, isCriticalArtifact
+  BUDGETS, evaluateBudget, evaluateShellBudget, isLazyArtifact, isPrecacheArtifact, isCriticalArtifact
 } from './bundle-budget.mjs';
 
 const CWD = process.cwd();
 const ROOT = fs.existsSync(path.join(CWD, 'src/audio/data/sampleBank.ts')) ? CWD : path.resolve(CWD, 'qin-chess-3d');
-const MANIFEST = path.join(ROOT, 'dist/assets-manifest.json');
+const DIST_DIR = path.join(ROOT, 'dist');
+const MANIFEST = path.join(DIST_DIR, 'assets-manifest.json');
+const EPHEMERAL_REL = '.gate-budget-tmp';
 
 let pos = 0, neg = 0;
 function ok(name, fn) {
@@ -31,20 +37,83 @@ function okNeg(name, fn) {
 
 console.log('── 构建体积 / 预缓存预算门禁（G3/G4）──');
 
-if (!fs.existsSync(MANIFEST)) {
-  console.log('  ⚠ SKIP：dist/assets-manifest.json 不存在（干净 checkout / 构建前）；构建期硬断言见 build.mjs');
-  process.exitCode = 0;
+/** 外壳（HTML + CSS）gz 计量：index.html + styles/critical.css + styles/main.css */
+function shellSizes() {
+  const gz = (rel) => gzipSync(fs.readFileSync(path.join(ROOT, rel))).length;
+  const html = gz('index.html');
+  const css = gz('styles/critical.css') + gz('styles/main.css');
+  return { htmlGzipBytes: html, cssGzipBytes: css };
+}
+
+/**
+ * 干净 checkout 的现场隔离构建（G1）：产物写 .gate-budget-tmp（BUILD_OUT），
+ * 读其 manifest 并把路径前缀归一化为 dist/* 后交同一 evaluateBudget 判定，判完删除临时目录。
+ */
+function isolatedBuildManifest() {
+  const outAbs = path.join(ROOT, EPHEMERAL_REL);
+  try {
+    const r = spawnSync(process.execPath, ['build.mjs'], {
+      cwd: ROOT, encoding: 'utf8', timeout: 180_000,
+      env: { ...process.env, BUILD_OUT: EPHEMERAL_REL }
+    });
+    if (r.status !== 0) {
+      console.error((r.stdout || '').slice(-1500));
+      console.error((r.stderr || '').slice(-1500));
+      throw new Error(`隔离构建失败（exit=${r.status}${r.signal ? ', signal=' + r.signal : ''}）`);
+    }
+    const mPath = path.join(outAbs, 'assets-manifest.json');
+    if (!fs.existsSync(mPath)) throw new Error('隔离构建未产出 assets-manifest.json');
+    const raw = JSON.parse(fs.readFileSync(mPath, 'utf8'));
+    const norm = (f) => (f.startsWith(EPHEMERAL_REL + '/') ? 'dist/' + f.slice(EPHEMERAL_REL.length + 1) : f);
+    return {
+      ...raw,
+      files: (raw.files || []).map(norm),
+      sizes: Object.fromEntries(Object.entries(raw.sizes || {}).map(([k, v]) => [norm(k), v]))
+    };
+  } finally {
+    try { fs.rmSync(outAbs, { recursive: true, force: true }); } catch (e) { /* 清理失败不掩盖主判据 */ }
+  }
+}
+
+let manifest = null;
+let posture = 'built';
+if (fs.existsSync(MANIFEST)) {
+  manifest = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'));
+} else if (fs.existsSync(DIST_DIR)) {
+  console.error('  ❌ dist/ 目录存在但缺少 assets-manifest.json：构建态不完整（不是干净 checkout）→ 判红（G1）');
+  process.exitCode = 1;
 } else {
-  const manifest = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'));
+  // 干净 checkout（CI / CF Pages 构建前）：不 SKIP 假绿 —— 现场隔离构建实测同一套预算
+  posture = 'prebuild-isolated';
+  try {
+    manifest = isolatedBuildManifest();
+    console.log('  ℹ 无 dist/（干净 checkout）：已用 BUILD_OUT=' + EPHEMERAL_REL + ' 隔离构建实测预算（非 SKIP，判完已清理）');
+  } catch (e) {
+    console.error('  ❌ 干净 checkout 隔离构建失败，无法核证体积预算：' + (e.message || e));
+    process.exitCode = 1;
+  }
+}
+
+if (manifest) {
   ok('真实构建产物评估：首屏关键 / main.js / 静态 chunk / 懒加载 chunk / SW 预缓存 全部在预算内', () => {
     const r = evaluateBudget(manifest, BUDGETS);
     console.log(`     首屏关键 ${(r.totals.criticalGzipBytes / 1024).toFixed(1)}KB(gz) / 预缓存 ${(r.totals.precacheGzipBytes / 1024).toFixed(1)}KB(gz)`);
     assert.equal(r.ok, true, r.violations.join('；'));
   });
+  ok('P6 外壳预算：index.html + styles/*.css gz 合计在预算内（此前账本只算 JS）', () => {
+    const s = shellSizes();
+    const r = evaluateShellBudget(s, BUDGETS);
+    console.log(`     HTML ${(s.htmlGzipBytes / 1024).toFixed(1)}KB(gz) + CSS ${(s.cssGzipBytes / 1024).toFixed(1)}KB(gz) = ${(r.totals.htmlCssGzipBytes / 1024).toFixed(1)}KB(gz)`);
+    assert.equal(r.ok, true, r.violations.join('；'));
+  });
   ok('分类判据：懒加载块（three.webgpu/qrScan/GLTF/Skeleton）不计入首屏与预缓存，worker 不计入首屏', () => {
     assert.equal(isLazyArtifact('dist/chunks/three.webgpu-ABC.js'), true);
+    assert.equal(isLazyArtifact('dist/chunks/GLTFLoader-ABC.js'), true);
+    assert.equal(isLazyArtifact('dist/chunks/SkeletonUtils-ABC.js'), true);
     assert.equal(isLazyArtifact('dist/chunks/chunk-IHK.js'), false);
     assert.equal(isPrecacheArtifact('dist/denoise-worker-v8.js'), false);
+    assert.equal(isPrecacheArtifact('dist/chunks/GLTFLoader-ABC.js'), false, 'P6: 懒加载块不得计入 SW 预缓存（与 sw.js 排除表同口径）');
+    assert.equal(isPrecacheArtifact('dist/main.js'), true);
     assert.equal(isCriticalArtifact('dist/main.js'), true);
     assert.equal(isCriticalArtifact('dist/worker.js'), false);
     assert.equal(isCriticalArtifact('dist/chunks/three.webgpu-ABC.js'), false);
@@ -95,6 +164,15 @@ if (!fs.existsSync(MANIFEST)) {
     delete bad.sizes['dist/main.js'];
     assert.throws(() => assert.equal(evaluateBudget(bad).ok, true, evaluateBudget(bad).violations.join('；')), /缺少 gzipBytes/);
   });
+  okNeg('负样本（注入）：HTML+CSS 外壳超预算必须被拒（P6）', () => {
+    const r = evaluateShellBudget({ htmlGzipBytes: BUDGETS.htmlCssGzipBytes, cssGzipBytes: BUDGETS.htmlCssGzipBytes }, BUDGETS);
+    assert.equal(r.ok, false);
+    assert.ok(r.violations.some(v => /HTML\+CSS gzip 合计/.test(v)), r.violations.join('；'));
+  });
+  okNeg('负样本（注入）：外壳缺 CSS 计量必须被拒（P6）', () => {
+    const r = evaluateShellBudget({ htmlGzipBytes: 1000, cssGzipBytes: 0 }, BUDGETS);
+    assert.ok(r.violations.some(v => /styles\/main\.css/.test(v)), r.violations.join('；'));
+  });
 }
 
-console.log(`\nBUNDLE-BUDGET: ${pos} passed / ${neg} neg passed${fs.existsSync(MANIFEST) ? '' : ' (SKIPPED: no dist)'}`);
+console.log(`\nBUNDLE-BUDGET: ${pos} passed / ${neg} neg passed（姿态=${posture}）`);

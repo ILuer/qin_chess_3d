@@ -53,7 +53,12 @@
 //   - cache.put 前校验 Content-Type（缺失路径 200 HTML fallback 绝不当 JS/CSS 入缓存，R-10）；
 //   - activate 保留上一代 N-1 缓存（长会话中途部署不被熔掉旧 chunk，R-10）；
 //   - denoise-worker-* 不预缓存（其 _headers 为 no-cache，由 network-first 兜底，R-15）。
-const __SHELL_VERSION__ = 'qin-chess-shell-v2.1.2-20261231';
+// v2.1.3-20261231（深度分析二轮 N1/P1）：
+//   - contentTypeAllowsCache 的 JS 判定改按扩展名（.js/.mjs），去掉 /dist/、/src/ 目录前缀 —— 原实现把
+//     dist/assets-manifest.json 误判为「必须是 JS」而拒收，manifest 不入缓存且其驱动的 chunk 预缓存整体失效；
+//   - install 预缓存去重：PRECACHE_CORE 已包含的 URL（main.js/worker.js/assets-manifest.json）不再被
+//     manifest 清单二次 fetch（planManifestPrecache 纯函数，check-sw-cache 行为断言）。
+const __SHELL_VERSION__ = 'qin-chess-shell-v2.1.3-20261231';
 const CACHE_NAME = __SHELL_VERSION__;
 
 // 稳定文件名的应用外壳（不含构建哈希 chunk）
@@ -100,10 +105,12 @@ function contentTypeAllowsCache(url, resp) {
   if (ct.includes('text/html')) {
     return path === '/' || path.endsWith('/') || path.endsWith('/index.html');
   }
-  const isJs = /\.(?:m?js)$/.test(path) || path.startsWith('/dist/') || path.startsWith('/src/');
+  // 按扩展名判 JS：/dist/ 下既有 .js 也有 assets-manifest.json，按目录前缀判会把 JSON 清单
+  // 误当作「必须是 JS」而拒收（N1）；/src/ 下同样可能是 .json 等非 JS 资源。
+  const isJs = /\.m?js$/.test(path);
   if (isJs && !/\b(?:javascript|ecmascript)\b/.test(ct)) return false;
   if (path.endsWith('.css')) return ct.includes('text/css');
-  if (path.endsWith('.json') || path.endsWith('manifest.webmanifest')) {
+  if (path.endsWith('.json') || path.endsWith('.webmanifest')) {
     return ct.includes('json') || ct.includes('manifest');
   }
   return true;
@@ -128,11 +135,32 @@ async function precacheOne(cache, url) {
 function pickPrecacheFromManifest(files) {
   return files.filter((f) => {
     const base = f.split('/').pop() || '';
-    // three.webgpu-*.js 仅 WebGPU 设备加载；qrScan-*.js 仅点扫码按钮时按需 import，
-    // 两者都不在 install 阶段预缓存（扫码首次加载后由 /dist/ networkFirst 运行时缓存）
+    // three.webgpu-*.js 仅 WebGPU 设备加载；qrScan-*.js 仅点扫码按钮时按需 import；
+    // GLTFLoader-*.js / SkeletonUtils-*.js 仅 glbAssembly 动态 import（GLB spike 切片）；
+    // 以上均不在 install 阶段预缓存（首次加载后由 /dist/ networkFirst 运行时缓存），
+    // 并与 scripts/bundle-budget.mjs 的 PRECACHE_EXCLUDED_PREFIXES 保持同一口径（P6）。
     // denoise-worker-* 在 _headers 为 no-cache（随降噪迭代升版本号），不预缓存（R-15）
-    return !base.startsWith('three.webgpu-') && !base.startsWith('qrScan-') && !base.startsWith('denoise-worker-');
+    return !base.startsWith('three.webgpu-') && !base.startsWith('qrScan-')
+      && !base.startsWith('GLTFLoader-') && !base.startsWith('SkeletonUtils-')
+      && !base.startsWith('denoise-worker-');
   });
+}
+
+/**
+ * P1：install 期预缓存计划 —— PRECACHE_CORE 已在首段单独 fetch，manifest 清单里与其重叠的
+ * URL（main.js / worker.js / assets-manifest.json）不得再次 fetch；返回统一 './' 前缀且去重的列表。
+ */
+function planManifestPrecache(coreUrls, files) {
+  const norm = (f) => (f.startsWith('/') || f.startsWith('./') ? f : './' + f);
+  const seen = new Set(coreUrls.map(norm));
+  const out = [];
+  for (const f of pickPrecacheFromManifest(files)) {
+    const u = norm(f);
+    if (seen.has(u)) continue;
+    seen.add(u);
+    out.push(u);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -162,8 +190,8 @@ self.addEventListener('install', (event) => {
       console.warn('[SW] assets-manifest.json 读取失败，回退 CORE-only：', e && e.message);
     }
     if (manifestFiles) {
-      const toPrecache = pickPrecacheFromManifest(manifestFiles);
-      await Promise.all(toPrecache.map((f) => precacheOne(cache, f.startsWith('/') || f.startsWith('./') ? f : './' + f)));
+      const toPrecache = planManifestPrecache(PRECACHE_CORE, manifestFiles);
+      await Promise.all(toPrecache.map((f) => precacheOne(cache, f)));
     } else {
       console.warn('[SW] 未发现 assets-manifest.json —— chunks 将在首次请求时按需缓存（离线首访可能缺 chunk）');
     }

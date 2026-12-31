@@ -288,4 +288,30 @@ ok('matchWireRouter：session/next 仅接受 from==="host"', () => {
   assert.match(nextCase, /if \(wire\.from !== 'host'\) return \{ kind: 'ignore' \};/, 'next 必须 host-only');
 });
 
+ok('C4：悔棋帧先校验后扇出 + 观众 undo-ack 必须绑定已见证 undo-req 基准（main.ts 接线锚点）', () => {
+  const main = loadFile('src/main.ts');
+  const start = main.indexOf('function handleUndoWire(');
+  const end = main.indexOf('/** 联机认输', start);
+  assert.ok(start > 0 && end > start, '未找到 handleUndoWire');
+  const body = main.slice(start, end);
+  const spectatorAt = body.indexOf("if (net.modeRole === 'spectator')");
+  const restAt = body.indexOf('const p = net.undoPending;');
+  assert.ok(spectatorAt > 0 && restAt > spectatorAt, '观众分支须在棋手分支之前');
+  const head = body.slice(0, spectatorAt);
+  const spect = body.slice(spectatorAt, restAt);
+  const rest = body.slice(restAt);
+  assert.equal(head.includes('netFanoutToSpectators(text)'), false, 'C4：验证前不得无条件扇出悔棋帧');
+  assert.match(spect, /const sp = net\.spectatorUndo;/, 'C4：观众 undo-ack 须读取已见证 undo-req');
+  assert.match(spect, /sp\.baseLen !== wire\.baseLen \|\| sp\.steps !== wire\.steps/, 'C4：观众 undo-ack 须比对基准/步数');
+  assert.match(spect, /case 'undo-req':[\s\S]{0,160}net\.spectatorUndo = \{/, 'C4：观众须记录合法 undo-req 作为 ack 前置');
+  const reqCase = rest.slice(rest.indexOf("case 'undo-req':"), rest.indexOf("case 'undo-ack':"));
+  const gateAt = reqCase.indexOf('const gate = canApproveUndo');
+  const fanAt = reqCase.indexOf('netFanoutToSpectators(text)');
+  assert.ok(gateAt > 0 && fanAt > gateAt, 'C4：undo-req 须在 canApproveUndo 通过后才扇出');
+  const ackCase = rest.slice(rest.indexOf("case 'undo-ack':"), rest.indexOf("case 'undo-nack':"));
+  const ackCheck = ackCase.indexOf('wire.steps !== p.steps');
+  const ackFan = ackCase.indexOf('netFanoutToSpectators(text)');
+  assert.ok(ackCheck > 0 && ackFan > ackCheck, 'C4：undo-ack 须在全部校验通过后才扇出');
+});
+
 console.log(`[wire-binding] PASS pos=${pos} neg=${neg}`);

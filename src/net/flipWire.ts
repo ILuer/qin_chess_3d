@@ -207,3 +207,19 @@ export function decodeFlipWire(text: string): FlipWire | null {
 export function isFlipWireText(text: string): boolean {
   return decodeFlipWire(text) !== null;
 }
+
+/**
+ * A2：取帧声明的发送方席位（唯一定义，main 入口门禁与 flipRuntime 内部绑定共用，禁再抄私有副本）。
+ *  - flip-move 的 from 是坐标，席位在 seat 字段；
+ *  - flip-public-state 无发送方字段（仅房主扇出、仅观众接收）返回 null；
+ *  - flip-gameover 恒由房主签发；
+ *  - 其余帧（mode-* / chain-* / flip-intent / chain-reveal / flip-undo-* / flip-resign / flip-next）用 from。
+ */
+export function flipWireSeat(w: FlipWire): string | null {
+  switch (w.t) {
+    case 'flip-move': return w.seat;
+    case 'flip-public-state': return null;
+    case 'flip-gameover': return 'host';
+    default: return w.from;
+  }
+}

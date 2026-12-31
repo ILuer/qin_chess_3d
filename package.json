@@ -16,14 +16,17 @@
     "check:idle": "node scripts/check-pawnidle.mjs"
   },
   "devDependencies": {
-    "@noble/ciphers": "^2.4.0",
-    "@noble/hashes": "^2.4.0",
-    "@noble/post-quantum": "^0.7.1",
-    "@scure/bip39": "^2.5.0",
     "esbuild": "^0.28.2",
     "typescript": "^5.9.3"
   },
   "dependencies": {
+    "@noble/ciphers": "^2.4.0",
+    "@noble/hashes": "^2.5.0",
+    "@noble/post-quantum": "^0.7.1",
+    "@scure/bip39": "^2.5.0",
     "jsqr": "^1.4.0"
+  },
+  "overrides": {
+    "@noble/hashes": "$@noble/hashes"
   }
 }

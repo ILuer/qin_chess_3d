@@ -12,6 +12,7 @@ import type { Role } from './signaling.ts';
 import { gcm } from '@noble/ciphers/aes.js';
 import { bytesToBase64Url, base64UrlToBytes, concatBytes, equalBytes } from './bin.ts';
 import { VOICE_MAX_MS, VOICE_MAX_BYTES } from '../core/voiceLimits.ts';
+import { MAX_MATCH_WIRE_CHARS } from './match.ts';
 
 export const CHAT_VERSION = 1;
 export const CHAT_MAX_TEXT = 280;                 // 单条文本上限，防刷屏
@@ -21,6 +22,12 @@ export const CHAT_STORE_KEY = STORAGE_KEYS.chatHistory;
 export const CHAT_STORE_LIMIT = 300;              // 环形缓冲上限
 /** R-06：单条密文 base64url 长度上限（正常密文远小于此值；超限即坏帧，防大 ct 打满解码）。 */
 export const CHAT_MAX_CT_LEN = 4096;
+/** C5：hello 身份字段定长上限（ML-DSA-65 sp≈2604 / ML-KEM-768 kp≈1580 / ML-DSA-65 sig≈4412 字符，留余量） */
+export const CHAT_MAX_HELLO_SP_LEN = 4096;
+export const CHAT_MAX_HELLO_KP_LEN = 2048;
+export const CHAT_MAX_HELLO_SIG_LEN = 8192;
+/** C6：聊天帧总长上限（与 decodeMatchWire 的 MAX_MATCH_WIRE_CHARS 同口径，防超长帧整串 JSON.parse） */
+export const CHAT_MAX_WIRE_CHARS = MAX_MATCH_WIRE_CHARS;
 export const CHAT_BLOCKLIST: ReadonlyArray<string> = ['广告', '赌博', '外挂'];
 
 /** 线上帧（全部 base64url 携带二进制；文本已加密，ct 为密文）。 */
@@ -62,8 +69,11 @@ export function encodeChatWire(w: ChatWire): string {
 
 /** 坏帧返回 null，由调用方 toast/忽略，绝不静默执行。 */
 export function decodeChatWire(text: string): ChatWire | null {
+  const s = typeof text === 'string' ? text : String(text ?? '');
+  // C6：总长上限先于 JSON.parse（与 decodeMatchWire 同口径）
+  if (s.length === 0 || s.length > CHAT_MAX_WIRE_CHARS) return null;
   let raw: unknown;
-  try { raw = JSON.parse(String(text ?? '')); } catch (e) { return null; }
+  try { raw = JSON.parse(s); } catch (e) { return null; }
   return normalizeChatWire(raw);
 }
 
@@ -78,6 +88,9 @@ function normalizeChatWire(raw: unknown): ChatWire | null {
     case 'hello':
       if (!uidOk(o.uid) || typeof o.nick !== 'string' || !b64ok(o.sp) || !b64ok(o.kp) || !b64ok(o.sig)) return null;
       if (o.nick.length > 40) return null;
+      // C5：身份字段定长上限（超长 sp/kp/sig 在验签前就拒收，不再让超长帧进入 ML-DSA 验签）
+      if (o.sp.length > CHAT_MAX_HELLO_SP_LEN || o.kp.length > CHAT_MAX_HELLO_KP_LEN
+        || o.sig.length > CHAT_MAX_HELLO_SIG_LEN) return null;
       return { v: CHAT_VERSION, t: 'hello', from: o.from, uid: o.uid, nick: o.nick, sp: o.sp, kp: o.kp, sig: o.sig };
     case 'kem':
     case 'relay':

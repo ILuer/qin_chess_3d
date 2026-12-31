@@ -1,24 +1,30 @@
 /**
  * bundle-budget.mjs —— 构建体积 / SW 预缓存体积预算（深度分析 G3/G4，build.mjs 与 check-bundle-budget 共用）
  *
- * 口径：gz 一律为 gzipSync（level 9）后的字节数，来自 build.mjs 写入 assets-manifest.json 的 sizes。
+ * 口径：gz 一律为 gzipSync(buf)（node zlib **默认级别 = level 6**，与 build.mjs 写 manifest 的压缩一致）后的字节数，
+ * 来自 build.mjs 写入 assets-manifest.json 的 sizes。历史注释曾误写 level 9（G7，已订正）。
  * 预算按 2026-12-31 实测基线设置并留余量：
  *   首屏关键 JS gz ≈ 475KB（main.js 285 + three 静态 chunk 188）→ 预算 560KB；
  *   main.js 单文件 gz 预算 340KB；任意静态 chunk 单文件 gz 预算 210KB；
  *   懒加载 chunk 单文件 gz 预算 260KB（three.webgpu ≈ 184KB）；
- *   SW 预缓存总量 gz 预算 700KB（不含 three.webgpu 懒加载块、qrScan 块、denoise-worker）。
+ *   SW 预缓存总量 gz 预算 700KB（不含 three.webgpu / qrScan / GLTFLoader / SkeletonUtils 懒加载块与 denoise-worker）；
+ *   外壳 HTML+CSS（index.html + styles/main.css）gz 合计预算 40KB（P6：此前账本只算 JS）。
+ *
+ * 🔴 分类唯一真源：LAZY_PREFIXES / PRECACHE_EXCLUDED_PREFIXES 与 sw.js 的 pickPrecacheFromManifest 排除表**同一口径**
+ *    （check-sw-cache 行为断言与 check-bundle-budget 分类断言双向核对）。
  */
 export const BUDGETS = Object.freeze({
   criticalGzipBytes: 560 * 1024,
   mainGzipBytes: 340 * 1024,
   chunkGzipBytes: 210 * 1024,
   lazyChunkGzipBytes: 260 * 1024,
-  precacheGzipBytes: 700 * 1024
+  precacheGzipBytes: 700 * 1024,
+  htmlCssGzipBytes: 40 * 1024
 });
 
 /** 懒加载 / 不参与首屏与 SW 预缓存的产物（文件名前缀） */
 export const LAZY_PREFIXES = ['three.webgpu-', 'qrScan-', 'GLTFLoader-', 'SkeletonUtils-'];
-export const PRECACHE_EXCLUDED_PREFIXES = ['three.webgpu-', 'qrScan-', 'denoise-worker-'];
+export const PRECACHE_EXCLUDED_PREFIXES = ['three.webgpu-', 'qrScan-', 'denoise-worker-', 'GLTFLoader-', 'SkeletonUtils-'];
 
 export function baseName(rel) {
   return String(rel).split('/').pop() || '';
@@ -78,4 +84,21 @@ export function evaluateBudget(manifest, budgets = BUDGETS) {
     violations.push(`SW 预缓存 JS gzip 合计 ${precache}B > 预算 ${budgets.precacheGzipBytes}B`);
   }
   return { ok: violations.length === 0, violations, totals: { criticalGzipBytes: critical, precacheGzipBytes: precache } };
+}
+
+/**
+ * P6 外壳预算：HTML + CSS（此前账本只算 JS）。纯函数，输入 gz 字节数。
+ * @param {{ htmlGzipBytes: number, cssGzipBytes: number }} sizes
+ */
+export function evaluateShellBudget(sizes, budgets = BUDGETS) {
+  const violations = [];
+  const html = sizes?.htmlGzipBytes;
+  const css = sizes?.cssGzipBytes;
+  if (!Number.isFinite(html) || html <= 0) violations.push('缺少 index.html gzipBytes 计量');
+  if (!Number.isFinite(css) || css <= 0) violations.push('缺少 styles/main.css gzipBytes 计量');
+  const total = (Number.isFinite(html) ? html : 0) + (Number.isFinite(css) ? css : 0);
+  if (total > budgets.htmlCssGzipBytes) {
+    violations.push(`HTML+CSS gzip 合计 ${total}B > 预算 ${budgets.htmlCssGzipBytes}B`);
+  }
+  return { ok: violations.length === 0, violations, totals: { htmlCssGzipBytes: total } };
 }

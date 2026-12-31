@@ -66,5 +66,9 @@ export const GATES = [
   // ── 深度分析 G3/G4：构建体积与 SW 预缓存预算（与 build.mjs 共用 bundle-budget.mjs）──
   { file: 'check-bundle-budget.mjs', how: 'direct', groups: ['meta'] },
   // ── 深度分析 G6：协议解码模糊门禁（变异输入零抛错）──
-  { file: 'check-protocol-fuzz.mjs', how: 'esbuild', groups: ['net', 'meta'] }
+  { file: 'check-protocol-fuzz.mjs', how: 'esbuild', groups: ['net', 'meta'] },
+  // ── 深度分析二轮 S2/S7：发布面收口（_redirects/404.html）+ 安全响应头上提断言 ──
+  { file: 'check-publish-surface.mjs', how: 'direct', groups: ['meta'] },
+  // ── 深度分析二轮 C1/C2/C3（N3/N2/N5）：陷棋跨回合 flip-intent / 悔棋超时 / 链尖 force 重发 ──
+  { file: 'check-flip-cheat.mjs', how: 'esbuild', groups: ['flip', 'net'] }
 ];
