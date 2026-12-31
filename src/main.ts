@@ -4172,6 +4172,18 @@ async function boot(): Promise<void> {
       restoreToMove,   // T-009：棋谱跳步恢复（QA 真机直接调用 / 断言）
       // T-002：联机调试句柄（QA 双标签 / 权限断言用；不写 UI 状态）
       get net() { return { ...net, queue: net.queue.slice(), spectators: net.spectators.map(s => ({ id: s.id, ready: s.ready, uid: s.uid })) }; },
+      // A6：IM 运行时只读投影（脱敏：绝不暴露身份私钥 / 会话密钥，只给联机探针可观测状态）
+      get imDebug() {
+        return {
+          hasIdentity: !!im.identity,
+          uidShort: im.identity?.uidShort ?? null,
+          chatSessionReady: !!im.chatSession?.isReady,
+          sas: im.chatSession?.sasCode ?? null,
+          storeSize: im.chatStore.size(),
+          conversationId: im.conversationId,
+          trustedCount: im.trustedUids.size
+        };
+      },
       netBegin, netLeave, netOffer, netAnswer, netConnect, toggleNetPanel,
       // T-006：帧泵可观察 / 可手动驱动，供 QA 验证「无 done() 也能消费队列」。
       flushNetQueue, pumpNetQueueFrame, shouldPumpNetQueue,
