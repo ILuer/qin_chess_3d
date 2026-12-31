@@ -78,6 +78,11 @@ function assertSecurityHeaders(headersText) {
   assert.match(csp, /base-uri 'none'/, 'CSP 须含 base-uri \'none\'');
   assert.doesNotMatch(csp, /'unsafe-inline'/, 'CSP 不得含 unsafe-inline');
   assert.ok(active.some((l) => /^Cross-Origin-Opener-Policy:\s*same-origin/i.test(l)), 'S7: 须下发 COOP same-origin');
+  // COEP 跨源隔离（COOP same-origin + COEP require-corp → crossOriginIsolated → SharedArrayBuffer → ORT 多线程）
+  assert.ok(active.some((l) => /^Cross-Origin-Embedder-Policy:\s*require-corp/i.test(l)),
+    'COEP: 须下发 Cross-Origin-Embedder-Policy: require-corp（跨源隔离）');
+  assert.ok(active.some((l) => /^Cross-Origin-Resource-Policy:\s*same-origin/i.test(l)),
+    'CORP: 须下发 Cross-Origin-Resource-Policy: same-origin（防外站嵌入我方资源）');
   assert.ok(active.some((l) => /^Permissions-Policy:/i.test(l)), '须下发 Permissions-Policy');
   assert.ok(active.some((l) => /^X-Content-Type-Options:\s*nosniff/i.test(l)), '须下发 nosniff');
 }
@@ -189,6 +194,21 @@ okNeg('负样本（注入）：去掉 upgrade-insecure-requests 必须被拒', (
   const bad = headersText.replace('; upgrade-insecure-requests', '');
   assert.notEqual(bad, headersText, '负样本替换须生效');
   assert.throws(() => assertSecurityHeaders(bad), /upgrade-insecure-requests/);
+});
+okNeg('负样本（注入）：去掉 COEP（跨源隔离失效 → ORT 多线程不可用）必须被拒', () => {
+  const bad = headersText.replace(/^\s*Cross-Origin-Embedder-Policy:.*\n?/m, '');
+  assert.notEqual(bad, headersText, '负样本替换须生效');
+  assert.throws(() => assertSecurityHeaders(bad), /Cross-Origin-Embedder-Policy/);
+});
+okNeg('负样本（注入）：COEP 放宽成 unsafe-none 必须被拒', () => {
+  const bad = headersText.replace('Cross-Origin-Embedder-Policy: require-corp', 'Cross-Origin-Embedder-Policy: unsafe-none');
+  assert.notEqual(bad, headersText, '负样本替换须生效');
+  assert.throws(() => assertSecurityHeaders(bad), /Cross-Origin-Embedder-Policy/);
+});
+okNeg('负样本（注入）：去掉 CORP 必须被拒', () => {
+  const bad = headersText.replace(/^\s*Cross-Origin-Resource-Policy:.*\n?/m, '');
+  assert.notEqual(bad, headersText, '负样本替换须生效');
+  assert.throws(() => assertSecurityHeaders(bad), /Cross-Origin-Resource-Policy/);
 });
 okNeg('负样本（注入）：404.html 含 inline script 必须被拒', () => {
   const bad = page404.replace('</body>', '<script>alert(1)</script></body>');

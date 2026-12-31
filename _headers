@@ -26,6 +26,16 @@
   Referrer-Policy: strict-origin-when-cross-origin
   X-Frame-Options: SAMEORIGIN
   Cross-Origin-Opener-Policy: same-origin
+  # 跨源隔离（COEP require-corp + COOP same-origin → crossOriginIsolated=true → SharedArrayBuffer 可用）：
+  #   - 目的：让 ORT 线程化 wasm（ort-wasm-simd-threaded*.wasm）在隔离环境下真正跑多线程；
+  #   - 前提已核：全站同源零外链（src 无外部 fetch/import、styles 无 url(http)、无 font-face/CDN）；
+  #     CF Bot Fight 的注入脚本已由 HTML 的 no-transform 抑制（见 / 与 /index.html 规则）；
+  #   - 影响：require-corp 会拦掉一切无 CORP 的跨源子资源。将来若必须引外链 CDN/第三方脚本，
+  #     须带 CORS 或自带 Cross-Origin-Resource-Policy，否则会被浏览器拦（不影响同源 wasm/Worker/
+  #     WebSocket，WebSocket 不受 COEP 约束）；
+  #   - 只在 /* 块设一次：任何路径块都不要重复写，避免 CF 多规则同名头逗号拼接（见 /dist 注释）。
+  Cross-Origin-Embedder-Policy: require-corp
+  Cross-Origin-Resource-Policy: same-origin
   Permissions-Policy: camera=(self), microphone=(self), geolocation=()
   Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; connect-src 'self' wss://broker-cn.emqx.io:8084 wss://broker.emqx.io:8084 wss://mqtt.eclipseprojects.io:443 wss://broker.hivemq.com:8884 wss://broker.codenow.cn:8084; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; object-src 'none'; upgrade-insecure-requests
 
