@@ -1,7 +1,7 @@
 /**
  * denoiseRuntime.ts —— 主线程降噪代理（只做 Worker 消息收发，零 ONNX 计算）
  *
- * 线程边界：ORT / DTLN 推理全部在独立 Worker（dist/denoise-worker-v5.js）内执行；
+ * 线程边界：ORT / DTLN 推理全部在独立 Worker（dist/denoise-worker-v6.js）内执行；
  * 主线程零拷贝 transfer Int16Array，避免 15s 语音约 1875 hop 的 LSTM 计算阻塞 UI。
  *  Worker 加载/运行失败或超时 → 自动降级主线程 DSP，绝不阻塞语音发送。
  *
@@ -11,7 +11,7 @@ import { createDenoiseService, type DenoiseService } from '../../denoise/denoise
 import type { DenoiseResult } from '../../denoise/denoisePort.ts';
 
 /** 变量拼接路径：避免 esbuild 隐式识别为 worker entry（与 build.mjs 显式第三 entry 对齐） */
-const WORKER_PATH = './denoise-worker-v5.js';
+const WORKER_PATH = './denoise-worker-v6.js';
 const WORKER_TIMEOUT_MS = 120000;
 
 export interface WorkerBridgeDeps {

@@ -81,7 +81,7 @@ function assertDenoiseContract(c = {
     'ORT 须站点根绝对路径（Worker 位于 /dist/，相对路径会 404）');
   assert.ok(c.ORT_WASM_DIR.startsWith('/vendor/ort-'), 'WASM 同源版本化目录须站点根绝对路径');
   assert.ok(c.DTLN_MODEL_1_URL.startsWith('/assets/') && c.DTLN_MODEL_2_URL.startsWith('/assets/'),
-    '模型 URL 须站点根绝对路径（不得相对 /dist/denoise-worker-v5.js 解析）');
+    '模型 URL 须站点根绝对路径（不得相对 /dist/denoise-worker-v6.js 解析）');
   assert.ok(c.DTLN_MODEL_1_URL.includes('dtln/model_1.onnx') && c.DTLN_MODEL_2_URL.includes('dtln/model_2.onnx'));
   assert.equal(c.planDenoiseBackend({ dtlnReady: true, webgpuReady: true }), 'dtln-webgpu');
   assert.equal(c.planDenoiseBackend({ dtlnReady: true, webgpuReady: false }), 'dtln-wasm');
@@ -195,7 +195,7 @@ function assertDecoupling(s = SRC) {
   assert.match(s.worker, /await import\(spec\)/, 'ORT 须在 Worker 内变量拼接动态 import 以避免打进 bundle');
   assert.doesNotMatch(s.worker, /import\s+\*\s+as\s+ort\s+from/, 'ORT 不得静态 import');
   assert.match(s.worker, /requestAdapter\(\)/, 'Worker 内须显式探测 GPU 并打印探针');
-  assert.match(s.build, /outfile: path\.join\(OUTDIR, 'denoise-worker-v5\.js'\)/, 'build.mjs 须显式产出版本化 denoise-worker-v5.js');
+  assert.match(s.build, /outfile: path\.join\(OUTDIR, 'denoise-worker-v6\.js'\)/, 'build.mjs 须显式产出版本化 denoise-worker-v6.js');
   for (const f of fs.readdirSync(path.join(ROOT, 'src/denoise'))) {
     const src = read(`src/denoise/${f}`);
     assert.doesNotMatch(src, /\b(?:flipRuntime|activeBehavior|modeRegistry|ModeSession|document\.|window\.)/,
@@ -340,8 +340,8 @@ function makeDenoiseSignal() {
     const fan = Math.round(Math.sin(2 * Math.PI * 80 * t) * 1200 + rand() * 900);
     const v = Math.max(-32768, Math.min(32767, speech + fan));
     input[i] = v;
-    // 模拟线上真实 DTLN：停顿 -76%（×0.24）、说话 -13%（×0.87）
-    dtlnOut[i] = Math.round(v * (speech ? 0.87 : 0.24));
+    // 模拟线上真实 DTLN：停顿 -76%（×0.24）、说话帧不均等压缩（交替 ×0.87 / ×0.75）
+    dtlnOut[i] = Math.round(v * (speech ? ((Math.floor(i / 320) % 2) ? 0.87 : 0.75) : 0.24));
   }
   return { input, dtlnOut, rms };
 }
