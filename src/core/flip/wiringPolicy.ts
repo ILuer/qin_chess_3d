@@ -85,8 +85,35 @@ export function planChainTipVerifier(input: {
 }): { seat: string; bytes: Uint8Array } | null {
   if (input.seat !== 'host' && input.seat !== 'guest') return null;
   if (input.knownTip === input.tip) return null;
+  // A5/A7：本局已收到过该座位链尖后禁止换链——不同 tip 不是「更新」，而是试图临场选链
+  if (input.knownTip !== null) return null;
   const bytes = input.hexToBytes(input.tip);
   return bytes ? { seat: input.seat, bytes } : null;
+}
+
+/**
+ * A5/A7 哈希链锁尖：每座位每局只允许发布一次 chain-tip。
+ * 首次 → accept；同 tip 重发 → ignore（幂等）；已有不同 tip → halt（协议禁止中途换链）。
+ */
+export type ChainTipLockDecision =
+  | { action: 'accept'; seat: 'host' | 'guest'; bytes: Uint8Array }
+  | { action: 'ignore'; reason: string }
+  | { action: 'halt'; reason: string };
+
+export function planChainTipLock(input: {
+  seat: string;
+  tip: string;
+  knownTip: string | null;
+  hexToBytes(tip: string): Uint8Array | null;
+}): ChainTipLockDecision {
+  if (input.seat !== 'host' && input.seat !== 'guest') {
+    return { action: 'ignore', reason: '非棋手席位链尖' };
+  }
+  const bytes = input.hexToBytes(input.tip);
+  if (!bytes) return { action: 'ignore', reason: '链尖格式非法' };
+  if (input.knownTip === null) return { action: 'accept', seat: input.seat, bytes };
+  if (input.knownTip === input.tip) return { action: 'ignore', reason: '重复链尖（幂等）' };
+  return { action: 'halt', reason: '对端在局中更换哈希链链尖（协议禁止换链）' };
 }
 
 /** G-03b：startNetChain 保留转场途中到的对端链尖/验证器，且为自身座位建验证器 */

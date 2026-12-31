@@ -21,7 +21,8 @@
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   X-Frame-Options: SAMEORIGIN
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; connect-src 'self' wss://broker-cn.emqx.io:8084 wss://broker.emqx.io:8084 wss://mqtt.eclipseprojects.io:443 wss://broker.hivemq.com:8884 wss://broker.codenow.cn:8084
+  Permissions-Policy: camera=(self), microphone=(self), geolocation=()
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; connect-src 'self' wss://broker-cn.emqx.io:8084 wss://broker.emqx.io:8084 wss://mqtt.eclipseprojects.io:443 wss://broker.hivemq.com:8884 wss://broker.codenow.cn:8084; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; object-src 'none'
 
 # 入口 HTML 不缓存，保证部署后立即生效
 /index.html
@@ -65,6 +66,11 @@
 /dist/*
   Cache-Control: public, max-age=0, must-revalidate
 
+# P12：chunks/* 文件名含内容哈希（esbuild chunkNames chunks/[name]-[hash]）→ 可 immutable
+# 放在 /dist/* 之后（靠后规则覆盖）；main.js / worker / denoise-worker 仍 must-revalidate / no-cache
+/dist/chunks/*
+  Cache-Control: public, max-age=31536000, immutable
+
 # DTLN Worker 代码随降噪修复迭代，禁止 CF 边缘长缓存（历史踩坑：旧头/旧代码滞留 14400s）
 # 放在 /dist/* 之后，靠后规则覆盖；后续改 Worker 无需再升版本号
 /dist/denoise-worker-v8.js
@@ -74,8 +80,8 @@
 /dist/*.map
   Cache-Control: no-store
 
-# 战场音频采样（assets/audio/**：SAMPLE_MANIFEST 登记 44 条 = 38 WAV + 6 MP3，
-# 磁盘 3.989MB / 解码 float32 37.605MB；另含 1 份 ATTRIBUTION.md）。
+# 战场音频采样（assets/audio/**：SAMPLE_MANIFEST 登记 44 条；
+# 2026-12-31 P4 整改后解码 float32 ≈ 10.29MiB（≤12MiB 预算，44/44 可载入）；账本由 check-audio-budget 复核）。
 # 注意：磁盘上另有若干未被清单引用的早期 WAV，不计入加载量。
 # 文件名不带内容哈希（用户可用同名真实录音热替换），因此**不能** immutable ——
 # 否则替换后的录音一年内到不了用户耳朵（与 /vendor/* 的 immutable 纪律形成对照）。
@@ -83,15 +89,12 @@
 /assets/*
   Cache-Control: public, max-age=0, must-revalidate
 
-# vendor 是版本锁定的第三方库（three@0.185.0 / r185），内容永不变更。
-# 升级走「改目录名 + 改 importmap」，不会原地覆盖，故可安全 immutable 长缓存。
-# 1.27MB 的 three.module.js 只在首访下载一次，回访零请求。
+# vendor 为版本锁定第三方库（three@0.185.0 / r185、ort 1.20.1）：目录名不含内容哈希，
+# 若同版本原地替换文件，immutable 会让用户一年拿不到新版（(R-16)）⇒ 改 must-revalidate + ETag：
+# 未变更命中 304（只走响应头，不重下正文），升级即生效。icons/* 仍为 immutable（改图标必须改文件名）。
 /vendor/*
-  Cache-Control: public, max-age=31536000, immutable
+  Cache-Control: public, max-age=0, must-revalidate
 
-# 说明：本项目已启用最小可行 CSP（见文件顶部 /* 块）。
-# importmap 与首屏兜底样式均为 inline，静态托管无法下发 nonce，
-# 故 script-src / style-src 放开 'unsafe-inline'；worker-src 放开 blob:（AI module worker）；
-# img-src 放开 data: blob:（CanvasTexture）；connect-src 额外放行五个公共信令 broker。
-# 已启用值：
-#   Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; connect-src 'self' wss://broker-cn.emqx.io:8084 wss://broker.emqx.io:8084 wss://mqtt.eclipseprojects.io:443 wss://broker.hivemq.com:8884
+# ── 权威配置见本文件顶部 /* 块（CSP / Permissions-Policy / 缓存策略）────────────────
+# 历史注释已删除：旧文曾写「允许 unsafe-inline / 仅 4 个 broker」，与现行严格策略相反，
+# 易误导维护者把安全基线改回去（R-13）。

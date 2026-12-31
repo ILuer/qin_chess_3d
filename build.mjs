@@ -24,6 +24,7 @@ import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { existsSync, statSync, readdirSync, writeFileSync, rmSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
+import { evaluateBudget } from './scripts/bundle-budget.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = __dirname;
@@ -336,6 +337,12 @@ async function buildOnce() {
 
   // 构建产物清单（SW 预缓存契约）——严格以本次产物集为准
   const manifestPath = await writeManifest(freshFiles);
+  // G3/G4 体积预算硬断言：首屏关键 / main.js / 单 chunk / 懒加载 chunk / SW 预缓存，超限直接阻断构建
+  const budget = evaluateBudget(JSON.parse(await readFile(manifestPath, 'utf8')));
+  if (!budget.ok) {
+    throw new Error('[build] 体积预算超限，已阻止构建：\n        ' + budget.violations.join('\n        '));
+  }
+  console.log(`[build] 体积预算通过：首屏关键 ${(budget.totals.criticalGzipBytes / 1024).toFixed(1)}KB(gz) / 预缓存 ${(budget.totals.precacheGzipBytes / 1024).toFixed(1)}KB(gz)`);
   console.log(`[build] 产物已写入 dist/（${freshFiles.length} 个 JS：${freshFiles.join(', ')}）`);
   console.log(`[build] assets-manifest.json 已生成 -> ${manifestPath}`);
 }

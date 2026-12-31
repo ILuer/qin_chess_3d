@@ -71,6 +71,11 @@ function isRole(v: unknown): v is RoomLinkRole {
   return v === 'host' || v === 'guest' || v === 'spectator';
 }
 
+/** R-14：真正用于建连的信令地址只允许白名单节点（与 CSP connect-src / DEFAULT_BROKERS 同源） */
+export function isAllowedSignalUrl(sig: unknown): sig is string {
+  return typeof sig === 'string' && Object.values(SIGNAL_CODES).includes(sig);
+}
+
 /** 严格校验 RoomLink 字段；坏数据返回 null，绝不静默透传。 */
 export function normalizeRoomLink(raw: unknown): RoomLink | null {
   if (!raw || typeof raw !== 'object') return null;

@@ -23,12 +23,15 @@
 
 /** 采样内存预算：解码 PCM 上限。
  *
- *  ⚠️ 数值沿革（勿再引用旧值）：piece-sfx-design §5.1 原估 ≤6MB → 实际 8.1MB →
- *  上调至 12MB 以容纳全集。**但 2026-09-10 实测：清单 44 条解码后已达
- *  37.605MB（占闸门 313.4%），远超 12MB**，主因是 Sprint2 引入的 6 条 MP3 中
- *  `foley.rook.idle` 单条即 50.35s/48kHz/stereo = 18.439MB。
- *  → 结论：**当前处于超闸状态**，闸门会静默跳过后续采样。须先按
- *    docs/design §10.3 裁剪至落地目标 10.898MB（90.8%）再谈全集预载。
+ *  ⚠️ 数值沿革（勿再引用旧值）：
+ *   - 历史：piece-sfx-design §5.1 原估 ≤6MB → 实际 8.1MB → 上调至 12MB；2026-09-10 实测 44 条解码
+ *     37.605MB（313.4%，严重超闸）。
+ *   - 2026-12-31 深度分析 P4 整改后换算：裁剪 rook.idle（18.42→0.61MB）/ cannon.move（5.87→0.49MB）/
+ *     cannon.capture（4.56→0.49MB）三条最响段 + 32k mono 后，**44 条解码总量 ≈ 10.29MiB（约 10.79MB，
+ *     占 12MiB 预算 85.8%）**，44/44 可全部装下（无静默跳过）。
+ *   - 预算口径：解码后 PCM float32 = 帧数 × 声道 × 4B；`scripts/check-audio-budget.mjs` 独立按
+ *     文件头（WAV fmt/data、MP3 帧头）复算并断言不超 `MAX_SAMPLE_BYTES`，防再次悄然增长。
+ *   🔴 门禁：`node scripts/run-gates.mjs` 的 check-audio-budget 不通过即禁止合入。
  *  移动端可在 init 时按 navigator.deviceMemory 下调。 */
 export const MAX_SAMPLE_BYTES = 12 * 1024 * 1024;
 
@@ -40,15 +43,14 @@ export const MAX_SAMPLE_BYTES = 12 * 1024 * 1024;
  *  双重混响糊成一团。用户后续如有真实录音，同名替换即可热接管，无需改代码
  *  （前提：`/assets/*` 走 must-revalidate 而非 immutable，见 `_headers`）。
  *
- *  预算：单文件 ≤MAX_SAMPLE_BYTES，解码总量 ≤12MB（闸门）。
- *  ⚠️ 实测（2026-09-10，清单 44 条口径）：磁盘 **3.989MB** / 解码 float32 **37.605MB**
- *  = 闸门的 **313.4%，严重超闸**。旧注释的「~3.7MB / ~8.1MB」已失效（未计 MP3）。
- *    · foley  29 条（17 合成 ≤0.5s@32k + Sprint1 6 条 + Sprint2 6 条 MP3）
+ *  预算：单文件 ≤MAX_SAMPLE_BYTES，解码总量 ≤MAX_SAMPLE_BYTES（12MiB，闸门；由 check-audio-budget 断言）。
+ *  ⚠️ 实测（2026-12-31 P4 整改后，44 条清单口径）：解码 float32 ≈ 10.29MiB（85.8%），
+ *   全部可载入不再静默跳过。旧值 37.605MB（313.4%）为整改前档案（三条大 MP3 裁剪/降采样换算见下）。
+ *    · foley  29 条（17 合成 ≤0.5s@32k + Sprint1 6 条 + Sprint2 6 条：3 条 MP3 + 3 条裁剪 32k mono WAV）
  *    · vox    12 条（9 合成 ≤1.15s@32k + Sprint1 3 条）
  *    · ambient 3 条（8.0s@22k mono 无缝循环床，各 0.673MB）
- *  解码体积 Top3：`foley.rook.idle` 18.439MB（50.35s/48k/stereo，单条即超闸）/
- *  `foley.cannon.move` 5.889MB / `foley.cannon.capture` 4.570MB —— 三条合计 28.898MB，
- *  占全集 77%；仅裁剪这三条即可回到 8.707MB（72.6%）。
+ *  换算表（P4）：foley.rook.idle 50.3s/48k stereo→5.0s/32k mono（18.42→0.61MB）/
+ *  foley.cannon.move 16.0s→4.0s（5.87→0.49MB）/ foley.cannon.capture 27.1s→4.0s（4.56→0.49MB）。
  *
  *  Sprint1 真实录音（K/P/A 九事件）：来源 Kenney.nl CC0 整包（ui-audio / sci-fi-sounds /
  *  impact-sounds / rpg-audio / voiceover-pack-fighter），经解码（OGG→WAV）统一为
@@ -91,12 +93,15 @@ export const SAMPLE_MANIFEST: Record<string, string> = {
   'foley.advisor.move': 'assets/audio/foley/advisor.move.long.wav', // 护卫碎步（双段拼接拉长）
 
   /* ---- Foley：Sprint2 真实录音（R/C · Freesound CC0）---- */
-  'foley.rook.idle':    'assets/audio/foley/rook.idle.mp3',       // 车·轮轴吱呀（Freesound CC0 #662519）
+  // 2026-12-31 深度分析 P4 整改：三条超大采样裁剪为最响段 + 32k mono PCM16 WAV（原为长时 MP3）：
+  // rook.idle 50.3s→5.0s（18.42→0.61MB 解码）、cannon.move 16.0s→4.0s（5.87→0.49MB）、
+  // cannon.capture 27.1s→4.0s（4.56→0.49MB）；原 MP3 留旧账于 git 历史，文件名同源替换。
+  'foley.rook.idle':    'assets/audio/foley/rook.idle.wav',       // 车·轮轴吱呀（Freesound CC0 #662519，裁剪 5s/32k mono）
   'foley.rook.move':    'assets/audio/foley/rook.move.mp3',       // 车·轮滚（Freesound BY #44230）
   'foley.rook.capture': 'assets/audio/foley/rook.capture.mp3',    // 车·急刹/撞击（Freesound BY #429166）
   'foley.cannon.idle':  'assets/audio/foley/cannon.idle.mp3',     // 炮·木架吱呀（Freesound CC0 #151886）
-  'foley.cannon.move':  'assets/audio/foley/cannon.move.mp3',     // 炮·推行（Freesound CC0 #406192）
-  'foley.cannon.capture':'assets/audio/foley/cannon.capture.mp3', // 炮·巨石落地（Freesound CC0 #369981）
+  'foley.cannon.move':  'assets/audio/foley/cannon.move.wav',     // 炮·推行（Freesound CC0 #406192，裁剪 4s/32k mono）
+  'foley.cannon.capture':'assets/audio/foley/cannon.capture.wav', // 炮·巨石落地（Freesound CC0 #369981，裁剪 4s/32k mono）
 
   /* ---- Vocal：人声/兽声（决定「谁在动、情绪如何」·拟真突破关键）---- */
   'vox.shout.kill':     'assets/audio/vox/shout_kill.wav',      // 「杀！」九人齐吼（A2）

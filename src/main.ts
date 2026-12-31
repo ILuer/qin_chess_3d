@@ -86,7 +86,7 @@ import { netDiag } from './net/diagnostics.ts';
 import { planSpectatorFanout, shouldFanoutLocalMove } from './net/spectatorSync.ts';
 import { toUserError } from './net/errorCopy.ts';
 import {
-  attachLiveness, nextBackoffMs, shouldAutoReconnect, MAX_AUTO_RECONNECT_ATTEMPTS
+  attachLiveness, nextBackoffMsWithJitter, shouldAutoReconnect, MAX_AUTO_RECONNECT_ATTEMPTS
 } from './net/liveness.ts';
 // T-IM/room：房间邀请码（可群发）+ 观众加入请求/房主回执（一对一）
 import {
@@ -95,7 +95,7 @@ import {
 } from './net/room.ts';
 // 房间链接/扫码紧凑码：点开链接自动进入对应角色，二维码供手机互扫
 import {
-  createRoomSecret, parseRoomQrText,
+  createRoomSecret, parseRoomQrText, isAllowedSignalUrl,
   type RoomLink, type RoomLinkRole
 } from './net/roomLink.ts';
 // 二维码渲染：紧凑码 → QR 矩阵 → SVG data URL（<img src>，不碰 innerHTML）
@@ -127,6 +127,7 @@ import {
 import { createMatchWireBridge } from './net/matchWireBridge.ts';
 // T-32：联机收帧路由纯决策外迁（副作用仍留在 onNetWire 薄壳）
 import { planMatchWireRoute } from './net/matchWireRouter.ts';
+import { planWireSenderGate, isMoveSenderOnTurn, peerSeatOf } from './net/wireSeatPolicy.ts';
 // T-33：对局复位纯决策外迁（副作用仍留在 resetBoardForMatch 薄壳）
 import { planMatchBoardReset, planMatchNetResetFields } from './core/matchResetPolicy.ts';
 // T-34：入房/QR/预检胶水纯决策外迁（副作用仍留在 main 同名薄壳）
@@ -155,7 +156,7 @@ import { createChatBridge } from './im/chatBridge.ts';
 // T-29：身份胶水桥（getter 跟随 net/hud/storage 可变局部；薄壳函数一行委托）
 import { createIdentityBridge, type IdentityVaultState } from './im/identityBridge.ts';
 import type { VaultKdf } from './im/identityVault.ts';
-import { preloadSpeechDenoise } from './ui/voice/denoiseRuntime.ts';
+import { preheatSpeechDenoiseOnIntent } from './ui/voice/denoiseRuntime.ts';
 import {
   MatchController, encodeMoveWire, decodeMoveWire, type MovePayload,
   MatchSession, encodeMatchWire, decodeMatchWire, normalizeSnapshot,
@@ -258,6 +259,8 @@ interface NetSpectator {
   uidShort: string | null;
   chatSession: ChatSession | null;    // host↔该观众 的独立 E2EE 会话（解密 relay / 扇出 chat）
 }
+/** B6：对端远端来步等待队列上限（动画期间刷帧不得无界增长） */
+const MAX_NET_QUEUE = 8;
 interface NetRuntime {
   modeRole: Role | null;              // 已选角色：host / guest / spectator
   session: SignalingSession | null;
@@ -345,8 +348,7 @@ const identityBridge = createIdentityBridge({
   getHud: () => hud,
   getStorage: () => imStorage(),
   refreshChatGate: () => refreshChatGate(),
-  driveChatHandshake: () => driveChatHandshake(),
-  onIdentityReady: () => preloadSpeechDenoise()
+  driveChatHandshake: () => driveChatHandshake()
 });
 /** T-28：聊天胶水桥（getter 跟随 hud/gameOver/net 可变局部；薄壳函数一行委托） */
 const chatBridge = createChatBridge({
@@ -522,6 +524,11 @@ function applyMove(from: any, to: any, opts: { fromRemote?: boolean } = {}): boo
   if ((combatDirector && combatDirector.isBusy) || aiBusy) {
     // 对端走法到达时本地仍在演出：按序入队，等动画结束补演，绝不丢步
     if (opts.fromRemote && netMode() && !net.halted) {
+      // B6：队列有界（对端在动画期间刷帧不得无界增长）
+      if (net.queue.length >= MAX_NET_QUEUE) {
+        netHalt('对端走法队列溢出（动画期间刷帧）', 'DIVERGENCE');
+        return false;
+      }
       net.queue.push({ from: { file: from.file, rank: from.rank }, to: { file: to.file, rank: to.rank } });
     }
     return false;
@@ -1756,7 +1763,8 @@ function enterFromRoomLink(link: RoomLink, restoredRole?: RoomLinkRole): void {
   net.roomId = link.rid;
   if (net.session) { net.session.roomId = link.rid; net.session.gameIndex = link.g; }
   net.roomSecret = link.sec;                 // 会话临时密钥（信令帧加密用）
-  net.signalUrl = link.sig ?? null;          // 公共信令地址（可选）
+  // R-14：链接里的 sig 仅在白名单节点内才作为建连目标（自定义 wss 一律忽略，退回手动换码）
+  net.signalUrl = isAllowedSignalUrl(link.sig) ? link.sig : null;
   // 🔴 无条件应用房间级玩法契约（缺省象棋）：房主象棋 + 房客陷棋时也必须把房客切回象棋（L3 反馈）
   flipRuntime?.applyRoomMode(link.mode);
   saveResumeRecord(role);
@@ -1840,7 +1848,7 @@ function attachRoomLinkToCurrent(link: RoomLink, target: 'guest' | 'spectator'):
   net.roomId = link.rid;
   if (net.session) { net.session.roomId = link.rid; net.session.gameIndex = link.g; }
   net.roomSecret = link.sec;
-  net.signalUrl = link.sig ?? null;
+  net.signalUrl = isAllowedSignalUrl(link.sig) ? link.sig : null;   // R-14 白名单约束
   netRefreshPhase('signal-connecting', '', '');
   startSignalTransport(target);
   hud.showToast('已扫码识别房间，正在自动连接…', 'info', 3);
@@ -2485,27 +2493,55 @@ function startNextGameLocal(): void {
 /** 收到线协议文本：按 t 分派；观众上行一律拒绝（只读）。 */
 function onNetWire(text: string): void {
   if (!netMode() || net.halted || !net.controller || !net.matchSession) return;
+  try {
+    handleNetWireText(text);
+  } catch (e) {
+    // B4：任何未预期异常不得冒泡到 DataChannel 监听器 → window.onerror 白屏；记日志 + 停局
+    console.error('[MAIN:net] 处理联机帧异常', e);
+    const msg = (e as Error)?.message || '未知错误';
+    hud.showToast('收到无法处理的联机消息，已停局', 'error', 4);
+    if (!net.halted) netHalt(`处理联机帧异常：${msg}`, 'DIVERGENCE');
+  }
+}
+
+function handleNetWireText(text: string): void {
+  const ms = net.matchSession;
+  if (!ms || !net.controller) return;
   // 迷阵协议（封闭联合白名单）：全部合法 FlipWire 均交 flipRuntime；
   // 🔴 chain-tip 会在棋盘翻转转场途中（active 尚未置真）到达，若按 active 过滤会丢链尖 ⇒ 双端「链节校验失败」。
   //    handleWire 内部对需要 state 的帧自有 state 判空，不会误处理。
   if (shouldRouteFlipWire(text, modeBehaviorRegistry.has('flip'), isFlipWireText)) {
-    flipRuntime!.handleWire(text);
+    const haltReason = flipRuntime!.handleWire(text);
+    if (haltReason) netHalt(haltReason, 'DIVERGENCE');
     return;
   }
   if (activeBehavior()?.rejectsXiangqiWire?.()) return;   // 当前玩法拒绝象棋帧，避免串线
   const wire = decodeMatchWire(text);
   if (!wire) {
     const legacy = decodeMoveWire(text);   // 兼容 T-001 老走法信封
-    if (legacy) { handleMoveWire(legacy.m, legacy.h); return; }
+    if (legacy) {
+      // 旧版信封无 from：发送者必为 DTLS 对端，仍须满足「对端席位 = 当前行棋方」（A2 不可从旧信封绕过）
+      const peer = peerSeatOf(net.modeRole);
+      if (!peer || !isMoveSenderOnTurn(ms.redSeat(), gs.sideToMove, peer)) {
+        netHalt('收到非行棋方席位的走法', 'DIVERGENCE');
+        return;
+      }
+      handleMoveWire(legacy.m, legacy.h);
+      return;
+    }
     hud.showToast('收到无法识别的联机消息', 'warn');
     return;
   }
-  // 观众只读：下行（房主/客人帧）照常展示，任何「来自观众」的帧一律丢弃
-  if (wire.from === 'spectator') {
+  // A1/A2/A3 发送方座位绑定：帧内 from 只是字符串，必须等于对端席位才允许进入路由。
+  const senderGate = planWireSenderGate(wire, { modeRole: net.modeRole });
+  if (senderGate.action === 'ignore') {
     hud.showToast('观战席位只读，已忽略该上行消息', 'warn', 2);
     return;
   }
-  const ms = net.matchSession;
+  if (senderGate.action === 'halt') {
+    netHalt(senderGate.reason, 'DIVERGENCE');
+    return;
+  }
   const plan = planMatchWireRoute(wire, {
     ms,
     modeRole: net.modeRole,
@@ -2521,6 +2557,12 @@ function onNetWire(text: string): void {
       return;
     case 'halt': netHalt(plan.reason, plan.code); return;
     case 'handle-move': {
+      // A2 替对方走棋：走法发送方席位的颜色必须是当前行棋方
+      if ((wire.from !== 'host' && wire.from !== 'guest')
+        || !isMoveSenderOnTurn(ms.redSeat(), gs.sideToMove, wire.from)) {
+        netHalt('收到非行棋方席位的走法', 'DIVERGENCE');
+        return;
+      }
       handleMoveWire(plan.m, plan.h);
       // 🔴 观战同步根因：客人走棋经房主落地（走的是 onNetWire，不是本地 net:move 事件），
       // 此前只有房主本地走棋那条事件扇出给观众，客人走棋从未扇出 → 观众从第一步起就漏棋，
@@ -2592,6 +2634,7 @@ function onNetIce(kind: 'connected' | 'failed', detail: string): void {
       hud.showToast('对方已离线，可点「重连」重走握手', 'warn', 4);
       netStatusUpdate();
       syncControls();
+      scheduleReconnectProbe();   // P11：断线后定时探测，不再只等切后台/恢复网络
     } else {
       netHalt(detail || 'ICE 连接失败，请换一个网络再试');
     }
@@ -2772,7 +2815,21 @@ function userErrorToast(label: string, e: unknown, life = 6): void {
  * T-05：online / 回到前台触发自动重连（最多 MAX_AUTO_RECONNECT_ATTEMPTS 次，退避后调用既有 netReconnect）。
  * 仅由 attachLiveness 的事件回调进入；不改协议、不新建连接路径。
  */
-function tryAutoReconnect(trigger: 'online' | 'visible'): void {
+/** P11：页面保持可见时也要能自愈——断线后定时探测重连（不依赖 online/visible 事件） */
+let reconnectProbeTimer: ReturnType<typeof setTimeout> | null = null;
+function scheduleReconnectProbe(): void {
+  if (reconnectProbeTimer !== null) return;
+  reconnectProbeTimer = setTimeout(() => {
+    reconnectProbeTimer = null;
+    if (net.modeRole && !net.ready && (net.disconnected || net.halted) && !netReconnecting
+      && autoReconnectAttempts < MAX_AUTO_RECONNECT_ATTEMPTS) {
+      tryAutoReconnect('probe');
+      scheduleReconnectProbe();
+    }
+  }, 3000);
+}
+
+function tryAutoReconnect(trigger: 'online' | 'visible' | 'probe'): void {
   const snap = {
     modeRole: net.modeRole, disconnected: net.disconnected, halted: net.halted,
     ready: net.ready, reconnecting: netReconnecting, autoAttempt: autoReconnectAttempts
@@ -2788,7 +2845,8 @@ function tryAutoReconnect(trigger: 'online' | 'visible'): void {
   }
   autoReconnectAttempts += 1;
   const n = autoReconnectAttempts;
-  const waitMs = nextBackoffMs(n);
+  // P11：退避加 ±20% 抖动（nextBackoffMs 纯表保留给门禁与日志对照）
+  const waitMs = nextBackoffMsWithJitter(n);
   console.info(`[NET:liveness] ${trigger} → 自动重连 第 ${n}/${MAX_AUTO_RECONNECT_ATTEMPTS} 次（退避 ${waitMs}ms）`);
   hud.showToast(`自动重连中（第 ${n}/${MAX_AUTO_RECONNECT_ATTEMPTS} 次）…`, 'info', 2.6);
   setTimeout(() => {
@@ -3646,6 +3704,8 @@ async function boot(): Promise<void> {
     // T-IM：即时通讯语义回调（UI 只派发，逻辑在 main/net 层）
     onChatSend: (text: string) => netSendChat(text),
     onVoiceSend: (bytes: Uint8Array, ms: number) => netSendVoice(bytes, ms),
+    // P2：语音入口意图（悬停/聚焦/按下麦克风）才预热 DTLN，且过设备/网络门控；与身份就绪解耦
+    onVoiceIntent: () => preheatSpeechDenoiseOnIntent(),
     onChatConfirmTrust: () => netConfirmChatTrust(),
     onIdentityGenerate: () => identityGenerateMnemonic(),
     onIdentityRestore: (m: string) => identityRestore(m),

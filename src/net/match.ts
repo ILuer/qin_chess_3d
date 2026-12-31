@@ -368,6 +368,14 @@ export class MatchController {
 
 export type Seat = 'host' | 'guest';
 export const SNAPSHOT_VERSION = 1;
+/** B3：线上昵称长度上限（与 chat.ts 的 40 对齐，防超长昵称进 HUD/toast） */
+export const MAX_PLAYER_NAME_LEN = 40;
+/** B3：单次快照最多携带的历史对局记录数（超限即坏帧） */
+export const MAX_RECORDS = 64;
+/** B3：单条对局记录最多步数（与 MAX_UNDO_BASE_LEN 同口径） */
+export const MAX_RECORD_MOVES = 4096;
+/** B3：象棋线协议单帧字符数上限（观战快照/长记录不得无界） */
+export const MAX_MATCH_WIRE_CHARS = 512_000;
 
 export class SessionValidationError extends Error {
   constructor(message: string) {
@@ -509,10 +517,14 @@ export function normalizeSnapshot(raw: unknown): SessionSnapshot | null {
   try { gi = assertGameIndex(o.gameIndex); } catch (e) { return null; }
   if (o.redSeat !== redSeatOf(gi)) return null;
   if (typeof o.hostName !== 'string' || typeof o.guestName !== 'string') return null;
-  if (!Array.isArray(o.records) || !Array.isArray((o.save as any)?.moves)) return null;
+  // B3：昵称/记录数/单局步数全部有界，防一帧超长数据把主线程 JSON 解析与重放拖垮
+  if (o.hostName.length > MAX_PLAYER_NAME_LEN || o.guestName.length > MAX_PLAYER_NAME_LEN) return null;
+  if (!Array.isArray(o.records) || o.records.length > MAX_RECORDS || !Array.isArray((o.save as any)?.moves)) return null;
   const records: GameRecord[] = [];
   for (const r of o.records as any[]) {
     if (!r || !Number.isInteger(r.gameIndex) || typeof r.startFen !== 'string') return null;
+    if (r.startFen.length > 256) return null;
+    if (Array.isArray(r.moves) && r.moves.length > MAX_RECORD_MOVES) return null;
     const moves: MovePayload[] = [];
     let mvOk = true;
     for (const m of (Array.isArray(r.moves) ? r.moves : [])) {
@@ -737,8 +749,11 @@ export function encodeMatchWire(w: MatchWire): string {
 
 /** 坏包 / 未知类型 / 字段非法一律 null，由调用方 toast，绝不静默执行。 */
 export function decodeMatchWire(text: string): MatchWire | null {
+  const s = String(text ?? '');
+  // B3：单帧字符上限（与 decodeFlipWire 的 1MB 上限同一威胁模型）
+  if (s.length === 0 || s.length > MAX_MATCH_WIRE_CHARS) return null;
   let raw: unknown;
-  try { raw = JSON.parse(String(text ?? '')); } catch (e) { return null; }
+  try { raw = JSON.parse(s); } catch (e) { return null; }
   if (!raw || typeof raw !== 'object') return null;
   const o = raw as Record<string, unknown>;
   if (!isRole(o.from)) return null;

@@ -266,6 +266,8 @@ export class SceneSystem {
   // —— L6 阴影按需更新状态（ADR 66）——
   _shadowOnDemand: boolean;
   _shadowRecoveryDone = false;
+  /** P5：上一次实际写入渲染器的阴影开关（仅在状态翻转时才批量标记材质重编译） */
+  private _shadowsAllowedState: boolean | null = null;
   _shadowDirty: boolean;
   _shadowUpdates: number;
   _shadowSkips: number;
@@ -789,9 +791,19 @@ export class SceneSystem {
     //    都会走这里，任何一次把 keyLight.castShadow 翻回 true 都会让 depthTexture
     //    异常复现并冻结房主端画面。
     const allow = shouldAllowShadowEnable(on, this.backend, this._shadowRecoveryDone);
+    // P5：全场景材质 needsUpdate 会触发数百着色器批量重编译（自适应降档瞬间反而卡 100ms~1s）。
+    //    仅在阴影开关真正翻转时，且只标记参与阴影（castShadow/receiveShadow）的材质。
+    const changed = this._shadowsAllowedState !== allow;
+    this._shadowsAllowedState = allow;
     this.renderer.shadowMap.enabled = allow;
     this.keyLight.castShadow = allow;
-    this.scene.traverse((o: any) => { if (o.isMesh && o.material) o.material.needsUpdate = true; });
+    if (changed) {
+      this.scene.traverse((o: any) => {
+        if (o.isMesh && o.material && (o.castShadow || o.receiveShadow)) o.material.needsUpdate = true;
+      });
+      // 阴影贴图重算一次即可，不触发无关材质重编译
+      if (this.renderer?.shadowMap) this.renderer.shadowMap.needsUpdate = true;
+    }
     // L4a：阴影恢复（H5 升档 / 初始开）时立即按当前距离同步棋子 castShadow，
     // 防止「阴影关闭期间 _pieceShadowsOn 已更新但未落到 mesh」造成的状态漂移。
     if (on) {

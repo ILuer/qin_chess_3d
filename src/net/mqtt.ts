@@ -11,6 +11,10 @@
 import { utf8Encode, utf8Decode, concatBytes } from './bin.ts';
 
 export const MQTT_VERSION = 4; // 3.1.1
+/** R-05：单报文上限 64KB（信令码远小于此值；协议允许的 256MB 长度字段绝不照单全收） */
+export const MQTT_MAX_PACKET = 64 * 1024;
+/** R-05：入站拼包缓冲上限（超限即断开重连，杜绝无限 concat 内存增长） */
+export const MQTT_MAX_INBOUND = 128 * 1024;
 
 // —— 变长剩余长度编码（MQTT 1–4 字节）——
 
@@ -100,6 +104,8 @@ export function decodePacket(bytes: Uint8Array, offset = 0): { packet: MqttPacke
   const rl = decodeRemainingLength(bytes, offset + 1);
   if (!rl) return null;
   const [remain, rlLen] = rl;
+  // R-05：超过上限的报文视为非法（调用方须断开，不得等待 256MB）
+  if (remain > MQTT_MAX_PACKET) return null;
   const payloadStart = offset + 1 + rlLen;
   const end = payloadStart + remain;
   if (bytes.length < end) return null;
@@ -273,6 +279,16 @@ export class MqttClient {
   }
 
   private onData(data: Uint8Array): void {
+    if (this.closed) return;
+    // R-05：入站缓冲与单帧长度有界；超限直接判失败断开（不 concat 巨型 buffer）
+    const rl = this.buf.length === 0 ? decodeRemainingLength(data, 1) : null;
+    if (data.length > MQTT_MAX_PACKET || this.buf.length + data.length > MQTT_MAX_INBOUND
+      || (rl && rl[0] > MQTT_MAX_PACKET)) {
+      this.opt.onDebug?.('入站报文超限，断开该 broker');
+      this.fail('error');
+      try { this.opt.socket.close(); } catch (e) { /* 已断开 */ }
+      return;
+    }
     this.buf = concatBytes(this.buf, data);
     let parsed;
     while ((parsed = decodePacket(this.buf))) {
@@ -281,6 +297,15 @@ export class MqttClient {
       if (p.type === 'connack') this.onConnack(p.returnCode);
       else if (p.type === 'publish') this.opt.onPublish?.(p.topic, p.payload);
       // SUBACK / PINGRESP 无需上层处理。
+    }
+    // 头部声明的剩余长度超限：decodePacket 返回 null 不消费；持续堆积则在此断开
+    if (this.buf.length > 0 && this.buf.length + 2 > MQTT_MAX_PACKET) {
+      const head = decodeRemainingLength(this.buf, 1);
+      if (!head || head[0] > MQTT_MAX_PACKET) {
+        this.opt.onDebug?.('入站报文头超限，断开该 broker');
+        this.fail('error');
+        try { this.opt.socket.close(); } catch (e) { /* 已断开 */ }
+      }
     }
   }
 }

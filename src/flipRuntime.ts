@@ -43,7 +43,7 @@ import { computePreMoveHash, matchesPreMoveHash } from './core/flip/moveHash.ts'
 import { canFlipDarkCell, explainIllegalFlip, generateFlipMoves, type FlipMove } from './core/flip/rules.ts';
 import { isSpectatorReadOnly } from './core/flip/spectatorPolicy.ts';
 import { FlipState, type FlipAction } from './core/flip/state.ts';
-import { checkUndoFloor, maxUndoSteps } from './core/flip/undo.ts';
+import { checkUndoFloor, maxUndoSteps, planFlipUndoRequest, planFlipUndoAck } from './core/flip/undo.ts';
 import { DEFAULT_MODE_ID, normalizeMode, type GameModeId } from './core/defaultMode.ts';
 // 阶段 2d / T-47：联机玩法协商浮层 DOM 归位 ui 层
 import { createConsentDialog, type ConsentDialog } from './ui/consentDialog.ts';
@@ -67,7 +67,7 @@ import {
 // G-03b：落子前哈希 / 走法帧 / 选中接线纯策略
 import { planCommitPreHash, planCommitWire, applyFlipSelection } from './core/flip/commitPolicy.ts';
 // G-03b：chain-tip 验证器与复位保留纯策略
-import { planChainTipVerifier, planStartNetChainVerifiers } from './core/flip/wiringPolicy.ts';
+import { planChainTipLock, planStartNetChainVerifiers } from './core/flip/wiringPolicy.ts';
 import { planChainLifecycle, planChainVerifyFailure } from './core/flip/chainLifecyclePolicy.ts';
 
 // 阶段 2d / T-48：27 hook 按职责收为 5 端口（结构兼容，调用点零改动）
@@ -127,6 +127,8 @@ export class FlipRuntime implements GameModeRuntime {
   private pendingIntents = new Map<number, FlipCoord>();
   private modeProposal: { mode: GameModeId; from: string } | null = null;
   private flipUndoPending: { requester: 'host' | 'guest'; baseLen: number; steps: number } | null = null;
+  /** A4/A5：协议违规停局信号（由 handleWire 统一回传给 main → netHalt），处理中短暂存在 */
+  private haltSignal: string | null = null;
   /** 观众只读公开视图（由 flip-public-state 驱动，不持有私有 FlipState） */
   private spectatorView: FlipPublicView | null = null;
 
@@ -228,6 +230,9 @@ export class FlipRuntime implements GameModeRuntime {
 
   /** 断线 / 停局 / 离场：撤销全部挂起协商，杜绝浮层卡死与状态残留。 */
   cancelNegotiations(): void {
+    if (this.flipUndoPending && this.flipUndoPending.requester === this.peerSeat()) {
+      this.hooks.getHud()?.hideUndoRequest?.();
+    }
     this.modeProposal = null;
     this.flipUndoPending = null;
     this.hideModeNegotiate();
@@ -841,6 +846,51 @@ export class FlipRuntime implements GameModeRuntime {
     return true;
   }
 
+  /** 悔棋下限（§1.4）：可执行性统一判据（动画/演出/转场中一律不可回退） */
+  private canUndoNow(): { ok: boolean; reason?: string } {
+    if (!this.state) return { ok: false, reason: '陷棋尚未就绪' };
+    if (this.transitioning || animator.isBusy || this.flipBusy || this.aiBusy) {
+      return { ok: false, reason: '当前演出未结束，暂时不能悔棋' };
+    }
+    return { ok: true };
+  }
+
+  /** A4：本地玩家在确认浮层答复对端的 `flip-undo-req`（同意=先发 ack 再回退；失败停局） */
+  private respondFlipUndo(baseLen: number, steps: number, accept: boolean): void {
+    this.hooks.getHud()?.hideUndoRequest?.();
+    const p = this.flipUndoPending;
+    const seat = this.mySeatOf();
+    const peer = this.peerSeat();
+    if (!p || !seat || !peer || p.requester !== peer || p.baseLen !== baseLen || p.steps !== steps) return;
+    const gi = this.hooks.getNet()?.matchSession?.gameIndex ?? 1;
+    const nack = (reason: string): void => {
+      this.flipUndoPending = null;
+      this.send({ t: 'flip-undo-nack', gameIndex: gi, baseLen, steps, from: seat, reason });
+      this.toast(reason, 'warn');
+    };
+    if (!accept) {
+      this.flipUndoPending = null;
+      this.send({ t: 'flip-undo-nack', gameIndex: gi, baseLen, steps, from: seat, reason: '对方拒绝' });
+      this.toast('已拒绝对方悔棋请求', 'info', 2.4);
+      return;
+    }
+    const exe = this.canUndoNow();
+    if (!exe.ok) { nack(exe.reason || '当前无法悔棋'); return; }
+    const floor = checkUndoFloor(this.state?.actions ?? [], steps);
+    if (!this.state || baseLen !== this.state.actions.length || !floor.ok) {
+      nack(floor.reason || '悔棋基准不符');
+      return;
+    }
+    // 🔴 B1：预检全部通过后才发 ack；发送后本地回退若仍失败必须停局（绝不静默分叉）
+    this.flipUndoPending = null;
+    this.send({ t: 'flip-undo-ack', gameIndex: gi, baseLen, steps, from: seat });
+    if (!this.applyAgreedUndo(baseLen, steps)) {
+      this.signalHalt('陷棋悔棋在本地回退失败，局面可能已分叉');
+      return;
+    }
+    this.toast('已同意对方悔棋', 'info', 2.2);
+  }
+
   /** 联机收到双方共识的悔棋（floor 由双方各自从公开历史独立计算） */
   applyAgreedUndo(baseLen: number, steps: number): boolean {
     if (!this.state) return false;
@@ -1010,6 +1060,13 @@ export class FlipRuntime implements GameModeRuntime {
     const flipNo = this.state.flipNo + 1;
     const seat = this.mySeatOf();
     if (!seat) return false;
+    const peer = this.peerSeat();
+    // A5：发翻牌请求前必须已收到对端链尖（否则对端可等我方揭示后再挑一条有利链发布）
+    if (!peer || !this.tips[peer] || !this.verifiers[peer] || this.peerTipGameIndex !== gi) {
+      this.resyncNetChain(true);
+      this.toast('等待对方链尖同步，请稍候重试', 'warn', 3);
+      return false;
+    }
     this.pendingIntents.set(flipNo, cell);
     this.send({ t: 'flip-intent', gameIndex: gi, flipNo, cell, from: seat });
     this.revealLocal(flipNo);
@@ -1055,14 +1112,26 @@ export class FlipRuntime implements GameModeRuntime {
       this.toast('链节校验失败，已拒绝本次翻牌', 'error', 5);
       return;
     }
-    vA.verify(flipNo, nodeA);
-    vB.verify(flipNo, nodeB);
+    // B2：验证器推进前先校验「目标格确为暗棋且牌池非空」，否则改过的客户端可白耗 count
+    const cellNow = this.state.board.get(cell.file, cell.rank);
+    if (!canFlipDarkCell(cellNow)) {
+      this.pendingIntents.delete(flipNo);
+      this.toast('翻牌请求目标不是暗棋，已拒绝', 'warn', 3);
+      return;
+    }
     const pool = derivePool(this.state.board, this.state.captured);
     if (!pool.length) return;
+    if (!vA.verify(flipNo, nodeA) || !vB.verify(flipNo, nodeB)) {
+      this.toast('链节校验失败，已拒绝本次翻牌', 'error', 5);
+      return;
+    }
     const idx = drawIndexChain(nodeA, nodeB, this.state.gameIndex, flipNo, cell, pool.length);
     const piece = pool[idx]!;
     this.pendingIntents.delete(flipNo);
-    this.commitFlip(cell, piece);
+    // B2：验证器已推进后落子失败必须停局，不得静默留下永久错位的链计数
+    if (!this.commitFlip(cell, piece)) {
+      this.signalHalt('陷棋翻牌落子失败：链节已消耗但局面无法应用');
+    }
   }
 
   /** @param preHash 走子前公开视图哈希（与接收端校验口径一致） */
@@ -1102,8 +1171,25 @@ export class FlipRuntime implements GameModeRuntime {
     return out;
   }
 
+  /** A4/A5/B2：协议违规停局信号（由 handleWire 回传给 main 执行 netHalt） */
+  private signalHalt(reason: string): void {
+    this.haltSignal = reason;
+  }
+
   /** 收到联机帧；mode-* 可在象棋态提前到达。观众走只读白名单，host/guest 走对端席位绑定。 */
-  handleWire(text: string): void {
+  handleWire(text: string): string | null {
+    try {
+      this.dispatchWire(text);
+    } catch (e) {
+      console.error('[FLIP] 处理联机帧异常', e);
+      this.signalHalt(`陷棋协议帧处理异常：${(e as Error)?.message || '未知错误'}`);
+    }
+    const reason = this.haltSignal;
+    this.haltSignal = null;
+    return reason;
+  }
+
+  private dispatchWire(text: string): void {
     const w = decodeFlipWire(text);
     if (!w) { this.toast('收到无法识别的陷棋联机消息', 'warn'); return; }
     const gi = this.hooks.getNet()?.matchSession?.gameIndex ?? 1;
@@ -1151,10 +1237,13 @@ export class FlipRuntime implements GameModeRuntime {
         // 🔴 按发件座位存自己的链尖（startNetChain 亦以自身 seat 存自己的 tip）；
         //    反转为 peer 会用对方链尖验己方链节，导致双端同时报「链节校验失败」。
         const seat = w.from;
-        const tipPlan = planChainTipVerifier({
+        if (seat === this.mySeatOf()) { this.signalHalt('收到冒充本席位的哈希链链尖'); return; }
+        // A5/A7 锁尖：每座位每局只许发布一次；同 tip 幂等；不同 tip 直接停局（禁止临场换链）
+        const tipPlan = planChainTipLock({
           seat, tip: w.tip, knownTip: this.tips[seat], hexToBytes
         });
-        if (!tipPlan) return;
+        if (tipPlan.action === 'ignore') return;
+        if (tipPlan.action === 'halt') { this.signalHalt(tipPlan.reason); return; }
         this.tips[seat] = w.tip;
         this.verifiers[seat] = new ChainVerifier(tipPlan.bytes);
         this.peerTipGameIndex = gi;
@@ -1167,6 +1256,11 @@ export class FlipRuntime implements GameModeRuntime {
       }
       case 'flip-intent': {
         if (w.gameIndex !== gi || !this.state || w.flipNo !== this.state.flipNo + 1) return;
+        // B2：目标必须是当前局面的暗棋格（明棋/空格/越界不得白耗后续链节）
+        if (!canFlipDarkCell(this.state.board.get(w.cell.file, w.cell.rank))) {
+          this.toast('收到非法的翻棋请求（目标不是暗棋）', 'warn', 3);
+          return;
+        }
         this.pendingIntents.set(w.flipNo, w.cell);
         if (!this.flipBusy) this.revealLocal(w.flipNo);
         return;
@@ -1204,31 +1298,73 @@ export class FlipRuntime implements GameModeRuntime {
         return;
       }
       case 'flip-undo-req': {
-        if (!this.state || w.from !== 'host' && w.from !== 'guest') return;
-        const floor = checkUndoFloor(this.state.actions, w.steps);
-        if (w.baseLen !== this.state.actions.length || !floor.ok) {
-          this.send({ t: 'flip-undo-nack', gameIndex: gi, baseLen: w.baseLen,
-            steps: w.steps, from: this.mySeatOf() || 'guest', reason: floor.reason || '悔棋基准不符' });
-          this.toast(floor.reason || UNDO_FLOOR_TOAST, 'warn');
+        // A4/B1：下限/基准/可执行性预检 → 人工确认浮层 → 同意后先发 ack 再回退（失败停局）
+        if (w.from !== 'host' && w.from !== 'guest') return;
+        const mySeat = this.mySeatOf();
+        if (!mySeat) return;
+        const actions = this.state?.actions ?? [];
+        const decision = planFlipUndoRequest({
+          hasState: !!this.state,
+          gameIndexOk: w.gameIndex === gi,
+          baseLen: w.baseLen,
+          steps: w.steps,
+          actions,
+          pending: this.flipUndoPending,
+          requester: w.from,
+          executable: this.canUndoNow().ok
+        });
+        if (decision.kind === 'ignore') return;
+        if (decision.kind === 'nack') {
+          this.send({ t: 'flip-undo-nack', gameIndex: gi, baseLen: w.baseLen, steps: w.steps, from: mySeat, reason: decision.reason });
+          this.toast(decision.reason, 'warn');
           return;
         }
-        const seat = this.mySeatOf();
-        if (!seat) return;
-        this.send({ t: 'flip-undo-ack', gameIndex: gi, baseLen: w.baseLen, steps: w.steps, from: seat });
-        if (this.applyAgreedUndo(w.baseLen, w.steps)) this.toast('已同意对方悔棋', 'info', 2.2);
+        this.flipUndoPending = { requester: w.from, baseLen: w.baseLen, steps: w.steps };
+        const turn = Math.floor(actions.length / 2) + 1;
+        this.hooks.getHud()?.showUndoRequest?.({
+          requesterName: w.from === 'host' ? '房主' : '客人',
+          steps: w.steps,
+          turn,
+          onAccept: () => this.respondFlipUndo(w.baseLen, w.steps, true),
+          onReject: () => this.respondFlipUndo(w.baseLen, w.steps, false)
+        });
         return;
       }
       case 'flip-undo-ack': {
+        const mySeat = this.mySeatOf();
+        if (!mySeat) return;
+        const actions = this.state?.actions ?? [];
+        const decision = planFlipUndoAck({
+          pending: this.flipUndoPending,
+          mySeat,
+          from: w.from,
+          peer: this.peerSeat(),
+          baseLen: w.baseLen,
+          steps: w.steps,
+          actions,
+          executable: this.canUndoNow().ok
+        });
+        if (decision.kind === 'ignore') { this.toast(decision.reason, 'warn'); return; }
+        if (decision.kind === 'halt') { this.signalHalt(decision.reason); return; }
         this.flipUndoPending = null;
-        if (this.applyAgreedUndo(w.baseLen, w.steps)) this.toast('对方同意悔棋', 'success', 2.2);
+        if (!this.applyAgreedUndo(w.baseLen, w.steps)) {
+          this.signalHalt('陷棋悔棋回退失败：双方局面无法收敛');
+          return;
+        }
+        this.toast('对方同意悔棋', 'success', 2.2);
         return;
       }
       case 'flip-undo-nack': {
+        const p = this.flipUndoPending;
+        if (!p || p.requester !== this.mySeatOf() || w.from !== this.peerSeat()) return;
         this.flipUndoPending = null;
         this.toast(`对方拒绝悔棋：${w.reason || '跨越最近翻棋'}`, 'warn');
         return;
       }
       case 'flip-undo-cancel': {
+        const p = this.flipUndoPending;
+        if (!p || p.requester !== w.from || w.from !== this.peerSeat()) return;
+        if (p.requester === this.peerSeat()) this.hooks.getHud()?.hideUndoRequest?.();
         this.flipUndoPending = null;
         this.toast('对方撤回了悔棋请求', 'info', 2);
         return;
@@ -1239,6 +1375,8 @@ export class FlipRuntime implements GameModeRuntime {
       }
       case 'flip-next': {
         if (w.gameIndex !== gi + 1) return;
+        // A3 同源：下一局只能由房主发起
+        if (w.from !== 'host') return;
         const ms = this.hooks.getNet()?.matchSession;
         if (ms) ms.nextGame();   // 客端镜像局号：drawIndexChain / chain seed 与房主同源
         this.resetLocalGame();

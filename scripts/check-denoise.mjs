@@ -399,31 +399,73 @@ await ok('Worker 整条编码管线：encode 消息 transfer 原始声道并回�
   await svc.dispose();
 });
 
-/** IM 身份就绪预热契约：身份 install → onIdentityReady → preloadSpeechDenoise → Worker warmup */
-function assertIdentityPreloadWiring(bridgeSrc, mainSrc, runtimeSrc, workerSrc, serviceSrc) {
-  assert.match(bridgeSrc, /onIdentityReady\?\(\): void/, 'IdentityBridgeDeps 须暴露身份就绪旁路回调');
-  assert.match(bridgeSrc, /deps\.onIdentityReady\?\.\(\)/, 'install() 须在身份注入完成时触发预热');
-  assert.match(mainSrc, /onIdentityReady: \(\) => preloadSpeechDenoise\(\)/, 'main 须把身份就绪接到降噪预热');
+/** P2 预热门控契约：身份就绪不再拉 26MB DTLN；首次语音入口意图 → 设备/网络门控 → warmup */
+import { shouldPreheatDenoise, readPreheatEnv } from '../src/ui/voice/denoisePreheatPolicy.ts';
+
+function assertIdentityPreloadWiring(bridgeSrc, mainSrc, runtimeSrc, workerSrc, serviceSrc, hudSrc) {
+  assert.match(bridgeSrc, /onIdentityReady\?\(\): void/, 'IdentityBridgeDeps 保留身份就绪旁路回调');
+  assert.match(bridgeSrc, /deps\.onIdentityReady\?\.\(\)/, 'install() 须在身份注入完成时触发旁路回调');
+  assert.doesNotMatch(mainSrc, /onIdentityReady:\s*\(\)\s*=>\s*(?:preloadSpeechDenoise|preheatSpeechDenoiseOnIntent)\(/,
+    'P2：身份就绪不得触发 26MB DTLN 预热（只建身份 ≠ 会用语音）');
+  assert.match(mainSrc, /onVoiceIntent:\s*\(\)\s*=>\s*preheatSpeechDenoiseOnIntent\(\)/, 'main 须把首次语音入口意图接到预热');
   assert.match(runtimeSrc, /export function preloadSpeechDenoise\(\)/, '须有独立预热入口');
+  assert.match(runtimeSrc, /shouldPreheatDenoise\(readPreheatEnv\(/, '预热入口须过设备/网络门控（saveData/2g/低内存/离线）');
+  assert.match(runtimeSrc, /export function preheatSpeechDenoiseOnIntent\(\)/, '须有语音入口意图预热入口');
   assert.match(runtimeSrc, /svc\.warmup\?\.\(\)/, '预热入口须调用 warmup，而非首次录音才加载');
   assert.match(workerSrc, /type === 'warmup'/, 'Worker 须支持 warmup 消息');
   assert.match(serviceSrc, /provider\.processHop\(new Float32Array\(DTLN_BLOCK_SHIFT\)\)/, '预热须跑一次静音 hop 完成 ORT/GPU pipeline 初始化');
+  const bindIdx = hudSrc.indexOf('const bindMic');
+  assert.ok(bindIdx >= 0 && /pointerenter[\s\S]{0,240}voiceIntent/.test(hudSrc.slice(bindIdx, bindIdx + 1500)),
+    'HUD 麦克风入口须在悬停/按下时派发 onVoiceIntent');
 }
 
-await ok('IM 身份就绪即预热 DTLN：install → preloadSpeechDenoise → Worker warmup 全链接线', () => {
-  assertIdentityPreloadWiring(
-    read('src/im/identityBridge.ts'), read('src/main.ts'),
-    read('src/ui/voice/denoiseRuntime.ts'), read('src/ui/voice/denoiseWorker.ts'),
-    read('src/denoise/denoiseService.ts')
-  );
+const readDenoiseSrc = () => [
+  read('src/im/identityBridge.ts'), read('src/main.ts'),
+  read('src/ui/voice/denoiseRuntime.ts'), read('src/ui/voice/denoiseWorker.ts'),
+  read('src/denoise/denoiseService.ts'), read('src/ui/hud.ts')
+];
+
+await ok('P2 语音入口意图 + 门控预热 DTLN（不再随身份就绪下载 26MB）：全链接线', () => {
+  assertIdentityPreloadWiring(...readDenoiseSrc());
 });
 
-okNeg('neg: 身份就绪不触发预热（退回首次录音才加载）必须被拒', () => {
-  const badBridge = read('src/im/identityBridge.ts').replace('deps.onIdentityReady?.();', '');
-  assert.throws(() => assertIdentityPreloadWiring(
-    badBridge, read('src/main.ts'), read('src/ui/voice/denoiseRuntime.ts'),
-    read('src/ui/voice/denoiseWorker.ts'), read('src/denoise/denoiseService.ts')
-  ), /install\(\) 须在身份注入完成时触发预热/);
+okNeg('neg: 身份就绪直接触发 DTLN 预热（P2 回归）必须被拒', () => {
+  const [b, , r, w, s, h] = readDenoiseSrc();
+  const badMain = read('src/main.ts').replace(
+    'driveChatHandshake: () => driveChatHandshake()',
+    'driveChatHandshake: () => driveChatHandshake(), onIdentityReady: () => preloadSpeechDenoise()'
+  );
+  assert.notEqual(badMain, read('src/main.ts'), '负样本替换须生效');
+  assert.throws(() => assertIdentityPreloadWiring(b, badMain, r, w, s, h), /身份就绪不得触发/);
+});
+
+okNeg('neg: 预热入口绕过设备/网络门控必须被拒', () => {
+  const [b, m, , w, s, h] = readDenoiseSrc();
+  const badRt = read('src/ui/voice/denoiseRuntime.ts').replace(
+    'shouldPreheatDenoise(readPreheatEnv(', '({ ok: true })(null && ('
+  );
+  assert.notEqual(badRt, read('src/ui/voice/denoiseRuntime.ts'), '负样本替换须生效');
+  assert.throws(() => assertIdentityPreloadWiring(b, m, badRt, w, s, h), /设备\/网络门控/);
+});
+
+/** 门控纯策略：正样本 + 负样本（注入恒真实现必须被拒） */
+function assertPreheatGate(fn = shouldPreheatDenoise) {
+  const okEnv = { online: true, saveData: false, effectiveType: '4g', deviceMemoryGb: 4 };
+  assert.equal(fn(okEnv).ok, true, '正常 4g 设备应允许预热');
+  assert.equal(fn({ ...okEnv, online: false }).ok, false, '离线不得预热');
+  assert.equal(fn({ ...okEnv, saveData: true }).ok, false, 'saveData 不得预热');
+  assert.equal(fn({ ...okEnv, effectiveType: '2g' }).ok, false, '2g 不得预热');
+  assert.equal(fn({ ...okEnv, effectiveType: 'slow-2g' }).ok, false, 'slow-2g 不得预热');
+  assert.equal(fn({ ...okEnv, deviceMemoryGb: 1 }).ok, false, '低内存不得预热');
+  assert.equal(fn({ ...okEnv, deviceMemoryGb: null }).ok, true, '未知内存不阻塞');
+  // readPreheatEnv 缺省/异常 navigator 不抛错
+  assert.equal(readPreheatEnv(null).saveData, false, '无 navigator 时默认不 saveData');
+  assert.equal(readPreheatEnv({ onLine: false }).online, false, 'onLine=false 如实读出');
+}
+
+await ok('P2 预热门控纯策略：saveData/2g/低内存/离线一律延迟', () => assertPreheatGate());
+okNeg('neg: 忽略门控恒真实现必须被拒', () => {
+  assert.throws(() => assertPreheatGate(() => ({ ok: true })), /离线不得预热|saveData 不得预热/);
 });
 
 await ok('预热服务：warmup 完成模型加载与一次 hop，后续 enhance 不再重复加载', async () => {

@@ -19,6 +19,8 @@ import { STORAGE_KEYS } from '../core/storageKeys.ts';
 
 export const CHAT_STORE_KEY = STORAGE_KEYS.chatHistory;
 export const CHAT_STORE_LIMIT = 300;              // 环形缓冲上限
+/** R-06：单条密文 base64url 长度上限（正常密文远小于此值；超限即坏帧，防大 ct 打满解码）。 */
+export const CHAT_MAX_CT_LEN = 4096;
 export const CHAT_BLOCKLIST: ReadonlyArray<string> = ['广告', '赌博', '外挂'];
 
 /** 线上帧（全部 base64url 携带二进制；文本已加密，ct 为密文）。 */
@@ -79,14 +81,15 @@ function normalizeChatWire(raw: unknown): ChatWire | null {
       return { v: CHAT_VERSION, t: 'hello', from: o.from, uid: o.uid, nick: o.nick, sp: o.sp, kp: o.kp, sig: o.sig };
     case 'kem':
     case 'relay':
-      if (!b64ok(o.ct)) return null;
+      // R-06：base64url 定长有界（ML-KEM 密文/文本密文均远小于 4KB）
+      if (!b64ok(o.ct) || o.ct.length > CHAT_MAX_CT_LEN) return null;
       return { v: CHAT_VERSION, t: o.t, from: o.from, ct: o.ct };
     case 'chat':
       if (!uidOk(o.uid) || typeof o.nick !== 'string' || o.nick.length > 40) return null;
       if (!Number.isInteger(o.seq) || (o.seq as number) < 0) return null;
       if (!Number.isInteger(o.gameIndex) || (o.gameIndex as number) < 1) return null;
       if (!Number.isFinite(o.ts) || (o.ts as number) < 0) return null;
-      if (!b64ok(o.ct)) return null;
+      if (!b64ok(o.ct) || o.ct.length > CHAT_MAX_CT_LEN) return null;
       return { v: CHAT_VERSION, t: 'chat', from: o.from, uid: o.uid, nick: o.nick,
         seq: o.seq as number, gameIndex: o.gameIndex as number, ts: o.ts as number, ct: o.ct };
     case 'voice':

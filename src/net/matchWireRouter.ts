@@ -69,6 +69,8 @@ export function planMatchWireRoute(wire: MatchWire, ctx: MatchWireRouteCtx): Mat
       return { kind: 'handle-move', m: wire.m, h: wire.h, fanout: fanout(wire.t, ctx.halted) };
     }
     case 'session': {
+      // A3：全量快照只有房主（权威局号/战绩持有者）可发；其他席位一律忽略
+      if (wire.from !== 'host') return { kind: 'ignore' };
       // 观众无权威局号：房间邀请码可跨局复用，首帧快照就是局号真源。
       if (ctx.modeRole !== 'spectator' && wire.s.gameIndex !== ms.gameIndex) {
         return { kind: 'toast', toast: { text: '重连快照局号不符，已忽略', kind: 'warn' } };
@@ -76,6 +78,8 @@ export function planMatchWireRoute(wire: MatchWire, ctx: MatchWireRouteCtx): Mat
       return { kind: 'apply-snapshot', snapshot: wire.s };
     }
     case 'next': {
+      // A3：下一局只能由房主发起
+      if (wire.from !== 'host') return { kind: 'ignore' };
       if (wire.s.gameIndex !== ms.gameIndex + 1) {
         return {
           kind: 'halt',

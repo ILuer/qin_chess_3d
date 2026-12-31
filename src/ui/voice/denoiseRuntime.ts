@@ -206,7 +206,9 @@ export function createWorkerDenoiseService(deps: WorkerBridgeDeps = {}): Denoise
   };
 }
 
-/** 单例服务：首屏零 Worker / 零模型下载，由 IM 身份就绪时主动预热 */
+import { shouldPreheatDenoise, readPreheatEnv } from './denoisePreheatPolicy.ts';
+
+/** 单例服务：首屏零 Worker / 零模型下载；由语音入口意图（悬停/按下麦克风）门控后预热（P2） */
 let service: DenoiseService | null = null;
 export function getSpeechDenoise(): DenoiseService {
   if (!service) service = createWorkerDenoiseService();
@@ -214,14 +216,27 @@ export function getSpeechDenoise(): DenoiseService {
 }
 
 /**
- * IM 身份就绪后后台预热 DTLN（ORT + 模型 + GPU pipeline），
- * 不阻塞身份设置 UI；失败只打印诊断，首次录音仍可正常降级/重试。
+ * 语音入口意图触发的后台预热（P2）：先过设备/网络门控（saveData / 2g / 低内存 / 离线一律延迟），
+ * 不阻塞 UI；失败只打印诊断，真正录音时仍走正常按需加载/降级链路。
+ * 绝不与「IM 身份就绪」绑定——只建身份不表示会用语音，不应拉 26MB 模型。
+ * @returns 是否真正发起预热（被门控延迟返回 false）
  */
-export function preloadSpeechDenoise(): void {
+export function preloadSpeechDenoise(): boolean {
+  const decision = shouldPreheatDenoise(readPreheatEnv(typeof navigator !== 'undefined' ? navigator : null));
+  if (!decision.ok) {
+    console.info(`[VOICE:denoise] preheat deferred reason=${decision.reason}`);
+    return false;
+  }
   const svc = getSpeechDenoise();
   void svc.warmup?.().then(st => {
     console.info(`[VOICE:denoise] preload state=${st.state} backend=${st.backend}${st.reason ? ` reason=${st.reason}` : ''}`);
   }).catch(e => {
     console.info('[VOICE:denoise] preload failed：', String((e as { message?: string })?.message || e));
   });
+  return true;
+}
+
+/** 首次语音入口意图（悬停/聚焦/按下麦克风）：门控通过才预热 DTLN。 */
+export function preheatSpeechDenoiseOnIntent(): void {
+  preloadSpeechDenoise();
 }

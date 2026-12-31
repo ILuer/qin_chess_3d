@@ -1028,11 +1028,11 @@ export class HUD {
       const redActive = r.redIndex === activeIndex ? ' is-active' : '';
       const blackActive = r.blackIndex === activeIndex ? ' is-active' : '';
       const black = r.black
-        ? `<span class="move-cell move-black${blackActive}" data-move-index="${r.blackIndex}">${escapeHtml(r.black)}</span>`
+        ? `<span class="move-cell move-black${blackActive}" data-move-index="${escapeHtml(String(r.blackIndex))}">${escapeHtml(r.black)}</span>`
         : '<span class="move-cell move-black is-empty">—</span>';
       return `<li class="move-row">
-        <span class="move-no">${r.no}</span>
-        <span class="move-cell move-red${redActive}" data-move-index="${r.redIndex}">${escapeHtml(r.red)}</span>
+        <span class="move-no">${escapeHtml(String(r.no))}</span>
+        <span class="move-cell move-red${redActive}" data-move-index="${escapeHtml(String(r.redIndex))}">${escapeHtml(r.red)}</span>
         ${black}
       </li>`;
     }).join('');
@@ -1068,7 +1068,7 @@ export class HUD {
     if (labelAlive) labelAlive.textContent = '存活';
     if (remainRow) remainRow.hidden = false;
     const chip = (p: any) =>
-      `<span class="captured-chip ${p.side === RED ? 'is-red' : 'is-black'}">${PIECE_NAMES[p.side]?.[p.type] ?? ''}</span>`;
+      `<span class="captured-chip ${p.side === RED ? 'is-red' : 'is-black'}">${escapeHtml(PIECE_NAMES[p.side]?.[p.type] ?? '')}</span>`;
     const fill = (el: any, list: any[]) => {
       if (el) el.innerHTML = list.length ? list.map(chip).join('') : '<span class="captured-none">—</span>';
     };
@@ -1353,7 +1353,7 @@ export class HUD {
     if (!this.helpContent) return;
     const isFlip = this.ruleMode === 'flip';
     const rules = (isFlip ? FLIP_RULE_CHEATSHEET : RULE_CHEATSHEET).map(([name, desc]) =>
-      `<div class="help-rule"><span class="help-piece">${escapeHtml(name)}</span><span class="help-desc">${(desc ?? '').replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')}</span></div>`
+      `<div class="help-rule"><span class="help-piece">${escapeHtml(name)}</span><span class="help-desc">${escapeHtml(desc ?? '').replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')}</span></div>`
     ).join('');
     const keys = SHORTCUTS.map(([k, d]) =>
       `<div class="help-key-row"><kbd>${escapeHtml(k)}</kbd><span>${escapeHtml(d)}</span></div>`
@@ -2009,8 +2009,13 @@ export class HUD {
     // 不落在按钮上，录音会一直录到 15s 上限才自动停止（误发长语音）。pointercancel 视为取消，不发送。
     const bindMic = (btn: any): void => {
       if (!btn) return;
+      // P2：语音入口意图（首次悬停/聚焦/按下）→ 由宿主门控预热降噪模型，不随身份就绪下载 26MB
+      const voiceIntent = (): void => { this.opts.onVoiceIntent?.(); };
+      btn.addEventListener('pointerenter', voiceIntent);
+      btn.addEventListener('focus', voiceIntent, { passive: true });
       btn.addEventListener('pointerdown', (ev: PointerEvent) => {
         ev.preventDefault();
+        voiceIntent();
         if (shouldCaptureVoicePointer(ev)) {
           try { btn.setPointerCapture?.(ev.pointerId); } catch (e) { /* 老浏览器降级 */ }
         }

@@ -23,6 +23,7 @@ import {
 } from './chatCrypto.ts';
 import { utf8Encode, bytesToBase64Url, base64UrlToBytes } from '../net/bin.ts';
 import { VOICE_MAX_MS, VOICE_MAX_BYTES } from '../core/voiceLimits.ts';
+import { createInboundRateLimiter, type InboundRateLimiter } from '../net/rateLimit.ts';
 
 export interface ChatSessionOptions {
   role: Role;
@@ -68,6 +69,9 @@ export class ChatSession {
    */
   private cachedHello: string | null = null;
   private cachedKem: string | null = null;
+  /** R-06：入站消息令牌桶（仅对 chat/voice/relay 计数；握手帧不挤占） */
+  private readonly inboundLimiter: InboundRateLimiter = createInboundRateLimiter(5, 5);
+  private lastRateNoticeAt = 0;
 
   constructor(private readonly opt: ChatSessionOptions) {}
 
@@ -163,6 +167,17 @@ export class ChatSession {
     const out = this.empty();
     const w = decodeChatWire(text);
     if (!w) { out.events.push({ kind: 'notice', text: '收到无法识别的聊天消息，已忽略' }); return out; }
+    // R-06：入站每会话令牌桶（≤5 帧/秒，突发 5）——刷卡/刷密文不再触发逐条解密与全量写盘
+    if (w.t === 'chat' || w.t === 'voice' || w.t === 'relay') {
+      const now = Date.now();
+      if (!this.inboundLimiter.tryTake(now)) {
+        if (now - this.lastRateNoticeAt > 1000) {
+          this.lastRateNoticeAt = now;
+          out.events.push({ kind: 'notice', text: '对方消息发送过快，已限流丢弃' });
+        }
+        return out;
+      }
+    }
     switch (w.t) {
       case 'hello': return this.onHello(w, out);
       case 'kem': return this.onKem(w, out);

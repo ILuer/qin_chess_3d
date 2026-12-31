@@ -47,7 +47,13 @@
 //   除有意修复项外静态外观与 M-05 一致（pivot 修正静默、换装缺省路径不变）。
 // v2.1.0-20261224：修复「新 HTML + 旧 JS/CSS」版本错配（新部署后首次加载点了新按钮没反应）：
 //   /dist/main.js、/dist/worker.js、/styles/* 由 SWR 改为 network-first；并递增缓存版本清旧缓存。
-const __SHELL_VERSION__ = 'qin-chess-shell-v2.1.1-20261225';
+// v2.1.2-20261231（深度分析整改）：
+//   - 首访预缓存改 cache:'no-cache'（条件请求，命中 HTTP 缓存返 304，不再 'reload' 绕缓存重复下载 ~1.7MB JS，P1）；
+//   - assets-manifest.json 只在 install 拉一次（原 PRECACHE_CORE + fetchAssetManifest 双拉）；
+//   - cache.put 前校验 Content-Type（缺失路径 200 HTML fallback 绝不当 JS/CSS 入缓存，R-10）；
+//   - activate 保留上一代 N-1 缓存（长会话中途部署不被熔掉旧 chunk，R-10）；
+//   - denoise-worker-* 不预缓存（其 _headers 为 no-cache，由 network-first 兜底，R-15）。
+const __SHELL_VERSION__ = 'qin-chess-shell-v2.1.2-20261231';
 const CACHE_NAME = __SHELL_VERSION__;
 
 // 稳定文件名的应用外壳（不含构建哈希 chunk）
@@ -83,11 +89,31 @@ function isCacheableRequest(req) {
   return true;
 }
 
-/** 预缓存单个 URL（失败不阻塞其它文件） */
+/**
+ * R-10：入缓存前的 Content-Type 守卫。
+ * 静态托管对缺失路径返回 200 index.html（SPA fallback），若只看 resp.ok 会把 HTML
+ * 存成 `<旧哈希>.js` 并长期命中。按请求扩展名要求响应类型匹配，HTML 永不冒充 JS/CSS/JSON。
+ */
+function contentTypeAllowsCache(url, resp) {
+  const ct = (resp.headers.get('content-type') || '').toLowerCase();
+  const path = new URL(url, self.location.origin).pathname;
+  if (ct.includes('text/html')) {
+    return path === '/' || path.endsWith('/') || path.endsWith('/index.html');
+  }
+  const isJs = /\.(?:m?js)$/.test(path) || path.startsWith('/dist/') || path.startsWith('/src/');
+  if (isJs && !/\b(?:javascript|ecmascript)\b/.test(ct)) return false;
+  if (path.endsWith('.css')) return ct.includes('text/css');
+  if (path.endsWith('.json') || path.endsWith('manifest.webmanifest')) {
+    return ct.includes('json') || ct.includes('manifest');
+  }
+  return true;
+}
+
+/** 预缓存单个 URL（失败不阻塞其它文件）；no-cache = 条件请求，命中 HTTP 缓存返 304 不重下正文 */
 async function precacheOne(cache, url) {
   try {
-    const resp = await fetch(url, { cache: 'reload' });
-    if (resp && resp.ok) {
+    const resp = await fetch(url, { cache: 'no-cache' });
+    if (resp && resp.ok && contentTypeAllowsCache(url, resp)) {
       await cache.put(url, resp);
       return true;
     }
@@ -98,27 +124,14 @@ async function precacheOne(cache, url) {
   return false;
 }
 
-/** 读取构建产物清单；返回文件相对路径数组（失败返回 null） */
-async function fetchAssetManifest() {
-  try {
-    const resp = await fetch('./dist/assets-manifest.json', { cache: 'no-store' });
-    if (!resp || !resp.ok) return null;
-    const json = await resp.json();
-    if (json && Array.isArray(json.files)) return json.files;
-    return null;
-  } catch (e) {
-    console.warn('[SW] assets-manifest.json 读取失败，回退 CORE-only：', e && e.message);
-    return null;
-  }
-}
-
-/** 构建清单中需要预缓存的文件（排除懒加载 webgpu chunk） */
+/** 构建清单中需要预缓存的文件（排除懒加载块与版本化 Worker） */
 function pickPrecacheFromManifest(files) {
   return files.filter((f) => {
     const base = f.split('/').pop() || '';
     // three.webgpu-*.js 仅 WebGPU 设备加载；qrScan-*.js 仅点扫码按钮时按需 import，
     // 两者都不在 install 阶段预缓存（扫码首次加载后由 /dist/ networkFirst 运行时缓存）
-    return !base.startsWith('three.webgpu-') && !base.startsWith('qrScan-');
+    // denoise-worker-* 在 _headers 为 no-cache（随降噪迭代升版本号），不预缓存（R-15）
+    return !base.startsWith('three.webgpu-') && !base.startsWith('qrScan-') && !base.startsWith('denoise-worker-');
   });
 }
 
@@ -129,12 +142,25 @@ function pickPrecacheFromManifest(files) {
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
     const cache = await caches.open(PRECACHE_CACHE);
+    const MANIFEST_URL = './dist/assets-manifest.json';
 
-    // 1) 稳定外壳
-    await Promise.all(PRECACHE_CORE.map((url) => precacheOne(cache, url)));
+    // 1) 稳定外壳（manifest 单独处理，避免拉两遍）
+    await Promise.all(
+      PRECACHE_CORE.filter((url) => url !== MANIFEST_URL).map((url) => precacheOne(cache, url))
+    );
 
-    // 2) 构建产物清单（若存在）——哈希 chunk 由清单驱动，避免手写哈希名
-    const manifestFiles = await fetchAssetManifest();
+    // 2) 构建产物清单：只拉一次（no-cache 条件请求）→ 写缓存 + 解析 files 驱动 chunk 预缓存
+    let manifestFiles = null;
+    try {
+      const resp = await fetch(MANIFEST_URL, { cache: 'no-cache' });
+      if (resp && resp.ok && contentTypeAllowsCache(MANIFEST_URL, resp)) {
+        await cache.put(MANIFEST_URL, resp.clone());
+        const json = await resp.json();
+        if (json && Array.isArray(json.files)) manifestFiles = json.files;
+      }
+    } catch (e) {
+      console.warn('[SW] assets-manifest.json 读取失败，回退 CORE-only：', e && e.message);
+    }
     if (manifestFiles) {
       const toPrecache = pickPrecacheFromManifest(manifestFiles);
       await Promise.all(toPrecache.map((f) => precacheOne(cache, f.startsWith('/') || f.startsWith('./') ? f : './' + f)));
@@ -153,11 +179,19 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
     const keys = await caches.keys();
-    await Promise.all(
+    const currentBase = CACHE_NAME;
+    // R-10：保留上一代（N-1）缓存——长会话中途部署时页内懒加载的旧 chunk 仍可命中；
+    // 只清理更老的世代（按版本名内的日期段排序，最大者即上一代）。
+    const oldBases = [...new Set(
       keys
-        .filter((k) => k !== PRECACHE_CACHE && k !== RUNTIME_CACHE && k.startsWith('qin-chess-shell-'))
-        .map((k) => caches.delete(k))
-    );
+        .filter((k) => k.startsWith('qin-chess-shell-'))
+        .map((k) => k.replace(/-runtime$/, ''))
+        .filter((k) => k !== currentBase)
+    )].sort();
+    const keepBase = oldBases.length ? oldBases[oldBases.length - 1] : null;
+    const keep = new Set([currentBase, `${currentBase}-runtime`]);
+    if (keepBase) { keep.add(keepBase); keep.add(`${keepBase}-runtime`); }
+    await Promise.all(keys.filter((k) => !keep.has(k)).map((k) => caches.delete(k)));
     await self.clients.claim(); // ★ SW 部署红线：立刻接管已打开的页签
   })());
 });
@@ -225,11 +259,11 @@ async function networkFirst(req) {
   const cache = await caches.open(RUNTIME_CACHE);
   try {
     const resp = await fetch(req);
-    if (resp && resp.ok) cache.put(req, resp.clone());
+    if (resp && resp.ok && contentTypeAllowsCache(req.url, resp)) cache.put(req, resp.clone());
     return resp;
   } catch (e) {
-    // 离线回退：先查运行时缓存，再查预缓存（新 SW 安装时已用 cache:'reload' 拉取最新版本，
-    // 且旧版本缓存在 activate 已清理 → 离线读到的是与当前版本一致的一套文件）。
+    // 离线回退：先查运行时缓存，再查预缓存（新 SW 安装时已用 no-cache 条件请求校验最新版本，
+    // 且旧版本缓存保留 N-1 → 离线读到的是一致的一套文件）。
     const cached = (await cache.match(req)) || (await caches.match(req));
     if (cached) return cached;
     return new Response('offline', { status: 503, statusText: 'offline' });
@@ -262,7 +296,11 @@ async function cacheFirst(req, cacheName) {
   if (cached) return cached;
   try {
     const resp = await fetch(req);
-    if (resp && resp.ok) cache.put(req, resp.clone());
+    // R-10：HTML fallback 不得冒充 JS 入缓存（否则该坏键长期命中）
+    if (resp && resp.ok && contentTypeAllowsCache(req.url, resp)) {
+      cache.put(req, resp.clone());
+      return resp;
+    }
     return resp;
   } catch (e) {
     if (cached) return cached;
@@ -275,7 +313,7 @@ async function staleWhileRevalidate(req, cacheName) {
   const cached = await cache.match(req);
   const fetchPromise = fetch(req)
     .then((resp) => {
-      if (resp && resp.ok) cache.put(req, resp.clone());
+      if (resp && resp.ok && contentTypeAllowsCache(req.url, resp)) cache.put(req, resp.clone());
       return resp;
     })
     .catch(() => null);

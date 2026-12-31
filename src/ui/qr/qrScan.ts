@@ -67,8 +67,8 @@ export function startQrScanner(opts: QrScannerOpts): QrScannerHandle {
     if (video.readyState < 2) return;
     const vw = video.videoWidth, vh = video.videoHeight;
     if (!vw || !vh) return;
-    // 限制解码分辨率（≤720 宽）：1280/4K 摄像头整帧 getImageData 会让手机明显发热掉帧
-    const w = Math.min(720, vw);
+    // 限制解码分辨率（≤480 宽）：720 宽整帧 jsQR（attemptBoth 双相尝试）在手机主线程开销过大（P10）
+    const w = Math.min(480, vw);
     const h = Math.max(1, Math.round(vh * w / vw));
     if (canvas.width !== w) canvas.width = w;
     if (canvas.height !== h) canvas.height = h;
@@ -101,7 +101,7 @@ export function startQrScanner(opts: QrScannerOpts): QrScannerHandle {
       try { video.setAttribute('playsinline', ''); video.muted = true; } catch (e) { /* 忽略 */ }
       (video as HTMLVideoElement & { srcObject: MediaProvider | null }).srcObject = s;
       try { await video.play(); } catch (e) { /* 个别浏览器需稍后自动播，tick 会继续等 readyState */ }
-      if (timer === null && !stopped) timer = window.setInterval(tick, 180);
+      if (timer === null && !stopped) timer = window.setInterval(tick, 250);   // P10：降频 180→250ms，降低扫码期间主线程占用
     } catch (e) {
       if (stopped) return;
       onError(cameraErrorMessage(String((e as { name?: string })?.name || '')));

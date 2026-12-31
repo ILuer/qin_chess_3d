@@ -56,5 +56,15 @@ export const GATES = [
   { file: 'check-neterror.mjs', how: 'esbuild', groups: ['net', 'meta'] },
   // ── DTLN 通用语音降噪层（独立于玩法/IM/HUD，供语音消息与未来语音通话共用）──
   { file: 'check-denoise.mjs', how: 'esbuild', groups: ['meta'] },
-  { file: 'check-voice-queue.mjs', how: 'esbuild', groups: ['ui'] }
+  { file: 'check-voice-queue.mjs', how: 'esbuild', groups: ['ui'] },
+  // ── 深度分析 P0：发送方座位绑定 / 陷棋锁尖 / 悔棋人工确认（A1-A5/A7/B1/B2）──
+  { file: 'check-wire-binding.mjs', how: 'esbuild', groups: ['net', 'flip'] },
+  // ── 深度分析 P4/G3：采样解码预算硬断言（独立 WAV/MP3 头复算）──
+  { file: 'check-audio-budget.mjs', how: 'esbuild', groups: ['meta', 'ui'] },
+  // ── 深度分析 G1：核心象棋规则引擎独立期望着法表 + 注入负样本 ──
+  { file: 'check-xiangqi-rules.mjs', how: 'esbuild', groups: ['meta'] },
+  // ── 深度分析 G3/G4：构建体积与 SW 预缓存预算（与 build.mjs 共用 bundle-budget.mjs）──
+  { file: 'check-bundle-budget.mjs', how: 'direct', groups: ['meta'] },
+  // ── 深度分析 G6：协议解码模糊门禁（变异输入零抛错）──
+  { file: 'check-protocol-fuzz.mjs', how: 'esbuild', groups: ['net', 'meta'] }
 ];

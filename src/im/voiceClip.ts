@@ -89,23 +89,39 @@ export function encodeAdpcmPcm16(pcm16: Int16Array): Uint8Array {
   return out;
 }
 
-/** IMA ADPCM 字节 → Int16 PCM。 */
+/** IMA ADPCM 字节 → Int16 PCM（P9：低/高半字节展开，零每字节临时数组分配）。 */
 export function decodeAdpcmPcm16(bytes: Uint8Array): Int16Array {
   const out = new Int16Array(bytes.length * 2);
+  const stepTable = ADPCM_STEP_TABLE;
+  const idxTable = ADPCM_INDEX_TABLE;
+  const maxIdx = stepTable.length - 1;
   let n = 0, pred = 0, stepIdx = 0;
   for (let i = 0; i < bytes.length; i++) {
     const b = bytes[i]!;
-    for (const code of [b & 0x0f, b >> 4]) {
-      const step = ADPCM_STEP_TABLE[stepIdx]!;
-      let delta = step >> 3;
-      if (code & 1) delta += step >> 2;
-      if (code & 2) delta += step >> 1;
-      if (code & 4) delta += step;
-      pred += (code & 8) ? -delta : delta;
-      pred = Math.max(-32768, Math.min(32767, pred));
-      out[n++] = pred;
-      stepIdx = Math.max(0, Math.min(ADPCM_STEP_TABLE.length - 1, stepIdx + ADPCM_INDEX_TABLE[code]!));
-    }
+    // 低半字节
+    let code = b & 0x0f;
+    let step = stepTable[stepIdx]!;
+    let delta = step >> 3;
+    if (code & 1) delta += step >> 2;
+    if (code & 2) delta += step >> 1;
+    if (code & 4) delta += step;
+    pred += (code & 8) ? -delta : delta;
+    if (pred > 32767) pred = 32767; else if (pred < -32768) pred = -32768;
+    out[n++] = pred;
+    stepIdx += idxTable[code]!;
+    if (stepIdx < 0) stepIdx = 0; else if (stepIdx > maxIdx) stepIdx = maxIdx;
+    // 高半字节
+    code = b >> 4;
+    step = stepTable[stepIdx]!;
+    delta = step >> 3;
+    if (code & 1) delta += step >> 2;
+    if (code & 2) delta += step >> 1;
+    if (code & 4) delta += step;
+    pred += (code & 8) ? -delta : delta;
+    if (pred > 32767) pred = 32767; else if (pred < -32768) pred = -32768;
+    out[n++] = pred;
+    stepIdx += idxTable[code]!;
+    if (stepIdx < 0) stepIdx = 0; else if (stepIdx > maxIdx) stepIdx = maxIdx;
   }
   return out;
 }

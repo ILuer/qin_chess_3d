@@ -45,6 +45,17 @@ export function nextBackoffMs(attempt: number): number {
   return BACKOFF_MS[i]!;
 }
 
+/**
+ * P11：带 ±20% 抖动的退避（避免多端同时在线/同秒断线时齐步重连打爆公共 broker）。
+ * 纯函数可注入随机源；nextBackoffMs 保持确定性表供既有门禁断言。
+ */
+export function nextBackoffMsWithJitter(attempt: number, rand: () => number = Math.random): number {
+  const base = nextBackoffMs(attempt);
+  const raw = typeof rand === 'function' ? Number(rand()) : 0.5;
+  const r = Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0.5;
+  return Math.round(base * (0.8 + 0.4 * r));
+}
+
 export type LivenessTrigger = 'online' | 'visible';
 
 export interface LivenessHandlers {

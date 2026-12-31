@@ -149,6 +149,8 @@ export class MqttSignalTransport {
   private client: MqttClient | null = null;
   private brokerIdx = 0;
   private stopped = false;
+  /** R-12：本次 start() 的起始时刻（整体超时预算 12s，超出即落手动换码，不无限排队） */
+  private startedAt = 0;
   private readonly selfId: string;
   /**
    * 尚未确认投递的信令码。跨 broker 切换时必须保留：
@@ -181,12 +183,19 @@ export class MqttSignalTransport {
   start(): void {
     this.stopped = false;
     this.brokerIdx = 0;
+    this.startedAt = Date.now();
     this.events.onStatus?.('connecting');
     this.tryBroker();
   }
 
   private tryBroker(): void {
     if (this.stopped) return;
+    // R-12：整体预算封顶 12s——恶劣网络下不再逐个节点排队等满（原 5×10s 最坏 ~90s）
+    if (this.startedAt && Date.now() - this.startedAt > 12000) {
+      this.events.onDebug?.('信令连接总预算 12s 用尽 → 回退手动换码');
+      this.events.onStatus?.('failed');
+      return;
+    }
     const url = this.brokers[this.brokerIdx];
     if (!url) {
       this.events.onDebug?.(`全部 ${this.brokers.length} 个 broker 均失败 → 回退手动换码`);
@@ -199,6 +208,9 @@ export class MqttSignalTransport {
     this.client = new MqttClient({
       socket,
       clientId: 'qin-' + this.selfId + '-' + Math.floor(Math.random() * 1e6),
+      // R-12：单节点超时缩短（10s/8s → 4.5s/4s），配合总预算 12s 快速落手动换码
+      connectTimeoutMs: 4500,
+      connackTimeoutMs: 4000,
       onDebug: (event) => this.events.onDebug?.(`${tag} ${event}`),
       onStatus: (status) => {
         if (status === 'open') {
