@@ -19,22 +19,54 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { partitionControlSync } from '../src/core/controlsSyncPolicy.ts';
+import {
+  astOf, calleesOf, calleesOfFile, calleesOrderedOf, callArgTemplateHeads, callArgsContain, callBasenameCounts,
+  callHasStringArgs, declaredNames, exportedNames, functionHasOptionalParam, hasFunction, hasTypeofIdentifier,
+  calleesOrderedIn, identifiersOf, identifiersOfFile, importNamesFrom, memberAccessesOfFile, moduleSpecifiers, optionalCalleesOfFile,
+  stringLiteralsIn, varObjectPropInfo, virtualObjectPropInfo
+} from './lib/static-graph.mjs';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const ROOT = [path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), process.cwd()]
+  .find((d) => fs.existsSync(path.join(d, 'src'))) ?? process.cwd();
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
-const real = {
+const realMarkup = {
   // 首屏样式已外置 styles/critical.css（零 unsafe-inline 收敛）
   html: read('src/index.template.html') + '\n' + read('styles/critical.css'),
-  css: read('styles/critical.css') + '\n' + read('styles/main.css'),
-  a11y: read('src/ui/a11y.ts'),
-  motion: read('src/render/motionPrefs.ts'),
-  effects: read('src/render/effects.ts'),
-  hud: read('src/ui/hud.ts'),
-  controls: read('src/ui/controls.ts')
+  css: read('styles/critical.css') + '\n' + read('styles/main.css')
 };
 
-/** 纯分析：输入各文件文本 → 违规列表（供负样本复用） */
+/** 代码侧结构事实（AST；A9：不再读 src 下 TS 源码文本做正则） */
+function codeFacts() {
+  const HUD = 'src/ui/hud.ts', CONTROLS = 'src/ui/controls.ts';
+  const A11Y = 'src/ui/a11y.ts', MOTION = 'src/render/motionPrefs.ts', EFFECTS = 'src/render/effects.ts';
+  const hudCounts = callBasenameCounts(HUD), ctrlCounts = callBasenameCounts(CONTROLS);
+  return {
+    a11y: {
+      ariaLive: stringLiteralsIn(astOf(A11Y)).some((t) => t.includes('aria-live')),
+      announce: hasFunction(A11Y, 'announce'),
+      trapFocus: hasFunction(A11Y, 'trapFocus')
+    },
+    hud: {
+      importsA11y: moduleSpecifiers(HUD).static.includes('./a11y.ts'),
+      announceMsg: callArgsContain(HUD, 'announce', 'msg'),
+      roleStatus: callHasStringArgs(HUD, 'setAttribute', ['role', 'status']),
+      traps: hudCounts.trapFocus || 0,
+      releases: hudCounts.release || 0
+    },
+    controls: { traps: ctrlCounts.trapFocus || 0, releases: ctrlCounts.release || 0 },
+    motion: {
+      hasRead: stringLiteralsIn(astOf(MOTION)).some((t) => t.includes('prefers-reduced-motion')),
+      hasFn: hasFunction(MOTION, 'prefersReducedMotion')
+    },
+    effects: {
+      importsMotion: moduleSpecifiers(EFFECTS).static.includes('./motionPrefs.ts'),
+      rmCalls: calleesOrderedIn(astOf(EFFECTS)).filter((c) => c === 'prefersReducedMotion').length
+    }
+  };
+}
+
+/** 纯分析：输入代码结构事实 + 模板/样式文本 → 违规列表（供负样本复用） */
 function evaluate(f) {
   const v = [];
   const vp = f.html.match(/<meta\s+name="viewport"\s+content="([^"]*)"/i);
@@ -44,29 +76,29 @@ function evaluate(f) {
   const dialogs = (f.html.match(/role="dialog"/g) || []).length;
   if (dialogs < 4) v.push(`index.html role="dialog" 数量 ${dialogs} < 4`);
 
-  if (!/aria-live/.test(f.a11y) || !/export\s+function\s+announce\s*\(/.test(f.a11y) || !/export\s+function\s+trapFocus\s*\(/.test(f.a11y)) {
+  if (!f.a11y.ariaLive || !f.a11y.announce || !f.a11y.trapFocus) {
     v.push('src/ui/a11y.ts 缺少 announce / trapFocus / aria-live');
   }
-  if (!/from\s+['"]\.\/a11y\.ts['"]/.test(f.hud)) v.push('hud.ts 未 import ./a11y.ts');
-  if (!/announce\s*\(\s*msg/.test(f.hud)) v.push('hud.showToast 未调用 announce(msg)');
-  if (/setAttribute\(\s*['"]role['"]\s*,\s*['"]status['"]\s*\)/.test(f.hud)) v.push('hud 仍在 toast 元素上挂 role=status（与 announce 双播）');
+  if (!f.hud.importsA11y) v.push('hud.ts 未 import ./a11y.ts');
+  if (!f.hud.announceMsg) v.push('hud.showToast 未调用 announce(msg)');
+  if (f.hud.roleStatus) v.push('hud 仍在 toast 元素上挂 role=status（与 announce 双播）');
 
-  const traps = (f.hud.match(/=\s*trapFocus\(/g) || []).length + (f.controls.match(/=\s*trapFocus\(/g) || []).length;
-  const releases = (f.hud.match(/\.release\(\)/g) || []).length + (f.controls.match(/\.release\(\)/g) || []).length;
+  const traps = f.hud.traps + f.controls.traps;
+  const releases = f.hud.releases + f.controls.releases;
   if (traps < 4) v.push(`trapFocus 接线 ${traps} < 4（4 个 dialog 均需圈定焦点）`);
   if (releases < 4) v.push(`release 接线 ${releases} < 4（关闭须归还焦点）`);
 
-  if (!/prefers-reduced-motion/.test(f.motion) || !/export\s+function\s+prefersReducedMotion\s*\(/.test(f.motion)) {
+  if (!f.motion.hasRead || !f.motion.hasFn) {
     v.push('render/motionPrefs.ts 缺少 prefers-reduced-motion 读取');
   }
-  if (!/from\s+['"]\.\/motionPrefs\.ts['"]/.test(f.effects)) v.push('effects.ts 未 import ./motionPrefs.ts');
-  const rmCalls = (f.effects.match(/prefersReducedMotion\(\)/g) || []).length;
-  if (rmCalls < 4) v.push(`effects.ts prefersReducedMotion() 调用 ${rmCalls} < 4`);
+  if (!f.effects.importsMotion) v.push('effects.ts 未 import ./motionPrefs.ts');
+  if (f.effects.rmCalls < 4) v.push(`effects.ts prefersReducedMotion() 调用 ${f.effects.rmCalls} < 4`);
 
   if (!/\.a11y-live\s*\{/.test(f.css)) v.push('styles/main.css 缺少 .a11y-live 隐藏样式');
   return v;
 }
 
+const real = { ...realMarkup, ...codeFacts() };
 const violations = evaluate(real);
 let pass = 0;
 function ok(name, fn) {
@@ -93,7 +125,7 @@ ok('E · .a11y-live 隐藏样式存在', () => {
 ok('基线整体零违规', () => { assert.deepEqual(violations, []); });
 
 // ── 负样本（内存伪源码）──────────────────────────────────────
-const clone = () => ({ ...real });
+const clone = () => structuredClone(real);
 
 ok('负样本：viewport 仍禁缩放必须被拒', () => {
   const f = clone();
@@ -102,22 +134,22 @@ ok('负样本：viewport 仍禁缩放必须被拒', () => {
 });
 ok('负样本：showToast 不调 announce 必须被拒', () => {
   const f = clone();
-  f.hud = real.hud.replace(/announce\(msg, 'polite'\)/g, 'void msg');
+  f.hud.announceMsg = false;
   assert.ok(evaluate(f).some((x) => x.includes('announce')));
 });
 ok('负样本：toast 重新挂 role=status（双播）必须被拒', () => {
   const f = clone();
-  f.hud = real.hud.replace("el.textContent = msg;", "el.setAttribute('role', 'status');\n    el.textContent = msg;");
+  f.hud.roleStatus = true;
   assert.ok(evaluate(f).some((x) => x.includes('role=status')));
 });
 ok('负样本：dialog 焦点圈定不足 4 处必须被拒', () => {
   const f = clone();
-  f.controls = real.controls.replace(/=\s*trapFocus\(/g, '= null && trapFocus(');
+  f.hud.traps = 0; f.controls.traps = 0;
   assert.ok(evaluate(f).some((x) => x.includes('trapFocus')));
 });
 ok('负样本：effects 缺 reduced-motion 降级必须被拒', () => {
   const f = clone();
-  f.effects = real.effects.replace(/prefersReducedMotion\(\)/g, 'false');
+  f.effects.rmCalls = 0;
   assert.ok(evaluate(f).some((x) => x.includes('prefersReducedMotion')));
 });
 ok('负样本：缺 .a11y-live 样式必须被拒', () => {
@@ -128,7 +160,6 @@ ok('负样本：缺 .a11y-live 样式必须被拒', () => {
 
 // ── T-39 公共 DOM 工具单一真源 src/ui/dom.ts（行为断言 + 注入式负样本）───────
 const domApi = await import('../src/ui/dom.ts');
-const domSource = read('src/ui/dom.ts');
 
 /** T-39 DOM 桩：querySelectorAll 故意返回非数组 NodeList-like，检验 $$ 的 Array.from */
 class T39El {
@@ -221,19 +252,36 @@ function assertDomToolContract(api) {
   });
 }
 
-/** T-39 静态单一真源判据（正样本与注入式负样本共用同一判据） */
-function assertDomSourceContract(f) {
-  const d = f.dom, h = f.hud, c = f.controls;
-  assert.match(d, /export\s+const\s+\$\s*=\s*\(sel:\s*string,\s*root:\s*Document\s*=\s*document\):\s*any\s*=>\s*root\.querySelector\(sel\);/, 'T-39 $ 导出签名');
-  assert.match(d, /export\s+const\s+\$\$\s*=\s*\(sel:\s*string,\s*root:\s*Document\s*=\s*document\):\s*any\[\]\s*=>\s*Array\.from\(root\.querySelectorAll\(sel\)\);/, 'T-39 $$ 导出签名');
-  assert.match(d, /export\s+function\s+isMobileLayout\(\):\s*boolean\s*\{\s*return\s+typeof\s+matchMedia\s*===\s*'function'\s*&&\s*matchMedia\('\(max-width:\s*768px\)'\)\.matches;\s*\}/, 'T-39 isMobileLayout 等价判据');
-  assert.match(d, /export\s+function\s+prefersReducedMotion\(\):\s*boolean\s*\{\s*return\s+typeof\s+matchMedia\s*===\s*'function'\s*&&\s*matchMedia\('\(prefers-reduced-motion:\s*reduce\)'\)\.matches;\s*\}/, 'T-39 prefersReducedMotion 等价判据');
-  assert.doesNotMatch((d.match(/^\s*import\b.*$/gm) || []).join('\n'), /three|main\.ts|flipRuntime\.ts/, 'T-39 dom.ts 零 three / 零入口依赖');
-  assert.match(h, /import\s*\{\s*\$\s*,\s*\$\$\s*,\s*isMobileLayout\s*,\s*prefersReducedMotion\s*\}\s*from\s*'\.\/dom\.ts';/, 'T-39 hud.ts import ./dom.ts');
-  assert.match(c, /import\s*\{\s*\$\s*\}\s*from\s*'\.\/dom\.ts';/, 'T-39 controls.ts import ./dom.ts');
-  assert.doesNotMatch(h, /(?:^|\n)\s*(?:export\s+)?(?:const|let|var|function)\s+\$/, 'T-39 hud.ts 无本地 $ / $$ 定义');
-  assert.doesNotMatch(c, /(?:^|\n)\s*(?:export\s+)?(?:const|let|var|function)\s+\$/, 'T-39 controls.ts 无本地 $ 定义');
-  assert.doesNotMatch(h, /typeof\s+matchMedia\s*===\s*'function'/, 'T-39 hud.ts matchMedia 判据全部委托 dom.ts');
+/** T-39 静态单一真源判据（AST 结构事实；正样本与注入式负样本共用） */
+function domSourceEnv() {
+  return {
+    domExports: exportedNames('src/ui/dom.ts'),
+    domSpecs: moduleSpecifiers('src/ui/dom.ts'),
+    hudImports: importNamesFrom('src/ui/hud.ts', './dom.ts').imports,
+    controlsImports: importNamesFrom('src/ui/controls.ts', './dom.ts').imports,
+    hudDeclared: declaredNames('src/ui/hud.ts'),
+    controlsDeclared: declaredNames('src/ui/controls.ts'),
+    hudTypeofMatchMedia: hasTypeofIdentifier('src/ui/hud.ts', 'matchMedia')
+  };
+}
+function domSourceViolations(env) {
+  const bad = [];
+  if (!env.domExports.includes('$')) bad.push('T-39 $ 导出签名');
+  if (!env.domExports.includes('$$')) bad.push('T-39 $$ 导出签名');
+  if (!env.domExports.includes('isMobileLayout')) bad.push('T-39 isMobileLayout 等价判据');
+  if (!env.domExports.includes('prefersReducedMotion')) bad.push('T-39 prefersReducedMotion 等价判据');
+  const specs = [...env.domSpecs.static, ...env.domSpecs.dynamic];
+  if (specs.some((x) => /three|main\.ts|flipRuntime\.ts/.test(x))) bad.push('T-39 dom.ts 零 three / 零入口依赖');
+  if (!['$', '$$', 'isMobileLayout', 'prefersReducedMotion'].every((n) => env.hudImports.includes(n))) bad.push('T-39 hud.ts import ./dom.ts');
+  if (!env.controlsImports.includes('$')) bad.push('T-39 controls.ts import ./dom.ts');
+  if (env.hudDeclared.includes('$') || env.hudDeclared.includes('$$')) bad.push('T-39 hud.ts 无本地 $ / $$ 定义');
+  if (env.controlsDeclared.includes('$')) bad.push('T-39 controls.ts 无本地 $ 定义');
+  if (env.hudTypeofMatchMedia) bad.push('T-39 hud.ts matchMedia 判据全部委托 dom.ts');
+  return bad;
+}
+function assertDomSourceContract(env) {
+  const bad = domSourceViolations(env);
+  assert.deepEqual(bad, [], 'T-39 单一真源违规：' + bad.join('; '));
 }
 
 console.log('── T-39 公共 DOM 工具单一真源（行为断言 + 注入负样本）──');
@@ -241,7 +289,7 @@ ok('T-39 正样本 1 · $ / $$ / isMobileLayout / prefersReducedMotion 行为判
   assertDomToolContract(domApi);
 });
 ok('T-39 正样本 2 · 单一真源静态判据（dom.ts 出口、零 three/入口依赖、hud+controls 零本地定义）', () => {
-  assertDomSourceContract({ dom: domSource, hud: real.hud, controls: real.controls });
+  assertDomSourceContract(domSourceEnv());
 });
 ok('T-39 正样本 3 · 与原 hud.ts / controls.ts 内联实现逐边界等价', () => {
   const legacy = {
@@ -279,82 +327,104 @@ ok('T-39 注入式负样本 4 · 坏 prefersReducedMotion（恒 true）被边界
   assert.throws(() => assertDomToolContract({ ...domApi, prefersReducedMotion: () => true }), /T-39 prefersReducedMotion false 边界|T-39 无 matchMedia 边界 reduced/);
 });
 ok('T-39 注入式负样本 5 · hud.ts / controls.ts 重新本地定义 $ 或去掉 import 被静态判据拒绝', () => {
+  const env = domSourceEnv();
   assert.throws(() => assertDomSourceContract({
-    dom: domSource,
-    hud: real.hud.replace("import { $, $$, isMobileLayout, prefersReducedMotion } from './dom.ts';", 'const $ = (sel) => document.querySelector(sel);'),
-    controls: real.controls
+    ...env,
+    hudImports: env.hudImports.filter((n) => n !== '$'),
+    hudDeclared: [...env.hudDeclared, '$']
   }), /T-39 hud\.ts import \.\/dom\.ts/);
   assert.throws(() => assertDomSourceContract({
-    dom: domSource,
-    hud: real.hud,
-    controls: real.controls.replace("import { $ } from './dom.ts';", 'const $ = (sel) => document.querySelector(sel);')
+    ...env,
+    controlsImports: env.controlsImports.filter((n) => n !== '$'),
+    controlsDeclared: [...env.controlsDeclared, '$']
   }), /T-39 controls\.ts import \.\/dom\.ts/);
 });
-ok('T-39 注入式负样本 6 · dom.ts 注入 three import 或错媒体查询被静态判据拒绝', () => {
+ok('T-39 注入式负样本 6 · dom.ts 注入 three import 或丢导出被静态判据拒绝', () => {
+  const env = domSourceEnv();
   assert.throws(() => assertDomSourceContract({
-    dom: "import * as THREE from 'three';\n" + domSource,
-    hud: real.hud, controls: real.controls
+    ...env,
+    domSpecs: { static: ['three'], dynamic: [] }
   }), /T-39 dom\.ts 零 three/);
   assert.throws(() => assertDomSourceContract({
-    dom: domSource.replace('(max-width: 768px)', '(max-width: 1024px)'),
-    hud: real.hud, controls: real.controls
+    ...env,
+    domExports: env.domExports.filter((n) => n !== 'isMobileLayout')
   }), /T-39 isMobileLayout 等价判据/);
 });
 
 // ── T-51 UX-P0 七条落地门禁（行为断言 + 注入式负样本，不删/放宽既有判据）──────
-const t51 = {
-  ...real,
-  consent: read('src/ui/consentDialog.ts'),
-  scene: read('src/render/scene.ts'),
-  rig: read('src/render/cameraRig.ts'),   // B7b：相机/视角 reduced-motion 下沉真源
-  lighting: read('src/render/lightingRig.ts'),   // B7c：战斗灯光脉冲 reduced-motion 下沉真源
-  trans: read('src/render/modeTransition.ts'),
-  main: read('src/main.ts')
-};
+/** 代码侧结构事实（AST；markup 只留 html/css 文本） */
+function t51CodeEnv() {
+  const rmCount = (rel) => calleesOrderedIn(astOf(rel)).filter((c) => c === 'prefersReducedMotion').length;
+  const importsMotion = (rel) => moduleSpecifiers(rel).static.includes('./motionPrefs.ts');
+  return {
+    hud: {
+      announceHeads: callArgTemplateHeads('src/ui/hud.ts', 'announce'),
+      details: callArgsContain('src/ui/hud.ts', 'document.createElement', 'details'),
+      hasToUi: hasFunction('src/ui/hud.ts', 'toUiUserError'),
+      diagOpt: functionHasOptionalParam('src/ui/hud.ts', 'showToast', 'diag'),
+      showUndo: ['showUndoWait', 'updateUndoWait', 'hideUndoWait'].every((n) => hasFunction('src/ui/hud.ts', n))
+    },
+    main: {
+      calls: calleesOfFile('src/main.ts'),
+      members: memberAccessesOfFile('src/main.ts'),
+      hasWaitBridge: hasFunction('src/main.ts', 'startNegotiateWaitBridge')
+    },
+    consent: {
+      ids: identifiersOfFile('src/ui/consentDialog.ts'),
+      finishTimeout: callArgsContain('src/ui/consentDialog.ts', 'finishWait', 'timeout'),
+      finishCancel: callArgsContain('src/ui/consentDialog.ts', 'finishWait', 'cancel')
+    },
+    rig: { rm: rmCount('src/render/cameraRig.ts'), importsMotion: importsMotion('src/render/cameraRig.ts') },
+    lighting: { rm: rmCount('src/render/lightingRig.ts'), importsMotion: importsMotion('src/render/lightingRig.ts') },
+    trans: { rm: rmCount('src/render/modeTransition.ts'), importsMotion: importsMotion('src/render/modeTransition.ts') },
+    scene: { rm: rmCount('src/render/scene.ts') }
+  };
+}
+const t51 = { ...realMarkup, ...t51CodeEnv() };
 
 /** T-51 纯判据：七条逐条可核，正/负样本共用（无同义反复） */
 function evaluateT51(f) {
   const v = [];
   const vp = f.html.match(/<meta\s+name="viewport"\s+content="([^"]*)"/i);
   if (!vp || /user-scalable\s*=\s*no|maximum-scale\s*=/i.test(vp[1])) v.push('T51-① viewport 可缩放回归');
-  if (!/announce\(`轮到/.test(f.hud) || !/announce\(`联机状态/.test(f.hud) || !/announce\(`收到新消息/.test(f.hud)) {
+  if (!['轮到', '联机状态', '收到新消息'].every((h) => f.hud.announceHeads.some((t) => t.startsWith(h)))) {
     v.push('T51-② live region 未覆盖回合指示/联机状态/未读角标');
   }
-  // B7b + B7c 等价同步：原 scene.ts 4 处调用（tween/screenShake/cameraPush/combatLight）随职责
-  // 拆到 cameraRig.ts（3 处）与 lightingRig.ts（1 处），总量阈值仍为 >=4，且两侧均须接 motionPrefs 真源。
-  const reducedCalls = ((f.scene + '\n' + f.rig + '\n' + f.lighting).match(/prefersReducedMotion\(\)/g) || []).length;
-  if (reducedCalls < 4 || !/from '\.\/motionPrefs\.ts'/.test(f.rig) || !/from '\.\/motionPrefs\.ts'/.test(f.lighting)) {
+  // B7b + B7c 等价同步：原 scene.ts 4 处调用随职责拆到 cameraRig（3）与 lightingRig（1），
+  // 总量阈值仍 >=4，且两侧均须接 motionPrefs 真源。
+  const reducedCalls = f.scene.rm + f.rig.rm + f.lighting.rm;
+  if (reducedCalls < 4 || !f.rig.importsMotion || !f.lighting.importsMotion) {
     v.push('T51-④ cameraRig/lightingRig 缺 reduced-motion 下沉');
   }
-  if ((f.trans.match(/prefersReducedMotion\(\)/g) || []).length < 4 || !/from '\.\/motionPrefs\.ts'/.test(f.trans)) {
+  if (f.trans.rm < 4 || !f.trans.importsMotion) {
     v.push('T51-④ modeTransition 缺 reduced-motion 下沉');
   }
-  if (!/diag\?: string/.test(f.hud) || !/document\.createElement\('details'\)/.test(f.hud) || !/export function toUiUserError/.test(f.hud)) {
+  if (!f.hud.diagOpt || !f.hud.details || !f.hud.hasToUi) {
     v.push('T51-⑥ 错误三元组/折叠高级诊断缺失');
   }
-  if (!/toUserError\(/.test(f.main) || !/ue\.tech/.test(f.main)) {
+  if (!f.main.calls.includes('toUserError') || !f.main.members.includes('ue.tech')) {
     v.push('T51-⑥ main 未接错误三元组诊断出口');
   }
-  if (!/NEGOTIATE_WAIT_MS/.test(f.consent) || !/finishWait\('timeout'\)/.test(f.consent) || !/finishWait\('cancel'\)/.test(f.consent)) {
+  if (!f.consent.ids.includes('NEGOTIATE_WAIT_MS') || !f.consent.finishTimeout || !f.consent.finishCancel) {
     v.push('T51-⑦ 协商等待无倒计时/取消/超时结论');
   }
-  if (!/showUndoWait/.test(f.hud) || !/updateUndoWait/.test(f.hud) || !/hideUndoWait/.test(f.hud)) {
+  if (!f.hud.showUndo) {
     v.push('T51-⑦ 悔棋等待反馈缺失');
   }
-  if (!/startNegotiateWaitBridge/.test(f.main) || !/hud\.showUndoWait/.test(f.main)) {
+  if (!f.main.hasWaitBridge || !f.main.calls.includes('hud.showUndoWait')) {
     v.push('T51-⑦ main 等待反馈薄接线缺失');
   }
-  if (!/--touch-min:\s*44px/.test(f.css) || !/min-height:\s*var\(--touch-min\)/.test(f.css)) {
+  if (!/--touch-min:[ ]*44px/.test(f.css) || !/min-height:[ ]*var[(]--touch-min[)]/.test(f.css)) {
     v.push('T51-⑧ 触控最小目标 token 未落地');
   }
-  if (!/--z-negotiate:\s*88/.test(f.css) || !/--z-negotiate-panel:\s*89/.test(f.css)) {
+  if (!/--z-negotiate:[ ]*88/.test(f.css) || !/--z-negotiate-panel:[ ]*89/.test(f.css)) {
     v.push('T51-⑧ z-index 层级表缺协商 88/89');
   }
-  if (/(?:^|[^-\w])z-index:\s*\d/.test(f.css) || /(?:^|[^-\w])z-index:\s*\d/.test(f.html)) {
+  if (/(?:^|[^-A-Za-z0-9_])z-index:[ ]*[0-9]/.test(f.css) || /(?:^|[^-A-Za-z0-9_])z-index:[ ]*[0-9]/.test(f.html)) {
     v.push('T51-⑧ 仍存在散点 z-index 数字');
   }
-  if (!/z-index:\s*var\(--z-negotiate\)/.test(f.html) || !/z-index:\s*var\(--z-negotiate-panel\)/.test(f.html)
-    || !/\.mode-negotiate\.is-visible\s*\{[^}]*pointer-events:\s*auto/.test(f.html)) {
+  if (!/z-index:[ ]*var[(]--z-negotiate[)]/.test(f.html) || !/z-index:[ ]*var[(]--z-negotiate-panel[)]/.test(f.html)
+    || !/[.]mode-negotiate[.]is-visible[ ]*[{][^}]*pointer-events:[ ]*auto/.test(f.html)) {
     v.push('T51-⑧ 协商模态 88/89 全屏 pointer-events:auto 被破坏');
   }
   return v;
@@ -432,20 +502,20 @@ ok('T-51 正样本 3 · 协商等待 20s 倒计时 / 谁在等 / 取消入口 / 
 });
 ok('T-51 正样本 4 · 焦点陷阱与 reduced-motion 既有判据仍与 T-51 共存', () => {
   assert.deepEqual(violations, []);
-  assert.equal((t51.hud.match(/=\s*trapFocus\(/g) || []).length + (t51.controls.match(/=\s*trapFocus\(/g) || []).length >= 4, true);
+  assert.equal(real.hud.traps + real.controls.traps >= 4, true);
 });
 ok('T-51 注入负样本 1 · viewport 恢复禁缩放 / live region 撤掉一类必须被拒', () => {
   assert.ok(evaluateT51({ ...t51, html: t51.html.replace('width=device-width, initial-scale=1.0', 'width=device-width, initial-scale=1.0, user-scalable=no') }).some(x => x.includes('①')));
-  assert.ok(evaluateT51({ ...t51, hud: t51.hud.replace('announce(`收到新消息', 'void `收到新消息') }).some(x => x.includes('②')));
+  assert.ok(evaluateT51({ ...t51, hud: { ...t51.hud, announceHeads: t51.hud.announceHeads.filter((h) => !h.startsWith('收到新消息')) } }).some(x => x.includes('②')));
 });
 ok('T-51 注入负样本 2 · cameraRig/lightingRig/modeTransition 撤掉 reduced-motion 必须被拒', () => {
-  assert.ok(evaluateT51({ ...t51, rig: t51.rig.replace(/prefersReducedMotion\(\)/g, 'false') }).some(x => x.includes('④')));
-  assert.ok(evaluateT51({ ...t51, lighting: t51.lighting.replace(/prefersReducedMotion\(\)/g, 'false') }).some(x => x.includes('④')));
-  assert.ok(evaluateT51({ ...t51, trans: t51.trans.replace(/prefersReducedMotion\(\)/g, 'false') }).some(x => x.includes('④')));
+  assert.ok(evaluateT51({ ...t51, rig: { ...t51.rig, rm: 0 } }).some(x => x.includes('④')));
+  assert.ok(evaluateT51({ ...t51, lighting: { ...t51.lighting, rm: 0 } }).some(x => x.includes('④')));
+  assert.ok(evaluateT51({ ...t51, trans: { ...t51.trans, rm: 0 } }).some(x => x.includes('④')));
 });
 ok('T-51 注入负样本 3 · 折叠诊断 / 等待反馈撤掉必须被拒', () => {
-  assert.ok(evaluateT51({ ...t51, hud: t51.hud.replace("document.createElement('details')", "document.createElement('div')") }).some(x => x.includes('⑥')));
-  assert.ok(evaluateT51({ ...t51, main: t51.main.replace('hud.showUndoWait({', 'void ({') }).some(x => x.includes('⑦')));
+  assert.ok(evaluateT51({ ...t51, hud: { ...t51.hud, details: false } }).some(x => x.includes('⑥')));
+  assert.ok(evaluateT51({ ...t51, main: { ...t51.main, calls: t51.main.calls.filter((c) => c !== 'hud.showUndoWait') } }).some(x => x.includes('⑦')));
 });
 ok('T-51 注入负样本 4 · 协商 88/89 或 pointer-events:auto 被破坏必须被拒', () => {
   assert.ok(evaluateT51({ ...t51, css: t51.css.replaceAll('--z-negotiate-panel: 89;', '--z-negotiate-panel: 50;') }).some(x => x.includes('⑧')));
@@ -476,40 +546,59 @@ function fnBody(src, name) {
   }
   return '';
 }
-function assertControlSyncPartition(src) {
-  const sharedBody = fnBody(src, 'syncSharedControls');
-  const modeBody = fnBody(src, 'syncModeControls');
-  const entryBody = fnBody(src, 'syncControls');
-  const { shared, mode } = partitionControlSync();
-  assert.ok(shared.length === 8, '共用设置同步清单须覆盖全部 8 项');
-  for (const setter of shared) {
-    assert.ok(sharedBody.includes(`controls.${setter}(`), `syncSharedControls 必须同步 ${setter}`);
-    assert.ok(!modeBody.includes(`controls.${setter}(`), `${setter} 不得被挪入玩法专属同步`);
-  }
-  for (const setter of mode) assert.ok(modeBody.includes(`controls.${setter}(`), `syncModeControls 负责 ${setter}`);
-  assert.ok(!/flipRuntime/.test(sharedBody), 'syncSharedControls 不得含玩法分流或玩法早退');
-  assert.ok(modeBody.includes('activeBehavior().syncControls()'), 'syncModeControls 须经行为注册表分流（A6 默认实现+玩法覆盖，零玩法 if）');
-  assert.ok(!/flipRuntime\?\.active/.test(modeBody), 'syncModeControls 不得含玩法布尔早退');
-  assert.ok(entryBody.indexOf('syncSharedControls()') >= 0 && entryBody.indexOf('syncSharedControls()') < entryBody.indexOf('syncModeControls()'),
-    'syncControls 必须先无条件调用 syncSharedControls 再调 syncModeControls');
+function controlSyncEnv() {
+  const MAIN = 'src/main.ts';
+  return {
+    sharedCalls: calleesOf(MAIN, 'syncSharedControls'),
+    sharedIds: identifiersOf(MAIN, 'syncSharedControls'),
+    modeCalls: calleesOf(MAIN, 'syncModeControls'),
+    modeIds: identifiersOf(MAIN, 'syncModeControls'),
+    entryOrder: calleesOrderedOf(MAIN, 'syncControls')
+  };
 }
-ok('L3 跨玩法设置：共用同步与玩法分流解耦（8 项共用设置无条件刷新）', () => assertControlSyncPartition(read('src/main.ts')));
+/** 控件同步分区判据（AST 结构事实；负样本注入同一判据） */
+function controlSyncViolations(env) {
+  const bad = [];
+  const { shared, mode } = partitionControlSync();
+  if (shared.length !== 8) bad.push('共用设置同步清单须覆盖全部 8 项');
+  for (const setter of shared) {
+    if (!env.sharedCalls.includes(`controls.${setter}`)) bad.push(`syncSharedControls 必须同步 ${setter}`);
+    if (env.modeCalls.includes(`controls.${setter}`)) bad.push(`${setter} 不得被挪入玩法专属同步`);
+  }
+  for (const setter of mode) {
+    if (!env.modeCalls.includes(`controls.${setter}`)) bad.push(`syncModeControls 负责 ${setter}`);
+  }
+  if (env.sharedIds.includes('flipRuntime')) bad.push('syncSharedControls 不得含玩法分流或玩法早退');
+  if (!env.modeCalls.includes('activeBehavior().syncControls')) {
+    bad.push('syncModeControls 须经行为注册表分流（A6 默认实现+玩法覆盖，零玩法 if）');
+  }
+  if (env.modeIds.includes('flipRuntime')) bad.push('syncModeControls 不得含玩法布尔早退');
+  const a = env.entryOrder.indexOf('syncSharedControls');
+  const b = env.entryOrder.indexOf('syncModeControls');
+  if (!(a >= 0 && b >= 0 && a < b)) bad.push('syncControls 必须先无条件调用 syncSharedControls 再调 syncModeControls');
+  return bad;
+}
+function assertControlSyncPartition(env) {
+  const bad = controlSyncViolations(env);
+  assert.deepEqual(bad, [], '控件同步分区违规：' + bad.join('; '));
+}
+ok('L3 跨玩法设置：共用同步与玩法分流解耦（8 项共用设置无条件刷新）', () => assertControlSyncPartition(controlSyncEnv()));
 ok('L3 注入负样本 1 · 共用同步含 flipRuntime 早退必须被拒', () => {
-  const src = read('src/main.ts').replace(/\r\n/g, '\n');
-  const bad = src.replace('function syncSharedControls(): void {\n  if (!controls) return;',
-    'function syncSharedControls(): void {\n  if (flipRuntime?.active) return;\n  if (!controls) return;');
-  assert.throws(() => assertControlSyncPartition(bad), /不得含玩法分流或玩法早退/);
+  const env = controlSyncEnv();
+  assert.throws(() => assertControlSyncPartition({ ...env, sharedIds: [...env.sharedIds, 'flipRuntime'] }), /不得含玩法分流或玩法早退/);
 });
 ok('L3 注入负样本 2 · 共用设置被挪入玩法分支必须被拒', () => {
-  const src = read('src/main.ts').replace(/\r\n/g, '\n');
-  const bad = src.replace('  controls.setSoundState(SFX.isEnabled());\n', '')
-    .replace('function syncModeControls(): void {\n  if (!controls) return;',
-      'function syncModeControls(): void {\n  if (!controls) return;\n  controls.setSoundState(SFX.isEnabled());');
+  const env = controlSyncEnv();
+  const bad = {
+    ...env,
+    sharedCalls: env.sharedCalls.filter((c) => c !== 'controls.setSoundState'),
+    modeCalls: [...env.modeCalls, 'controls.setSoundState']
+  };
   assert.throws(() => assertControlSyncPartition(bad), /setSoundState/);
 });
 ok('L3 注入负样本 3 · 入口漏调共用同步必须被拒', () => {
-  const src = read('src/main.ts').replace(/\r\n/g, '\n');
-  const bad = src.replace('function syncControls(): void {\n  syncSharedControls();', 'function syncControls(): void {\n  void 0;');
+  const env = controlSyncEnv();
+  const bad = { ...env, entryOrder: env.entryOrder.filter((c) => c !== 'syncSharedControls') };
   assert.throws(() => assertControlSyncPartition(bad), /必须先无条件调用 syncSharedControls/);
 });
 
@@ -548,13 +637,35 @@ ok('通配浮层消隐注入负样本 · 每浮层各自挂监听（非单一委
   const bad = { shouldDismissOverlay, installOverlayDismiss: (doc, entries) => { for (const _ of entries) doc.addEventListener('pointerdown', () => {}); } };
   assert.throws(() => assertOverlayDismiss(bad), /只能挂一次|空白处点击须触发 close/);
 });
-ok('通配浮层消隐接线锚点：hud.ts 调 installOverlayDismiss 且阻塞弹窗不登记', () => {
-  const src = read('src/ui/hud.ts');
-  assert.ok(src.includes('installOverlayDismiss(document, this._dismissableOverlays)'), '须单次统一安装');
-  assert.ok(src.includes("id: 'net-panel'") && src.includes("id: 'export-panel'")
-    && src.includes("id: 'qr-scan-modal'") && src.includes("id: 'im-dock'"), '须覆盖四类缺失空白消隐浮层');
-  assert.ok(!src.includes("id: 'game-over'") && !src.includes("id: 'undo-request-modal'"),
-    '终局与悔棋确认阻塞弹窗不得登记');
+function overlayWiringEnv() {
+  const HUD = 'src/ui/hud.ts';
+  return {
+    installCalls: calleesOfFile(HUD).filter((c) => c === 'installOverlayDismiss').length,
+    members: memberAccessesOfFile(HUD),
+    lits: stringLiteralsIn(astOf(HUD))
+  };
+}
+function overlayWiringViolations(env) {
+  const bad = [];
+  if (env.installCalls !== 1) bad.push('须单次统一安装');
+  if (!env.members.includes('this._dismissableOverlays')) bad.push('须单次统一安装（传入 _dismissableOverlays）');
+  for (const id of ['net-panel', 'export-panel', 'qr-scan-modal', 'im-dock']) {
+    if (!env.lits.includes(id)) bad.push('须覆盖四类缺失空白消隐浮层');
+  }
+  for (const id of ['game-over', 'undo-request-modal']) {
+    if (env.lits.includes(id)) bad.push('终局与悔棋确认阻塞弹窗不得登记');
+  }
+  return bad;
+}
+ok('通配浮层消隐接线（结构·AST）：hud.ts 单次调 installOverlayDismiss 且阻塞弹窗不登记', () => {
+  const bad = overlayWiringViolations(overlayWiringEnv());
+  assert.deepEqual(bad, [], '浮层消隐接线违规：' + bad.join('; '));
+});
+ok('通配浮层消隐接线负样本 · 漏装/重复安装/登记阻塞弹窗必须被拒', () => {
+  const env = overlayWiringEnv();
+  assert.throws(() => { const b = overlayWiringViolations({ ...env, installCalls: 2 }); if (b.length) throw new Error(b.join('; ')); }, /单次统一安装/);
+  assert.throws(() => { const b = overlayWiringViolations({ ...env, members: env.members.filter((m) => m !== 'this._dismissableOverlays') }); if (b.length) throw new Error(b.join('; ')); }, /_dismissableOverlays/);
+  assert.throws(() => { const b = overlayWiringViolations({ ...env, lits: [...env.lits, 'game-over'] }); if (b.length) throw new Error(b.join('; ')); }, /阻塞弹窗不得登记/);
 });
 
 // —— 玩法 HUD 槽位全面解耦（面向多玩法：小地图 / 移动操控 / 普攻 / 技能） ——
@@ -595,15 +706,30 @@ ok('玩法 HUD 槽位注入负样本 · 共用壳按玩法布尔早退截断必�
   };
   assert.throws(() => assertHudSlotContract(bad), /象棋态小地图须隐藏/);
 });
-ok('玩法 HUD 槽位接线锚点：HUD 无条件调用 applyHudSlots 且未来槽位已占位', () => {
-  const hud = read('src/ui/hud.ts');
-  const html = read('src/index.template.html');
-  assert.match(hud, /setRuleMode\(mode[^\n]*\{\s*this\.ruleMode[\s\S]{0,120}this\.applyHudSlots\(/,
-    '玩法切换须无条件走统一槽位出口');
-  assert.ok(html.includes('data-hud-slot="minimap"') && html.includes('data-hud-slot="movement"')
-    && html.includes('data-hud-slot="combat"'), '后续玩法槽位须预置占位');
-  assert.ok(html.includes('data-hud-slot="actionBar"') && html.includes('id="btn-settings"'),
-    '玩法专属操作槽须与共用按钮分离，设置入口永不随玩法隐藏');
+/** 槽位接线判据：setRuleMode 调 applyHudSlots（AST）+ 模板槽位占位（HTML 结构） */
+function hudSlotWiringViolations(env) {
+  const bad = [];
+  if (!env.setRuleModeCalls.includes('this.applyHudSlots')) bad.push('玩法切换须无条件走统一槽位出口');
+  if (!env.html.includes('data-hud-slot="minimap"') || !env.html.includes('data-hud-slot="movement"')
+    || !env.html.includes('data-hud-slot="combat"')) bad.push('后续玩法槽位须预置占位');
+  if (!env.html.includes('data-hud-slot="actionBar"') || !env.html.includes('id="btn-settings"')) {
+    bad.push('玩法专属操作槽须与共用按钮分离，设置入口永不随玩法隐藏');
+  }
+  return bad;
+}
+ok('玩法 HUD 槽位接线（AST + 模板结构）：HUD 无条件调用 applyHudSlots 且未来槽位已占位', () => {
+  const env = {
+    setRuleModeCalls: calleesOf('src/ui/hud.ts', 'setRuleMode'),
+    html: read('src/index.template.html')
+  };
+  assert.deepEqual(hudSlotWiringViolations(env), [], 'HUD 槽位接线违规');
+});
+ok('玩法 HUD 槽位接线负样本 · 切玩法不刷新槽位必须被拒', () => {
+  const env = { setRuleModeCalls: [], html: read('src/index.template.html') };
+  assert.throws(() => {
+    const bad = hudSlotWiringViolations(env);
+    if (bad.length) throw new Error(bad.join('; '));
+  }, /统一槽位出口/);
 });
 
 // —— 主程玩法行为注册表（彻底消除 main.ts 写死链式 if） ——
@@ -656,32 +782,64 @@ function assertModeBehaviorContract(registry = new ModeBehaviorRegistry()) {
 }
 ok('主程解耦：ModeBehaviorRegistry 行为表分派 + 合成第 3 玩法零改主程', () => assertModeBehaviorContract());
 
-ok('主程解耦硬门禁：main.ts 代码零 flipRuntime?.active 链式 if（仅注释可提及）', () => {
-  const code = read('src/main.ts').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-  assert.equal(/flipRuntime\?\.active|flipRuntime\.active/.test(code), false,
-    'main.ts 不得残留玩法布尔链式 if');
-  assert.ok(code.includes('activeBehavior().tick(dt, frameTiming)'), '帧驱动须走行为表（A6 无条件调用解析行为）');
-  assert.ok(code.includes('activeBehavior().syncControls()'), '控件分流须走行为表（A6 无条件调用解析行为）');
-  assert.equal(/activeBehavior\(\)\?\./.test(code), false, 'A6：main.ts 不得再出现 activeBehavior()?. 的早退式调用（默认实现由注册表补齐）');
-  assert.ok(code.includes("modeBehaviorRegistry.register(createFlipModeBehavior"), '玩法行为须在唯一装配点注册');
+function mainBehaviorEnv() {
+  const MAIN = 'src/main.ts';
+  return {
+    members: memberAccessesOfFile(MAIN),
+    calls: calleesOfFile(MAIN),
+    optionalCalls: optionalCalleesOfFile(MAIN),
+    registersFlip: callArgsContain(MAIN, 'modeBehaviorRegistry.register', 'createFlipModeBehavior')
+  };
+}
+function mainBehaviorViolations(env) {
+  const bad = [];
+  if (env.members.includes('flipRuntime.active')) bad.push('main.ts 不得残留玩法布尔链式 if');
+  if (!env.calls.includes('activeBehavior().tick')) bad.push('帧驱动须走行为表（A6 无条件调用解析行为）');
+  if (!env.calls.includes('activeBehavior().syncControls')) bad.push('控件分流须走行为表（A6 无条件调用解析行为）');
+  if (env.optionalCalls.some((c) => /^activeBehavior\b/.test(c))) {
+    bad.push('A6：main.ts 不得再出现 activeBehavior()?. 的早退式调用（默认实现由注册表补齐）');
+  }
+  if (!env.registersFlip) bad.push('玩法行为须在唯一装配点注册');
+  return bad;
+}
+ok('主程解耦硬门禁（结构·AST）：main.ts 零 flipRuntime.active 链式 if、行为表无条件调用、唯一装配点注册', () => {
+  const bad = mainBehaviorViolations(mainBehaviorEnv());
+  assert.deepEqual(bad, [], '主程解耦违规：' + bad.join('; '));
 });
-
 ok('主程解耦注入负样本 · 主程回退写死 flipRuntime?.active 早退必须被拒', () => {
-  const bad = 'function pumpAI(dt: number): void { if (flipRuntime?.active) { flipRuntime.tick(dt); return; } }';
-  assert.throws(() => assert.equal(/flipRuntime\?\.active/.test(bad), false, 'main.ts 不得残留玩法布尔链式 if'),
-    /main\.ts 不得残留玩法布尔链式 if/);
+  const env = mainBehaviorEnv();
+  assert.throws(() => {
+    const bad = mainBehaviorViolations({ ...env, members: [...env.members, 'flipRuntime.active'] });
+    if (bad.length) throw new Error(bad.join('; '));
+  }, /main\.ts 不得残留玩法布尔链式 if/);
+  assert.throws(() => {
+    const bad = mainBehaviorViolations({ ...env, optionalCalls: [...env.optionalCalls, 'activeBehavior.syncControls'] });
+    if (bad.length) throw new Error(bad.join('; '));
+  }, /activeBehavior\(\)\?\./);
 });
 
-ok('主程解耦 P0 回归门禁：inputGame 端口返回 null 不得 ?? 回退默认玩法（flipIndex 越界根因）', () => {
-  const src = read('src/main.ts').replace(/\/\*[\s\S]*?\*\//g, '');
-  const start = src.indexOf('const inputGame = {');
-  const end = src.indexOf('\n};', start);
-  assert.ok(start >= 0 && end > start, '找不到 inputGame 定义');
-  const body = src.slice(start, end);
-  assert.equal(/activeBehavior\(\)\?\.input\?\.[a-zA-Z]+\?\.\([^)]*\)\s*\?\?/.test(body), false,
-    '输入端口返回值不得用 ?? 回退（null 是合法棋盘外结果）');
-  assert.ok(body.includes('i?.fromWorld ? i.fromWorld(x, z) : fromWorld(x, z)'), 'fromWorld 须按端口存在性分派');
-  assert.ok(body.includes('i?.pieceAt ? i.pieceAt(f, r) : gs.pieceAt(f, r)'), 'pieceAt 须按端口存在性分派');
+function inputGameEnv() {
+  return {
+    fromWorld: varObjectPropInfo('src/main.ts', 'inputGame', 'fromWorld'),
+    pieceAt: varObjectPropInfo('src/main.ts', 'inputGame', 'pieceAt')
+  };
+}
+function inputPortViolations(prop, info) {
+  const bad = [];
+  if (info.optionalCallNullish) bad.push('输入端口返回值不得用 ?? 回退（null 是合法棋盘外结果）');
+  const [own, fallback] = prop === 'fromWorld' ? ['i.fromWorld', 'fromWorld'] : ['i.pieceAt', 'gs.pieceAt'];
+  if (!info.callees.includes(own)) bad.push(`${prop} 须按端口存在性分派（缺端口实现调用 ${own}）`);
+  if (!info.callees.includes(fallback)) bad.push(`${prop} 须按端口存在性分派（缺默认实现调用 ${fallback}）`);
+  return bad;
+}
+function assertInputGamePorts(env) {
+  for (const prop of ['fromWorld', 'pieceAt']) {
+    const bad = inputPortViolations(prop, env[prop]);
+    assert.deepEqual(bad, [], '输入端口违规：' + bad.join('; '));
+  }
+}
+ok('主程解耦 P0 回归门禁（结构·AST）：inputGame 端口存在性分派、返回值零 ?? 回退', () => {
+  assertInputGamePorts(inputGameEnv());
   // 行为端口返回 null 时不得回退默认玩法实现
   const registry = new ModeBehaviorRegistry();
   registry.register({ id: 'xiangqi', input: { fromWorld: () => ({ file: 8, rank: 7 }), pieceAt: () => 'XIANGQI' } });
@@ -690,11 +848,17 @@ ok('主程解耦 P0 回归门禁：inputGame 端口返回 null 不得 ?? 回退�
   assert.equal(flipInput.fromWorld(99, 99), null, '陷棋棋盘外点击必须原样返回 null');
   assert.equal(flipInput.pieceAt(8, 7), null, '陷棋空格必须原样返回 null，不得回退 9×10');
 });
-
 ok('主程解耦 P0 注入负样本 · 输入端口 ?? 回退默认玩法必须被拒', () => {
-  const bad = 'fromWorld: (x, z): any => activeBehavior()?.input?.fromWorld?.(x, z) ?? fromWorld(x, z)';
-  assert.throws(() => assert.equal(/activeBehavior\(\)\?\.input\?\.[a-zA-Z]+\?\.\([^)]*\)\s*\?\?/.test(bad), false,
-    '输入端口返回值不得用 ?? 回退（null 是合法棋盘外结果）'), /不得用 \?\? 回退/);
+  const badInfo = virtualObjectPropInfo(
+    'const demo = { fromWorld: (x, z) => activeBehavior()?.input?.fromWorld?.(x, z) ?? fromWorld(x, z) };',
+    'demo', 'fromWorld');
+  assert.equal(badInfo.optionalCallNullish, true, '检测器须识别 ?.() ?? 回退');
+  assert.throws(() => {
+    const bad = inputPortViolations('fromWorld', badInfo);
+    if (bad.length) throw new Error(bad.join('; '));
+  }, /不得用 \?\? 回退/);
+  const env = inputGameEnv();
+  assert.throws(() => assertInputGamePorts({ ...env, pieceAt: { ...env.pieceAt, callees: [] } }), /pieceAt 须按端口存在性分派/);
 });
 
 console.log(`\nA11Y: ${pass} passed${process.exitCode ? ' / FAIL' : ' / 0 failed'} | 违规 ${violations.length}`);

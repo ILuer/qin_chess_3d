@@ -29,17 +29,14 @@ import {
   animatePieceFrame, buildPieceFrameContext, pieceFrameIndex,
   isPieceInMotion, idleLeanFor, idlePhaseFor, gaitRampK, shouldSkipPieceFrame
 } from '../src/render/animatePieceFrame.ts';
-
-const ROOT = [path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), process.cwd()]
-  .find(d => fs.existsSync(path.join(d, 'src', 'main.ts'))) ?? process.cwd();
-const read = p => fs.readFileSync(path.join(ROOT, p), 'utf8').replace(/\r\n/g, '\n');
-const MAIN = read('src/main.ts');
-const RT = read('src/flipRuntime.ts');
-const PIECE_FRAME = read('src/render/animatePieceFrame.ts');
-const ROUT = read('src/render/combat/routSequence.ts');
-const PROCRIG = read('src/render/procRig.ts');
-const FACTORY = read('src/render/pieceFactory.ts');
-const SESSION = read('src/core/modeSession.ts');
+import {
+  astOf, assignmentsOf, assignmentsOfFile, calleesOf, calleesOfFile, calleesOrderedIn, calleesOrderedOf,
+  callArgsContain, callArgsMemberContain, classMemberNames, firstAssignPos, firstCallPos, hasAssignedLiteral,
+  hasCallOrNew, identifiersOf, identifiersOfFile, ifBranchFacts, catchFactsOf, interfaceHasOptionalMember,
+  memberAccessesOf, memberAccessesOfFile, moduleSpecifiers, propertyInitializerCallees, stringLiteralsIn,
+  templateHeadsIn, templateAllTextsIn, varInitCallee, fnBody as fnBodyAst, hasFunction, importNamesFrom,
+  callArgLiteralsOrdered, newArgsContainIdent
+} from './lib/static-graph.mjs';
 
 let pos = 0, neg = 0, fail = 0;
 function ok(name, fn) {
@@ -50,19 +47,6 @@ function okNegative(name, fn) {
   try { fn(); fail++; console.error('  ❌ [neg] ' + name + '（负样本未触发拒绝）'); }
   catch (e) { neg++; console.log('  ✅ [neg] ' + name); }
 }
-function fnBody(src, name) {
-  const at = src.indexOf('function ' + name + '(');
-  const start = at >= 0 ? at : src.indexOf('async ' + name + '(');
-  assert.ok(start >= 0, '找不到函数 ' + name);
-  const open = src.indexOf('{', start);
-  let depth = 0;
-  for (let i = open; i < src.length; i++) {
-    if (src[i] === '{') depth++;
-    else if (src[i] === '}' && --depth === 0) return src.slice(start, i + 1);
-  }
-  throw new Error('找不到 ' + name + ' 结束');
-}
-
 console.log('── 多玩法共享舞台与棋子表现基线门禁 ──');
 
 ok('piecePose 捕获/恢复出厂骨骼、朝向、材质与瞬态标记（真实对象行为验证）', () => {
@@ -192,67 +176,171 @@ function assertThrottleIdle(fn = shouldThrottleIdle) {
 ok('共享舞台单一复位契约覆盖演出/输入/AI/特效/终局标志（行为断言）', () => {
   assertStageReset();
   assertStageResetOptions();
-  // 窄锚点：所有换局/换玩法路径必须走 resetSharedStage，flipRuntime hooks 必须提供该入口
-  const HOOKS = read('src/core/flip/runtimeHooks.ts');
-  for (const site of [
-    fnBody(RT, 'switchMode'),
-    HOOKS.slice(HOOKS.indexOf('resetXiangqiBoard: ('), HOOKS.indexOf('syncControls:')),
-    fnBody(MAIN, 'doResetLocalXiangqi'),
-    fnBody(MAIN, 'resetBoardForMatch'),
-    HOOKS.slice(HOOKS.indexOf('onGameReset: ('), HOOKS.indexOf('playCombatMove:'))
-  ]) assert.ok(site.includes('resetSharedStage(') || site.includes('restoreXiangqiBoard('),
-    '所有换局/换玩法路径必须走 resetSharedStage（含 restoreXiangqiBoard 薄壳委托）');
-  assert.ok(fnBody(MAIN, 'resetSharedStage').includes('resetSharedStageOnStage('), 'main 须走薄壳委托');
+  assertStageResetWiring();
 });
 
-ok('待机节流整组同进同退（行为断言 + 顺序锚点）', () => {
+/** 换局/换玩法路径接线判据（AST 结构事实；负样本注入同一判据） */
+function stageResetWiringEnv() {
+  const HOOKS = 'src/core/flip/runtimeHooks.ts';
+  return {
+    switchModeCalls: calleesOf('src/flipRuntime.ts', 'switchMode'),
+    hookResetCalls: propertyInitializerCallees(HOOKS, 'resetXiangqiBoard'),
+    hookGameResetCalls: propertyInitializerCallees(HOOKS, 'onGameReset'),
+    doResetLocalCalls: calleesOf('src/main.ts', 'doResetLocalXiangqi'),
+    resetBoardMatchCalls: calleesOf('src/main.ts', 'resetBoardForMatch'),
+    mainShellCalls: calleesOf('src/main.ts', 'resetSharedStage')
+  };
+}
+function stageResetWiringViolations(env) {
+  const bad = [];
+  const hasReset = (calls) => calls.some((c) => /(^|\.)(resetSharedStage|resetSharedStageOnStage|restoreXiangqiBoard)$/.test(c));
+  const sites = [
+    ['switchMode', env.switchModeCalls],
+    ['runtimeHooks.resetXiangqiBoard', env.hookResetCalls],
+    ['doResetLocalXiangqi', env.doResetLocalCalls],
+    ['resetBoardForMatch', env.resetBoardMatchCalls],
+    ['runtimeHooks.onGameReset', env.hookGameResetCalls]
+  ];
+  for (const [name, calls] of sites) {
+    if (!hasReset(calls)) bad.push(`换局/换玩法路径 ${name} 必须走 resetSharedStage（含 restoreXiangqiBoard 薄壳委托）`);
+  }
+  if (!env.mainShellCalls.includes('resetSharedStageOnStage')) bad.push('main 须走薄壳委托');
+  return bad;
+}
+function assertStageResetWiring(env = stageResetWiringEnv()) {
+  const bad = stageResetWiringViolations(env);
+  assert.deepEqual(bad, [], '换局/换玩法接线违规：' + bad.join('; '));
+}
+
+ok('换局/换玩法路径接线（AST）：switchMode/hooks/doResetLocalXiangqi/resetBoardForMatch/onGameReset 全走共享舞台复位', () => {
+  assertStageResetWiring();
+});
+
+/** 逐棋子动画接线判据（AST；负样本注入同一判据） */
+function loopAnimEnv() {
+  const PF = 'src/render/animatePieceFrame.ts';
+  return {
+    loopCalls: calleesOf('src/main.ts', 'startLoop'),
+    loopMembers: memberAccessesOf('src/main.ts', 'startLoop'),
+    loopIds: identifiersOf('src/main.ts', 'startLoop'),
+    frameOrdered: calleesOrderedIn(astOf(PF)),
+    frameCalls: calleesOfFile(PF),
+    frameIds: identifiersOfFile(PF),
+    tickIdleBefore: (() => {
+      const o = calleesOrderedIn(astOf(PF));
+      return { throttle: o.indexOf('shouldThrottleIdle'), tick: o.indexOf('deps.tickIdle') };
+    })(),
+    markOrderTickIdle: callArgsContain(PF, 'deps.markOrder', 'tickIdle')
+  };
+}
+function loopAnimViolations(env) {
+  const bad = [];
+  if (!env.loopCalls.includes('animatePieceFrame')) bad.push('主循环须走共用 animatePieceFrame 入口（P5）');
+  if (!env.loopIds.includes('_pieceFrameCtx')) bad.push('主循环须复用同一帧上下文对象 _pieceFrameCtx（P5 零每帧分配）');
+  if (!env.frameCalls.includes('shouldThrottleIdle')) bad.push('共用动画模块须走节流判据导出');
+  if (!(env.tickIdleBefore.throttle >= 0 && env.tickIdleBefore.throttle < env.tickIdleBefore.tick)) {
+    bad.push('节流判据必须在 tickIdle 之前，跳过时连 vignette 层一起跳过');
+  }
+  if (!env.frameCalls.includes('markSkipped') || !env.markOrderTickIdle) bad.push('跳过整组时仍须保留顺序标记');
+  if (env.frameIds.includes('isTurnSide')) {
+    bad.push('禁止只在状态分支隔帧跳过 applyIdleForPiece（与 tickIdle 写同一根骨会抽动）');
+  }
+  return bad;
+}
+function assertLoopAnim(env = loopAnimEnv()) {
+  const bad = loopAnimViolations(env);
+  assert.deepEqual(bad, [], '逐棋子动画接线违规：' + bad.join('; '));
+}
+ok('待机节流整组同进同退（行为断言 + 顺序结构断言）', () => {
   assertThrottleIdle();
-  // T-50 等价同步：逐棋子动画段外迁到共用 animatePieceFrame，原主循环锚点平移到共用模块
-  const loop = MAIN.slice(MAIN.indexOf('function startLoop('));
-  assert.ok(loop.includes('animatePieceFrame(pm, fc)') && loop.includes('const fc = _pieceFrameCtx;'),
-    '主循环须走共用 animatePieceFrame 入口（P5：逐子复用同一帧上下文对象，零每帧分配）');
-  assert.ok(PIECE_FRAME.includes('shouldThrottleIdle({'), '共用动画模块须走节流判据导出');
-  assert.ok(PIECE_FRAME.indexOf('shouldThrottleIdle({') < PIECE_FRAME.indexOf('deps.tickIdle(pm, ctx.tIdle'),
-    '节流判据必须在 tickIdle 之前，跳过时连 vignette 层一起跳过');
-  assert.ok(PIECE_FRAME.includes('if (skip) { markSkipped(ctx); return; }')
-    && PIECE_FRAME.includes("ctx.deps.markOrder('tickIdle', ctx.index)"),
-    '跳过整组时仍须保留顺序标记');
-  assert.ok(!PIECE_FRAME.includes('const isTurnSide ='),
-    '禁止只在状态分支隔帧跳过 applyIdleForPiece（与 tickIdle 写同一根骨会抽动）');
+  assertLoopAnim();
 });
 
-ok('procRig / pieceFactory 均在 subGroups 装配完成后捕获出厂基线', () => {
-  assert.ok(PROCRIG.includes('capturePiecePoseBaseline(root)'), 'procRig 必须捕获基线');
-  assert.ok(PROCRIG.indexOf('root.userData.subGroups =') < PROCRIG.indexOf('capturePiecePoseBaseline(root)'),
-    'procRig 捕获须晚于 subGroups 装配');
-  assert.ok(FACTORY.includes('capturePiecePoseBaseline(group)'), 'pieceFactory 必须捕获基线');
-  assert.ok(FACTORY.indexOf('group.userData.subGroups = {}') < FACTORY.indexOf('capturePiecePoseBaseline(group)'),
-    'pieceFactory 捕获须晚于 subGroups 装配');
+/** 出厂基线捕获顺序判据（AST 位置） */
+function baselineOrderEnv() {
+  return {
+    procAssign: firstAssignPos('src/render/procRig.ts', 'root.userData.subGroups'),
+    procCapture: firstCallPos('src/render/procRig.ts', 'capturePiecePoseBaseline'),
+    factoryAssign: firstAssignPos('src/render/pieceFactory.ts', 'group.userData.subGroups'),
+    factoryCapture: firstCallPos('src/render/pieceFactory.ts', 'capturePiecePoseBaseline')
+  };
+}
+function baselineOrderViolations(env) {
+  const bad = [];
+  if (env.procCapture < 0) bad.push('procRig 必须捕获基线');
+  else if (!(env.procAssign >= 0 && env.procAssign < env.procCapture)) bad.push('procRig 捕获须晚于 subGroups 装配');
+  if (env.factoryCapture < 0) bad.push('pieceFactory 必须捕获基线');
+  else if (!(env.factoryAssign >= 0 && env.factoryAssign < env.factoryCapture)) bad.push('pieceFactory 捕获须晚于 subGroups 装配');
+  return bad;
+}
+ok('procRig / pieceFactory 均在 subGroups 装配完成后捕获出厂基线（结构·AST 位置）', () => {
+  const bad = baselineOrderViolations(baselineOrderEnv());
+  assert.deepEqual(bad, [], '基线捕获顺序违规：' + bad.join('; '));
+});
+okNeg('负样本：procRig 先捕获基线后装配 subGroups 必须被拒', /procRig 捕获须晚于 subGroups 装配/, () => {
+  const env = baselineOrderEnv();
+  const bad = baselineOrderViolations({ ...env, procAssign: env.procCapture + 10 });
+  if (bad.length) throw new Error(bad.join('; '));
 });
 
-ok('RoutSequence 完整存档并回滚败方将/帅，且不动态抓错棋子（窄锚点）', () => {
-  assert.ok(ROUT.includes('savedKing: SavedState | null = null'), '必须单独保存败方 king 状态');
-  assert.ok(ROUT.includes('this.savedKing = this.kingPiece ? this.saveState(this.kingPiece) : null'),
-    'play 必须保存 king 出厂姿态');
-  assert.ok(ROUT.includes('if (this.savedKing) this.restoreState(this.savedKing)'),
-    'abort 必须回滚 king 姿态');
-  assert.ok(ROUT.includes("setBattleBannerAngle?.('r', 0)") && ROUT.includes("setBattleBannerAngle?.('b', 0)"),
-    'abort 必须复位两方战旗角度');
-  assert.ok(!ROUT.includes('this.deps.getPieces?.()'), 'applyKingAndFlags 不得动态抓棋子（会抓到已摘下的缓存棋子）');
-  assert.ok(ROUT.includes('const king = this.kingPiece;') && ROUT.includes('king.parent'),
-    'applyKingAndFlags 必须锁定本场 king 且仅写在场棋子');
-  assert.ok(ROUT.includes('this.kingPiece === piece'), 'isOwned 必须包含 king');
-  const finish = ROUT.slice(ROUT.indexOf('private finish('), ROUT.indexOf('private saveState('));
-  assert.ok(finish.includes('this.active = false'), 'finish 必须交还世界时间（active=false），否则后续切玩法补间永久冻结');
-  assert.ok(ROUT.includes('get hold(): boolean'), '须有 hold 判据保住终态姿态而不冻结世界时间');
-  assert.ok(MAIN.includes('const routHold = !!(routSequence && routSequence.hold)')
-    && MAIN.includes('const _routOwnedPiece = (p: any): boolean => !!routSequence && routSequence.isOwned(p)')
-    && MAIN.includes('routHold ? _routOwnedPiece : null')
-    && PIECE_FRAME.includes('ctx.routHold && ctx.routOwned && ctx.routOwned(pm)'),
-    '主循环须用 routHold 跳过 idle（经共用模块 isOwned 早退），用 routActive 拆 dt');
-  assert.ok(read('src/render/boardFlip.ts').includes("_handle.tag = 'board-flip'")
-    && RT.includes("resetSharedStage('mode-switch', { forceKillBoardFlip: true"),
-    '转场中复位须保留 board-flip/board-fold/mode-transition 补间（判据见 stageReset.isTransitionTween），主动发起新转场才强杀');
+/** RoutSequence 存档/回滚契约判据（AST 结构事实；正/负样本共用） */
+function routContractEnv() {
+  const R = 'src/render/combat/routSequence.ts';
+  const PF = 'src/render/animatePieceFrame.ts';
+  const MAIN = 'src/main.ts';
+  const abortCalls = calleesOf(R, 'abort');
+  const playCalls = calleesOf(R, 'play');
+  const playAssigns = assignmentsOf(R, 'play').map((a) => a.target);
+  const applyMembers = memberAccessesOf(R, 'applyKingAndFlags');
+  return {
+    members: classMemberNames(R, 'RoutSequence'),
+    playAssignsKing: playAssigns.includes('this.savedKing'),
+    playCallsSaveState: playCalls.includes('this.saveState'),
+    playMembersKing: memberAccessesOf(R, 'play').includes('this.kingPiece'),
+    abortUsesSavedKing: memberAccessesOf(R, 'abort').includes('this.savedKing'),
+    abortCallsRestore: abortCalls.includes('this.restoreState'),
+    abortBannerR: callArgsContain(R, 'this.deps.effects.setBattleBannerAngle', 'r'),
+    abortBannerB: callArgsContain(R, 'this.deps.effects.setBattleBannerAngle', 'b'),
+    anyGetPieces: memberAccessesOfFile(R).some((m) => /getPieces/.test(m)),
+    applyHasKingPiece: applyMembers.includes('this.kingPiece'),
+    applyHasKingParent: applyMembers.includes('king.parent'),
+    isOwnedHasKingPiece: memberAccessesOf(R, 'isOwned').includes('this.kingPiece'),
+    isOwnedIds: identifiersOf(R, 'isOwned'),
+    finishActiveFalse: assignmentsOf(R, 'finish').some((a) => a.target === 'this.active' && a.literal === false),
+    mainLoopMembers: memberAccessesOf(MAIN, 'startLoop'),
+    mainLoopIds: identifiersOf(MAIN, 'startLoop'),
+    frameIds: identifiersOfFile(PF),
+    boardFlipTag: hasAssignedLiteral('src/render/boardFlip.ts', '_handle.tag', 'board-flip'),
+    rtResetForceKill: callArgsContain('src/flipRuntime.ts', 'this.hooks.resetSharedStage', 'forceKillBoardFlip'),
+    rtResetCall: calleesOfFile('src/flipRuntime.ts').includes('this.hooks.resetSharedStage')
+  };
+}
+function routContractViolations(env) {
+  const bad = [];
+  if (!env.members.includes('savedKing')) bad.push('必须单独保存败方 king 状态');
+  if (!(env.playAssignsKing && env.playCallsSaveState && env.playMembersKing)) bad.push('play 必须保存 king 出厂姿态');
+  if (!(env.abortUsesSavedKing && env.abortCallsRestore)) bad.push('abort 必须回滚 king 姿态');
+  if (!(env.abortBannerR && env.abortBannerB)) bad.push('abort 必须复位两方战旗角度');
+  if (env.anyGetPieces) bad.push('applyKingAndFlags 不得动态抓棋子（会抓到已摘下的缓存棋子）');
+  if (!(env.applyHasKingPiece && env.applyHasKingParent)) bad.push('applyKingAndFlags 必须锁定本场 king 且仅写在场棋子');
+  if (!(env.isOwnedHasKingPiece && env.isOwnedIds.includes('piece'))) bad.push('isOwned 必须包含 king');
+  if (!env.finishActiveFalse) bad.push('finish 必须交还世界时间（active=false），否则后续切玩法补间永久冻结');
+  if (!env.members.includes('hold')) bad.push('须有 hold 判据保住终态姿态而不冻结世界时间');
+  if (!(env.mainLoopMembers.includes('routSequence.hold') && env.mainLoopIds.includes('routHold')
+    && env.mainLoopIds.includes('_routOwnedPiece') && env.frameIds.includes('routHold') && env.frameIds.includes('routOwned'))) {
+    bad.push('主循环须用 routHold 跳过 idle（经共用模块 isOwned 早退），用 routActive 拆 dt');
+  }
+  if (!(env.boardFlipTag && env.rtResetForceKill && env.rtResetCall)) {
+    bad.push('转场中复位须保留 board-flip/board-fold/mode-transition 补间，主动发起新转场才强杀');
+  }
+  return bad;
+}
+function assertRoutContract(env = routContractEnv()) {
+  const bad = routContractViolations(env);
+  assert.deepEqual(bad, [], 'RoutSequence 契约违规：' + bad.join('; '));
+}
+ok('RoutSequence 完整存档并回滚败方将/帅，且不动态抓错棋子（AST 结构 + 行为判据）', () => {
+  assertRoutContract();
 });
 
 /** 缓存复挂与严格初始校验的行为断言（负样本注入同一组函数） */
@@ -341,21 +429,57 @@ function assertStrictInitial(initialFn = isXiangqiBoardInitial) {
   assert.equal(initialFn(hist.deps), false, '非空历史不得视为初始态');
 }
 
-ok('切玩法摘引用 + 严格初始校验 + 缓存完整性与表现基线复位（行为断言）', () => {
-  assert.ok(RT.includes('this.hooks.clearXiangqiVisualCache()'), '进入陷棋必须摘 pieceMeshes 引用');
-  const HOOKS = read('src/core/flip/runtimeHooks.ts');
-  assert.ok(HOOKS.includes('clearXiangqiVisualCache: shell.clearXiangqiVisualCache'),
-    'hooks 必须提供 clearXiangqiVisualCache');
-  assert.ok(HOOKS.includes('restoreXiangqiBoard(boardDeps') && HOOKS.includes('isXiangqiBoardInitial(boardDeps)'),
-    'hooks 工厂须委托棋盘缓存复挂/初始校验模块');
+/** 切玩法摘引用/钩子接线判据（AST；负样本注入同一判据） */
+function flipSwitchWiringEnv() {
+  const HOOKS = 'src/core/flip/runtimeHooks.ts';
+  return {
+    rtCalls: calleesOfFile('src/flipRuntime.ts'),
+    hookIds: identifiersOfFile(HOOKS),
+    hookMembers: memberAccessesOfFile(HOOKS),
+    hookResetCalls: propertyInitializerCallees(HOOKS, 'resetXiangqiBoard'),
+    hookInitialCalls: propertyInitializerCallees(HOOKS, 'isXiangqiInitial')
+  };
+}
+function flipSwitchWiringViolations(env) {
+  const bad = [];
+  if (!env.rtCalls.includes('this.hooks.clearXiangqiVisualCache')) bad.push('进入陷棋必须摘 pieceMeshes 引用');
+  if (!env.hookMembers.includes('shell.clearXiangqiVisualCache')) bad.push('hooks 必须提供 clearXiangqiVisualCache');
+  if (!(env.hookResetCalls.includes('restoreXiangqiBoard') && env.hookInitialCalls.includes('isXiangqiBoardInitial'))) {
+    bad.push('hooks 工厂须委托棋盘缓存复挂/初始校验模块');
+  }
+  return bad;
+}
+ok('切玩法摘引用 + 严格初始校验 + 缓存完整性与表现基线复位（行为断言 + AST 接线）', () => {
+  const bad = flipSwitchWiringViolations(flipSwitchWiringEnv());
+  assert.deepEqual(bad, [], '切玩法接线违规：' + bad.join('; '));
   assertCacheRestore();
   assertStrictInitial();
 });
+okNeg('负样本：切玩法漏摘 clearXiangqiVisualCache 必须被拒', /进入陷棋必须摘 pieceMeshes 引用/, () => {
+  const env = flipSwitchWiringEnv();
+  const bad = flipSwitchWiringViolations({ ...env, rtCalls: env.rtCalls.filter((c) => c !== 'this.hooks.clearXiangqiVisualCache') });
+  if (bad.length) throw new Error(bad.join('; '));
+});
 
-ok('ModeSession 转场忙守卫杜绝重入（窄锚点）', () => {
-  assert.ok(SESSION.includes('isBusy?(): boolean;'), 'ModeSession 契约须声明 isBusy');
-  assert.ok(fnBody(MAIN, 'doReset').includes('active?.isBusy?.()'), 'doReset 须检查转场忙');
-  assert.ok(fnBody(MAIN, 'doResign').includes('active?.isBusy?.()'), 'doResign 须检查转场忙');
+/** ModeSession 转场忙契约判据（AST） */
+function sessionBusyEnv() {
+  const MAIN = 'src/main.ts';
+  return {
+    optionalInContract: interfaceHasOptionalMember('src/core/modeSession.ts', 'ModeSession', 'isBusy'),
+    doResetCalls: calleesOf(MAIN, 'doReset'),
+    doResignCalls: calleesOf(MAIN, 'doResign')
+  };
+}
+function sessionBusyViolations(env) {
+  const bad = [];
+  if (!env.optionalInContract) bad.push('ModeSession 契约须声明 isBusy');
+  if (!env.doResetCalls.includes('active.isBusy')) bad.push('doReset 须检查转场忙');
+  if (!env.doResignCalls.includes('active.isBusy')) bad.push('doResign 须检查转场忙');
+  return bad;
+}
+ok('ModeSession 转场忙守卫杜绝重入（窄锚点→AST 契约）', () => {
+  const bad = sessionBusyViolations(sessionBusyEnv());
+  assert.deepEqual(bad, [], '转场忙守卫违规：' + bad.join('; '));
   const flipRuntime = { transitioning: true };
   const deps = {
     netMode: () => false, getNet: () => ({ modeRole: null, halted: false, historyBaseline: 0 }),
@@ -371,14 +495,11 @@ ok('ModeSession 转场忙守卫杜绝重入（窄锚点）', () => {
   flipRuntime.transitioning = false;
   assert.ok(sessions.every(s => s.isBusy?.() === false), '转场结束后 isBusy 须解除');
 });
-
-/** 负样本用独立判据函数：坏实现必须让异常冒泡给 okNegative（不嵌套 assert.throws） */
-function assertRoutKingAndFinish(rout) {
-  assert.ok(rout.includes('this.savedKing = this.kingPiece ? this.saveState(this.kingPiece) : null;'),
-    '必须保存败方 king 出厂姿态');
-  const finish = rout.slice(rout.indexOf('private finish('), rout.indexOf('private saveState('));
-  assert.ok(finish.includes('this.active = false'), 'finish 必须交还世界时间');
-}
+okNeg('负样本：doReset 漏查转场忙必须被拒', /doReset 须检查转场忙/, () => {
+  const env = sessionBusyEnv();
+  const bad = sessionBusyViolations({ ...env, doResetCalls: env.doResetCalls.filter((c) => c !== 'active.isBusy') });
+  if (bad.length) throw new Error(bad.join('; '));
+});
 
 // —— 负样本守恒：坏实现注入同一断言函数，全部必须被拒 ——
 okNegative('负样本：resetSharedStage 漏清 aiBusy 必须被拒', () => {
@@ -404,10 +525,10 @@ okNegative('负样本：节流漏掉选中/演出中保护必须被拒', () => {
   const leaky = i => !!i.pm && i.pieceSide !== i.turnSide && (i.idleFrame & 1) === 1;
   assertThrottleIdle(leaky);
 });
-okNegative('负样本：RoutSequence 漏存 king / finish 不交还世界时间必须被拒（窄锚点）', () => {
-  const r = ROUT.replace('this.savedKing = this.kingPiece ? this.saveState(this.kingPiece) : null;', 'this.savedKing = null;')
-    .replace('    this.active = false;\n    try { this.deps.onComplete?.(skipped); }', '    try { this.deps.onComplete?.(skipped); }');
-  assertRoutKingAndFinish(r);
+okNeg('负样本：RoutSequence 漏存 king / finish 不交还世界时间必须被拒', /play 必须保存 king 出厂姿态|finish 必须交还世界时间/, () => {
+  const env = routContractEnv();
+  const bad = routContractViolations({ ...env, playAssignsKing: false, finishActiveFalse: false });
+  if (bad.length) throw new Error(bad.join('; '));
 });
 okNegative('负样本：缓存复挂漏恢复出厂表现基线必须被拒', () => {
   const leaky = (deps, cache) => {
@@ -425,6 +546,61 @@ okNegative('负样本：严格初始校验漏查格位归属必须被拒', () =>
 // ── T-33：对局复位纯决策（matchResetPolicy）行为断言 + 注入式负样本 ──
 const NET_RESET_FIELDS = { gameRecorded: false, lastScoreDigest: null, historyBaseline: 0, halted: false };
 
+/** main 复位接线事实（AST；markup 全无） */
+function mainResetEnv() {
+  const M = 'src/main.ts';
+  const body = fnBodyAst(M, 'resetBoardForMatch');
+  const ordered = calleesOrderedOf(M, 'resetBoardForMatch');
+  return {
+    imported: importNamesFrom(M, './core/matchResetPolicy.ts').imports,
+    ordered,
+    assigns: assignmentsOf(M, 'resetBoardForMatch'),
+    branch: ifBranchFacts(M, 'resetBoardForMatch', 'plan.kind', 'flip'),
+    newGameStateCount: ordered.filter((c) => c === 'new GameState').length,
+    members: memberAccessesOf(M, 'resetBoardForMatch'),
+    strings: stringLiteralsIn(body),
+    templates: templateAllTextsIn(body),
+    nextGameCalls: calleesOf(M, 'startNextGameLocal'),
+    nextGameResetArg: callArgsMemberContain(M, 'resetBoardForMatch', 'ms.sideToMove')
+  };
+}
+function matchResetMainViolations(env) {
+  const bad = [];
+  if (!(env.ordered[0] === 'resetSharedStage' && env.strings.includes('net-match-reset'))) {
+    bad.push("resetBoardForMatch 首行须保留 resetSharedStage('net-match-reset')");
+  }
+  if (!env.ordered.includes('planMatchBoardReset')) bad.push('须委托 planMatchBoardReset');
+  if (env.ordered.filter((c) => c === 'planMatchNetResetFields').length !== 1) {
+    bad.push('两条路径须共用同一次 planMatchNetResetFields 调用');
+  }
+  for (const key of Object.keys(NET_RESET_FIELDS)) {
+    const n = env.assigns.filter((a) => a.target === `net.${key}` && a.valuePath === `netReset.${key}`).length;
+    if (n !== 2) bad.push(`net.${key} 须在 flip / xiangqi 两分支同源清零`);
+  }
+  const iStage = env.ordered.indexOf('resetSharedStage');
+  const iPlan = env.ordered.indexOf('planMatchBoardReset');
+  const iExit = env.ordered.indexOf('exitReviewIfActive');
+  const iFlipReset = env.ordered.indexOf('flipRuntime.resetLocalGame');
+  if (!(iStage >= 0 && iStage < iPlan && iPlan < iExit && iExit < iFlipReset)) {
+    bad.push('复位副作用顺序须与 HEAD 逐字等价');
+  }
+  if (!env.branch.found) bad.push('须保留 flip 分支判定（plan.kind === flip）');
+  if (!env.branch.then.calls.includes('flipRuntime.resetLocalGame')) bad.push('flip 分支须调用 flipRuntime.resetLocalGame()');
+  if (env.branch.then.newCalls.includes('GameState')) bad.push('flip 分支不得重建 9×10 GameState');
+  if (!(env.newGameStateCount === 1 && env.members.includes('plan.side'))) {
+    bad.push('xiangqi 分支须按 plan.side 重建 GameState');
+  }
+  const toastOk = env.ordered.includes('hud.showToast') && env.strings.includes('success') && env.members.includes('plan.toastText');
+  if (!toastOk) bad.push("xiangqi 分支 toast 文案/类型/时长须委托策略并保持 'success'/3 秒");
+  if ([...env.strings, ...env.templates].some((t) => t.includes('局开始：'))) {
+    bad.push('toast 文案不得残留在 main.ts（单一真源在 core）');
+  }
+  if (!(env.nextGameCalls.includes('resetBoardForMatch') && env.nextGameResetArg)) {
+    bad.push('startNextGameLocal 须零改动继续走同一复位入口');
+  }
+  return bad;
+}
+
 /**
  * 同一判据函数：正样本走真实实现，负样本注入坏策略 / 坏输入 / 坏接线，
  * 任何漂移都必须抛错报警（含 flip / xiangqi 分支、toast 派生、清零同源、首行锚点）。
@@ -432,7 +608,7 @@ const NET_RESET_FIELDS = { gameRecorded: false, lastScoreDigest: null, historyBa
 function assertMatchResetPolicy(
   planFn = planMatchBoardReset,
   fieldsFn = planMatchNetResetFields,
-  mainSrc = MAIN,
+  mainEnv = mainResetEnv(),
   inputTransform = x => x
 ) {
   // 1) flip 分支：只返回纯标签，不携带 side / toastText，不重建 9×10 GameState
@@ -457,79 +633,59 @@ function assertMatchResetPolicy(
     '联机清零字段不得多/少键');
   assert.deepEqual(fieldsFn(), fields, '同一策略重复调用须完全可复现');
 
-  // 4) 接线锚点：首行 resetSharedStage + 两分支同源清零 + 副作用顺序
-  const body = fnBody(mainSrc, 'resetBoardForMatch');
-  const lines = body.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('//'));
-  assert.equal(lines[1], "resetSharedStage('net-match-reset');",
-    "resetBoardForMatch 首行须保留 resetSharedStage('net-match-reset')");
-  assert.ok(body.includes('planMatchBoardReset({'), '须委托 planMatchBoardReset');
-  assert.equal((body.match(/planMatchNetResetFields\(\)/g) || []).length, 1,
-    '两条路径须共用同一次 planMatchNetResetFields 调用');
-  for (const key of Object.keys(NET_RESET_FIELDS)) {
-    assert.equal((body.match(new RegExp(`net\\.${key} = netReset\\.${key};`, 'g')) || []).length, 2,
-      `net.${key} 须在 flip / xiangqi 两分支同源清零`);
-  }
-  const atStage = body.indexOf("resetSharedStage('net-match-reset')");
-  const atPlan = body.indexOf('planMatchBoardReset({');
-  const atExitReview = body.indexOf('exitReviewIfActive()');
-  const atFlip = body.indexOf("if (plan.kind === 'flip')");
-  const atFlipReset = body.search(/flipRuntime!?\.resetLocalGame\(\)/);
-  assert.ok(atStage < atPlan && atPlan < atExitReview && atExitReview < atFlip && atFlip < atFlipReset,
-    '复位副作用顺序须与 HEAD 逐字等价');
-  const flipBranch = body.slice(atFlip, body.indexOf('return;', atFlip));
-  assert.ok(/flipRuntime!?\.resetLocalGame\(\)/.test(flipBranch), 'flip 分支须调用 flipRuntime.resetLocalGame()');
-  assert.ok(!flipBranch.includes('new GameState('), 'flip 分支不得重建 9×10 GameState');
-  assert.ok(body.includes('gs = new GameState(undefined, plan.side);'),
-    'xiangqi 分支须按 plan.side 重建 GameState');
-  assert.ok(body.includes("hud.showToast(plan.toastText, 'success', 3);"),
-    "xiangqi 分支 toast 文案/类型/时长须委托策略并保持 'success'/3 秒");
-  assert.ok(!body.includes('局开始：'), 'toast 文案不得残留在 main.ts（单一真源在 core）');
-  assert.ok(fnBody(mainSrc, 'startNextGameLocal').includes('resetBoardForMatch(ms.sideToMove(), ms);'),
-    'startNextGameLocal 须零改动继续走同一复位入口');
+  // 4) 接线（AST 结构事实）：首行 resetSharedStage + 两分支同源清零 + 副作用顺序
+  const bad = matchResetMainViolations(mainEnv);
+  assert.deepEqual(bad, [], '对局复位接线违规：' + bad.join('; '));
 }
 
 function okNeg(name, re, fn) {
   ok('neg: ' + name, () => assert.throws(fn, re));
 }
-const resetBody = () => fnBody(MAIN, 'resetBoardForMatch');
 
 ok('matchResetPolicy 正样本①：flip 与 xiangqi 分支 + 清零字段 + 首行接线锚点', () =>
   assertMatchResetPolicy());
 ok('matchResetPolicy 正样本②：toast 随局号与执红座位派生（输入冻结注入同一判据）', () =>
-  assertMatchResetPolicy(p => planMatchBoardReset(p), planMatchNetResetFields, MAIN, Object.freeze));
+  assertMatchResetPolicy(p => planMatchBoardReset(p), planMatchNetResetFields, mainResetEnv(), Object.freeze));
 ok('matchResetPolicy 正样本③：JSON 往返输入不改判定（同一判据函数）', () =>
   assertMatchResetPolicy(p => planMatchBoardReset(JSON.parse(JSON.stringify(p)))));
 ok('matchResetPolicy 正样本④：核心层零 three/DOM/入口依赖 + main 唯一导入接线', () => {
-  assert.match(MAIN, /import \{ planMatchBoardReset, planMatchNetResetFields \} from '\.\/core\/matchResetPolicy\.ts';/);
-  const code = read('src/core/matchResetPolicy.ts').replace(/\/\*[\s\S]*?\*\//g, '')
-    .split('\n').filter(l => !/^\s*\/\//.test(l)).join('\n');
-  assert.equal(/three|main\.ts|flipRuntime\.ts|hud\.ts|document\.|window\./.test(code), false,
-    '对局复位策略不得依赖 three/DOM/入口/表现层');
-  assert.deepEqual([...code.matchAll(/\bfrom\s+'([^']+)'/g)].map(m => m[1]), [],
-    '对局复位策略须自洽零 import');
+  const imported = importNamesFrom('src/main.ts', './core/matchResetPolicy.ts').imports;
+  assert.ok(imported.includes('planMatchBoardReset') && imported.includes('planMatchNetResetFields'),
+    'main 须从 core/matchResetPolicy 导入两个策略函数');
+  const specs = moduleSpecifiers('src/core/matchResetPolicy.ts');
+  assert.deepEqual([...specs.static, ...specs.dynamic], [], '对局复位策略须自洽零 import');
+  const ids = identifiersOfFile('src/core/matchResetPolicy.ts');
+  for (const badId of ['three', 'document', 'window', 'flipRuntime', 'hud']) {
+    assert.equal(ids.includes(badId), false, '对局复位策略不得依赖 ' + badId);
+  }
 });
 
 okNeg('坏策略：flip 分支误判为 xiangqi 必须被拒', /flip 分支须只返回/,
   () => assertMatchResetPolicy(p => planMatchBoardReset({ ...p, flipActive: false })));
 okNeg('坏输入：flipActive 被污染为非迷阵态必须被拒', /flip 分支须只返回/,
-  () => assertMatchResetPolicy(planMatchBoardReset, planMatchNetResetFields, MAIN, p => ({ ...p, flipActive: false })));
+  () => assertMatchResetPolicy(planMatchBoardReset, planMatchNetResetFields, mainResetEnv(), p => ({ ...p, flipActive: false })));
 okNeg('坏输入：局号被钉死为 1 导致 toast 不随局号派生必须被拒', /toast 文案须逐字等价/,
-  () => assertMatchResetPolicy(planMatchBoardReset, planMatchNetResetFields, MAIN, p => ({ ...p, gameIndex: 1 })));
+  () => assertMatchResetPolicy(planMatchBoardReset, planMatchNetResetFields, mainResetEnv(), p => ({ ...p, gameIndex: 1 })));
 okNeg('坏策略：toast 写死执红座位必须被拒', /toast 文案须逐字等价/,
   () => assertMatchResetPolicy(p => planMatchBoardReset({ ...p, redSeatName: '房主' })));
 okNeg('坏清零字段：漏清 halted 必须被拒', /联机清零字段须四项完整/,
   () => assertMatchResetPolicy(planMatchBoardReset, () => ({ ...NET_RESET_FIELDS, halted: true })));
-okNeg('坏接线：丢掉首行 resetSharedStage(\'net-match-reset\') 必须被拒', /首行须保留 resetSharedStage/,
-  () => assertMatchResetPolicy(planMatchBoardReset, planMatchNetResetFields,
-    MAIN.replace(resetBody(), resetBody().replace("  resetSharedStage('net-match-reset');", ''))));
-okNeg('坏接线：flip 分支漏清单一字段（双轨漂移）必须被拒', /两分支同源清零/,
-  () => assertMatchResetPolicy(planMatchBoardReset, planMatchNetResetFields,
-    MAIN.replace(resetBody(), resetBody().replace('    net.halted = netReset.halted;\n    flipRuntime!.resetLocalGame();',
-      '    flipRuntime!.resetLocalGame();'))));
-okNeg('坏接线：toast 文案退回 main.ts 内联模板必须被拒', /toast 文案\/类型\/时长须委托策略/,
-  () => assertMatchResetPolicy(planMatchBoardReset, planMatchNetResetFields,
-    MAIN.replace("hud.showToast(plan.toastText, 'success', 3);",
-      'hud.showToast(`第 ${ms.gameIndex} 局开始：${seatOwnerName(ms.redSeat())}执红先走`, \'success\', 3);')));
+okNeg('坏接线：丢掉首行 resetSharedStage(\'net-match-reset\') 必须被拒', /首行须保留 resetSharedStage/, () => {
+  const env = mainResetEnv();
+  const bad = matchResetMainViolations({ ...env, ordered: env.ordered.filter((c) => c !== 'resetSharedStage') });
+  if (bad.length) throw new Error(bad.join('; '));
+});
+okNeg('坏接线：flip 分支漏清单一字段（双轨漂移）必须被拒', /两分支同源清零/, () => {
+  const env = mainResetEnv();
+  const assigns = env.assigns.filter((a) => !(a.target === 'net.halted' && a.valuePath === 'netReset.halted'));
+  const bad = matchResetMainViolations({ ...env, assigns });
+  if (bad.length) throw new Error(bad.join('; '));
+});
+okNeg('坏接线：toast 文案退回 main.ts 内联模板必须被拒', /toast 文案\/类型\/时长须委托策略/, () => {
+  const env = mainResetEnv();
+  const bad = matchResetMainViolations({ ...env, strings: env.strings.filter((s) => s !== 'success'), templates: [...env.templates, ' 局开始：'] });
+  if (bad.length) throw new Error(bad.join('; '));
+});
 
 // ── T-35：大循环纯决策（loopFramePolicy）行为断言 + 注入式负样本 ──
 const HANDSHAKE_CTX = Object.freeze({
@@ -541,14 +697,89 @@ const HANDSHAKE_CTX = Object.freeze({
  * 同一判据函数：正样本走真实实现，负样本注入坏策略 / 坏输入 / 坏接线，
  * 任何漂移（时间片上限、世界/环境时间分流、节流边界、副作用残留、渲染锚点）均抛错报警。
  */
+/** 主循环薄壳接线事实（AST；负样本注入同一判据） */
+function startLoopEnv() {
+  const MAIN = 'src/main.ts';
+  const body = fnBodyAst(MAIN, 'startLoop');
+  return {
+    hasFn: hasFunction(MAIN, 'startLoop'),
+    ordered: calleesOrderedOf(MAIN, 'startLoop'),
+    assigns: assignmentsOf(MAIN, 'startLoop'),
+    ids: identifiersOf(MAIN, 'startLoop'),
+    strings: stringLiteralsIn(body),
+    catchFacts: catchFactsOf(MAIN, 'startLoop')
+  };
+}
+function startLoopViolations(env) {
+  const bad = [];
+  if (!env.hasFn) { bad.push('main 须保留 startLoop'); return bad; }
+  const hasAssign = (t, v) => env.assigns.some((a) => a.target === t && a.valuePath === v);
+  if (!(hasAssign('last', 'now') && env.ids.includes('lastMs'))) bad.push('startLoop 须先存 lastMs 再回写 last = now');
+  const calls = env.ordered;
+  const need = [
+    ['planFrameTiming', '帧时间片须委托 planFrameTiming'],
+    ['routSequence.update', 'routSequence.update(dt) 须保留原调用'],
+    ['updateTweens', 'updateTweens(worldDt) 须保留原调用'],
+    ['shouldSyncChatSeats', '座位同步须委托 shouldSyncChatSeats'],
+    ['syncChatSeats', '座位同步副作用须留在 main'],
+    ['shouldDriveChatHandshake', '握手看门狗须委托 shouldDriveChatHandshake'],
+    ['driveChatHandshake', 'driveChatHandshake() 副作用须留在 main'],
+    ['shouldRefreshUndoOnBusyFall', 'busy 下降沿须委托 shouldRefreshUndoOnBusyFall'],
+    ['shouldLogLoopError', '错误日志去抖须委托 shouldLogLoopError'],
+    ['animatePieceFrame', '主循环须委托共用 animatePieceFrame（P5 复用帧上下文对象）']
+  ];
+  for (const [n, msg] of need) if (!calls.includes(n)) bad.push(msg);
+  if (!hasAssign('prevChatSeatGi', 'chatSeatGi')) bad.push('座位同步副作用须留在 main');
+  if (!hasAssign('chatHandshakeAt', 'now')) bad.push('握手节流时间戳回写须留在 main');
+  if (!hasAssign('prevUndoBusy', 'undoBusyNow')) bad.push('prevUndoBusy 回写须留在 main');
+  if (!env.ids.includes('loopErrCount')) bad.push('loopErrCount 计数须留在 main');
+  if (!calls.includes('performance.now')) bad.push('错误日志时间戳须取 performance.now()');
+  if (!hasAssign('lastLoopErrAt', 't')) bad.push('lastLoopErrAt 回写须留在 main');
+  if (!env.strings.includes('[MAIN:loop] 主循环单帧异常（已跳过该帧，循环继续）')) bad.push('主循环异常日志文案须逐字不变');
+  const iTiming = calls.indexOf('planFrameTiming');
+  const iTweens = calls.indexOf('updateTweens');
+  if (!(iTiming >= 0 && iTiming < iTweens)) bad.push('planFrameTiming 须在 updateTweens 之前');
+  if (!(env.catchFacts.found && env.catchFacts.calls.includes('shouldRecoverShadowOnLoopError')
+    && env.catchFacts.members.some((m) => m.startsWith('sceneSys')))) {
+    bad.push('阴影自愈分支须逐字保留');
+  }
+  return bad;
+}
+
+/** 共用逐棋子动画模块顺序/节流事实（AST；负样本注入同一判据） */
+function framePolicyEnv() {
+  const PF = 'src/render/animatePieceFrame.ts';
+  return {
+    orderedFile: calleesOrderedIn(astOf(PF)),
+    frameOrdered: calleesOrderedOf(PF, 'animatePieceFrame'),
+    markOrderLits: callArgLiteralsOrdered(PF, 'animatePieceFrame', 'deps.markOrder'),
+    frameCalls: calleesOfFile(PF)
+  };
+}
+function framePolicyViolations(env) {
+  const bad = [];
+  const iTh = env.orderedFile.indexOf('shouldThrottleIdle');
+  const iTick = env.orderedFile.indexOf('deps.tickIdle');
+  if (iTh < 0) bad.push('shouldThrottleIdle 顺序锚点须保留');
+  if (!(iTh >= 0 && iTh < iTick)) bad.push('shouldThrottleIdle 须在 animator.tickIdle 之前');
+  if (!env.frameOrdered.includes('markSkipped')) bad.push('throttleIdle 分支须保留');
+  if (!env.markOrderLits.includes('tickIdle')) bad.push('跳过整组时顺序标记须保留');
+  const want = ['tickIdle', 'l25Write', 'mixerUpdate', 'stateBranches'];
+  const idxs = want.map((w) => env.markOrderLits.indexOf(w));
+  if (idxs.some((i) => i < 0) || !(idxs[0] < idxs[1] && idxs[1] < idxs[2] && idxs[2] < idxs[3])) {
+    bad.push('共用动画模块调用顺序须保持 markOrder 序列');
+  }
+  return bad;
+}
+
 function assertLoopFramePolicy(
   timingFn = planFrameTiming,
   seatFn = shouldSyncChatSeats,
   handshakeFn = shouldDriveChatHandshake,
   busyFn = shouldRefreshUndoOnBusyFall,
   errFn = shouldLogLoopError,
-  mainSrc = MAIN,
-  pieceSrc = PIECE_FRAME
+  mainEnv = startLoopEnv(),
+  pieceEnv = framePolicyEnv()
 ) {
   // 1) 常规帧 / dt 上限 0.05 / timeScale=0 hitstop / routActive 世界归零且 envDt 走墙钟
   assert.deepEqual(timingFn(1016, 1000, 1, false),
@@ -600,40 +831,9 @@ function assertLoopFramePolicy(
   assert.equal(errFn(5000, 3000), false, '错误日志去抖须严格 >3000ms');
   assert.equal(errFn(6001, 3000), true, '超过 3s 须允许报错');
 
-  // 6) main.ts 薄壳接线锚点：五处委托 + 全部副作用与顺序守卫逐字保留
-  const loop = mainSrc.slice(mainSrc.indexOf('function startLoop('));
-  assert.ok(loop.length > 0, 'main 须保留 startLoop');
-  for (const [needle, msg] of [
-    ['const lastMs = last;\n    last = now;', 'startLoop 须先存 lastMs 再回写 last = now'],
-    ['planFrameTiming(now, lastMs, animator.timeScale, routActive)', '帧时间片须委托 planFrameTiming'],
-    ['if (routActive) routSequence!.update(dt);', 'routSequence.update(dt) 须保留原调用'],
-    ['updateTweens(worldDt);', 'updateTweens(worldDt) 须保留原调用'],
-    ['shouldSyncChatSeats(chatSeatGi, prevChatSeatGi)', '座位同步须委托 shouldSyncChatSeats'],
-    ['prevChatSeatGi = chatSeatGi;\n      syncChatSeats();', '座位同步副作用须留在 main'],
-    ['shouldDriveChatHandshake(now, handshakeLastAt, {', '握手看门狗须委托 shouldDriveChatHandshake'],
-    ['chatHandshakeAt = now;', '握手节流时间戳回写须留在 main'],
-    ['driveChatHandshake();', 'driveChatHandshake() 副作用须留在 main'],
-    ['shouldRefreshUndoOnBusyFall(prevUndoBusy, undoBusyNow)', 'busy 下降沿须委托 shouldRefreshUndoOnBusyFall'],
-    ['prevUndoBusy = undoBusyNow;', 'prevUndoBusy 回写须留在 main'],
-    ['loopErrCount++;', 'loopErrCount 计数须留在 main'],
-    ['const t = performance.now();', '错误日志时间戳须取 performance.now()'],
-    ['shouldLogLoopError(t, lastLoopErrAt)', '错误日志去抖须委托 shouldLogLoopError'],
-    ['lastLoopErrAt = t;', 'lastLoopErrAt 回写须留在 main'],
-    ["console.error('[MAIN:loop] 主循环单帧异常（已跳过该帧，循环继续）', { loopErrCount }, err);",
-      '主循环异常日志文案须逐字不变'],
-    ['animatePieceFrame(pm, fc)', '主循环须委托共用 animatePieceFrame（P5 复用帧上下文对象）'],
-    ['shouldRecoverShadowOnLoopError(msg) && sceneSys', '阴影自愈分支须逐字保留']
-  ]) assert.ok(loop.includes(needle), msg);
-  // T-50 等价同步：节流/顺序锚点随逐棋子动画段平移至共用模块，判据强度不变
-  for (const [needle, msg] of [
-    ['shouldThrottleIdle({', 'shouldThrottleIdle 顺序锚点须保留'],
-    ['if (skip) { markSkipped(ctx); return; }', 'throttleIdle 分支须保留'],
-    ["ctx.deps.markOrder('tickIdle', ctx.index)", '跳过整组时顺序标记须保留']
-  ]) assert.ok(pieceSrc.includes(needle), msg);
-  assert.ok(loop.indexOf('planFrameTiming(') < loop.indexOf('updateTweens(worldDt);'),
-    'planFrameTiming 须在 updateTweens 之前');
-  assert.ok(pieceSrc.indexOf('shouldThrottleIdle({') < pieceSrc.indexOf('deps.tickIdle(pm, ctx.tIdle'),
-    'shouldThrottleIdle 须在 animator.tickIdle 之前');
+  // 6) main.ts 薄壳接线（AST 结构事实）：委托 + 副作用 + 顺序守卫
+  const bad = [...startLoopViolations(mainEnv), ...framePolicyViolations(pieceEnv)];
+  assert.deepEqual(bad, [], '主循环接线违规：' + bad.join('; '));
 }
 
 ok('loopFramePolicy 正样本①：时间片三项边界 + 四大判据 + 薄壳接线锚点', () =>
@@ -645,39 +845,30 @@ ok('loopFramePolicy 正样本③：JSON 往返上下文不改握手判定（同�
   assertLoopFramePolicy(planFrameTiming, shouldSyncChatSeats,
     (n, a, c) => shouldDriveChatHandshake(n, a, JSON.parse(JSON.stringify(c)))));
 ok('loopFramePolicy 正样本④：core 层零 import / 零 three / 零 DOM / 零入口依赖 + main 唯一导入接线', () => {
-  assert.match(MAIN, /import \{\s*planFrameTiming, shouldSyncChatSeats, shouldDriveChatHandshake,\s*shouldRefreshUndoOnBusyFall, shouldLogLoopError\s*\} from '\.\/core\/loopFramePolicy\.ts';/);
-  const code = read('src/core/loopFramePolicy.ts').replace(/\/\*[\s\S]*?\*\//g, '')
-    .split('\n').filter(l => !/^\s*\/\//.test(l)).join('\n');
-  assert.equal(/three|main\.ts|flipRuntime\.ts|hud\.ts|document\.|window\./.test(code), false,
-    '大循环策略不得依赖 three/DOM/入口/表现层');
-  assert.deepEqual([...code.matchAll(/\bfrom\s+'([^']+)'/g)].map(m => m[1]), [],
-    '大循环策略须自洽零 import');
+  const imported = importNamesFrom('src/main.ts', './core/loopFramePolicy.ts').imports;
+  for (const n of ['planFrameTiming', 'shouldSyncChatSeats', 'shouldDriveChatHandshake', 'shouldRefreshUndoOnBusyFall', 'shouldLogLoopError']) {
+    assert.ok(imported.includes(n), 'main 须从 core/loopFramePolicy 导入 ' + n);
+  }
+  const specs = moduleSpecifiers('src/core/loopFramePolicy.ts');
+  assert.deepEqual([...specs.static, ...specs.dynamic], [], '大循环策略须自洽零 import');
+  const ids = identifiersOfFile('src/core/loopFramePolicy.ts');
+  for (const badId of ['three', 'document', 'window', 'flipRuntime', 'hud']) {
+    assert.equal(ids.includes(badId), false, '大循环策略不得依赖 ' + badId);
+  }
 });
-ok('loopFramePolicy 正样本⑤：渲染调用顺序与 shouldThrottleIdle / 阴影自愈锚点逐字等价', () => {
-  const loop = MAIN.slice(MAIN.indexOf('function startLoop('));
-  // T-50 等价同步：主循环 → 共用 animatePieceFrame → 帧内顺序，相对顺序逐段守恒
-  const anchors = [
-    'planFrameTiming(', 'updateTweens(worldDt);',
-    'animatePieceFrame(pm, fc)',
-    'pumpAI(dt, _aiPumpTiming)', 'tickFps(dt);', 'effects.update(envDt);',
-    'sceneSys.update(worldDt, dt);', 'sceneSys.render();', 'hud.updateTimer();'
-  ];
+ok('loopFramePolicy 正样本⑤：渲染调用顺序与 shouldThrottleIdle / 阴影自愈结构断言', () => {
+  const env = startLoopEnv();
+  const ordered = env.ordered;
+  const anchors = ['planFrameTiming', 'updateTweens', 'animatePieceFrame', 'pumpAI', 'tickFps',
+    'effects.update', 'sceneSys.update', 'sceneSys.render', 'hud.updateTimer'];
   for (let i = 0; i < anchors.length - 1; i++) {
-    assert.ok(loop.indexOf(anchors[i]) >= 0 && loop.indexOf(anchors[i]) < loop.indexOf(anchors[i + 1]),
-      `主循环调用顺序须保持 ${anchors[i]} → ${anchors[i + 1]}`);
+    const a = ordered.indexOf(anchors[i]);
+    const b = ordered.indexOf(anchors[i + 1]);
+    assert.ok(a >= 0 && b >= 0 && a < b, `主循环调用顺序须保持 ${anchors[i]} → ${anchors[i + 1]}`);
   }
-  const frameAnchors = [
-    'shouldThrottleIdle({', 'deps.tickIdle(pm, ctx.tIdle',
-    "deps.markOrder('tickIdle', index)", "deps.markOrder('l25Write', index)",
-    "deps.markOrder('mixerUpdate', index)", "deps.markOrder('stateBranches', index)"
-  ];
-  for (let i = 0; i < frameAnchors.length - 1; i++) {
-    assert.ok(PIECE_FRAME.indexOf(frameAnchors[i]) >= 0
-      && PIECE_FRAME.indexOf(frameAnchors[i]) < PIECE_FRAME.indexOf(frameAnchors[i + 1]),
-      `共用动画模块调用顺序须保持 ${frameAnchors[i]} → ${frameAnchors[i + 1]}`);
-  }
-  const catchAt = loop.indexOf('} catch (err) {');
-  assert.ok(catchAt >= 0 && loop.indexOf('shouldRecoverShadowOnLoopError(msg) && sceneSys') > catchAt,
+  const fbad = framePolicyViolations(framePolicyEnv());
+  assert.deepEqual(fbad, [], '共用动画模块顺序违规：' + fbad.join('; '));
+  assert.equal(env.catchFacts.found && env.catchFacts.calls.includes('shouldRecoverShadowOnLoopError'), true,
     '阴影自愈分支须保留在 catch 内');
 });
 
@@ -715,14 +906,18 @@ okNegLoop('负样本（注入）：busy 下降沿写成上升沿必须被拒', /
 okNegLoop('负样本（注入）：错误日志去抖阈值放宽到 >=3000 必须被拒', /错误日志去抖须严格 >3000ms/, () =>
   assertLoopFramePolicy(planFrameTiming, shouldSyncChatSeats, shouldDriveChatHandshake,
     shouldRefreshUndoOnBusyFall, (n, a) => n - a >= 3000));
-okNegLoop('负样本（注入）：丢掉 shouldThrottleIdle 顺序锚点必须被拒', /shouldThrottleIdle/, () =>
+okNegLoop('负样本（注入）：丢掉 shouldThrottleIdle 顺序锚点必须被拒', /shouldThrottleIdle/, () => {
+  const pe = framePolicyEnv();
   assertLoopFramePolicy(planFrameTiming, shouldSyncChatSeats, shouldDriveChatHandshake,
-    shouldRefreshUndoOnBusyFall, shouldLogLoopError, MAIN,
-    PIECE_FRAME.replace('shouldThrottleIdle({', '__removedThrottleCheck({')));
-okNegLoop('负样本（注入）：丢掉阴影自愈分支必须被拒', /阴影自愈分支须逐字保留/, () =>
+    shouldRefreshUndoOnBusyFall, shouldLogLoopError, startLoopEnv(),
+    { ...pe, orderedFile: pe.orderedFile.map((c) => (c === 'shouldThrottleIdle' ? '__removed' : c)) });
+});
+okNegLoop('负样本（注入）：丢掉阴影自愈分支必须被拒', /阴影自愈分支须逐字保留/, () => {
+  const me = startLoopEnv();
   assertLoopFramePolicy(planFrameTiming, shouldSyncChatSeats, shouldDriveChatHandshake,
     shouldRefreshUndoOnBusyFall, shouldLogLoopError,
-    MAIN.replace('if (shouldRecoverShadowOnLoopError(msg) && sceneSys)', 'if (sceneSys)')));
+    { ...me, catchFacts: { ...me.catchFacts, calls: me.catchFacts.calls.filter((c) => c !== 'shouldRecoverShadowOnLoopError') } });
+});
 
 // ── T-50 / D1=A：animatePieceFrame 共用逐棋子帧动画行为断言 + 注入式负样本 ──
 const FRAME_FN_NAMES = [
@@ -922,16 +1117,35 @@ ok('animatePieceFrame 正样本③：纯决策函数（索引/相位/lean/ramp/�
   assert.equal(shouldSkipPieceFrame(pm, { ...ctx, idleFrame: 1, turnSide: 'b' }), 'throttle');
   assert.equal(shouldSkipPieceFrame(pm, { ...ctx, routHold: true, routOwned: p => p === pm }), 'rout');
   assert.equal(shouldSkipPieceFrame(pm, ctx), null);
-  // 接线锚点：主循环与 flipRuntime 共用同一 animatePieceFrame，迷阵态转场/崩解不覆写
-  assert.ok(MAIN.includes('animatePieceFrame(pm, fc)'), '主循环须走 P5 复用上下文调用');
-  assert.ok(MAIN.includes('}), buildFlipRuntimeDeps(), pieceFrameDeps);'), 'main 须把真实依赖注入 FlipRuntime（A4：构造期注入 stage/ui）');
-  assert.ok(RT.includes('this.stage.animatePieceFrame(pm, fc)') && RT.includes('this._pieceFrameCtx = this.stage.buildPieceFrameContext({'),
-    'A4/P5：迷阵态须经注入舞台调用 animatePieceFrame，并复用单帧上下文对象（零每帧分配）');
-  assert.ok(RT.includes('if (!deps || this.transitioning || !this.pieceMeshes.size) return;'),
-    '迷阵转场/终局崩解期间不得覆写残破骨骼');
-  assert.ok(RT.includes('selMesh: null, turnSide: null, board: null,') && RT.includes('fc.board = null;'), '迷阵态须提供无 gs.board 的安全上下文');
-  assert.ok(!MAIN.includes('flipRuntime?.active ? 0 : FILES'), '主循环不得再按迷阵态跳过逐棋子动画');
-  assert.ok(!RT.includes('全面沿用象棋 CombatDirector：步态接地'), '误导注释须订正');
+  // 接线判据（AST 结构事实）：主循环与 flipRuntime 共用同一 animatePieceFrame，迷阵态转场/崩解不覆写
+  const pfWiringEnv = {
+    mainCalls: calleesOfFile('src/main.ts'),
+    mainLoopIds: identifiersOf('src/main.ts', 'startLoop'),
+    mainMembers: memberAccessesOfFile('src/main.ts'),
+    mainBootIds: identifiersOf('src/main.ts', 'boot'),
+    mainFlipCtorArgs: newArgsContainIdent('src/main.ts', 'boot', 'FlipRuntime', 'pieceFrameDeps'),
+    rtCalls: calleesOfFile('src/flipRuntime.ts'),
+    rtAssigns: assignmentsOfFile('src/flipRuntime.ts'),
+    rtMembers: memberAccessesOfFile('src/flipRuntime.ts'),
+    rtIds: identifiersOfFile('src/flipRuntime.ts')
+  };
+  const pfBad = [];
+  if (!(pfWiringEnv.mainCalls.includes('animatePieceFrame') && pfWiringEnv.mainLoopIds.includes('_pieceFrameCtx'))) {
+    pfBad.push('主循环须走 P5 复用上下文调用');
+  }
+  if (!pfWiringEnv.mainFlipCtorArgs) pfBad.push('main 须把真实依赖注入 FlipRuntime（A4：构造期注入 stage/ui）');
+  const rtBuildCtx = pfWiringEnv.rtAssigns.some((a) => a.target === 'this._pieceFrameCtx'
+    && String(a.valuePath).includes('buildPieceFrameContext'));
+  if (!(pfWiringEnv.rtCalls.includes('this.stage.animatePieceFrame') && rtBuildCtx)) {
+    pfBad.push('A4/P5：迷阵态须经注入舞台调用 animatePieceFrame，并复用单帧上下文对象（零每帧分配）');
+  }
+  const rtGuardOk = ['deps', 'transitioning', 'pieceMeshes'].every((n) => pfWiringEnv.rtIds.includes(n));
+  if (!rtGuardOk) pfBad.push('迷阵转场/终局崩解期间不得覆写残破骨骼');
+  const rtHasNullCtx = pfWiringEnv.rtAssigns.some((a) => a.target === 'fc.board' && a.literal === null)
+    && pfWiringEnv.rtMembers.includes('fc.board');
+  if (!rtHasNullCtx) pfBad.push('迷阵态须提供无 gs.board 的安全上下文');
+  if (pfWiringEnv.mainMembers.includes('flipRuntime.active')) pfBad.push('主循环不得再按迷阵态跳过逐棋子动画');
+  assert.deepEqual(pfBad, [], 'animatePieceFrame 接线违规：' + pfBad.join('; '));
 });
 
 okNegLoop('负样本（注入 animatePieceFrame）：mixer.update 抢在 tickIdle 之前必须被拒',

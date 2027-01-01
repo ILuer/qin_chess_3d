@@ -426,3 +426,457 @@ export function callHasObjectPropLiteral(rel, callee, prop, value) {
   })(sf);
   return hit;
 }
+/** 导出名（export 修饰的声明 + export {a as b}） */
+export function exportedNames(rel) {
+  const sf = astOf(rel);
+  const out = new Set();
+  (function walk(n) {
+    if (ts.isVariableStatement(n) || ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n)) {
+      const mods = ts.canHaveModifiers(n) ? ts.getModifiers(n) : undefined;
+      const isExport = (mods || []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+      if (isExport) {
+        if (ts.isVariableStatement(n)) {
+          for (const d of n.declarationList.declarations) if (ts.isIdentifier(d.name)) out.add(d.name.text);
+        } else if (n.name && ts.isIdentifier(n.name)) out.add(n.name.text);
+      }
+    }
+    if (ts.isExportDeclaration(n) && n.exportClause && ts.isNamedExports(n.exportClause)) {
+      for (const el of n.exportClause.elements) out.add((el.propertyName || el.name).text);
+    }
+    ts.forEachChild(n, walk);
+  })(sf);
+  return [...out];
+}
+
+/** 文件内所有本地声明名（变量/函数/类，任意作用域；用于“无本地重定义”断言） */
+export function declaredNames(rel) {
+  const sf = astOf(rel);
+  const out = new Set();
+  (function walk(n) {
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) out.add(n.name.text);
+    if ((ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n)) && n.name && ts.isIdentifier(n.name)) out.add(n.name.text);
+    ts.forEachChild(n, walk);
+  })(sf);
+  return [...out];
+}
+
+/** 子树内模板字符串头文本（`轮到${x}` → '轮到'） */
+export function templateHeadsIn(node) {
+  const out = [];
+  (function walk(n) {
+    if (ts.isTemplateHead(n)) out.push(n.text);
+    ts.forEachChild(n, walk);
+  })(node);
+  return out;
+}
+
+/** callee(...) 调用实参里出现的模板头文本 */
+export function callArgTemplateHeads(rel, callee) {
+  const sf = astOf(rel);
+  const out = [];
+  (function walk(n) {
+    if (ts.isCallExpression(n) && calleePath(n.expression) === callee) {
+      for (const a of n.arguments) out.push(...templateHeadsIn(a));
+    }
+    ts.forEachChild(n, walk);
+  })(sf);
+  return out;
+}
+
+/** 文件内是否存在 `typeof <ident>` 表达式 */
+export function hasTypeofIdentifier(rel, ident) {
+  const sf = astOf(rel);
+  let hit = false;
+  (function walk(n) {
+    if (hit) return;
+    if (ts.isTypeOfExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === ident) { hit = true; return; }
+    ts.forEachChild(n, walk);
+  })(sf);
+  return hit;
+}
+
+/** 函数是否有名为 paramName 的可选参数（如 showToast(..., diag?: string)） */
+export function functionHasOptionalParam(rel, fnName, paramName) {
+  const fn = findFn(rel, fnName);
+  return !!(fn.parameters || []).some((p) => ts.isIdentifier(p.name) && p.name.text === paramName && !!p.questionToken);
+}
+
+/** 文件内按被调「末段名」计数（如 trapFocus / release），返回 {name: count} */
+export function callBasenameCounts(rel) {
+  const sf = astOf(rel);
+  const counts = {};
+  (function walk(n) {
+    if (ts.isCallExpression(n)) {
+      const p = calleePath(n.expression);
+      if (p) {
+        const base = p.split('.').pop();
+        counts[base] = (counts[base] || 0) + 1;
+      }
+    }
+    ts.forEachChild(n, walk);
+  })(sf);
+  return counts;
+}
+
+/** 是否存在调用 `callee(...)` 且实参恰为给定字符串字面量序列（如 el.setAttribute('role','status')） */
+export function callHasStringArgs(rel, callee, argValues) {
+  const sf = astOf(rel);
+  let hit = false;
+  (function walk(n) {
+    if (hit) return;
+    if (ts.isCallExpression(n)) {
+      const p = calleePath(n.expression);
+      if (p && (p === callee || p.endsWith('.' + callee)) && n.arguments.length === argValues.length
+        && n.arguments.every((a, i) => ts.isStringLiteral(a) && a.text === argValues[i])) { hit = true; return; }
+    }
+    ts.forEachChild(n, walk);
+  })(sf);
+  return hit;
+}
+
+function initFacts(init) {
+  const optionalCallees = [];
+  let hasNullish = false;
+  let optionalCallNullish = false;
+  (function walk(n) {
+    if (ts.isCallExpression(n) && n.questionDotToken) {
+      const p = calleePath(n.expression);
+      if (p) optionalCallees.push(p);
+    }
+    ts.forEachChild(n, walk);
+  })(init);
+  (function walk(n) {
+    if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) {
+      hasNullish = true;
+      let hasOptCall = false;
+      (function sub(m) {
+        if (ts.isCallExpression(m) && m.questionDotToken) hasOptCall = true;
+        ts.forEachChild(m, sub);
+      })(n);
+      if (hasOptCall) optionalCallNullish = true;
+    }
+    ts.forEachChild(n, walk);
+  })(init);
+  return {
+    found: true,
+    callees: calleesIn(init),
+    calleesOrdered: calleesOrderedIn(init),
+    identifiers: identifiersIn(init),
+    members: memberAccessesIn(init),
+    hasNullish,
+    optionalCallees,
+    optionalCallNullish
+  };
+}
+
+/** 变量初始值结构信息（callees/identifiers/members/可选调用/?? 回退） */
+export function varInitInfo(rel, varName) {
+  const sf = astOf(rel);
+  let init = null;
+  (function walk(n) {
+    if (init) return;
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === varName && n.initializer) { init = n.initializer; return; }
+    ts.forEachChild(n, walk);
+  })(sf);
+  if (!init) return { found: false, callees: [], calleesOrdered: [], identifiers: [], members: [], hasNullish: false, optionalCallees: [], optionalCallNullish: false };
+  return initFacts(init);
+}
+
+/** 对象字面量属性初始值结构信息（SourceFile 级，供真实文件与虚拟负样本共用） */
+function objectPropInfoInSf(sf, varName, propName) {
+  let obj = null;
+  (function walk(n) {
+    if (obj) return;
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === varName && n.initializer && ts.isObjectLiteralExpression(n.initializer)) { obj = n.initializer; return; }
+    ts.forEachChild(n, walk);
+  })(sf);
+  if (!obj) return { found: false, callees: [], calleesOrdered: [], identifiers: [], members: [], hasNullish: false, optionalCallees: [], optionalCallNullish: false };
+  let propInit = null;
+  for (const p of obj.properties) {
+    if (!ts.isPropertyAssignment(p)) continue;
+    const nm = ts.isIdentifier(p.name) ? p.name.text : ts.isStringLiteral(p.name) ? p.name.text : null;
+    if (nm === propName) { propInit = p.initializer; break; }
+  }
+  if (!propInit) return { found: false, callees: [], calleesOrdered: [], identifiers: [], members: [], hasNullish: false, optionalCallees: [], optionalCallNullish: false };
+  return initFacts(propInit);
+}
+
+/** 变量对象字面量某属性的初始值结构信息 */
+export function varObjectPropInfo(rel, varName, propName) {
+  return objectPropInfoInSf(astOf(rel), varName, propName);
+}
+
+/** 虚拟源码（负样本用）对象属性初始值结构信息 */
+export function virtualObjectPropInfo(text, varName, propName) {
+  return objectPropInfoInSf(parseVirtual(text), varName, propName);
+}
+
+/** 文件内所有以 `?.` 形式发起的调用路径（如 activeBehavior().input.fromWorld） */
+export function optionalCalleesOfFile(rel) {
+  const sf = astOf(rel);
+  const out = [];
+  (function walk(n) {
+    if (ts.isCallExpression(n) && n.questionDotToken) {
+      const p = calleePath(n.expression);
+      if (p) out.push(p);
+    }
+    ts.forEachChild(n, walk);
+  })(sf);
+  return out;
+}
+/** 节点结构事实快照（调用/新建/赋值/成员/字符串，供分支/块级结构断言复用） */
+function collectFacts(node) {
+  const calls = [], newCalls = [], ordered = [], assigned = [], members = [], strings = [], identifiers = [];
+  const numbers = [], templates = [], events = [];
+  (function walk(n) {
+    if (ts.isCallExpression(n)) {
+      const p = calleePath(n.expression);
+      if (p) {
+        calls.push(p);
+        ordered.push(p);
+        events.push('call:' + p);
+      }
+    } else if (ts.isNewExpression(n)) {
+      const p = calleePath(n.expression);
+      if (p) {
+        newCalls.push(p);
+        ordered.push('new ' + p);
+        events.push('new:' + p);
+      }
+    } else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      const target = calleePath(n.left);
+      if (target) {
+        const lit = ts.isStringLiteral(n.right) ? n.right.text
+          : n.right.kind === ts.SyntaxKind.TrueKeyword ? true
+          : n.right.kind === ts.SyntaxKind.FalseKeyword ? false
+          : n.right.kind === ts.SyntaxKind.NullKeyword ? null : undefined;
+        assigned.push({ target, valuePath: calleePath(n.right), literal: lit, pos: n.getStart() });
+        events.push('assign:' + target);
+      }
+    }
+    if (ts.isPropertyAccessExpression(n)) {
+      const p = calleePath(n);
+      if (p) members.push(p);
+    }
+    if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) {
+      strings.push(n.text);
+      events.push('str:' + n.text);
+    }
+    if (ts.isTemplateHead(n) || ts.isTemplateMiddle(n) || ts.isTemplateTail(n)) {
+      templates.push(n.text);
+    }
+    if (ts.isNumericLiteral(n)) {
+      const v = Number(n.text);
+      numbers.push(v);
+      events.push('num:' + n.text);
+    }
+    if (ts.isIdentifier(n)) identifiers.push(n.text);
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) events.push('decl:' + n.name.text);
+    ts.forEachChild(n, walk);
+  })(node);
+  return { calls, newCalls, ordered, assigned, members, strings, identifiers, numbers, templates, events };
+}
+
+/** 整个文件的结构事实 */
+export function fileFacts(rel) {
+  return collectFacts(astOf(rel));
+}
+
+/** 函数体结构事实 */
+export function fnFacts(rel, fnName) {
+  return collectFacts(fnBody(rel, fnName));
+}
+
+/** 函数体内某 if 分支（test 形如 <member> === '<literal>'）的分支事实 {then, else} */
+export function ifBranchFacts(rel, fnName, memberPath, literal) {
+  const body = fnBody(rel, fnName);
+  let found = null;
+  (function walk(n) {
+    if (found) return;
+    if (ts.isIfStatement(n) && n.expression && ts.isBinaryExpression(n.expression)) {
+      const b = n.expression;
+      if ((b.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken
+        || b.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken)) {
+        const left = calleePath(b.left);
+        const rightLit = ts.isStringLiteral(b.right) ? b.right.text : null;
+        const leftLit = ts.isStringLiteral(b.left) ? b.left.text : null;
+        const right = calleePath(b.right);
+        if ((left === memberPath && rightLit === literal) || (leftLit === literal && right === memberPath)) {
+          found = n;
+        }
+      }
+    }
+    ts.forEachChild(n, walk);
+  })(body);
+  if (!found) return { found: false, then: collectFacts(body), else: collectFacts(body) };
+  return {
+    found: true,
+    then: collectFacts(found.thenStatement),
+    else: found.elseStatement ? collectFacts(found.elseStatement) : { calls: [], newCalls: [], assigned: [], members: [], strings: [], identifiers: [] }
+  };
+}
+
+/** 函数体内第一个 catch 块的事实 */
+export function catchFactsOf(rel, fnName) {
+  const body = fnBody(rel, fnName);
+  let clause = null;
+  (function walk(n) {
+    if (clause) return;
+    if (ts.isCatchClause(n)) { clause = n; return; }
+    ts.forEachChild(n, walk);
+  })(body);
+  if (!clause) return { found: false, ...collectFacts(body) };
+  return { found: true, ...collectFacts(clause.block) };
+}
+
+/** 函数体内赋值事实列表（member/ident 赋值 + 字面量/路径 + 位置） */
+export function assignmentsOf(rel, fnName) {
+  return collectFacts(fnBody(rel, fnName)).assigned;
+}
+
+/** 文件内赋值事实列表 */
+export function assignmentsOfFile(rel) {
+  return collectFacts(astOf(rel)).assigned;
+}
+
+/** 类/接口成员名（字段/方法/getter），含可选方法 */
+export function classMemberNames(rel, className) {
+  const sf = astOf(rel);
+  const out = [];
+  (function walk(n) {
+    if ((ts.isClassDeclaration(n) || ts.isInterfaceDeclaration(n)) && n.name && ts.isIdentifier(n.name) && n.name.text === className) {
+      for (const m of n.members || []) {
+        if (m.name && (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name))) out.push(m.name.text);
+      }
+      return;
+    }
+    ts.forEachChild(n, walk);
+  })(sf);
+  return out;
+}
+
+/** 接口是否声明可选成员（method/property 带 ?） */
+export function interfaceHasOptionalMember(rel, ifaceName, memberName) {
+  const sf = astOf(rel);
+  let hit = false;
+  (function walk(n) {
+    if (hit) return;
+    if (ts.isInterfaceDeclaration(n) && n.name && n.name.text === ifaceName) {
+      for (const m of n.members || []) {
+        if (m.name && ts.isIdentifier(m.name) && m.name.text === memberName && m.questionToken) hit = true;
+      }
+      return;
+    }
+    ts.forEachChild(n, walk);
+  })(sf);
+  return hit;
+}
+
+/** 首次出现某调用（按末段名匹配）/ 某成员赋值目标的源码位置（找不到返回 -1） */
+export function firstCallPos(rel, calleeName) {
+  const sf = astOf(rel);
+  let pos = -1;
+  (function walk(n) {
+    if (pos >= 0) return;
+    if (ts.isCallExpression(n)) {
+      const p = calleePath(n.expression);
+      if (p && (p === calleeName || p.endsWith('.' + calleeName))) { pos = n.getStart(sf); return; }
+    }
+    ts.forEachChild(n, walk);
+  })(sf);
+  return pos;
+}
+
+export function firstAssignPos(rel, targetPath) {
+  const sf = astOf(rel);
+  let pos = -1;
+  (function walk(n) {
+    if (pos >= 0) return;
+    if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && calleePath(n.left) === targetPath) {
+      pos = n.getStart(sf); return;
+    }
+    ts.forEachChild(n, walk);
+  })(sf);
+  return pos;
+}
+
+/** 调用实参子树里是否出现某成员访问路径（如 resetBoardForMatch(ms.sideToMove(), ms)） */
+export function callArgsMemberContain(rel, callee, memberPath) {
+  const sf = astOf(rel);
+  let hit = false;
+  (function walk(n) {
+    if (hit) return;
+    if ((ts.isCallExpression(n) || ts.isNewExpression(n))) {
+      const p = calleePath(n.expression);
+      if (p && (p === callee || p.endsWith('.' + callee))) {
+        for (const a of n.arguments || []) {
+          if (memberAccessesIn(a).includes(memberPath)) { hit = true; return; }
+        }
+      }
+    }
+    ts.forEachChild(n, walk);
+  })(sf);
+  return hit;
+}
+
+/** 是否存在成员赋值 target = '<literal>'（字符串/布尔/null） */
+export function hasAssignedLiteral(rel, targetPath, literal) {
+  return assignmentsOfFile(rel).some((a) => a.target === targetPath && a.literal === literal);
+}
+
+/** 调用 callee 是否出现（支持 new 表达式） */
+export function hasCallOrNew(rel, callee) {
+  const sf = astOf(rel);
+  let hit = false;
+  (function walk(n) {
+    if (hit) return;
+    if (ts.isCallExpression(n) || ts.isNewExpression(n)) {
+      const p = calleePath(n.expression);
+      if (p && (p === callee || p.endsWith('.' + callee))) hit = true;
+    }
+    ts.forEachChild(n, walk);
+  })(sf);
+  return hit;
+}
+/** 有序收集某调用（按 calleePath 精确匹配）的首个字符串字面量实参（如 markOrder('tickIdle', i) 序列） */
+export function callArgLiteralsOrdered(rel, fnName, callee) {
+  const out = [];
+  (function walk(n) {
+    if (ts.isCallExpression(n) && calleePath(n.expression) === callee) {
+      const a = n.arguments && n.arguments[0];
+      if (a && ts.isStringLiteral(a)) out.push(a.text);
+    }
+    ts.forEachChild(n, walk);
+  })(fnBody(rel, fnName));
+  return out;
+}
+
+/** 函数体内模板字符串全部片段文本（head/middle/tail，供“文案不得内联”结构性判断） */
+export function templateAllTextsIn(node) {
+  const out = [];
+  (function walk(n) {
+    if (ts.isTemplateHead(n) || ts.isTemplateMiddle(n) || ts.isTemplateTail(n)) out.push(n.text);
+    ts.forEachChild(n, walk);
+  })(node);
+  return out;
+}
+/** 函数体内 new Ctor(...) 的实参子树是否包含某标识符（如 new FlipRuntime(hooks, deps, pieceFrameDeps)） */
+export function newArgsContainIdent(rel, fnName, ctor, ident) {
+  let hit = false;
+  (function walk(n) {
+    if (hit) return;
+    if (ts.isNewExpression(n) && calleePath(n.expression) === ctor) {
+      for (const a of n.arguments || []) {
+        let found = false;
+        (function sub(m) {
+          if (found) return;
+          if (ts.isIdentifier(m) && m.text === ident) { found = true; return; }
+          ts.forEachChild(m, sub);
+        })(a);
+        if (found) { hit = true; return; }
+      }
+    }
+    ts.forEachChild(n, walk);
+  })(fnBody(rel, fnName));
+  return hit;
+}

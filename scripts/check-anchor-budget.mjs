@@ -34,6 +34,10 @@ export function compareBudget(actual, budget, existingGateFiles = null) {
   const stale = [];
   for (const g of actual) {
     actualTotal += g.anchors;
+    // A9 收口：TS 源码（code）文本锚点必须为 0；剩余 markup 属模板/CSS 静态结构契约
+    if ((g.codeAnchors || 0) > 0) {
+      errors.push(`${g.gate} 含 ${g.codeAnchors} 处 TS 源码文本锚点（A9 后代码锚点必须为 0，请改 AST/行为断言）`);
+    }
     const expected = budget.gates[g.gate];
     if (expected === undefined) {
       if (g.anchors > 0) errors.push(`${g.gate} 有 ${g.anchors} 处源码锚点但未登记账本`);
@@ -61,9 +65,11 @@ function writeLedger(actual) {
   const gates = {};
   for (const g of [...actual].sort((a, b) => a.gate.localeCompare(b.gate))) gates[g.gate] = g.anchors;
   const ledger = {
-    note: 'A9/G3 文本锚点账本（只降不升）。度量=scripts/anchor-audit.mjs：读 src/** 文本后传播到 assert/if-throw 的触达点。新增锚点必须改行为断言；还债后 --update 下调。',
+    note: 'A9/G3 文本锚点账本（只降不升）。度量=scripts/anchor-audit.mjs：读 src/** 文本后传播到 assert/if-throw 的触达点。code（TS 源码）锚点必须为 0（门禁强制）；markup 为 src/index.template.html/CSS 静态结构契约。',
     metric: 'scripts/anchor-audit.mjs (TS AST taint from src/** reads -> assert/if-throw sinks)',
     total: actual.reduce((a, g) => a + g.anchors, 0),
+    codeTotal: actual.reduce((a, g) => a + (g.codeAnchors || 0), 0),
+    markupTotal: actual.reduce((a, g) => a + (g.markupAnchors || 0), 0),
     gates
   };
   fs.writeFileSync(LEDGER_PATH, JSON.stringify(ledger, null, 2) + '\n', 'utf8');
@@ -123,6 +129,10 @@ if (isMain) {
   okNeg('neg: 账本缺 gates 字段必须被拒', () => {
     const r = compareBudget(fakeActual, { total: 3 });
     if (r.ok) throw new Error('未拒绝坏账本');
+  });
+  okNeg('neg: TS 源码文本锚点未清零（codeAnchors>0）必须被拒', () => {
+    const r = compareBudget([{ gate: 'check-x.mjs', anchors: 0, codeAnchors: 1, markupAnchors: 0 }], { total: 0, gates: { 'check-x.mjs': 0 } });
+    if (r.ok) throw new Error('未拒绝 code 锚点');
   });
   if (!res.ok) {
     console.error('[anchor-budget] ❌ 预算校验失败：');
