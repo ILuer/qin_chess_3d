@@ -242,6 +242,66 @@ export const SHOTS = [
     name: '03-flip-mode',
     pump: 720,
     setup: `(() => { window.__game.switchMode('flip'); return 'switched'; })()`
+  },
+  {
+    // 04 承接 03（陷棋初始态）：本地翻一枚暗棋（井盖分开 + 棋子升起 + 亮相），验证翻牌演出与暗棋/明棋混合盘面
+    name: '04-flip-first-flip',
+    pump: 600,
+    setup: `(() => {
+      const g = window.__game;
+      const ok = !!(g.flipRuntime && g.flipRuntime.requestFlip({ file: 0, rank: 0 }));
+      return JSON.stringify({ ok, flipNo: g.flipRuntime && g.flipRuntime.state ? g.flipRuntime.state.flipNo : null });
+    })()`
+  },
+  {
+    // 05 切回象棋（等转场补间落定）→ 打开设置面板（等 CSS 过渡走完墙钟 → 画面稳定）
+    name: '05-xiangqi-settings',
+    pump: 60,
+    setup: `(async () => {
+      const g = window.__game;
+      g.switchMode('xiangqi');
+      for (let i = 0; i < 40; i++) {
+        await window.__vg.pump(20, 1000 / 60);
+        const flipActive = !!(g.flipRuntime && g.flipRuntime.active);
+        if (g.gameMode === 'xiangqi' && !flipActive && !(g.animator && g.animator.isBusy)) break;
+      }
+      g.controls.toggleSettings();
+      await new Promise((r) => setTimeout(r, 600));
+      return JSON.stringify({ mode: g.gameMode, settingsOpen: g.controls.isSettingsOpen ? g.controls.isSettingsOpen() : null });
+    })()`
+  },
+  {
+    // 06 关闭设置 → 象棋单机认输 → 等溃散终局演出落定（rout 结束且动画器不忙）
+    name: '06-xiangqi-resign',
+    pump: 60,
+    setup: `(async () => {
+      const g = window.__game;
+      try { g.controls.toggleSettings(false); } catch (e) {}
+      await new Promise((r) => setTimeout(r, 500));
+      g.doResign();
+      for (let i = 0; i < 80; i++) {
+        await window.__vg.pump(20, 1000 / 60);
+        const routActive = !!(g.routSequence && g.routSequence.active);
+        if (!routActive && !(g.animator && g.animator.isBusy)) break;
+      }
+      return JSON.stringify({ busy: !!(g.animator && g.animator.isBusy), routActive: !!(g.routSequence && g.routSequence.active) });
+    })()`
+  },
+  {
+    // 07 复位到新对局（关掉终局面板）→ 打开联机面板（邀请/二维码静态 UI，无真实连接）：等 CSS 过渡走完
+    name: '07-net-panel',
+    pump: 60,
+    setup: `(async () => {
+      const g = window.__game;
+      g.doReset();
+      for (let i = 0; i < 30; i++) {
+        await window.__vg.pump(20, 1000 / 60);
+        if (!(g.animator && g.animator.isBusy)) break;
+      }
+      g.toggleNetPanel();
+      await new Promise((r) => setTimeout(r, 700));
+      return JSON.stringify({ open: g.hud.isNetPanelOpen ? g.hud.isNetPanelOpen() : null });
+    })()`
   }
 ];
 
@@ -293,6 +353,8 @@ const teardown = () => {
 process.on('exit', teardown);
 
 /** 预置：固定种子 PRNG（mulberry32）替代 Math.random（棋盘木纹等程序化贴图用随机生成）；
+ *  crypto.getRandomValues 也换成定种 xorshift32（陷棋单机翻牌抽子走 CSPRNG，见 core/flip/draw.ts：
+ *  不钉死则「翻出哪枚」逐次不同 → 04 镜头不可比）；
  *  并关掉 AI（默认人机 AI 会异步回子 → 画面不确定）。 */
 const PRESEED_JS = `(() => {
   let seed = 0x9E3779B9 >>> 0;
@@ -303,6 +365,17 @@ const PRESEED_JS = `(() => {
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+  try {
+    let cs = 0x12345678 >>> 0;
+    crypto.getRandomValues = function (arr) {
+      const u = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
+      for (let i = 0; i < u.length; i++) {
+        cs ^= cs << 13; cs >>>= 0; cs ^= cs >>> 17; cs ^= cs << 5; cs >>>= 0;
+        u[i] = cs & 255;
+      }
+      return arr;
+    };
+  } catch (e) {}
 })();
 (() => { try {
   localStorage.setItem('qin-chess-settings-v1', JSON.stringify({
