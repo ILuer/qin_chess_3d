@@ -237,6 +237,7 @@ export function createFlipSiloBatch(): FlipSiloBatch {
   function dispose(): void {
     for (const k of ALL_KEYS) {
       const im = meshes[k];
+      if (!im) continue;
       if (im.parent) im.parent.remove(im);
       im.dispose();
     }
