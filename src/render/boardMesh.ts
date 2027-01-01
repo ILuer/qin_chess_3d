@@ -40,9 +40,9 @@ const wz = (rank: number) => (rank - 4.5) * GRID;
 /* ---------------- 合并收集器 ---------------- */
 
 class Bin {
-  geoms: any[];
+  geoms: THREE.BufferGeometry[];
   constructor() { this.geoms = []; }
-  push(g: any): this { this.geoms.push(g); return this; }
+  push(g: THREE.BufferGeometry): this { this.geoms.push(g); return this; }
   /** 轴对齐线段盒 */
   seg(x1: number, z1: number, x2: number, z2: number, w: number): this {
     const dx = x2 - x1, dz = z2 - z1;
@@ -58,12 +58,12 @@ class Bin {
     this.geoms.push(g);
     return this;
   }
-  merge(): any {
+  merge(): THREE.BufferGeometry | null {
     if (this.geoms.length === 0) return null;
-    if (this.geoms.length === 1) return this.geoms[0];
+    if (this.geoms.length === 1) return this.geoms[0]!;
     const m = mergeGeometries(this.geoms, false);
     if (m) { for (const g of this.geoms) g.dispose(); return m; }
-    return this.geoms[0];
+    return this.geoms[0]!;
   }
 }
 
@@ -162,7 +162,7 @@ export function createBoard(): any {
     }
   }
 
-  const lineGeo = bin.merge();
+  const lineGeo = bin.merge()!;
   const lines = new THREE.Mesh(lineGeo, B.line);
   lines.name = 'boardLines';
   lines.receiveShadow = true;
@@ -198,7 +198,7 @@ export function createBoard(): any {
   frameBin.push(new THREE.BoxGeometry(TOP_W, fh, fw).translate(0, fh / 2, -(innerZ + fw / 2)));
   frameBin.push(new THREE.BoxGeometry(fw, fh, innerZ * 2).translate(innerX + fw / 2, fh / 2, 0));
   frameBin.push(new THREE.BoxGeometry(fw, fh, innerZ * 2).translate(-(innerX + fw / 2), fh / 2, 0));
-  const frame = new THREE.Mesh(frameBin.merge(), B.frame);
+  const frame = new THREE.Mesh(frameBin.merge()!, B.frame);
   frame.name = 'boardFrame';
   frame.receiveShadow = true;
   frame.castShadow = false;
@@ -212,7 +212,7 @@ export function createBoard(): any {
       ));
     }
   }
-  const corners = new THREE.Mesh(cornerBin.merge(), B.frameGold);
+  const corners = new THREE.Mesh(cornerBin.merge()!, B.frameGold);
   corners.name = 'boardCorners';
   corners.receiveShadow = true;
   corners.castShadow = false;
@@ -372,7 +372,7 @@ export function createEnvironment(): any {
   edgeBin.push(new THREE.BoxGeometry(ex * 2, 0.035, 0.05).translate(0, -TOP_TH - 0.02, -ez));
   edgeBin.push(new THREE.BoxGeometry(0.05, 0.035, ez * 2).translate(ex, -TOP_TH - 0.02, 0));
   edgeBin.push(new THREE.BoxGeometry(0.05, 0.035, ez * 2).translate(-ex, -TOP_TH - 0.02, 0));
-  const edging = new THREE.Mesh(edgeBin.merge(), B.frameGold);
+  const edging = new THREE.Mesh(edgeBin.merge()!, B.frameGold);
   edging.name = 'platformEdge';
   group.add(edging);
 
@@ -384,7 +384,7 @@ export function createEnvironment(): any {
   buildBrazier(mats, brazierBin, flames, -BX, BZ);
   buildBrazier(mats, brazierBin, flames, BX, -BZ);
   buildBrazier(mats, brazierBin, flames, -BX, -BZ);
-  const braziers = new THREE.Mesh(brazierBin.merge(), mats.common.bronzeDark);
+  const braziers = new THREE.Mesh(brazierBin.merge()!, mats.common.bronzeDark);
   braziers.name = 'braziers';
   braziers.castShadow = false;
   braziers.receiveShadow = true;

@@ -75,15 +75,15 @@ class ParticleBurst {
   t: number;
   gravity: number;
   vel: Float32Array;
-  geometry: any;
-  material: any;
-  points: any;
+  geometry: THREE.BufferGeometry;
+  material: THREE.PointsMaterial;
+  points: THREE.Points;
   /**
    * @param {THREE.Vector3} origin
    * @param {number} color
    * @param {Object} opts
    */
-  constructor(origin: any, color: number, opts: Record<string, any> = {}) {
+  constructor(origin: THREE.Vector3, color: number, opts: Record<string, any> = {}) {
     const count = opts.count || 44;
     this.count = count;
     this.life = opts.life || 1.0;
@@ -146,9 +146,9 @@ class ParticleBurst {
     for (let i = 0; i < this.count; i++) {
       const i3 = i * 3;
       this.vel[i3 + 1]! += this.gravity * dt;
-      pos[i3] += this.vel[i3]! * dt;
-      pos[i3 + 1] += this.vel[i3 + 1]! * dt;
-      pos[i3 + 2] += this.vel[i3 + 2]! * dt;
+      pos[i3]! += this.vel[i3]! * dt;
+      pos[i3 + 1]! += this.vel[i3 + 1]! * dt;
+      pos[i3 + 2]! += this.vel[i3 + 2]! * dt;
       if (pos[i3 + 1]! < 0.02) {           // 触地反弹一点点
         pos[i3 + 1] = 0.02;
         this.vel[i3 + 1]! *= -0.28;
@@ -179,12 +179,12 @@ class DustBurst {
   gravity: number;
   wind: { x: number, z: number };
   vel: Float32Array;
-  geometry: any;
-  material: any;
-  points: any;
+  geometry: THREE.BufferGeometry;
+  material: THREE.PointsMaterial;
+  points: THREE.Points;
   baseSize: number;
 
-  constructor(origin: any, opts: Record<string, any> = {}) {
+  constructor(origin: THREE.Vector3, opts: Record<string, any> = {}) {
     // 🔴 2026-12-02 治本（雾墙真因=M4落地这蓬大颗粒）：默认全面收口到软档，
     //    防止任何调用点漏传参数时又炸出一蓬 0.9s 大尘。调用点仍需显式传 count≤4/life≤0.25（守卫 G-DF-10）。
     const count = Math.min(4, opts.count || 4);
@@ -251,9 +251,9 @@ class DustBurst {
       this.vel[i3 + 1]! += this.gravity * dt;
       this.vel[i3]! += this.wind.x * dt;
       this.vel[i3 + 2]! += this.wind.z * dt;
-      pos[i3] += this.vel[i3]! * dt;
-      pos[i3 + 1] += this.vel[i3 + 1]! * dt;
-      pos[i3 + 2] += this.vel[i3 + 2]! * dt;
+      pos[i3]! += this.vel[i3]! * dt;
+      pos[i3 + 1]! += this.vel[i3 + 1]! * dt;
+      pos[i3 + 2]! += this.vel[i3 + 2]! * dt;
       if (pos[i3 + 1]! < 0.02) {
         // 🔴 治本：去掉触地反弹（原 *=-0.2 会让尘粒沿地面滚成带）；落地即贴地、水平速度快速衰减
         pos[i3 + 1] = 0.02;
@@ -364,10 +364,10 @@ export class Effects {
   flashGroup: any;
   flashes: any[];
   bursts: ParticleBurst[];
-  ripples: Array<{ mesh: any, mat: any, t: number, life: number }>;
+  ripples: Array<{ mesh: THREE.Mesh, mat: THREE.MeshBasicMaterial, t: number, life: number }>;
   _time: number;
-  _selectedMesh: any;
-  _checkedMesh: any;
+  _selectedMesh: THREE.Object3D | null;
+  _checkedMesh: THREE.Object3D | null;
   _flashEl: any;
   _flashT: number;
   /** 格子→世界坐标映射（迷阵 4×8 覆写为 flipToWorld；默认 9×10 toWorld） */
@@ -377,46 +377,46 @@ export class Effects {
   _hintOrder = 3;
   _flashDur: number;
   _flashStrength: number;
-  _materials: any[];
-  matSelectRing: any;
-  matSelectDisc: any;
-  matHintEmpty: any;
-  matHintEmptyRing: any;
-  matHintCapture: any;
-  matBlocked: any;
-  matLastFrom: any;
-  matLastTo: any;
-  matCheck: any;
-  matRipple: any;
-  _selTorus: any;
-  _selTorus2: any;
-  _selDisc: any;
-  _selTicks: any;
-  _selectionNode: any;
-  _lastMarkerB: any;
-  _checkNode: any;
+  _materials: THREE.MaterialBase[];
+  matSelectRing!: THREE.MeshBasicMaterial;
+  matSelectDisc!: THREE.MeshBasicMaterial;
+  matHintEmpty!: THREE.MeshBasicMaterial;
+  matHintEmptyRing!: THREE.MeshBasicMaterial;
+  matHintCapture!: THREE.MeshBasicMaterial;
+  matBlocked!: THREE.MeshBasicMaterial;
+  matLastFrom!: THREE.MeshBasicMaterial;
+  matLastTo!: THREE.MeshBasicMaterial;
+  matCheck!: THREE.MeshBasicMaterial;
+  matRipple!: THREE.MeshBasicMaterial;
+  _selTorus!: THREE.Mesh | null;
+  _selTorus2!: THREE.Mesh | null;
+  _selDisc!: THREE.Mesh | null;
+  _selTicks!: THREE.Object3D[] | null;
+  _selectionNode!: THREE.Group | null;
+  _lastMarkerB!: THREE.Mesh | null;
+  _checkNode!: THREE.Group | null;
   _fxUpdateErrs: number = 0;
 
   // ── 召唤/陨石特效池状态（任务 #148，冻结接口；只读事件锚点，不写骨骼）──
   /** 懒创建专用 Group（冲击环/铜圈 telegraph）：不改构造函数签名，保护既有探针 */
-  _summonGroup: any = null;
+  _summonGroup: THREE.Group | null = null;
   /** 陨石尾焰三层池（93 §1.2）：各池上限 1、复用、逐帧改写。亮核/焰尾/烟尾。 */
   // 三层 size 见 spawnMeteorTrail 的 TAIL_SIZE（单一真相源；不在此重复数字以免漂移）
-  _meteorCore: any = null;   // 亮核 8 点 Additive 暖白→橙 renderOrder5
-  _meteorFlame: any = null;  // 焰尾 24 点 Additive 径向渐变 renderOrder4
-  _meteorSmoke: any = null;  // 烟尾 12 点 Normal 灰褐 renderOrder3
+  _meteorCore: THREE.Points | null = null;   // 亮核 8 点 Additive 暖白→橙 renderOrder5
+  _meteorFlame: THREE.Points | null = null;  // 焰尾 24 点 Additive 径向渐变 renderOrder4
+  _meteorSmoke: THREE.Points | null = null;  // 烟尾 12 点 Normal 灰褐 renderOrder3
   /** 焰尾径向渐变纹理（¥0 CanvasTexture，懒创建；无 document 的 Node 探针降级为纯色） */
-  _meteorFlameTex: any = null;
+  _meteorFlameTex: THREE.CanvasTexture | null = null;
   /** 侍卫破土/消散事件计数（供 L2 判错相与池上限）；池上限 2 */
   _guardEvents: Array<{ side: string; phase: number; t: number }> = [];
   /** 陨石 telegraph 铜圈（64tri 测算标记，非符文法阵）， dissipated 时移除 */
-  _meteorMarker: any = null;
+  _meteorMarker: THREE.Mesh | null = null;
 
   // ── 环境层（91 §4）：常驻光尘 / 低雾 / 帅旗微摆，走 envDt，不受死寂冻结 ──
-  _routBannerGroup: any = null;
-  _battleBanners: Map<string, any> = new Map();
-  _ambientGroup: any = null;
-  _ambientMotes: any = null;
+  _routBannerGroup: THREE.Group | null = null;
+  _battleBanners: Map<string, THREE.Group> = new Map();
+  _ambientGroup: THREE.Group | null = null;
+  _ambientMotes: THREE.Points | null = null;
   _ambientTime = 0;
 
   /**
@@ -927,7 +927,7 @@ export class Effects {
   showBattleBanner(side: string, position: any, opts: Record<string, any> = {}): any {
     this._buildEnvironmentFX();
     const old = this._battleBanners.get(side);
-    if (old) this._routBannerGroup.remove(old);
+    if (old) this._routBannerGroup!.remove(old);
     const g = new THREE.Group();
     g.name = `fx-banner-${side}`;
     g.position.set(position?.x || 0, 0, position?.z || 0);
@@ -964,7 +964,7 @@ export class Effects {
     cloth.frustumCulled = false;
     g.add(cloth);
     g.userData.cloth = cloth;
-    this._routBannerGroup.add(g);
+    this._routBannerGroup!.add(g);
     this._battleBanners.set(side, g);
     this.setBattleBannerAngle(side, 0);
     return g;
@@ -1003,7 +1003,7 @@ export class Effects {
       }
       pa.needsUpdate = true;
     }
-    for (const o of this._ambientGroup?.children || []) {
+    for (const o of (this._ambientGroup?.children || []) as THREE.Mesh[]) {
       if (o === this._ambientMotes || !o.userData || o.userData.phase == null) continue;
       o.material.opacity = 0.045 * (0.82 + 0.18 * Math.sin(this._ambientTime * 0.22 + o.userData.phase));
       o.rotation.z = Math.sin(this._ambientTime * 0.08 + o.userData.phase) * 0.03;
@@ -1048,7 +1048,7 @@ export class Effects {
       }
       if (this._selTicks) {
         for (let i = 0; i < this._selTicks.length; i++) {
-          const tick = this._selTicks[i];
+          const tick = this._selTicks[i]!;
           const a = (i / 4) * Math.PI * 2 + Math.PI / 4 + t * 0.6;
           const r = 0.56 + p * 0.05;
           tick.position.x = Math.cos(a) * r;
@@ -1800,7 +1800,7 @@ export class Effects {
       this._ambientMotes.material.dispose();
       this._ambientMotes = null;
     }
-    for (const o of this._ambientGroup?.children || []) {
+    for (const o of (this._ambientGroup?.children || []) as THREE.Mesh[]) {
       if (o.isPoints) continue;
       if (o.geometry) o.geometry.dispose();
       if (o.material) o.material.dispose();

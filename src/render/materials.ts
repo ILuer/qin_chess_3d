@@ -77,10 +77,10 @@ export const PALETTE = {
  * 1. Canvas 贴图工具
  * ============================================================ */
 
-const _textures = new Set<any>();
-const _extraMats = new Map<string, any>();
+const _textures = new Set<THREE.Texture>();
+const _extraMats = new Map<string, THREE.MeshStandardMaterial>();
 
-function track(tex: any): any { _textures.add(tex); return tex; }
+function track<T extends THREE.Texture>(tex: T): T { _textures.add(tex); return tex; }
 
 function mkCanvas(w: number, h: number): HTMLCanvasElement {
   const c = document.createElement('canvas');
@@ -89,7 +89,7 @@ function mkCanvas(w: number, h: number): HTMLCanvasElement {
   return c;
 }
 
-function toTexture(canvas: any, opts: Record<string, any> = {}): any {
+function toTexture(canvas: HTMLCanvasElement, opts: Record<string, any> = {}): THREE.CanvasTexture {
   const {
     repeat = [1, 1],
     srgb = true,
@@ -107,7 +107,7 @@ function toTexture(canvas: any, opts: Record<string, any> = {}): any {
 }
 
 /** 单个方形回旋（雷纹基元） */
-function drawSpiral(ctx: any, cx: number, cy: number, s: number, mirror: boolean): void {
+function drawSpiral(ctx: CanvasRenderingContext2D, cx: number, cy: number, s: number, mirror: boolean): void {
   ctx.save();
   ctx.translate(cx, cy);
   if (mirror) ctx.rotate(Math.PI);
@@ -132,7 +132,7 @@ function drawSpiral(ctx: any, cx: number, cy: number, s: number, mirror: boolean
 }
 
 /** 一条云雷纹饰带 */
-function drawLeiWenBand(ctx: any, x: number, y: number, w: number, h: number, color: string, lw: number, unit: number): void {
+function drawLeiWenBand(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, color: string, lw: number, unit: number): void {
   ctx.save();
   ctx.strokeStyle = color;
   ctx.lineWidth = lw;
@@ -150,7 +150,7 @@ function drawLeiWenBand(ctx: any, x: number, y: number, w: number, h: number, co
 /**
  * 秦式云雷纹 / 夔龙纹饰带贴图（底座侧面、旗面边框通用）
  */
-export function createLeiWenTexture(opts: Record<string, any> = {}): any {
+export function createLeiWenTexture(opts: Record<string, any> = {}): THREE.CanvasTexture {
   const {
     w = 512,
     h = 128,
@@ -204,7 +204,7 @@ export function createLeiWenTexture(opts: Record<string, any> = {}): any {
 /**
  * 程序化木纹（棋盘台面、战车/抛石机木构）
  */
-export function createWoodTexture(opts: Record<string, any> = {}): any {
+export function createWoodTexture(opts: Record<string, any> = {}): THREE.CanvasTexture {
   const {
     w = 1024,
     h = 1024,
@@ -272,7 +272,7 @@ export function createWoodTexture(opts: Record<string, any> = {}): any {
 /**
  * 透明底的文字贴图（河界"秦扫/六合"、UI 牌匾等）
  */
-export function createTextTexture(text: string, opts: Record<string, any> = {}): any {
+export function createTextTexture(text: string, opts: Record<string, any> = {}): THREE.CanvasTexture {
   const {
     w = 512,
     h = 256,
@@ -334,7 +334,7 @@ export function createTextTexture(text: string, opts: Record<string, any> = {}):
 /**
  * 旗面贴图：云雷纹边框 + 中央大字
  */
-export function createBannerTexture(glyph: string, side: string, opts: Record<string, any> = {}): any {
+export function createBannerTexture(glyph: string, side: string, opts: Record<string, any> = {}): THREE.CanvasTexture {
   // D6（第二批已拍板）：192×256 → 256×384 中间档（原 384×512 的 50%），
   // 近距特写纹样/汉字锐度补偿；显存增量约 +1.5MB（6 面 × RGBA8 + mipmap），预算内。
   const w = opts.w || 256;
@@ -396,7 +396,7 @@ export function createBannerTexture(glyph: string, side: string, opts: Record<st
 
 let _lib: any = null;
 
-function std(color: any, roughness: number, metalness: number, extra?: Record<string, any>): any {
+function std(color: THREE.ColorRepresentation, roughness: number, metalness: number, extra?: Record<string, any>): THREE.MeshStandardMaterial {
   return new THREE.MeshStandardMaterial(
     Object.assign({ color: new THREE.Color(color), roughness, metalness }, extra || {})
   );
@@ -635,7 +635,7 @@ export function getMaterials(): any {
 /**
  * 旗面材质（双面 + 汉字），按 glyph+side 缓存
  */
-export function getBannerMaterial(glyph: string, side: string): any {
+export function getBannerMaterial(glyph: string, side: string): THREE.MeshStandardMaterial {
  try {
   const key = 'banner:' + glyph + ':' + side;
   let m = _extraMats.get(key);

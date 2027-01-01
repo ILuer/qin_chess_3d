@@ -24,11 +24,11 @@ import {
 /* ============================================================
  * 局部几何简写（变体专供；非 LOD 段数表，段数按 DC-5 预算手工收敛）
  * ============================================================ */
-const box = (w: number, h: number, d: number): any => new THREE.BoxGeometry(w, h, d);
-const cyl = (rt: number, rb: number, h: number, seg = 10): any => new THREE.CylinderGeometry(rt, rb, h, seg, 1);
-const sph = (r: number, w = 10, h = 8): any => new THREE.SphereGeometry(r, w, h);
-const dome = (r: number, w = 12, h = 6, frac = 0.55): any => new THREE.SphereGeometry(r, w, h, 0, Math.PI * 2, 0, Math.PI * frac);
-const tor = (R: number, t: number, rs = 5, ts = 14): any => new THREE.TorusGeometry(R, t, rs, ts);
+const box = (w: number, h: number, d: number): THREE.BufferGeometry => new THREE.BoxGeometry(w, h, d);
+const cyl = (rt: number, rb: number, h: number, seg = 10): THREE.BufferGeometry => new THREE.CylinderGeometry(rt, rb, h, seg, 1);
+const sph = (r: number, w = 10, h = 8): THREE.BufferGeometry => new THREE.SphereGeometry(r, w, h);
+const dome = (r: number, w = 12, h = 6, frac = 0.55): THREE.BufferGeometry => new THREE.SphereGeometry(r, w, h, 0, Math.PI * 2, 0, Math.PI * frac);
+const tor = (R: number, t: number, rs = 5, ts = 14): THREE.BufferGeometry => new THREE.TorusGeometry(R, t, rs, ts);
 
 /** 去基座统一下降量（与 pieceFactory.FOOT 同源） */
 const FOOT = 0.086;
@@ -39,7 +39,7 @@ const K_BODY_BOT = FOOT + 0.065 + 0.020;
  * 燕尾旌旗旗面：PlaneGeometry + 顶点位移（自由边开 V 形缺口）。
  * 复用既有 UV（PlaneGeometry 默认 UV 集），不新增贴图/UV —— DC-2 合规。
  */
-function forkedPennant(w: number, h: number, notch: number, segs = 8, rows = 3): any {
+function forkedPennant(w: number, h: number, notch: number, segs = 8, rows = 3): THREE.BufferGeometry {
   const g = new THREE.PlaneGeometry(w, h, segs, rows);
   const p = g.attributes.position;
   for (let i = 0; i < p.count; i++) {
