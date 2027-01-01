@@ -30,8 +30,10 @@ import * as THREE from 'three';
  * 改为动态 import 后：esbuild 切出**独立 chunk**，仅 `?glb=1` 时按需下载；
  * 默认路径 **零字节增量、零请求**。
  */
-let _GLTFLoader: any = null;
-let _skeletonClone: any = null;
+type GLTFLoaderCtor = new () => import('three/addons/loaders/GLTFLoader.js').GLTFLoader;
+type SkeletonCloneFn = (source: THREE.Object3D) => THREE.Object3D;
+let _GLTFLoader: GLTFLoaderCtor | null = null;
+let _skeletonClone: SkeletonCloneFn | null = null;
 
 async function loadLoaderModules(): Promise<boolean> {
   if (_GLTFLoader && _skeletonClone) return true;
@@ -77,7 +79,7 @@ const GLB_TYPES = new Set(['P']);
 
 interface GlbTemplate {
   /** 已装配好的模板场景（**只读**，每实例必须 clone） */
-  scene: any;
+  scene: THREE.Object3D;
   /** 源高度（world units），用于归一到 PIECE_TOP_Y */
   height: number;
   minY: number;
@@ -90,19 +92,19 @@ const _cache = new Map<string, GlbTemplate | null>();
 const _pending = new Map<string, Promise<GlbTemplate | null>>();
 let _loadAttempted = 0;
 let _loadOk = 0;
-let _loader: any = null;
+let _loader: import('three/addons/loaders/GLTFLoader.js').GLTFLoader | null = null;
 
 function cacheKey(type: string, side: string, lod: number): string {
   return type + ':' + side + ':' + (lod >= 1 ? 1 : 0);
 }
 
-function getLoader(): any {
-  if (!_loader) _loader = new _GLTFLoader();
+function getLoader(): import('three/addons/loaders/GLTFLoader.js').GLTFLoader {
+  if (!_loader) _loader = new _GLTFLoader!();   // loadLoaderModules 成功后才会调用
   return _loader;
 }
 
 /** 计算模板的包围盒元数据（用于缩放/居中）。 */
-function measureTemplate(scene: any): GlbTemplate {
+function measureTemplate(scene: THREE.Object3D): GlbTemplate {
   const box = new THREE.Box3().setFromObject(scene);
   const size = new THREE.Vector3();
   const center = new THREE.Vector3();
@@ -185,9 +187,9 @@ export function getGlbTemplate(type: string, side: string, lod: number = 0): Glb
   return _cache.get(cacheKey(type, side, lod)) || null;
 }
 
-function countSkinned(scene: any): number {
+function countSkinned(scene: THREE.Object3D): number {
   let n = 0;
-  scene.traverse((o: any) => { if (o.isSkinnedMesh) n++; });
+  scene.traverse((o: THREE.Object3D) => { if (o.isSkinnedMesh) n++; });
   return n;
 }
 

@@ -117,6 +117,30 @@ export function parseSourceUsage(text, rel = 'file.ts') {
   return out;
 }
 
+/** 纯解析：垫片中的宽松 any（G8 细化回归护栏：除 userData 载荷外不得出现 any） */
+export function findLooseAny(text) {
+  const sf = ts.createSourceFile('three.d.ts', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const out = [];
+  const anc = [];
+  (function walk(n) {
+    anc.push(n);
+    if (n.kind === ts.SyntaxKind.AnyKeyword) {
+      const inUserData = anc.some((a) =>
+        (ts.isPropertySignature(a) || ts.isPropertyDeclaration(a)) &&
+        a.name && ts.isIdentifier(a.name) && a.name.text === 'userData');
+      if (!inUserData) {
+        const { line } = sf.getLineAndCharacterOfPosition(n.getStart(sf));
+        const parent = anc[anc.length - 2];
+        const owner = parent && parent.getText ? parent.getText(sf).slice(0, 80).replace(/\s+/g, ' ') : 'any';
+        out.push(`L${line + 1}: ${owner}`);
+      }
+    }
+    ts.forEachChild(n, walk);
+    anc.pop();
+  })(sf);
+  return out;
+}
+
 /**
  * 纯判据：输入 { shim: parseShim 结果, vendorExports: Set, addonExports: {spec:Set},
  * sourceUsage: {rel: {spec:[names]}}, sourceErrors?: [] } → 违规列表
@@ -220,8 +244,21 @@ if (isMain) {
     if (!m.three || !m['three/webgpu']) throw new Error('缺少 three 或 three/webgpu 模块块');
     if (!m.three.values.length || !m['three/webgpu'].values.length) throw new Error('值导出为空');
   });
+  ok('G8 零 any 护栏：垫片除 userData 载荷外不得出现 any 或 [key: string]: any 透传索引', () => {
+    const loose = findLooseAny(read(SHIM_REL));
+    if (loose.length) throw new Error(`发现 ${loose.length} 处宽松 any：\n    ` + loose.slice(0, 10).join('\n    '));
+  });
 
   // ── 负样本：合成坏输入注入纯判据必须报警 ──
+  okNeg('neg: findLooseAny 对 userData: Record<string, any> 放行', () => {
+    const loose = findLooseAny("declare module 'three' { export interface X { userData: Record<string, any>; } }");
+    if (loose.length !== 0) throw new Error('userData 被误报：' + loose.join('; '));
+  });
+  okNeg('neg: findLooseAny 对约束外的 any 字段/返回/参数/索引签名报警', () => {
+    const loose = findLooseAny("declare module 'three' { export interface X { a: any; b(): any; c(x: any): void; [k: string]: any; } }");
+    if (loose.length !== 4) throw new Error('应报 4 处，实际：' + loose.join('; '));
+  });
+
   const baseShim = { modules: { three: { values: ['Scene'], types: [], duplicates: [] }, 'three/webgpu': { values: ['WebGPURenderer'], types: [], duplicates: [] } }, problems: [] };
   const baseVendor = new Set(['Scene', 'WebGPURenderer']);
   okNeg('neg: 源码使用 THREE.GhostRenderer 但垫片未声明必须被拒', () => {

@@ -19,7 +19,7 @@ export function boneTrackName(bone: string, axis: string): string {
 }
 
 /** 由 ClipDef 生成 three AnimationClip（只生成 NumberKeyframeTrack；event 不进 track） */
-export function toAnimationClip(def: ClipDef): any {
+export function toAnimationClip(def: ClipDef): THREE.AnimationClip {
   const timesFor = (keys: { t: number }[], duration: number) =>
     keys.map(k => k.t * duration);
   const tracks = def.tracks.map(tr => new THREE.NumberKeyframeTrack(
@@ -32,15 +32,15 @@ export function toAnimationClip(def: ClipDef): any {
 
 /** 每枚棋子的 mixer + 当前 action（跨 32 枚 mixer 独立、clip 共享） */
 export class PieceMixer {
-  readonly mixer: any;
-  private action: any | null = null;
+  readonly mixer: THREE.AnimationMixer;
+  private action: THREE.AnimationAction | null = null;
   private prevT = 0;
   private curT = 0;
 
-  constructor(mesh: any) { this.mixer = new THREE.AnimationMixer(mesh); }
+  constructor(mesh: THREE.Object3D) { this.mixer = new THREE.AnimationMixer(mesh); }
 
   /** 切换 clip：用 crossFadeTo 保留相位连续（不是瞬时替换） */
-  crossFadeTo(clip: any, duration = 0.25): void {
+  crossFadeTo(clip: THREE.AnimationClip, duration = 0.25): void {
     const next = this.mixer.clipAction(clip);
     if (this.action === next) return;
     next.reset().play();
@@ -70,7 +70,7 @@ export class PieceMixer {
 /** 32 枚 mixer 注册表 */
 export class PieceMixerRegistry {
   private mixers = new Map<string, PieceMixer>();
-  get(mesh: any, key: string): PieceMixer {
+  get(mesh: THREE.Object3D, key: string): PieceMixer {
     let m = this.mixers.get(key);
     if (!m) { m = new PieceMixer(mesh); this.mixers.set(key, m); }
     return m;

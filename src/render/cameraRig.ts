@@ -53,14 +53,30 @@ export type CameraPushState = {
   t: number;
   dur: number;
   strength: number;
-  startPos: any;
-  pushPos: any;
+  startPos: THREE.Vector3;
+  pushPos: THREE.Vector3;
 };
+
+/** OrbitControls 结构化最小面（零 addon 依赖，scene.ts 传入的真实 OrbitControls 结构兼容） */
+export interface OrbitControlsLike {
+  target: THREE.Vector3;
+  enabled: boolean;
+  enableDamping: boolean;
+  dampingFactor: number;
+  rotateSpeed: number;
+  zoomSpeed: number;
+  minDistance: number;
+  maxDistance: number;
+  minPolarAngle: number;
+  maxPolarAngle: number;
+  enablePan: boolean;
+  update(): unknown;
+}
 
 /** 注入宿主：只要求 three 相机与 OrbitControls 的最小面（零 DOM 直接依赖） */
 export interface CameraHost {
-  camera: any;
-  controls: any;
+  camera: THREE.PerspectiveCamera;
+  controls: OrbitControlsLike;
 }
 
 export interface ViewTweenHost extends CameraHost {
@@ -75,7 +91,7 @@ export interface ViewState {
 
 export interface ShakeHost {
   _shake: ShakeState;
-  _shakeOffset: any;
+  _shakeOffset: THREE.Vector3;
 }
 
 export interface CameraPushHost extends CameraHost {
@@ -83,7 +99,7 @@ export interface CameraPushHost extends CameraHost {
 }
 
 /** 按 ORBIT_CONFIG 配置 OrbitControls（构造期一次） */
-export function configureOrbitControls(controls: any): void {
+export function configureOrbitControls(controls: OrbitControlsLike): void {
   controls.enableDamping = ORBIT_CONFIG.enableDamping;
   controls.dampingFactor = ORBIT_CONFIG.dampingFactor;
   controls.rotateSpeed = ORBIT_CONFIG.rotateSpeed;
@@ -128,7 +144,7 @@ export function applyPreset(host: CameraHost, p: SphericalPreset): void {
  * 计算窄屏 fitted 半径（方向优先显式传入；缺省用当前相机→target 方向）。
  * 桌面宽屏（aspect ≥ 阈值）返回 baseRadius 本身 → 零回归。
  */
-export function fittedRadius(host: CameraHost, baseRadius: number, dir?: any): number {
+export function fittedRadius(host: CameraHost, baseRadius: number, dir?: THREE.Vector3): number {
   if (!dir) {
     dir = new THREE.Vector3().subVectors(host.camera.position, host.controls.target);
     if (dir.lengthSq() < 1e-9) dir.set(0, 1, 0);

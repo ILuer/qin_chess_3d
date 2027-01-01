@@ -45,21 +45,21 @@ export interface CombatLightState {
 
 /** 注入宿主：THREE 场景/相机/控制 + 灯光字段 + 显式脉冲状态 */
 export interface LightingHost {
-  scene: any;
-  camera: any;
-  controls: any;
+  scene: THREE.Scene;
+  camera: THREE.PerspectiveCamera;
+  controls: { target: THREE.Vector3 };
   isMobile: boolean;
   _initial: { pixelRatio: number; shadows: boolean; shadowSize: number };
-  keyLight?: any;
-  hemiLight?: any;
-  ambientLight?: any;
-  fillLight?: any;
-  headLight?: any;
-  rimLight?: any;
-  underLight?: any;
-  bottomLightR?: any;
-  bottomLightB?: any;
-  _headDir?: any;
+  keyLight?: THREE.DirectionalLight | null;
+  hemiLight?: THREE.HemisphereLight | null;
+  ambientLight?: THREE.AmbientLight | null;
+  fillLight?: THREE.DirectionalLight | null;
+  headLight?: THREE.DirectionalLight | null;
+  rimLight?: THREE.PointLight | null;
+  underLight?: THREE.PointLight | null;
+  bottomLightR?: THREE.PointLight | null;
+  bottomLightB?: THREE.PointLight | null;
+  _headDir?: THREE.Vector3 | null;
   _combatLight?: CombatLightState | null;
 }
 

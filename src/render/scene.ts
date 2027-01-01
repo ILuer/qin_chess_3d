@@ -15,6 +15,8 @@ import {
   resetView, flipView, toggleTopView, fitViewOnResize,
   screenShake, updateShake, cameraPush, updateCameraPush
 } from './cameraRig.ts';
+import type { CombatLightState } from './lightingRig.ts';
+import type { ViewTween, CameraPushState } from './cameraRig.ts';
 import {
   setupLights, updateHeadLight, pulseCombatLight as pulseCombatLightRig,
   updateCombatLight, clearCombatLight as clearCombatLightRig, setDecorativeLights
@@ -197,14 +199,14 @@ function webgpuAllowedByDevice(): boolean {
  *   - 否则                  → WebGPURenderer({ forceWebGL: true })（WebGL2 backend）
  * backend 字符串仍区分 'webgpu' / 'webgl'（阴影策略、统计口径按它分流）。
  */
-async function createRenderer(): Promise<{ renderer: any, backend: string }> {
+async function createRenderer(): Promise<{ renderer: THREE.WebGPURenderer, backend: string }> {
   const allowWebgpu = allowWebgpuForRenderer(webgpuAllowedByDevice(), probeWebGL().any);
   const tryWebgpu = allowWebgpu && await webgpuAvailable();
   const make = async (forceWebGL: boolean) => {
     const renderer = new THREE.WebGPURenderer({
       antialias: true, alpha: false, stencil: false, powerPreference: 'high-performance',
       forceWebGL
-    } as any);
+    });
     if (typeof renderer.init === 'function') await renderer.init();
     const isGl = renderer.backend?.isWebGLBackend === true;
     return { renderer, backend: isGl ? 'webgl' : 'webgpu' };
@@ -234,18 +236,18 @@ export class SceneSystem {
   qualityOverride: string | null;
   _initial: { pixelRatio: number, shadows: boolean, shadowSize: number };
   basePixelRatio: number;
-  renderer: any;
-  scene: any;
-  envGroup: any;
-  boardGroup: any;
-  piecesGroup: any;
-  effectsGroup: any;
-  camera: any;
-  controls: any;
+  renderer: THREE.WebGPURenderer;
+  scene: THREE.Scene;
+  envGroup: THREE.Group;
+  boardGroup: THREE.Group;
+  piecesGroup: THREE.Group;
+  effectsGroup: THREE.Group;
+  camera: THREE.PerspectiveCamera;
+  controls: OrbitControls;
   viewAutoFit: boolean;
-  _viewTween: any;
+  _viewTween: ViewTween | null;
   _shake: { t: number, dur: number, intensity: number };
-  _shakeOffset: any;
+  _shakeOffset: THREE.Vector3;
   _fpsWindow: number[];
   _qualityLevel: number;
   _lastQualityLevel: number;
@@ -273,18 +275,18 @@ export class SceneSystem {
   _shadowSceneBaseline: number;
   _lastDt: number;
   _onResize: () => void;
-  keyLight: any;
-  hemiLight: any;
-  ambientLight: any;
-  fillLight: any;
-  headLight: any;
-  rimLight: any;
-  underLight: any;
-  bottomLightR: any;
-  bottomLightB: any;
-  _headDir: any;
-  _cameraPush: any;
-  _combatLight: any;
+  keyLight!: THREE.DirectionalLight | null;
+  hemiLight!: THREE.HemisphereLight | null;
+  ambientLight!: THREE.AmbientLight | null;
+  fillLight!: THREE.DirectionalLight | null;
+  headLight!: THREE.DirectionalLight | null;
+  rimLight!: THREE.PointLight | null;
+  underLight!: THREE.PointLight | null;
+  bottomLightR!: THREE.PointLight | null;
+  bottomLightB!: THREE.PointLight | null;
+  _headDir!: THREE.Vector3 | null;
+  _cameraPush!: CameraPushState | null;
+  _combatLight!: CombatLightState | null;
 
   /**
    * @param {HTMLElement} container
@@ -418,10 +420,10 @@ export class SceneSystem {
   // -------------------------------------------------------------------------
 
   /** 当前真正 castShadow 的灯（WebGPU 的 per-light 控制面需要它）。 */
-  _shadowCastingLights(): any[] {
-    const out: any[] = [];
+  _shadowCastingLights(): Array<THREE.DirectionalLight | THREE.PointLight> {
+    const out: Array<THREE.DirectionalLight | THREE.PointLight> = [];
     for (const k of SHADOW_LIGHT_KEYS) {
-      const l = (this as any)[k];
+      const l = this[k];
       if (l && l.castShadow && l.shadow) out.push(l);
     }
     return out;
@@ -431,7 +433,7 @@ export class SceneSystem {
   _disableShadowProjection(): void {
     if (this.renderer && this.renderer.shadowMap) this.renderer.shadowMap.enabled = false;
     for (const k of SHADOW_LIGHT_KEYS) {
-      const l = (this as any)[k];
+      const l = this[k];
       if (l) {
         l.castShadow = false;
         if (l.shadow) { l.shadow.needsUpdate = false; l.shadow.autoUpdate = false; }
@@ -457,10 +459,9 @@ export class SceneSystem {
       } else if (action === 'freeze-webgl') {
         // P4 方案 A：统一 three/webgpu 后 'webgl' 也是 WebGPURenderer（WebGL2 backend），
         // renderer.shadowMap 只是配置对象（写 autoUpdate 无效）→ 与 WebGPU 同走 per-light 控制面。
-        const lights = this._shadowCastingLights();
-        for (let i = 0; i < lights.length; i++) {
-          lights[i].shadow.autoUpdate = false;
-          lights[i].shadow.needsUpdate = true;
+        for (const l of this._shadowCastingLights()) {
+          l.shadow.autoUpdate = false;
+          l.shadow.needsUpdate = true;
         }
       }
     } catch (e) {
@@ -521,10 +522,9 @@ export class SceneSystem {
   /** 把「需要更新」写进对应后端的控制面。后端分支委托 shadowScheduler.markShadowNeedsUpdatePolicy。 */
   _markShadowNeedsUpdate(): void {
     if (markShadowNeedsUpdatePolicy(this.backend) === 'per-light') {
-      const lights = this._shadowCastingLights();
-      for (let i = 0; i < lights.length; i++) {
-        lights[i].shadow.autoUpdate = false;
-        lights[i].shadow.needsUpdate = true;
+      for (const l of this._shadowCastingLights()) {
+        l.shadow.autoUpdate = false;
+        l.shadow.needsUpdate = true;
       }
     } else {
       this.renderer.shadowMap.autoUpdate = false;
@@ -611,7 +611,7 @@ export class SceneSystem {
   }
 
   /** 计算窄屏 fitted 半径（方向优先显式传入；缺省用当前相机→target 方向） */
-  _fittedRadius(baseRadius: number, dir?: any): number {
+  _fittedRadius(baseRadius: number, dir?: THREE.Vector3): number {
     return fittedRadius(this, baseRadius, dir);
   }
 
@@ -801,7 +801,7 @@ export class SceneSystem {
     const changed = this._shadowsAllowedState !== allow;
     this._shadowsAllowedState = allow;
     this.renderer.shadowMap.enabled = allow;
-    this.keyLight.castShadow = allow;
+    this.keyLight!.castShadow = allow;   // 构造函数 _setupLights 必建（保留原无空判语义）
     if (changed) {
       this.scene.traverse((o: any) => {
         if (o.isMesh && o.material && (o.castShadow || o.receiveShadow)) o.material.needsUpdate = true;

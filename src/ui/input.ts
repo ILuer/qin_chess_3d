@@ -42,16 +42,16 @@ const PICK_COARSE_RADIUS = 0.7;
 
 export class InputSystem {
   dom: HTMLElement;
-  camera: any;
-  piecesGroup: any;
+  camera: THREE.Camera;
+  piecesGroup: THREE.Object3D;
   game: any;
-  raycaster: any;
-  boardPlane: any;
-  _ndc: any;
-  _hoverNdc: any;
-  _hit: any;
-  _sphere: any;
-  _tmpVec: any;
+  raycaster: THREE.Raycaster;
+  boardPlane: THREE.Plane;
+  _ndc: THREE.Vector2;
+  _hoverNdc: THREE.Vector2;
+  _hit: THREE.Vector3;
+  _sphere: THREE.Sphere;
+  _tmpVec: THREE.Vector3;
   selected: any;
   enabled: boolean;
   _down: { x: number, y: number, id: number, time: number } | null;
@@ -162,9 +162,9 @@ export class InputSystem {
 
     // Phase 2：候选递归细测（通常 ≤2-3 枚）
     for (let i = 0; i < candidates.length; i++) {
-      const hits = this.raycaster.intersectObjects([candidates[i]], true);
+      const hits = this.raycaster.intersectObjects([candidates[i]!], true);
       for (let j = 0; j < hits.length; j++) {
-        let o = hits[j].object;
+        let o: THREE.Object3D | null = hits[j]!.object;
         while (o && o !== this.piecesGroup) {
           if (o.userData && o.userData.pieceType) {
             const cell = o.userData.cell
