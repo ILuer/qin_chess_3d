@@ -1104,7 +1104,8 @@ ok('T-37 注入式负样本 6 · 快照式坏 getImChatInput 被禁言/getter �
 console.log('── T-38 · danmakuView 弹幕视图行为门禁（正样本 / 注入式负样本） ──');
 
 const { createDanmakuView } = await import('../src/ui/chat/danmakuView.ts');
-const { planDanmakuPlacement, danmakuMaxOnScreen, danmakuClearanceMs, planDanmakuRectCollision } = await import('../src/ui/chat/danmakuPolicy.ts');
+const { planDanmakuPlacement, danmakuMaxOnScreen, danmakuClearanceMs, planDanmakuRectCollision, danmakuScreenTier, DANMAKU_MOBILE_MAX, DANMAKU_TABLET_MAX } = await import('../src/ui/chat/danmakuPolicy.ts');
+const { isMobileLayout } = await import('../src/ui/dom.ts');
 
 /** T-38 DOM 桩：复用 T36El 并补 createElementNS / classList.toggle / style / dataset / isConnected，零浏览器/零网络。 */
 function t38WithDom(fn, timers = []) {
@@ -1510,24 +1511,36 @@ ok('T-38 注入式负样本 7 · 忽略碰撞窗口直接硬塞同轨必须被�
   assert.throws(() => assert.ok(planDanmakuPlacement(input).delayMs === 0, '坏实现：忽略碰撞窗口'));
 });
 
-function assertBreakpointConsistency(policySrc = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/chat/danmakuPolicy.ts'), 'utf8')) {
-  const dom = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/dom.ts'), 'utf8');
-  const css = fs.readFileSync(path.resolve(process.cwd(), 'styles/main.css'), 'utf8');
-  const domMobile = Number(dom.match(/\(max-width:\s*(\d+)px\)/)?.[1]);
-  const policyMobile = Number(policySrc.match(/DANMAKU_MOBILE_MAX\s*=\s*(\d+)/)?.[1]);
-  const policyTablet = Number(policySrc.match(/DANMAKU_TABLET_MAX\s*=\s*(\d+)/)?.[1]);
-  assert.equal(policyMobile, domMobile, '弹幕移动端断点须与 dom.ts 移动端断点一致');
-  assert.ok(css.includes(`@media (max-width: ${policyMobile}px)`), '弹幕移动端断点须与 CSS 一致');
-  assert.ok(css.includes(`@media (max-width: ${policyTablet}px)`), '弹幕平板断点须与 CSS 一致');
+/** 行为断言（A9：不再读源码正则）：用假 matchMedia 在给定视口宽度下调用 dom.isMobileLayout() */
+function domIsMobileAt(width) {
+  const had = Object.prototype.hasOwnProperty.call(globalThis, 'matchMedia');
+  const prev = globalThis.matchMedia;
+  globalThis.matchMedia = (q) => {
+    const m = /^\(max-width:\s*(\d+)px\)$/.exec(String(q));
+    return { matches: m ? width <= Number(m[1]) : false };
+  };
+  try { return isMobileLayout(); } finally { if (had) globalThis.matchMedia = prev; else delete globalThis.matchMedia; }
 }
 
-ok('T-38 正样本 8 · 断点单一真源一致性：policy / dom.ts / CSS 三处不漂移（零运行耦合）', () => {
+/** policy（真实 import 的 danmakuScreenTier）/ dom.ts（真实 isMobileLayout + 假 matchMedia）/ CSS（样式文件结构）三处一致 */
+function assertBreakpointConsistency(domMobileAt = domIsMobileAt, tierAt = danmakuScreenTier,
+  css = fs.readFileSync(path.resolve(process.cwd(), 'styles/main.css'), 'utf8')) {
+  for (const w of [320, 767, 768, 769, 1199, 1200, 1280]) {
+    assert.equal(domMobileAt(w), tierAt(w) === 'mobile', `dom.ts 移动端断点须与弹幕策略一致（width=${w}）`);
+  }
+  assert.ok(css.includes(`@media (max-width: ${DANMAKU_MOBILE_MAX}px)`), '弹幕移动端断点须与 CSS 一致');
+  assert.ok(css.includes(`@media (max-width: ${DANMAKU_TABLET_MAX}px)`), '弹幕平板断点须与 CSS 一致');
+}
+
+ok('T-38 正样本 8 · 断点一致（行为）：dom.isMobileLayout 与弹幕策略在 768/769 边界同步、CSS 两档媒体查询存在', () => {
   assertBreakpointConsistency();
 });
 
-ok('T-38 注入式负样本 8 · 弹幕策略断点与 dom.ts/CSS 漂移必须被拒', () => {
-  const policy = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/chat/danmakuPolicy.ts'), 'utf8');
-  assert.throws(() => assertBreakpointConsistency(policy.replace('DANMAKU_MOBILE_MAX = 768', 'DANMAKU_MOBILE_MAX = 800')), /dom\.ts 移动端断点一致/);
+ok('T-38 注入式负样本 8 · 断点漂移（策略 800 / CSS 800）必须被拒', () => {
+  const wrongTier = (w) => (w <= 800 ? 'mobile' : w <= DANMAKU_TABLET_MAX ? 'tablet' : 'desktop');
+  assert.throws(() => assertBreakpointConsistency(domIsMobileAt, wrongTier), /dom\.ts 移动端断点须与弹幕策略一致/);
+  const badCss = fs.readFileSync(path.resolve(process.cwd(), 'styles/main.css'), 'utf8').replaceAll('(max-width: 768px)', '(max-width: 800px)');
+  assert.throws(() => assertBreakpointConsistency(domIsMobileAt, danmakuScreenTier, badCss), /CSS 一致/);
 });
 
 ok('T-38 正样本 9 · 突发同帧弹幕：视图层有界排队延迟入场，绝不硬塞同轨重叠', () => {
