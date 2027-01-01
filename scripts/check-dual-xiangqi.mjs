@@ -15,7 +15,7 @@ import assert from 'node:assert/strict';
 import { GameState } from '../src/core/gameState.ts';
 import { generateLegalMoves } from '../src/core/rules.ts';
 import {
-  MatchSession, encodeMatchWire, decodeMatchWire
+  MatchSession, encodeMatchWire, decodeMatchWire, normalizeSnapshot
 } from '../src/net/match.ts';
 import { planWireSenderGate, isMoveSenderOnTurn, peerSeatOf } from '../src/net/wireSeatPolicy.ts';
 import { planMatchWireRoute } from '../src/net/matchWireRouter.ts';
@@ -233,6 +233,144 @@ okNeg('负样本：认输颜色采信帧内 side（不按席位派生）必须�
 okNeg('负样本：score 摘要不比对（分叉仍放行）必须被拒', () => {
   const leaky = (w, c) => (w.t === 'score') ? { kind: 'score-ok' } : planMatchWireRoute(w, c);
   assert.throws(() => runResignScenario(leaky), /摘要分叉必须 halt/);
+});
+
+/**
+ * 悔棋共识全分支 + 重连/迟到观众快照 + 下一局/认输边界剧本
+ * （可注入坏 router / 坏 normalize / 坏 consensus 做负样本）
+ */
+function runReconnectScenario(router = planMatchWireRoute, normalize = normalizeSnapshot, consensus = xiangqiUndoConsensus) {
+  // A. 象棋悔棋共识全决策表
+  const baseReq = {
+    hasState: true, gameIndexOk: true, baseLen: 1, steps: 1, actions: [], pending: null,
+    requester: 'guest', mySeat: 'host', executable: true, basisOk: true, approveOk: true, approveReason: ''
+  };
+  assert.equal(consensus.planRequest({ ...baseReq, requester: 'host', mySeat: 'host' }).kind, 'halt', '自己发来的悔棋请求须 halt');
+  assert.equal(consensus.planRequest({ ...baseReq, pending: { requester: 'guest', baseLen: 1, steps: 1 } }).kind, 'ignore', '同请求重发须幂等忽略');
+  const both = consensus.planRequest({ ...baseReq, mySeat: 'host', pending: { requester: 'host', baseLen: 1, steps: 1 } });
+  assert.equal(both.kind, 'cancel-both', '双方同时请求须对称撤回');
+  assert.match(String(both.toast), /双方同时请求/, '双方同时请求须提示已撤回');
+  assert.equal(consensus.planRequest({ ...baseReq, mySeat: 'host', pending: { requester: 'other', baseLen: 1, steps: 1 } }).kind, 'nack', '已有他人请求须 nack');
+  const basisBad = consensus.planRequest({ ...baseReq, basisOk: false });
+  assert.equal(basisBad.kind, 'nack', '基准不符须 nack');
+  assert.match(String(basisBad.toast), /时机与当前棋局不符/, '基准不符须提示时机不符');
+  const approveNo = consensus.planRequest({ ...baseReq, approveOk: false, approveReason: '步数超限' });
+  assert.equal(approveNo.kind, 'nack', '不可批准须 nack');
+  assert.equal(approveNo.reason, '步数超限', 'nack 须带审批原因');
+  assert.equal(consensus.planRequest({ ...baseReq, hasState: false }).kind, 'ignore', '无对局须忽略请求');
+  assert.equal(consensus.planRequest({ ...baseReq, gameIndexOk: false }).kind, 'ignore', '上一局悔棋请求须忽略');
+  const ackBase = { pending: { requester: 'host', baseLen: 1, steps: 1 }, mySeat: 'host', from: 'guest', peer: 'guest', baseLen: 1, steps: 1, actions: [], executable: true };
+  assert.equal(consensus.planAck({ ...ackBase, pending: null }).kind, 'halt', '未请求的同意须 halt');
+  assert.equal(consensus.planAck({ ...ackBase, from: 'host' }).kind, 'halt', '错误席位的同意须 halt');
+  assert.equal(consensus.planAck({ ...ackBase, baseLen: 2 }).kind, 'halt', '基准不一致的同意须 halt');
+  assert.equal(consensus.planAck({ ...ackBase, steps: 2 }).kind, 'halt', '步数不一致的同意须 halt');
+  assert.equal(consensus.planAck(ackBase).kind, 'apply', '正确基准/步数/席位须 apply');
+
+  // B. 重连快照：悔棋帧路由 / 双端快照校验 / 篡改拒绝 / 迟到观众 / next 边界 / 悔棋挂起期认输
+  const host = makeEnd('host'), guest = makeEnd('guest'), late = makeEnd('spectator');
+  const mv = generateLegalMoves(host.gs.board, 7, 7)[0];
+  assert.ok(mv, '初始红炮须有合法着法');
+  host.gs.move({ file: 7, rank: 7 }, { file: mv.file, rank: mv.rank });
+  guest.gs.move({ file: 7, rank: 7 }, { file: mv.file, rank: mv.rank });
+  const ctxFor = (ms, modeRole, extra = {}) => ({ ms, modeRole, halted: false, gameOver: false, undoPending: null, ...extra });
+
+  // B1 悔棋帧（四类）路由为 handle-undo
+  for (const t of ['undo-req', 'undo-ack', 'undo-nack', 'undo-cancel']) {
+    const wire = decodeMatchWire(encodeMatchWire({ t, gameIndex: 1, baseLen: 1, steps: 1, from: 'guest' }));
+    assert.equal(router(wire, ctxFor(host.ms, 'host')).kind, 'handle-undo', `悔棋帧 ${t} 须交处理器`);
+  }
+
+  // B2 局号匹配快照：路由 apply-snapshot；normalize 通过；restoreSnapshot 复原 FEN/行棋方
+  const snap1 = host.ms.buildSnapshot(host.gs);
+  const r1 = router({ t: 'session', s: snap1, from: 'host' }, ctxFor(guest.ms, 'guest'));
+  assert.equal(r1.kind, 'apply-snapshot', '局号匹配的房主快照须 apply-snapshot');
+  assert.equal(normalize(snap1)?.gameIndex, 1, '合法快照 normalize 须通过');
+  const restored = guest.ms.restoreSnapshot(snap1);
+  assert.equal(restored.ok, true, '快照重放复原须成功');
+  assert.equal(restored.gs.board.toFen(), host.gs.board.toFen(), '复原棋盘 FEN 与房主一致');
+  assert.equal(restored.gs.sideToMove, host.gs.sideToMove, '复原行棋方与房主一致');
+
+  // B3 篡改拒绝：FEN 与 save 不一致 / 摘要篡改 → normalize null；restoreSnapshot 失败
+  assert.equal(normalize({ ...snap1, fen: 'XXXXXXXX' }), null, '篡改 FEN 的快照须被归一化拒绝');
+  const badDigest = snap1.scoreDigest.slice(0, -1) + (snap1.scoreDigest.endsWith('0') ? '1' : '0');
+  assert.equal(normalize({ ...snap1, scoreDigest: badDigest }), null, '篡改摘要的快照须被归一化拒绝');
+  assert.equal(guest.ms.restoreSnapshot({ ...snap1, scoreDigest: badDigest }).ok, false, '篡改摘要复原须失败');
+
+  // B4 迟到观众：房主已第 3 局，观众仍是第 1 局 → 观众允许任意局号快照并 adopt
+  host.ms.nextGame(); host.ms.nextGame();
+  host.gs = new GameState();
+  const snap3 = host.ms.buildSnapshot(host.gs);
+  const rLate = router({ t: 'session', s: snap3, from: 'host' }, ctxFor(late.ms, 'spectator'));
+  assert.equal(rLate.kind, 'apply-snapshot', '迟到观众收任意局号房主快照须 apply-snapshot');
+  late.ms.adoptSnapshot(rLate.snapshot);
+  assert.equal(late.ms.gameIndex, 3, '观众 adopt 后局号同步为 3');
+  assert.equal(late.ms.redSeat(), host.ms.redSeat(), '观众 adopt 后执红一致');
+  assert.equal(normalize(snap3)?.redSeat, late.ms.redSeat(), '快照 redSeat 与局号一致');
+  const lateRestore = late.ms.restoreSnapshot(snap3);
+  assert.equal(lateRestore.ok, true, '观众新局快照复原须成功');
+
+  // B5 非观众局号不符 → toast 忽略
+  const rMismatch = router({ t: 'session', s: snap3, from: 'host' }, ctxFor(guest.ms, 'guest'));
+  assert.equal(rMismatch.kind, 'toast', '非观众局号不符快照须 toast 忽略');
+  assert.match(rMismatch.toast.text, /重连快照局号不符/, '局号不符提示文案须保留');
+
+  // B6 next 边界：局号跳跃 halt / moves 非空 halt / 非房主 ignore
+  const guest2 = makeEnd('guest', 2);
+  assert.equal(router({ t: 'next', s: snap3, from: 'host' }, ctxFor(guest.ms, 'guest')).kind, 'halt', '下一局局号不连续须 halt');
+  const dirtyNext = { ...snap3, save: { ...snap3.save, moves: [{ from: { file: 0, rank: 0 }, to: { file: 0, rank: 1 } }] } };
+  assert.equal(router({ t: 'next', s: dirtyNext, from: 'host' }, ctxFor(guest2.ms, 'guest')).kind, 'halt', '下一局快照含历史走法须 halt');
+  assert.equal(router({ t: 'next', s: snap3, from: 'guest' }, ctxFor(guest2.ms, 'guest')).kind, 'ignore', '非房主 next 须忽略');
+
+  // B7 悔棋挂起期认输 → halt
+  const rResignPending = router({ t: 'resign', side: 'b', gameIndex: 3, from: 'guest' },
+    ctxFor(host.ms, 'host', { undoPending: { requester: 'host', baseLen: 0, steps: 1 } }));
+  assert.equal(rResignPending.kind, 'halt', '悔棋挂起期间认输必须 halt');
+  assert.match(rResignPending.reason, /悔棋请求期间收到认输/, '悔棋挂起期认输原因须明确');
+
+  // B8 adoptSnapshot 执红不符须抛校验错
+  assert.throws(() => late.ms.adoptSnapshot({ ...snap3, gameIndex: 2, redSeat: 'host' }),
+    /执红座位|不一致/, '快照执红座位与局号不一致须拒绝 adopt');
+}
+
+ok('象棋双端剧本·悔棋全分支与重连快照：同时请求/基准不符/迟到观众/篡改拒绝/next 边界/挂起期认输', () => {
+  runReconnectScenario();
+});
+
+okNeg('负样本：normalizeSnapshot 不校验摘要（篡改仍接受）必须被拒', () => {
+  const leakyNormalize = (raw) => (raw && typeof raw === 'object' ? raw : null);
+  assert.throws(() => runReconnectScenario(planMatchWireRoute, leakyNormalize), /篡改 FEN 的快照须被归一化拒绝|篡改摘要的快照须被归一化拒绝/);
+});
+
+okNeg('负样本：session 路由对非观众跳过局号校验（错局号也放行）必须被拒', () => {
+  const leakyRouter = (w, c) => (w.t === 'session' && w.from === 'host')
+    ? { kind: 'apply-snapshot', snapshot: w.s }
+    : planMatchWireRoute(w, c);
+  assert.throws(() => runReconnectScenario(leakyRouter), /非观众局号不符快照须 toast 忽略/);
+});
+
+okNeg('负样本：悔棋同意不校验基准（基准不一致仍 apply）必须被拒', () => {
+  const leakyConsensus = {
+    ...xiangqiUndoConsensus,
+    planAck(i) {
+      const p = i.pending;
+      if (!p) return xiangqiUndoConsensus.planAck(i);
+      return xiangqiUndoConsensus.planAck({ ...i, baseLen: p.baseLen, steps: p.steps });
+    }
+  };
+  assert.throws(() => runReconnectScenario(planMatchWireRoute, normalizeSnapshot, leakyConsensus), /基准不一致的同意须 halt|步数不一致的同意须 halt/);
+});
+
+okNeg('负样本：悔棋请求忽略双方同时请求（不清挂起）必须被拒', () => {
+  const leakyConsensus = {
+    ...xiangqiUndoConsensus,
+    planRequest(i) {
+      if (i.pending && i.pending.requester === i.mySeat && i.requester !== i.mySeat) {
+        return { kind: 'nack', reason: '已有悔棋请求' };
+      }
+      return xiangqiUndoConsensus.planRequest(i);
+    }
+  };
+  assert.throws(() => runReconnectScenario(planMatchWireRoute, normalizeSnapshot, leakyConsensus), /双方同时请求须对称撤回/);
 });
 
 console.log(`\n[dual-xiangqi] PASS pos=${pos} neg=${neg}`);
