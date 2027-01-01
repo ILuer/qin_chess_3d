@@ -6,6 +6,7 @@
  * 纯逻辑（不触网、不碰 DOM），node 可直接导入。
  */
 import assert from 'node:assert/strict';
+import { calleesOfFile, moduleSpecifiers } from './lib/static-graph.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -222,38 +223,48 @@ ok('按住说话：pointerdown 捕获指针 + pointercancel 取消标志一次�
 ok('录音格式协商：覆盖 iOS mp4 / webm / ogg，构造兜底与默认回退', () => assertRecorderMimePolicy());
 ok('麦克风错误按 name 区分文案（拒绝权限/无设备/被占用）', () => assertRecorderMimePolicy());
 
-function loadHud() {
-  for (const p of [path.resolve(process.cwd(), 'src/ui/hud.ts'), path.resolve(process.cwd(), 'qin-chess-3d/src/ui/hud.ts')]) {
-    try { return fs.readFileSync(p, 'utf8'); } catch (e) { /* 试下一个 */ }
+/** 接线判据（结构·AST / 模块图）：hud 只做事件接线并委托 ui/voice；recorder/player 走策略与设置真源 */
+function voiceWiringViolations(env) {
+  const bad = [];
+  if (!env.hudCalls.some((c) => /setPointerCapture$/.test(c))) bad.push('pointerdown 须捕获指针');
+  if (!env.hudCalls.includes('this.cancelVoiceRecord')) bad.push('pointercancel 应走取消而非发送');
+  if (!env.hudCalls.includes('createVoiceRecorder')) bad.push('HUD 须委托 voiceRecorder');
+  if (!env.hudCalls.includes('createVoicePlayer')) bad.push('HUD 须委托 voicePlayer');
+  if (env.hudCalls.some((c) => /(^|\.)getUserMedia$/.test(c) || c === 'new MediaRecorder' || /decodeAudioData$/.test(c))) {
+    bad.push('HUD 不得持有 MediaRecorder/WebAudio 采集装配');
   }
-  throw new Error('找不到 src/ui/hud.ts');
+  if (!env.hudImports.includes('./voice/voiceRecorder.ts')) bad.push('HUD 须导入 voiceRecorder');
+  if (!env.hudImports.includes('./voice/voicePlayer.ts')) bad.push('HUD 须导入 voicePlayer');
+  for (const need of ['markVoiceCancel', 'consumeVoiceDiscard', 'negotiateVoiceRecorder', 'micErrorCopy', 'voiceCaptureConstraints', 'normalizeVoiceChannels']) {
+    if (!env.recCalls.includes(need)) bad.push('录音须走策略：' + need);
+  }
+  if (!env.recCalls.some((c) => /\.getUserMedia$/.test(c))) bad.push('录音须经 getUserMedia 采集');
+  if (!env.playerCalls.includes('deps.getVoiceVolume')) bad.push('播放音量须走设置真源 deps.getVoiceVolume');
+  return bad;
 }
-
-function loadVoiceRecorder() {
-  return fs.readFileSync(path.resolve(process.cwd(), 'src/ui/voice/voiceRecorder.ts'), 'utf8');
-}
-function loadVoicePlayer() {
-  return fs.readFileSync(path.resolve(process.cwd(), 'src/ui/voice/voicePlayer.ts'), 'utf8');
-}
-
-ok('接线锚点：hud.ts 只做事件接线，采集/播放实现外迁至 ui/voice/', () => {
-  const src = loadHud();
-  assert.match(src, /setPointerCapture\?\.\(ev\.pointerId\)/, 'pointerdown 须捕获指针');
-  assert.match(src, /pointercancel[\s\S]{0,80}cancelVoiceRecord\(\)/, 'pointercancel 应走取消而非发送');
-  assert.match(src, /createVoiceRecorder\(/, 'HUD 须委托 voiceRecorder');
-  assert.match(src, /createVoicePlayer\(/, 'HUD 须委托 voicePlayer');
-  assert.doesNotMatch(src, /\bgetUserMedia\s*\(|\bnew MediaRecorder\b|\bdecodeAudioData\s*\(/,
-    'HUD 不得再持有 MediaRecorder/WebAudio 采集装配（IM 主程演进边界）');
-  const rec = loadVoiceRecorder();
-  assert.match(rec, /markVoiceCancel\(cancelState\)/, '取消须走策略');
-  assert.match(rec, /consumeVoiceDiscard\(cancelState\)/, '发送前须消费取消标志');
-  assert.match(rec, /negotiateVoiceRecorder<MediaRecorder>/, '录音格式须走策略');
-  assert.match(rec, /micErrorCopy\(name\)/, '错误文案须走策略');
-  assert.match(rec, /getUserMedia\(voiceCaptureConstraints\(\)/, '采集约束须走单一策略（AGC/EC/NS 显式关闭）');
-  assert.match(rec, /normalizeVoiceChannels\(rawCh\)/, '编码前须统一电平归一化');
-  assert.match(loadVoicePlayer(), /gain\.gain\.value = deps\.getVoiceVolume\(\)/, '播放音量须走设置真源');
+const realVoiceEnv = () => ({
+  hudCalls: calleesOfFile('src/ui/hud.ts'),
+  hudImports: moduleSpecifiers('src/ui/hud.ts').static,
+  recCalls: calleesOfFile('src/ui/voice/voiceRecorder.ts'),
+  playerCalls: calleesOfFile('src/ui/voice/voicePlayer.ts')
 });
-
+ok('接线（结构·AST/模块图）：hud 只做事件接线并委托 ui/voice；recorder 走策略、player 音量取设置真源', () => {
+  const bad = voiceWiringViolations(realVoiceEnv());
+  assert.deepEqual(bad, [], '语音接线违规：' + bad.join('; '));
+});
+okNeg('neg: 接线回流 HUD（HUD 直接用 MediaRecorder / 漏策略）必须被拒', () => {
+  const env = realVoiceEnv();
+  const cases = [
+    [{ hudCalls: [...env.hudCalls, 'new MediaRecorder'] }, /MediaRecorder/],
+    [{ recCalls: env.recCalls.filter((c) => c !== 'voiceCaptureConstraints') }, /voiceCaptureConstraints/],
+    [{ playerCalls: env.playerCalls.filter((c) => c !== 'deps.getVoiceVolume') }, /getVoiceVolume/],
+    [{ hudCalls: env.hudCalls.filter((c) => c !== 'createVoiceRecorder') }, /voiceRecorder/],
+    [{ hudImports: env.hudImports.filter((m) => m !== './voice/voicePlayer.ts') }, /voicePlayer/]
+  ];
+  for (const [patch, re] of cases) {
+    assert.throws(() => { const b = voiceWiringViolations({ ...env, ...patch }); if (b.length) throw new Error(b.join('; ')); }, re);
+  }
+});
 // —— 负样本：坏策略注入同一断言函数必须被拒 ——
 okNeg('neg: 无 pointerId 仍放行指针捕获必须被拒', () => {
   const leaky = { ...{ shouldCaptureVoicePointer, markVoiceCancel, consumeVoiceDiscard }, shouldCaptureVoicePointer: () => true };

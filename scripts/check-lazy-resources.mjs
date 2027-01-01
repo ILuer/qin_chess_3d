@@ -13,6 +13,9 @@ import { fileURLToPath } from 'node:url';
 import { decideAmbientStart, shouldStartAmbientOnGesture, nextAmbientEnabled } from '../src/audio/ambientPolicy.ts';
 import { SAMPLE_MANIFEST, CORE_SAMPLE_KEYS, HEAVY_SAMPLE_KEYS, sampleKeysOf, preloadCoreSamples } from '../src/audio/sampleBank.ts';
 import { AIEngine } from '../src/ai/engine.ts';
+import {
+  fnBody, calleesOf, calleesOrderedIn, calleesOfFile, memberAccessesOf, moduleSpecifiers, stringLiteralsIn, identifiersOf, callArgsContain
+} from './lib/static-graph.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = [path.resolve(here, '..'), process.cwd(), path.resolve(process.cwd(), 'qin-chess-3d')]
@@ -59,16 +62,32 @@ function assertAmbientPolicy(policy = { decideAmbientStart, shouldStartAmbientOn
   assert.equal(next(true), false, '开关取反 true->false');
 }
 
-/** 接线锚点：策略函数必须真的被 ambience.start() 与主循环/手势入口调用（否则是死导出） */
-function assertAmbientWiring(ambSrc, mainSrc) {
-  assert.match(ambSrc, /import \{ decideAmbientStart \} from '\.\.\/core\/ambientPolicy\.ts';/, 'ambience/ambience.ts 须引入策略');
-  const decAt = ambSrc.indexOf('const _dec = decideAmbientStart(');
-  const buildAt = ambSrc.indexOf('this._buildLayers()');
-  assert.ok(decAt > 0 && buildAt > decAt, 'start() 的决策须在建层之前');
-  assert.match(ambSrc, /if \(_dec === 'disabled'\) return false;/, '关闭态决策须早退');
-  assert.match(mainSrc, /shouldStartAmbientOnGesture\(SFX\.isAmbient\(\)\)/, '手势初始化须走策略');
-  assert.match(mainSrc, /nextAmbientEnabled\(SFX\.isAmbient\(\)\)/, '开关切换须走策略');
-  assert.match(mainSrc, /if \(SFX\.isAmbient\(\) && SFX\._internals && SFX\._internals\.ready\)/, '主循环须按环境音开关门控');
+/** 接线判据（结构·AST）：策略函数必须真的被 ambience.start() 与主循环/手势入口调用（否则是死导出） */
+function ambientWiringViolations(env) {
+  const bad = [];
+  if (!env.ambImports.includes('../core/ambientPolicy.ts')) bad.push('ambience/ambience.ts 须引入策略');
+  const dIdx = env.ambOrder.indexOf('decideAmbientStart');
+  const bIdx = env.ambOrder.indexOf('this._buildLayers');
+  if (dIdx < 0) bad.push('start() 须调 decideAmbientStart 决策');
+  if (!(bIdx > dIdx)) bad.push('start() 的决策须在建层之前');
+  if (!env.ambLits.includes('disabled')) bad.push('关闭态决策须早退');
+  if (!env.mainGesturePolicy) bad.push('手势初始化须走策略');
+  if (!env.mainTogglePolicy) bad.push('开关切换须走策略');
+  if (!env.loopAmbientGate) bad.push('主循环须按环境音开关门控');
+  return bad;
+}
+const ambientEnv = () => ({
+  ambImports: moduleSpecifiers('src/audio/ambience/ambience.ts').static,
+  ambOrder: calleesOrderedIn(fnBody('src/audio/ambience/ambience.ts', 'start')),
+  ambLits: stringLiteralsIn(fnBody('src/audio/ambience/ambience.ts', 'start')),
+  mainGesturePolicy: callArgsContain('src/main.ts', 'shouldStartAmbientOnGesture', 'isAmbient'),
+  mainTogglePolicy: callArgsContain('src/main.ts', 'nextAmbientEnabled', 'isAmbient'),
+  loopAmbientGate: calleesOf('src/main.ts', 'startLoop').includes('SFX.isAmbient')
+    && memberAccessesOf('src/main.ts', 'startLoop').includes('SFX._internals.ready')
+});
+function assertAmbientWiring(env) {
+  const bad = ambientWiringViolations(env);
+  assert.deepEqual(bad, [], '环境音接线违规：' + bad.join('; '));
 }
 
 function assertSampleSplit() {
@@ -102,7 +121,7 @@ function assertSwLazy(pick) {
   assert.equal(out.length, 2);
 }
 
-function assertWorkerLazy(EngineClass = AIEngine, mainSrc = null) {
+function assertWorkerLazy(EngineClass = AIEngine, mainCalls = null) {
   const created = [];
   class FakeWorker {
     constructor(url) { created.push(String(url)); }
@@ -125,8 +144,8 @@ function assertWorkerLazy(EngineClass = AIEngine, mainSrc = null) {
     if (prev === undefined) delete globalThis.Worker;
     else globalThis.Worker = prev;
   }
-  if (mainSrc !== null) {
-    assert.match(mainSrc, /aiEngine\?\.ensureWorker\(\)/, 'main 须在首次启用 AI / AI 回合调用 ensureWorker');
+  if (mainCalls !== null) {
+    assert.ok(mainCalls.includes('aiEngine.ensureWorker'), 'main 须在首次启用 AI / AI 回合调用 ensureWorker');
   }
 }
 
@@ -134,11 +153,11 @@ console.log('-- lazy resources gate (G-06) --');
 
 okPositive('ambient policy: disabled/not-ready never start; gesture + toggle gating', () => assertAmbientPolicy());
 okPositive('ambient wiring: ambience.start() & main gesture/loop call the policy', () =>
-  assertAmbientWiring(read('src/audio/ambience/ambience.ts'), read('src/main.ts')));
+  assertAmbientWiring(ambientEnv()));
 okPositive('sample split: core/heavy/ambient partition covers manifest without overlap', () => assertSampleSplit());
 okPositive('SW precache excludes lazy chunks (three.webgpu / qrScan) in VM', () => assertSwLazy(loadSw()));
 okPositive('AIEngine constructor does not spawn Worker; ensureWorker spawns one lazily', () =>
-  assertWorkerLazy(AIEngine, read('src/main.ts')));
+  assertWorkerLazy(AIEngine, calleesOfFile('src/main.ts')));
 
 okNegative('neg: disabled ambient wrongly allowed to start is rejected', () => {
   const leaky = { ...{ decideAmbientStart, shouldStartAmbientOnGesture, nextAmbientEnabled },
@@ -150,12 +169,13 @@ okNegative('neg: gesture init ignoring ambient switch is rejected', () => {
   assert.throws(() => assertAmbientPolicy(leaky), /手势初始化/);
 });
 okNegative('neg: main audioInit unconditionally starting ambient is rejected', () => {
-  const badMain = read('src/main.ts').replace('shouldStartAmbientOnGesture(SFX.isAmbient())', 'true');
-  assert.throws(() => assertAmbientWiring(read('src/audio/ambience/ambience.ts'), badMain), /手势初始化/);
+  assert.throws(() => assertAmbientWiring({ ...ambientEnv(), mainGesturePolicy: false }), /手势初始化/);
 });
 okNegative('neg: ambience.start() building layers before disabled check is rejected', () => {
-  const badAmb = read('src/audio/ambience/ambience.ts').replace("if (_dec === 'disabled') return false;", '');
-  assert.throws(() => assertAmbientWiring(badAmb, read('src/main.ts')), /早退/);
+  const env = ambientEnv();
+  const builtBeforeCheck = [...env.ambOrder.slice(0, env.ambOrder.indexOf('decideAmbientStart')), 'this._buildLayers', ...env.ambOrder.slice(env.ambOrder.indexOf('decideAmbientStart'))];
+  assert.throws(() => assertAmbientWiring({ ...env, ambOrder: builtBeforeCheck }), /决策须在建层之前/);
+  assert.throws(() => assertAmbientWiring({ ...env, ambLits: env.ambLits.filter((x) => x !== 'disabled') }), /关闭态决策须早退/);
 });
 okNegative('neg: SW filter keeping qrScan chunk is rejected', () => {
   const badPick = files => files.filter(f => !f.includes('three.webgpu'));
@@ -170,8 +190,8 @@ okNegative('neg: engine spawning Worker in constructor is rejected', () => {
   assert.throws(() => assertWorkerLazy(EagerEngine), /constructor/);
 });
 okNegative('neg: main missing ensureWorker call site is rejected', () => {
-  const badMain = read('src/main.ts').replaceAll('aiEngine?.ensureWorker()', 'void 0');
-  assert.throws(() => assertWorkerLazy(AIEngine, badMain), /ensureWorker/);
+  const calls = calleesOfFile('src/main.ts').filter((c) => c !== 'aiEngine.ensureWorker');
+  assert.throws(() => assertWorkerLazy(AIEngine, calls), /ensureWorker/);
 });
 
 console.log('G-06 gate PASS pos=' + pos + ' neg=' + neg);

@@ -10,6 +10,7 @@
  * 判据口径变更（G-11 / T-17，2026-12-27）：main.ts 文本断言 → src/net/brokerMenuPolicy.ts 行为断言。
  */
 import assert from 'node:assert/strict';
+import { astOf, stringLiteralsIn, identifiersOfFile, calleesOfFile, callArgsContain, memberAccessesOfFile } from './lib/static-graph.mjs';
 import { readFileSync } from 'node:fs';
 import {
   probeOneBroker, probeAll, rankBrokers, pickBestBroker,
@@ -343,7 +344,7 @@ ok('MqttSignalTransport.activeBroker：仅实测 CONNACK 成功后返回当前 b
   });
 });
 
-ok('DOM 契约：快速建房区含信令下拉 + 重新测速按钮 + 提示，且 HUD 用 DOM API 填充', () => {
+ok('DOM 契约（模板结构 + HUD/诊断视图结构·AST）：快速建房区含信令下拉/测速按钮/提示；HUD 委托净诊断视图用 DOM API 填 option', () => {
   const html = readFileSync(process.cwd() + '/src/index.template.html', 'utf8');
   assert.ok(html.includes('id="net-signal-select"'), '缺少信令下拉 select');
   assert.ok(html.includes('id="btn-net-signal-probe"'), '缺少重新测速按钮');
@@ -353,13 +354,14 @@ ok('DOM 契约：快速建房区含信令下拉 + 重新测速按钮 + 提示，
   assert.ok(quickPos >= 0 && selectPos > quickPos, '下拉必须位于快速建房区内');
   const qrPos = html.indexOf('id="net-qr-box"');
   assert.ok(selectPos < qrPos, '下拉应排在二维码之前（先选节点再出码）');
-  const hud = readFileSync(process.cwd() + '/src/ui/hud.ts', 'utf8');
-  const diagView = readFileSync(process.cwd() + '/src/ui/hud/netDiagnosticsView.ts', 'utf8');
-  assert.ok(hud.includes('setBrokerMenu'), 'HUD 需提供 setBrokerMenu');
-  assert.ok(hud.includes('createNetDiagnosticsView') && hud.includes('this.netDiagnosticsView.setBrokerMenu'),
-    'HUD 需委托 netDiagnosticsView 渲染信令菜单');
-  assert.ok(diagView.includes("document.createElement('option')"), '选项必须用 DOM API 创建');
-  assert.ok(hud.includes('onNetBrokerSelect') && hud.includes('onNetSignalProbe'), 'HUD 需派发选择/测速回调');
+  const hudCalls = calleesOfFile('src/ui/hud.ts');
+  const hudIds = identifiersOfFile('src/ui/hud.ts');
+  assert.ok(hudCalls.includes('createNetDiagnosticsView'), 'HUD 需创建 netDiagnosticsView');
+  assert.ok(memberAccessesOfFile('src/ui/hud.ts').includes('this.netDiagnosticsView.setBrokerMenu'), 'HUD 需委托 netDiagnosticsView 渲染信令菜单');
+  assert.ok(callArgsContain('src/ui/hud/netDiagnosticsView.ts', 'document.createElement', 'option'), '选项必须用 DOM API 创建');
+  const hudLits = stringLiteralsIn(astOf('src/ui/hud.ts'));
+  const hasName = (n) => hudIds.includes(n) || hudLits.includes(n);
+  assert.ok(hasName('onNetBrokerSelect') && hasName('onNetSignalProbe'), 'HUD 需派发选择/测速回调');
 });
 
 // —— main 契约：行为断言（brokerMenuPolicy）+ 无缓存窄锚点 ——
@@ -385,12 +387,26 @@ function assertBrokerMenuFlow(flow = {
 
 ok('main 契约：先罗列后检测 + 逐节点回填 + 实测真源 + 建房锁定 + 实测在线标注', () => assertBrokerMenuFlow());
 
-ok('main 窄锚点：探测无缓存（无 PROBE_CACHE_KEY / isCacheFresh）', () => {
-  const main = readFileSync(process.cwd() + '/src/main.ts', 'utf8');
-  assert.ok(!main.includes('PROBE_CACHE_KEY'), '不得再读写探测缓存');
-  assert.ok(!main.includes('isCacheFresh'), '不得再用 30min 缓存新鲜度');
-  assert.ok(main.includes('initialBrokerProbes(') && main.includes('mergeBrokerProgress('), '菜单刷新须走策略');
-  assert.ok(main.includes('canRefreshBrokerMenu(') && main.includes('withLiveTag('), '锁定与实测标注须走策略');
+/** main 探测接线判据（结构·AST）：无缓存符号 + 刷新/合并/锁定/标注全走策略 */
+function probeWiringViolations(env) {
+  const bad = [];
+  if (env.ids.includes('PROBE_CACHE_KEY')) bad.push('不得再读写探测缓存（PROBE_CACHE_KEY）');
+  if (env.ids.includes('isCacheFresh')) bad.push('不得再用 30min 缓存新鲜度（isCacheFresh）');
+  for (const fn of ['initialBrokerProbes', 'mergeBrokerProgress', 'canRefreshBrokerMenu', 'withLiveTag']) {
+    if (!env.calls.includes(fn)) bad.push('菜单刷新须走策略：' + fn);
+  }
+  return bad;
+}
+const probeEnv = () => ({ ids: identifiersOfFile('src/main.ts'), calls: calleesOfFile('src/main.ts') });
+ok('main 探测接线（结构·AST）：无 PROBE_CACHE_KEY / isCacheFresh 缓存，菜单刷新/回填/锁定/标注全走 brokerMenuPolicy', () => {
+  const bad = probeWiringViolations(probeEnv());
+  assert.deepEqual(bad, [], 'main 探测接线违规：' + bad.join('; '));
+});
+okNeg('neg: main 回流探测缓存 / 绕过策略函数必须被拒', () => {
+  const env = probeEnv();
+  assert.throws(() => { const b = probeWiringViolations({ ...env, ids: [...env.ids, 'PROBE_CACHE_KEY'] }); if (b.length) throw new Error(b.join('; ')); }, /PROBE_CACHE_KEY/);
+  assert.throws(() => { const b = probeWiringViolations({ ...env, ids: [...env.ids, 'isCacheFresh'] }); if (b.length) throw new Error(b.join('; ')); }, /isCacheFresh/);
+  assert.throws(() => { const b = probeWiringViolations({ ...env, calls: env.calls.filter((c) => c !== 'withLiveTag') }); if (b.length) throw new Error(b.join('; ')); }, /withLiveTag/);
 });
 
 okNeg('neg: 初始探针写成未响应 null 必须被拒', () => {

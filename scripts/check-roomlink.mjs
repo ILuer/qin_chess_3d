@@ -17,6 +17,7 @@ import {
 } from '../src/net/roomLink.ts';
 import { encodeQr } from '../src/ui/qr/qr.ts';
 import { base64UrlToBytes } from '../src/net/bin.ts';
+import { calleesOf, calleesOfFile, callArgsContain } from './lib/static-graph.mjs';
 import { SignalingSession, decodeSignalMessage } from '../src/net/signaling.ts';
 import {
   parseHashRoomLink, planRoomLinkEntry, planScannedTextRoute, scanAttachReject,
@@ -395,15 +396,37 @@ ok('刷新恢复负样本：把 host 派生为 guest 必须被拒', () => {
     assert.equal(bad.kind === 'resume' && bad.role, 'guest', '坏实现：房主刷新被降为房客');
   }, /房主刷新被降为房客/);
 });
-ok('刷新恢复接线锚点：主程入房写坐标+包裹 sec、离房清、启动异步取保险箱、仅 URL 无 hash 时恢复', () => {
-  const main = fs.readFileSync('src/main.ts', 'utf8');
-  assert.match(main, /sessionStorage\.setItem\(RESUME_STORAGE_KEY/, '入房须持久化会话坐标');
-  assert.match(main, /sessionStorage\.removeItem\(RESUME_STORAGE_KEY/, '主动离房须清除');
-  assert.match(main, /wrapSignalSecret\(/, '入房须把 sec 包裹进保险箱（不可导出密钥）');
-  assert.match(main, /const incomingLink = currentRoomLink\(\);[\s\S]{0,120}else\s*\{[\s\S]{0,600}planResumeEntry/,
-    '启动须在无 hash 时从 sessionStorage 恢复');
-  assert.match(main, /await unwrapSignalSecret\(/, '恢复须从保险箱异步取回 sec');
-  assert.match(main, /enterFromRoomLink\(link, resume\.role\)/, '恢复须保留本机角色');
+/** 刷新恢复接线判据（结构·AST）：输入 boot 调用集/文件调用集/带参调用查询 → 违规列表（负样本可注入） */
+function roomResumeWiringViolations(env) {
+  const bad = [];
+  if (!env.bootCalls.includes('currentRoomLink')) bad.push('启动须先解析 URL 房间链接');
+  if (!env.bootCalls.includes('planResumeEntry')) bad.push('启动须仅无 hash 时经 planResumeEntry 恢复');
+  if (!env.bootCalls.includes('unwrapSignalSecret')) bad.push('恢复须从保险箱异步取回 sec');
+  if (!env.bootCalls.includes('enterFromRoomLink')) bad.push('恢复须保留本机角色走 enterFromRoomLink');
+  if (!env.setResume) bad.push('入房须持久化会话坐标（sessionStorage.setItem(RESUME_STORAGE_KEY)）');
+  if (!env.removeResume) bad.push('主动离房须清除坐标（sessionStorage.removeItem(RESUME_STORAGE_KEY)）');
+  if (!env.fileCalls.includes('wrapSignalSecret')) bad.push('入房须把 sec 包裹进保险箱（wrapSignalSecret）');
+  return bad;
+}
+function assertRoomResumeWiring(env) {
+  const bad = roomResumeWiringViolations(env);
+  assert.deepEqual(bad, [], '刷新恢复接线违规：' + bad.join('; '));
+}
+const realRoomResumeEnv = () => ({
+  bootCalls: calleesOf('src/main.ts', 'boot'),
+  fileCalls: calleesOfFile('src/main.ts'),
+  setResume: callArgsContain('src/main.ts', 'sessionStorage.setItem', 'RESUME_STORAGE_KEY'),
+  removeResume: callArgsContain('src/main.ts', 'sessionStorage.removeItem', 'RESUME_STORAGE_KEY')
+});
+ok('刷新恢复接线（结构·AST）：boot 走 currentRoomLink→planResumeEntry→unwrapSignalSecret→enterFromRoomLink；入房写坐标+包裹 sec、离房清除', () => {
+  assertRoomResumeWiring(realRoomResumeEnv());
+});
+ok('负样本：刷新恢复缺任一接线（不持久化/不包裹 sec/不查保险箱）必须被拒', () => {
+  const base = realRoomResumeEnv();
+  assert.throws(() => assertRoomResumeWiring({ ...base, setResume: false }), /持久化会话坐标/);
+  assert.throws(() => assertRoomResumeWiring({ ...base, removeResume: false }), /清除坐标/);
+  assert.throws(() => assertRoomResumeWiring({ ...base, fileCalls: base.fileCalls.filter((c) => c !== 'wrapSignalSecret') }), /包裹进保险箱/);
+  assert.throws(() => assertRoomResumeWiring({ ...base, bootCalls: base.bootCalls.filter((c) => c !== 'planResumeEntry') }), /planResumeEntry/);
 });
 
 // S5/sec v2：旧 Q1 紧凑码（版本字节=1）仍可解析（legacy 兼容）

@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ImRuntime } from '../src/im/imRuntime.ts';
+import { moduleSpecifiers, identifiersOfFile, calleesOfFile, memberAccessesOfFile, varInitCallee } from './lib/static-graph.mjs';
 import { createChatBridge } from '../src/im/chatBridge.ts';
 import { encodeChatWire } from '../src/net/chat.ts';
 import { directConversationId } from '../src/im/conversationModel.ts';
@@ -39,15 +40,39 @@ const chatWire = (over = {}) => encodeChatWire({
   v: 1, t: 'chat', from: 'host', uid: HEXA, nick: '房主', seq: 3, gameIndex: 1, ts: 1700000000000, ct: 'AQID', ...over
 });
 
-/** 1) 静态隔离断言（同一判据函数：正样本跑真源码，负样本注入违规 import 必须被拒） */
-function assertImIsolation(src) {
-  const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-  assert.equal(/\bfrom\s+['"][^'"]*main\.ts['"]/.test(code), false, 'ImRuntime 不得 import main.ts');
-  assert.equal(/\bfrom\s+['"][^'"]*gameState/.test(code), false, 'ImRuntime 不得 import gameState');
-  assert.equal(/\bfrom\s+['"][^'"]*flipRuntime/.test(code), false, 'ImRuntime 不得 import flipRuntime');
-  assert.equal(/\bfrom\s+['"]three/.test(code), false, 'ImRuntime 不得 import three');
-  assert.equal(/\b(document|window)\./.test(code), false, 'ImRuntime 不得碰 DOM（document/window）');
-  assert.equal(/\bgetGameOver\b/.test(code), false, 'IM 不得自行读取游戏终局态（须经 canSpeak 注入）');
+/** 1) 静态隔离判据（结构·AST）：输入模块说明符 + 标识符集合，输出违规项（可注入负样本） */
+function isolationViolations(spec, idents) {
+  const bad = [];
+  for (const s of [...(spec.static || []), ...(spec.dynamic || [])]) {
+    if (/(^|\/)main\.ts$/.test(s)) bad.push('import main.ts');
+    if (/gameState/.test(s)) bad.push('import gameState');
+    if (/flipRuntime/.test(s)) bad.push('import flipRuntime');
+    if (/^three(\/|$)/.test(s)) bad.push('import three');
+  }
+  for (const name of ['document', 'window']) if (idents.includes(name)) bad.push('DOM ' + name);
+  if (idents.includes('getGameOver')) bad.push('read getGameOver');
+  return bad;
+}
+function assertImIsolation(spec, idents) {
+  const bad = isolationViolations(spec, idents);
+  assert.deepEqual(bad, [], 'A6 ImRuntime 隔离违规：' + bad.join(', '));
+}
+
+/** 1-b) main 装配判据（结构·AST）：输入 main 的被调/成员访问/初始化表，输出违规项 */
+function mainImWiringViolations(calls, members, imInit) {
+  const bad = [];
+  if (calls.includes('new ChatSession')) bad.push('main.ts 不得再直接 new ChatSession（须经 ImRuntime 工厂）');
+  for (const m of ['net.identity', 'net.chatStore', 'net.chatSession', 'net.trustedUids']) {
+    if (members.includes(m)) bad.push('IM 字段不得再挂在 net 上：' + m);
+  }
+  if (imInit !== 'new ImRuntime') bad.push('main.ts 须装配 ImRuntime（const im = new ImRuntime(...)）');
+  if (!calls.includes('im.registerCanSpeak')) bad.push('main.ts 须注入 canSpeak 回调（im.registerCanSpeak(...)）');
+  if (!calls.includes('im.attachTransport')) bad.push('main.ts 须注入 ImTransport 适配器（im.attachTransport(...)）');
+  return bad;
+}
+function assertMainImWiring(env) {
+  const bad = mainImWiringViolations(env.calls, env.members, env.imInit);
+  assert.deepEqual(bad, [], 'A6 main 装配违规：' + bad.join('; '));
 }
 
 /** 2) 会话工厂 + 身份注入 + conversationId + 发送/outbox（全部用真实 ImRuntime 与假 transport） */
@@ -149,30 +174,35 @@ function assertCanSpeakInjection() {
   assert.equal(bridge.chatGateCtx().inInterGame, true, 'canSpeak=true 时局间窗口打开');
 }
 
-ok('A6 静态隔离：ImRuntime 不 import main/gameState/flipRuntime/three，不碰 DOM，不读 gameOver', () => {
-  assertImIsolation(read('src/im/imRuntime.ts'));
+ok('A6 静态隔离（结构·AST）：ImRuntime 不 import main/gameState/flipRuntime/three，不引用 document/window/getGameOver', () => {
+  assertImIsolation(moduleSpecifiers('src/im/imRuntime.ts'), identifiersOfFile('src/im/imRuntime.ts'));
 });
 ok('A6 会话工厂：createMainSession/createSpectatorSession 唯一入口，身份注入续接主会话', assertFactoryAndIdentity);
 ok('A6 sendWires：经注入 transport 发送；失败 chat 帧入 outbox，握手帧不入；无 transport 安全', assertSendAndOutbox);
 ok('A6 canSpeak 注入：chatGateCtx().inInterGame 由游戏侧回调驱动（IM 不读 gameOver）', assertCanSpeakInjection);
-ok('A6 迁移：main.ts 零 new ChatSession、零 net.identity/chatStore/chatSession/trustedUids', () => {
-  const main = read('src/main.ts');
-  assert.equal(/new ChatSession\(/.test(main), false, 'main.ts 不得再直接 new ChatSession（须经 ImRuntime 工厂）');
-  assert.equal(/net\.(identity|chatStore|chatSession|trustedUids)\b/.test(main), false, 'IM 字段不得再挂在 net 上');
-  assert.match(main, /const im = new ImRuntime\(/, 'main.ts 须装配 ImRuntime');
-  assert.match(main, /im\.registerCanSpeak\(\(\) => /, 'main.ts 须注入 canSpeak 回调');
-  assert.match(main, /im\.attachTransport\(\{/, 'main.ts 须注入 ImTransport 适配器');
+ok('A6 迁移（结构·AST）：main 零 new ChatSession / 零 net IM 字段；装配 ImRuntime + canSpeak 回调 + transport 适配器', () => {
+  assertMainImWiring({
+    calls: calleesOfFile('src/main.ts'),
+    members: memberAccessesOfFile('src/main.ts'),
+    imInit: varInitCallee('src/main.ts', 'im')
+  });
 });
-
-okNeg('负样本（注入）：ImRuntime 引入 main.ts/gameState 必须被静态隔离判据拒绝', () => {
-  const bad = read('src/im/imRuntime.ts') + "\nimport { gs } from '../core/gameState.ts';\nimport { netMode } from '../main.ts';\n";
-  assert.throws(() => assertImIsolation(bad), /不得 import main\.ts/);
-  const bad2 = "import { gs } from '../core/gameState.ts';\n";
-  assert.throws(() => assertImIsolation(bad2), /不得 import gameState/);
+okNeg('负样本（注入）：ImRuntime 引入 main.ts/gameState/flipRuntime/three 或引用 DOM/getGameOver 必须被隔离判据拒绝', () => {
+  assert.throws(() => assertImIsolation({ static: ['../main.ts'], dynamic: [] }, []), /import main\.ts/);
+  assert.throws(() => assertImIsolation({ static: ['../core/gameState.ts'], dynamic: [] }, []), /import gameState/);
+  assert.throws(() => assertImIsolation({ static: ['../flipRuntime.ts'], dynamic: [] }, []), /import flipRuntime/);
+  assert.throws(() => assertImIsolation({ static: ['three'], dynamic: [] }, []), /import three/);
+  assert.throws(() => assertImIsolation({ static: [], dynamic: ['../core/gameState.ts'] }, []), /import gameState/);
+  assert.throws(() => assertImIsolation({ static: [], dynamic: [] }, ['document']), /DOM document/);
+  assert.throws(() => assertImIsolation({ static: [], dynamic: [] }, ['getGameOver']), /getGameOver/);
 });
-okNeg('负样本（注入）：main.ts 回流 new ChatSession 必须被拒绝', () => {
-  const bad = read('src/main.ts') + '\nconst x = new ChatSession({});\n';
-  assert.throws(() => assert.equal(/new ChatSession\(/.test(bad), false, 'main.ts 不得再直接 new ChatSession（须经 ImRuntime 工厂）'), /不得再直接 new ChatSession/);
+okNeg('负样本（注入）：main 回流 new ChatSession / net IM 字段 / 缺 ImRuntime 装配必须被装配判据拒绝', () => {
+  const base = { calls: calleesOfFile('src/main.ts'), members: memberAccessesOfFile('src/main.ts'), imInit: varInitCallee('src/main.ts', 'im') };
+  assert.throws(() => assertMainImWiring({ ...base, calls: [...base.calls, 'new ChatSession'] }), /new ChatSession/);
+  assert.throws(() => assertMainImWiring({ ...base, members: [...base.members, 'net.chatSession'] }), /net\.chatSession/);
+  assert.throws(() => assertMainImWiring({ ...base, imInit: null }), /须装配 ImRuntime/);
+  assert.throws(() => assertMainImWiring({ ...base, calls: base.calls.filter((c) => c !== 'im.registerCanSpeak') }), /registerCanSpeak/);
+  assert.throws(() => assertMainImWiring({ ...base, calls: base.calls.filter((c) => c !== 'im.attachTransport') }), /attachTransport/);
 });
 okNeg('负样本（注入）：transport 抛错必须被吞掉并记失败（不得冒泡）', () => {
   const im = makeRuntime();

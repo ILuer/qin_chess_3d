@@ -28,6 +28,10 @@ import {
 import {
   createMatchWireBridge, buildScoreWire, buildUndoWire, buildNextWire
 } from '../src/net/matchWireBridge.ts';
+import {
+  importGraph, moduleSpecifiers, identifiersOfFile, calleesOf, calleesOrderedOf, calleesOfFile,
+  fnBody, stringLiteralsIn, memberAccessesOf, propertyInitializerCallees, callHasObjectPropLiteral, importNamesFrom
+} from './lib/static-graph.mjs';
 import { MatchSession, decodeMatchWire, encodeMatchWire } from '../src/net/match.ts';
 import { planMatchWireRoute } from '../src/net/matchWireRouter.ts';
 import { GameState } from '../src/core/gameState.ts';
@@ -201,28 +205,59 @@ ok('房主 HELLO：断线判据 + 自动重连/重发 offer/防重入', () => as
 ok('观战自动加入 + 房主自动接入观众房间号校验', () => assertSpectatorFlow());
 ok('扫码接入当前会话：角色/状态/sig 判定', () => assertScanAttachFlow());
 
-// —— 4) 导入边界与接线锚点：懒加载 chunk 与扫码回调不得退回静态打包 ——
-function assertScanWiring(hudSrc, mainSrc) {
-  assert.match(hudSrc, /await import\('\.\/qr\/qrScan\.ts'\)/, 'hud 必须动态 import qrScan（懒加载 chunk）');
-  assert.equal(/^import[^\n]*qrScan/m.test(hudSrc), false, 'hud 不得静态 import qrScan');
-  assert.equal(/jsqr|qrScan/.test(mainSrc.split('\n').filter(l => /^import\s/.test(l)).join('\n')), false, 'main 不得静态 import qrScan/jsqr');
-  assert.match(mainSrc, /onNetScanText: \(text: string\) => netHandleScannedText\(text\)/, 'main 必须接线扫码文本回调');
-  assert.match(mainSrc, /function netHandleScannedText[\s\S]{0,240}parseRoomQrText\(text\)/, '扫码文本必须先经 parseRoomQrText 协议解析');
+// —— 4) 导入边界与接线（结构：esbuild 依赖图 + AST）——
+function scanWiringViolations(env) {
+  const bad = [];
+  if (env.hudStatic.has('src/ui/qr/qrScan.ts')) bad.push('hud 不得静态 import qrScan（懒加载 chunk）');
+  if (!env.hudDyn.some((d) => d.inputs.includes('src/ui/qr/qrScan.ts'))) bad.push('hud 必须动态 import qrScan（懒加载 chunk）');
+  if ([...env.mainStatic].some((p) => /qrScan|jsqr/i.test(p))) bad.push('main 不得静态 import qrScan/jsqr');
+  if (!env.mainOnNetScanCallees.includes('netHandleScannedText')) bad.push('main 必须接线扫码文本回调 onNetScanText→netHandleScannedText');
+  if (!env.netHandleScannedCalls.includes('parseRoomQrText')) bad.push('扫码文本必须先经 parseRoomQrText 协议解析');
+  return bad;
 }
-ok('扫码动态 import 边界 + parseRoomQrText 协议接线', () =>
-  assertScanWiring(loadFile('src/ui/hud.ts'), loadFile('src/main.ts')));
+const scanWiringEnv = () => {
+  const gh = importGraph('src/ui/hud.ts');
+  const gm = importGraph('src/main.ts');
+  return {
+    hudStatic: gh.staticReachable('src/ui/hud.ts'),
+    hudDyn: gh.dynamicChunkInputs('src/ui/hud.ts'),
+    mainStatic: gm.staticReachable('src/main.ts'),
+    mainOnNetScanCallees: propertyInitializerCallees('src/main.ts', 'onNetScanText'),
+    netHandleScannedCalls: calleesOf('src/main.ts', 'netHandleScannedText')
+  };
+};
+ok('扫码懒加载 + 协议接线（结构：依赖图 + AST）：hud 动态 import qrScan；main 不静态打包 jsqr；onNetScanText→parseRoomQrText', () => {
+  const bad = scanWiringViolations(scanWiringEnv());
+  assert.deepEqual(bad, [], '扫码接线违规：' + bad.join('; '));
+});
+okNeg('neg: 扫码退回静态打包 / 绕过协议解析必须被拒', () => {
+  const env = scanWiringEnv();
+  assert.throws(() => { const b = scanWiringViolations({ ...env, hudDyn: [] }); if (b.length) throw new Error(b.join('; ')); }, /动态 import qrScan/);
+  assert.throws(() => { const b = scanWiringViolations({ ...env, hudStatic: new Set([...env.hudStatic, 'src/ui/qr/qrScan.ts']) }); if (b.length) throw new Error(b.join('; ')); }, /不得静态/);
+  assert.throws(() => { const b = scanWiringViolations({ ...env, netHandleScannedCalls: env.netHandleScannedCalls.filter((c) => c !== 'parseRoomQrText') }); if (b.length) throw new Error(b.join('; ')); }, /parseRoomQrText/);
+});
 
-ok('接线锚点：autoAcceptSpectator 只订阅本席位，不叠加主对局 controller 总线', () => {
-  const main = loadFile('src/main.ts');
-  const start = main.indexOf('async function netAutoAcceptSpectator');
-  assert.ok(start >= 0, '缺少 netAutoAcceptSpectator');
-  const rest = main.slice(start);
-  const end = rest.search(/\r?\n}\r?\n/);
-  const fn = end > 0 ? rest.slice(0, end) : rest;
-  assert.equal(/wireNetSession\(/.test(fn), false, '自动接入观众不得 wireNetSession（会给共享 controller.bus 叠加 net:move 监听导致重复发包）');
-  assert.ok(fn.includes('wireSpectatorSession(link)'), '自动接入观众应只订阅本席位错误');
-  assert.ok(fn.includes('link.ready = true'), '自动接入观众连通后必须置 ready');
-  assert.ok(fn.includes("t: 'session'"), '自动接入观众连通后必须推送权威快照');
+function autoAcceptViolations(env) {
+  const bad = [];
+  if (env.calls.includes('wireNetSession')) bad.push('自动接入观众不得 wireNetSession（重复发包）');
+  if (!env.calls.includes('wireSpectatorSession')) bad.push('自动接入观众应只订阅本席位错误');
+  if (!env.members.includes('link.ready')) bad.push('自动接入观众连通后必须置 ready');
+  if (!env.lits.includes('session')) bad.push('自动接入观众连通后必须推送权威快照');
+  return bad;
+}
+const autoAcceptEnv = () => ({
+  calls: calleesOf('src/main.ts', 'netAutoAcceptSpectator'),
+  members: memberAccessesOf('src/main.ts', 'netAutoAcceptSpectator'),
+  lits: stringLiteralsIn(fnBody('src/main.ts', 'netAutoAcceptSpectator'))
+});
+ok('接线（结构·AST）：autoAcceptSpectator 只订阅本席位，不叠加主对局 controller 总线', () => {
+  const bad = autoAcceptViolations(autoAcceptEnv());
+  assert.deepEqual(bad, [], '观战自动接入接线违规：' + bad.join('; '));
+});
+okNeg('neg: 观战自动接入误走 wireNetSession / 不置 ready 必须被拒', () => {
+  const env = autoAcceptEnv();
+  assert.throws(() => { const b = autoAcceptViolations({ ...env, calls: [...env.calls, 'wireNetSession'] }); if (b.length) throw new Error(b.join('; ')); }, /wireNetSession/);
+  assert.throws(() => { const b = autoAcceptViolations({ ...env, members: env.members.filter((m) => m !== 'link.ready') }); if (b.length) throw new Error(b.join('; ')); }, /ready/);
 });
 
 // —— 5) 负样本：坏实现注入同一断言函数必须被拒 ——
@@ -564,21 +599,35 @@ ok('matchWireBridge 正样本⑤：getter 跟随可变 net/gs/hud 局部（可�
   });
 });
 
-ok('接线锚点：main.ts 三个出帧薄壳委托 matchWireBridge，出帧桥零 three/DOM/入口依赖', () => {
-  const mainSrc = loadFile('src/main.ts');
-  assert.match(mainSrc, /import \{ createMatchWireBridge \} from '\.\/net\/matchWireBridge\.ts'/);
-  assert.match(mainSrc, /function netExchangeScore\(\): void \{ matchWireBridge\.exchangeScore\(\); \}/);
-  assert.match(mainSrc, /return matchWireBridge\.sendUndo\(t, baseLen, steps, reason\);/);
-  assert.match(mainSrc, /function doNetNextGameXiangqi\(\): void \{ matchWireBridge\.nextGameXiangqi\(\); \}/);
-  assert.equal(/encodeMatchWire\(\{ t: 'score'/.test(mainSrc), false, 'score 出帧不得留在 main.ts');
-  const bridgeSrc = loadFile('src/net/matchWireBridge.ts');
-  const code = bridgeSrc.replace(/\/\*[\s\S]*?\*\//g, '')
-    .split('\n').filter(l => !/^\s*\/\//.test(l)).join('\n');
-  assert.equal(/three|main\.ts|flipRuntime\.ts|chatBridge\.ts|document\.|window\./.test(code), false,
-    '出帧桥不得依赖 three/DOM/入口/其他桥');
-  const specs = [...code.matchAll(/\bfrom\s+'([^']+)'/g)].map(m => m[1]);
-  assert.ok(specs.every(s => ['./match.ts', './signaling.ts', '../core/gameState.ts'].includes(s)),
-    '出帧桥只许 import net/core 模块');
+function matchWireBridgeWiringViolations(env) {
+  const bad = [];
+  if (!env.mainImports.includes('./net/matchWireBridge.ts')) bad.push('main 须导入 createMatchWireBridge');
+  if (!env.netExchangeScoreCalls.includes('matchWireBridge.exchangeScore')) bad.push('netExchangeScore 须委托 matchWireBridge.exchangeScore');
+  if (!env.undoSendCalls.includes('matchWireBridge.sendUndo')) bad.push('undoSend 须委托 matchWireBridge.sendUndo');
+  if (!env.nextGameCalls.includes('matchWireBridge.nextGameXiangqi')) bad.push('doNetNextGameXiangqi 须委托 matchWireBridge.nextGameXiangqi');
+  if (env.mainScoreEncode) bad.push('score 出帧不得留在 main.ts');
+  if (env.bridgeSpecs.some((sp) => !['./match.ts', './signaling.ts', '../core/gameState.ts'].includes(sp))) bad.push('出帧桥只许 import net/core 模块');
+  for (const id of ['three', 'document', 'window']) if (env.bridgeIds.includes(id)) bad.push('出帧桥不得依赖 ' + id);
+  return bad;
+}
+const matchWireBridgeWiringEnv = () => ({
+  mainImports: moduleSpecifiers('src/main.ts').static,
+  netExchangeScoreCalls: calleesOf('src/main.ts', 'netExchangeScore'),
+  undoSendCalls: calleesOf('src/main.ts', 'undoSend'),
+  nextGameCalls: calleesOf('src/main.ts', 'doNetNextGameXiangqi'),
+  mainScoreEncode: callHasObjectPropLiteral('src/main.ts', 'encodeMatchWire', 't', 'score'),
+  bridgeSpecs: moduleSpecifiers('src/net/matchWireBridge.ts').static,
+  bridgeIds: identifiersOfFile('src/net/matchWireBridge.ts')
+});
+ok('接线（结构·AST/模块图）：main 三个出帧薄壳委托 matchWireBridge；出帧桥零 three/DOM/入口依赖且只 import net/core', () => {
+  const bad = matchWireBridgeWiringViolations(matchWireBridgeWiringEnv());
+  assert.deepEqual(bad, [], '出帧桥接线违规：' + bad.join('; '));
+});
+okNeg('neg: 出帧薄壳不从桥走 / 出帧桥依赖 DOM 必须被拒', () => {
+  const env = matchWireBridgeWiringEnv();
+  assert.throws(() => { const b = matchWireBridgeWiringViolations({ ...env, mainScoreEncode: true }); if (b.length) throw new Error(b.join('; ')); }, /score 出帧/);
+  assert.throws(() => { const b = matchWireBridgeWiringViolations({ ...env, undoSendCalls: [] }); if (b.length) throw new Error(b.join('; ')); }, /sendUndo/);
+  assert.throws(() => { const b = matchWireBridgeWiringViolations({ ...env, bridgeIds: [...env.bridgeIds, 'document'] }); if (b.length) throw new Error(b.join('; ')); }, /DOM|document/);
 });
 
 okNeg('neg: 坏 deps 吞掉 fanoutSpectators 必须被拒', () => {
@@ -759,26 +808,43 @@ ok('matchWireRouter 正样本④：undo 四类分派与 resign 座位派生 side
 ok('matchWireRouter 正样本⑤：score 摘要一致/分叉与可复现真源注入', () =>
   assertPlanMatchWireRoute((w, c) => planMatchWireRoute(JSON.parse(JSON.stringify(w)), c)));
 
-ok('接线锚点：main.ts onNetWire 委托 planMatchWireRoute，收帧路由零 three/DOM/入口依赖', () => {
-  const mainSrc = loadFile('src/main.ts');
-  assert.match(mainSrc, /import \{ planMatchWireRoute \} from '\.\/net\/matchWireRouter\.ts'/);
-  assert.match(mainSrc, /const plan = planMatchWireRoute\(wire, \{/);
-  assert.match(mainSrc, /hud\.showToast\('观战席位只读，已忽略该上行消息', 'warn', 2\)/);
-  assert.match(mainSrc, /shouldRouteFlipWire\(text, modeBehaviorRegistry\.has\('flip'\), isFlipWireText\)/);
-  assert.match(mainSrc, /if \(activeBehavior\(\).rejectsXiangqiWire\(\)\) return;/);
-  assert.match(mainSrc, /decodeMoveWire\(text\)/);
-  assert.equal((mainSrc.match(/if \(plan\.fanout && !net\.halted\) netFanoutToSpectators\(text\);/g) || []).length, 2,
-    'move/resign 扇出须实时复读 net.halted（副作用可能停局）');
-  assert.equal(/case 'undo-req':\s*\n\s*case 'undo-ack':/.test(mainSrc), false,
-    'onNetWire 的 undo 四路分派不得留在 main.ts');
-  const routerSrc = loadFile('src/net/matchWireRouter.ts');
-  const code = routerSrc.replace(/\/\*[\s\S]*?\*\//g, '')
-    .split('\n').filter(l => !/^\s*\/\//.test(l)).join('\n');
-  assert.equal(/three|main\.ts|flipRuntime\.ts|hud\.ts|document\.|window\./.test(code), false,
-    '收帧路由不得依赖 three/DOM/入口/表现层');
-  const specs = [...code.matchAll(/\bfrom\s+'([^']+)'/g)].map(m => m[1]);
-  assert.ok(specs.every(s => ['../core/constants.ts', './match.ts', './signaling.ts', './spectatorSync.ts'].includes(s)),
-    '收帧路由只许 import net/core 模块');
+function wireRouteWiringViolations(env) {
+  const bad = [];
+  if (!env.mainImports.includes('./net/matchWireRouter.ts')) bad.push('main 须导入 planMatchWireRoute');
+  if (!env.hnwtCalls.includes('planMatchWireRoute')) bad.push('onNetWire 须委托 planMatchWireRoute');
+  if (!env.hnwtLits.includes('观战席位只读，已忽略该上行消息')) bad.push('观战席位只读提示须保留');
+  if (!env.hnwtCalls.includes('shouldRouteFlipWire')) bad.push('迷阵帧分流须走 shouldRouteFlipWire');
+  if (!env.hnwtCalls.includes('activeBehavior().rejectsXiangqiWire')) bad.push('当前玩法拒绝象棋帧须走 rejectsXiangqiWire');
+  if (!env.hnwtCalls.includes('decodeMoveWire')) bad.push('旧版走法信封须走 decodeMoveWire 兼容');
+  const fanouts = env.hnwtOrdered.filter((c) => c === 'netFanoutToSpectators').length;
+  if (fanouts !== 2) bad.push('move/resign 两处扇出须保留（实得 ' + fanouts + ' 处）');
+  if (!(env.hnwtMembers.includes('plan.fanout') && env.hnwtMembers.includes('net.halted'))) bad.push('扇出须以 plan.fanout && !net.halted 门控');
+  for (const t of ['undo-req', 'undo-ack', 'undo-nack', 'undo-cancel']) {
+    if (env.hnwtLits.includes(t)) bad.push('onNetWire 的 undo 四路分派不得留在 main.ts：' + t);
+  }
+  if (env.routerSpecs.some((sp) => !['../core/constants.ts', './match.ts', './signaling.ts', './spectatorSync.ts'].includes(sp))) bad.push('收帧路由只许 import net/core 模块');
+  for (const id of ['three', 'document', 'window', 'flipRuntime']) if (env.routerIds.includes(id)) bad.push('收帧路由不得依赖 ' + id);
+  return bad;
+}
+const wireRouteWiringEnv = () => ({
+  mainImports: moduleSpecifiers('src/main.ts').static,
+  hnwtCalls: calleesOf('src/main.ts', 'handleNetWireText'),
+  hnwtOrdered: calleesOrderedOf('src/main.ts', 'handleNetWireText'),
+  hnwtLits: stringLiteralsIn(fnBody('src/main.ts', 'handleNetWireText')),
+  hnwtMembers: memberAccessesOf('src/main.ts', 'handleNetWireText'),
+  routerSpecs: moduleSpecifiers('src/net/matchWireRouter.ts').static,
+  routerIds: identifiersOfFile('src/net/matchWireRouter.ts')
+});
+ok('接线（结构·AST/模块图）：main onNetWire 委托 planMatchWireRoute；两处扇出风控保留；undo 四路分派不在 main；收帧路由零 three/DOM/入口依赖', () => {
+  const bad = wireRouteWiringViolations(wireRouteWiringEnv());
+  assert.deepEqual(bad, [], '收帧路由接线违规：' + bad.join('; '));
+});
+okNeg('neg: 收帧路由退回 main 内联 / 扇出丢风控 / 路由依赖 DOM 必须被拒', () => {
+  const env = wireRouteWiringEnv();
+  assert.throws(() => { const b = wireRouteWiringViolations({ ...env, hnwtCalls: env.hnwtCalls.filter((c) => c !== 'planMatchWireRoute') }); if (b.length) throw new Error(b.join('; ')); }, /planMatchWireRoute/);
+  assert.throws(() => { const b = wireRouteWiringViolations({ ...env, hnwtLits: [...env.hnwtLits, 'undo-req'] }); if (b.length) throw new Error(b.join('; ')); }, /undo 四路分派/);
+  assert.throws(() => { const b = wireRouteWiringViolations({ ...env, routerIds: [...env.routerIds, 'document'] }); if (b.length) throw new Error(b.join('; ')); }, /document/);
+  assert.throws(() => { const b = wireRouteWiringViolations({ ...env, routerSpecs: [...env.routerSpecs, 'three'] }); if (b.length) throw new Error(b.join('; ')); }, /只许 import net\/core/);
 });
 
 okNeg('neg: 坏策略放宽 move 局号门禁必须被拒', () => {
@@ -939,21 +1005,36 @@ ok('T-42 正样本 5 · JSON 往返表与阶段列表注入同一判据', () =>
     computeNetPhaseView: (p, c) => computeNetPhaseView(p, c)
   }));
 
-ok('T-42 边界锚点 · 纯模块零 DOM / 零 three / 零入口依赖，hud.ts 仍 re-export 全部符号', () => {
-  const src = loadFile('src/ui/hud/netPhaseView.ts');
-  const code = src.replace(/\/\*[\s\S]*?\*\//g, '')
-    .split('\n').filter(l => !/^\s*\/\//.test(l)).join('\n');
-  assert.equal(/\bdocument\b|\bwindow\b/.test(code), false, T42 + '纯模块不得含 document/window');
-  const specs = [...code.matchAll(/\bfrom\s+'([^']+)'/g)].map(m => m[1]);
-  assert.deepEqual(specs, [], T42 + '纯模块不得 import 任何模块');
-  assert.equal(/three|main\.ts|flipRuntime\.ts/.test(code), false, T42 + '纯模块不得依赖 three/入口');
-  const hud = loadFile('src/ui/hud.ts');
-  assert.match(hud, /export \{[^}]*\bNET_PHASES\b[^}]*\bNET_PHASE_TABLE\b[^}]*\bHOST_AFTER_OFFER_PHASE\b[^}]*\bcomputeNetPhaseView\b[^}]*\} from '\.\/hud\/netPhaseView\.ts'/,
-    T42 + 'hud.ts 须 re-export 全部值符号');
-  assert.match(hud, /export type \{[^}]*\bNetPhase\b[^}]*\bNetPhaseCtx\b[^}]*\bNetPhaseView\b[^}]*\} from '\.\/hud\/netPhaseView\.ts'/,
-    T42 + 'hud.ts 须 re-export 全部类型符号');
-  assert.match(hud, /import \{ computeNetPhaseView, type NetPhase, type NetPhaseCtx \} from '\.\/hud\/netPhaseView\.ts'/,
-    T42 + 'hud.ts 内部须从纯模块导入');
+function netPhaseBoundaryViolations(env) {
+  const bad = [];
+  if (env.specs.static.length || env.specs.dynamic.length) bad.push('T42 纯模块不得 import 任何模块');
+  for (const id of ['document', 'window', 'three', 'flipRuntime']) if (env.ids.includes(id)) bad.push('T42 纯模块不得依赖 ' + id);
+  for (const need of ['NET_PHASES', 'NET_PHASE_TABLE', 'HOST_AFTER_OFFER_PHASE', 'computeNetPhaseView', 'NetPhase', 'NetPhaseCtx', 'NetPhaseView']) {
+    if (!env.hudExports.includes(need)) bad.push('hud.ts 须 re-export ' + need);
+  }
+  for (const need of ['computeNetPhaseView', 'NetPhase', 'NetPhaseCtx']) {
+    if (!env.hudImports.includes(need)) bad.push('hud.ts 内部须从纯模块导入 ' + need);
+  }
+  return bad;
+}
+const netPhaseBoundaryEnv = () => {
+  const fromHud = importNamesFrom('src/ui/hud.ts', './hud/netPhaseView.ts');
+  return {
+    specs: moduleSpecifiers('src/ui/hud/netPhaseView.ts'),
+    ids: identifiersOfFile('src/ui/hud/netPhaseView.ts'),
+    hudExports: fromHud.exports,
+    hudImports: fromHud.imports
+  };
+};
+ok('T-42 边界（结构·AST/模块图）：纯模块零 import/零 DOM/零 three/零入口；hud.ts 仍 re-export 全部值/类型符号并内部导入', () => {
+  const bad = netPhaseBoundaryViolations(netPhaseBoundaryEnv());
+  assert.deepEqual(bad, [], 'T-42 边界违规：' + bad.join('; '));
+});
+okNeg('neg: T-42 纯模块引入依赖 / hud 漏 re-export 必须被拒', () => {
+  const env = netPhaseBoundaryEnv();
+  assert.throws(() => { const b = netPhaseBoundaryViolations({ ...env, specs: { static: ['./x.ts'], dynamic: [] } }); if (b.length) throw new Error(b.join('; ')); }, /不得 import/);
+  assert.throws(() => { const b = netPhaseBoundaryViolations({ ...env, hudExports: env.hudExports.filter((n) => n !== 'NetPhaseView') }); if (b.length) throw new Error(b.join('; ')); }, /re-export NetPhaseView/);
+  assert.throws(() => { const b = netPhaseBoundaryViolations({ ...env, ids: [...env.ids, 'document'] }); if (b.length) throw new Error(b.join('; ')); }, /document/);
 });
 
 okNeg('T-42 注入式负样本 1 · 坏表漏一阶段必须被拒', () => {

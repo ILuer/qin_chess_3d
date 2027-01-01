@@ -14,6 +14,7 @@ import {
 import { SignalingSession, decodeSignalMessage, encodeSignalMessage, shouldHandleAutoFrame } from '../src/net/signaling.ts';
 import { computeNetPhaseView } from '../src/ui/hud/netPhaseView.ts';
 import { createQuickRoomView } from '../src/ui/hud/quickRoomView.ts';
+import { importGraph, moduleSpecifiers, calleesOfFile } from './lib/static-graph.mjs';
 
 let pass = 0;
 function ok(name, fn) {
@@ -437,26 +438,16 @@ ok('T-43 正样本 5 · 薄包装工厂转发 setQuickRoom 仍满足同一判据
   assert.ok(calls >= 7, T43 + '薄包装须逐次转发');
 });
 
-function loadFile43(rel) {
-  const candidates = [
-    path.resolve(process.cwd(), rel),
-    path.resolve(process.cwd(), 'qin-chess-3d', rel)
-  ];
-  for (const p of candidates) {
-    try { return fs.readFileSync(p, 'utf8'); } catch (e) { /* 试下一个 */ }
-  }
-  throw new Error(`找不到 ${rel}（尝试：${candidates.join(', ')}）`);
-}
-
-ok('T-43 边界锚点 · 新模块仅 DOM、零 three、不依赖 hud/入口，hud.ts 保留一行委托壳', () => {
-  const src = loadFile43('src/ui/hud/quickRoomView.ts');
-  const code = src.replace(/\/\*[\s\S]*?\*\//g, '')
-    .split('\n').filter(l => !/^\s*\/\//.test(l)).join('\n');
-  assert.equal(/\bfrom\s+['"]/.test(code), false, T43 + '新模块不得 import 任何模块');
-  assert.equal(/three|main\.ts|flipRuntime\.ts|\bhud\.ts\b/.test(code), false, T43 + '新模块不得依赖 three/入口/hud');
-  const hud = loadFile43('src/ui/hud.ts');
-  assert.match(hud, /import \{ createQuickRoomView \} from '\.\/hud\/quickRoomView\.ts'/, T43 + 'hud.ts 须导入工厂');
-  assert.match(hud, /this\.quickRoomView\.setQuickRoom\(s\);/, T43 + 'hud.ts 须保留一行委托壳');
+ok('T-43 边界（结构）：quickRoomView 零 import/零依赖；hud 经模块图导入工厂并调用委托', () => {
+  const spec = moduleSpecifiers('src/ui/hud/quickRoomView.ts');
+  assert.deepEqual(spec.static, [], T43 + '新模块不得 import 任何模块');
+  assert.deepEqual(spec.dynamic, [], T43 + '新模块不得动态 import 任何模块');
+  const g = importGraph('src/ui/hud/quickRoomView.ts');
+  assert.deepEqual([...g.staticReachable()], ['src/ui/hud/quickRoomView.ts'], T43 + '新模块静态闭包只有自身（零 three/入口/hud 依赖）');
+  const hudSpec = moduleSpecifiers('src/ui/hud.ts');
+  assert.ok(hudSpec.static.includes('./hud/quickRoomView.ts'), T43 + 'hud.ts 须导入工厂');
+  const calls = calleesOfFile('src/ui/hud.ts');
+  assert.ok(calls.some((c) => c.endsWith('.quickRoomView.setQuickRoom')), T43 + 'hud.ts 须保留一行委托壳');
   const keys = Object.keys(makeDeps(makeHost())).sort();
   assert.deepEqual(keys, [
     'getBtnNetQuick', 'getBtnNetRoomGuest', 'getBtnNetRoomSpectator', 'getNetLink',

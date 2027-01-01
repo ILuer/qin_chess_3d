@@ -8,6 +8,10 @@
  *  - 资产/许可证/体积/CF Pages 单文件上限均实测文件，不凭记忆。
  */
 import assert from 'node:assert/strict';
+import {
+  astOf, fnBody, calleesOf, calleesOfFile, calleesIn, identifiersOfFile, stringLiteralsIn, moduleSpecifiers,
+  callArgsContain, hasFunction, propertyInitializerCallees, hasDynamicVarImport, memberAccessesIn
+} from './lib/static-graph.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -222,9 +226,10 @@ await ok('资产合规（同源 ORT + SHA256SUMS）：两套运行时文件齐�
   const m2 = fs.statSync(path.join(ROOT, DTLN_MODEL_2_URL.slice(1))).size;
   assert.ok(m1 + m2 < 5 * 1024 * 1024, 'DTLN 双模型合计 <5MB');
   assert.match(read('assets/models/dtln/LICENSE'), /MIT License/);
-  // 零三方引用：端口与 Worker 内不得出现 http(s) 外部 URL
-  assert.doesNotMatch(read('src/denoise/denoisePort.ts'), /https?:\/\//, 'ORT 运行时 URL 不得引用外域');
-  assert.doesNotMatch(read('src/ui/voice/denoiseWorker.ts'), /https?:\/\//, 'Worker 不得引用外域');
+  // 零三方引用（结构·AST 字符串字面量扫描）：端口与 Worker 内不得出现 http(s) 外部 URL
+  const extUrl = (rel) => stringLiteralsIn(astOf(rel)).filter((t) => /^https?:\/\//.test(t));
+  assert.deepEqual(extUrl('src/denoise/denoisePort.ts'), [], 'ORT 运行时 URL 不得引用外域');
+  assert.deepEqual(extUrl('src/ui/voice/denoiseWorker.ts'), [], 'Worker 不得引用外域');
 });
 okNeg('neg: SHA256SUMS 被篡改（哈希不符）必须被拒', () => {
   const dir = path.join(ROOT, `vendor/ort-${ORT_VERSION}`);
@@ -252,33 +257,49 @@ okNeg('neg: 缺少 wasm-only 运行时文件必须被拒', () => {
   }), /缺少资产/);
 });
 
-const SRC = {
-  recorder: read('src/ui/voice/voiceRecorder.ts'),
-  runtime: read('src/ui/voice/denoiseRuntime.ts'),
-  worker: read('src/ui/voice/denoiseWorker.ts'),
-  build: read('build.mjs')
-};
-
-function assertDecoupling(s = SRC) {
-  assert.match(s.recorder, /const svc = deps\.denoise \?\? getSpeechDenoise\(\)/, '录音须走统一降噪端口');
-  assert.doesNotMatch(s.recorder, /suppressVoiceNoisePcm|dtlnDenoise|InferenceSession/, '录音不得直连具体降噪后端');
-  assert.match(s.recorder, /svc\.encodeSpeech\(rawCh, audioBuf\.sampleRate\)/, '录音须走 Worker 整条编码管线（主线程零 173ms 长任务）');
-  assert.match(s.worker, /type === 'encode'/, 'Worker 须支持 encode 消息（归一化+重采样+DTLN+ADPCM 全在 Worker）');
-  // 主线程零 ONNX 计算，仅 Worker 消息收发
-  assert.match(s.runtime, /new Worker\(new URL\(WORKER_PATH, import\.meta\.url\), \{ type: 'module' \}\)/,
-    '主线程须创建独立 Worker');
-  assert.doesNotMatch(s.runtime, /InferenceSession|ort\.webgpu|requestAdapter/, '主线程不得执行 ONNX 或探测 GPU');
-  assert.match(s.worker, /await import\(spec\)/, 'ORT 须在 Worker 内变量拼接动态 import 以避免打进 bundle');
-  assert.match(s.worker, /const plan = planOrtRuntime\(webgpuReady\)/, 'P2：Worker 须按 GPU 能力选同源运行时');
-  assert.match(s.worker, /const spec = plan\.moduleUrl/, 'P2：动态 import 须取所选运行时的 moduleUrl');
-  assert.doesNotMatch(s.worker, /import\s+\*\s+as\s+ort\s+from/, 'ORT 不得静态 import');
-  assert.match(s.worker, /requestAdapter\(\)/, 'Worker 内须显式探测 GPU 并打印探针');
-  assert.match(s.build, /outfile: path\.join\(OUTDIR, 'denoise-worker-v8\.js'\)/, 'build.mjs 须显式产出版本化 denoise-worker-v8.js');
-  for (const f of fs.readdirSync(path.join(ROOT, 'src/denoise'))) {
-    const src = read(`src/denoise/${f}`);
-    assert.doesNotMatch(src, /\b(?:flipRuntime|activeBehavior|modeRegistry|ModeSession|document\.|window\.)/,
-      `src/denoise/${f} 不得含玩法分支或 DOM`);
+/** 线程解耦/懒加载判据（结构·AST）：输入各模块调用/标识符/字面量集合 → 违规列表（负样本可注入） */
+function decouplingViolations(env) {
+  const bad = [];
+  if (!env.recCalls.includes('getSpeechDenoise')) bad.push('录音须走统一降噪端口');
+  for (const id of ['suppressVoiceNoisePcm', 'dtlnDenoise', 'InferenceSession']) {
+    if (env.recIds.includes(id)) bad.push('录音不得直连具体降噪后端：' + id);
   }
+  if (!env.recCalls.includes('svc.encodeSpeech')) bad.push('录音须走 Worker 整条编码管线');
+  if (!env.wkLits.includes('encode')) bad.push('Worker 须支持 encode 消息');
+  if (!env.rtCalls.includes('new Worker')) bad.push('主线程须创建独立 Worker');
+  for (const id of ['InferenceSession', 'requestAdapter']) {
+    if (env.rtIds.includes(id)) bad.push('主线程不得执行 ONNX 或探测 GPU：' + id);
+  }
+  if (!env.wkHasDynamicVarImport) bad.push('ORT 须在 Worker 内变量拼接动态 import');
+  if (env.wkStaticImports.some((sp) => /onnxruntime|(^|\/)ort(\.|-|$)/i.test(sp))) bad.push('ORT 不得静态 import');
+  if (!env.wkCalls.includes('planOrtRuntime')) bad.push('P2：Worker 须按 GPU 能力选同源运行时');
+  if (!env.wkIds.includes('moduleUrl')) bad.push('P2：动态 import 须取所选运行时的 moduleUrl');
+  if (!env.wkIds.includes('requestAdapter')) bad.push('Worker 内须显式探测 GPU');
+  if (!env.buildHasOutfile) bad.push('build.mjs 须显式产出版本化 denoise-worker-v8.js');
+  for (const id of ['flipRuntime', 'activeBehavior', 'modeRegistry', 'ModeSession', 'document', 'window']) {
+    if (env.denoiseIds.includes(id)) bad.push('src/denoise 不得含玩法分支或 DOM：' + id);
+  }
+  return bad;
+}
+const decouplingEnv = () => {
+  const denoiseFiles = fs.readdirSync(path.join(ROOT, 'src/denoise')).filter((f) => f.endsWith('.ts'));
+  return {
+    recCalls: calleesOfFile('src/ui/voice/voiceRecorder.ts'),
+    recIds: identifiersOfFile('src/ui/voice/voiceRecorder.ts'),
+    rtCalls: calleesOfFile('src/ui/voice/denoiseRuntime.ts'),
+    rtIds: identifiersOfFile('src/ui/voice/denoiseRuntime.ts'),
+    wkCalls: calleesOfFile('src/ui/voice/denoiseWorker.ts'),
+    wkIds: identifiersOfFile('src/ui/voice/denoiseWorker.ts'),
+    wkLits: stringLiteralsIn(astOf('src/ui/voice/denoiseWorker.ts')),
+    wkStaticImports: moduleSpecifiers('src/ui/voice/denoiseWorker.ts').static,
+    wkHasDynamicVarImport: hasDynamicVarImport('src/ui/voice/denoiseWorker.ts'),
+    buildHasOutfile: callArgsContain('build.mjs', 'path.join', 'denoise-worker-v8.js'),
+    denoiseIds: denoiseFiles.flatMap((f) => identifiersOfFile('src/denoise/' + f))
+  };
+};
+function assertDecoupling() {
+  const bad = decouplingViolations(decouplingEnv());
+  assert.deepEqual(bad, [], '线程解耦违规：' + bad.join('; '));
 }
 
 await ok('线程解耦与懒加载：主线程零 ONNX、Worker 独立推理、ORT 按需加载、降噪层零玩法零 DOM', () => {
@@ -353,13 +374,19 @@ await ok('Worker 故障降级：error / 空响应均回退主线程 DSP，绝不
 });
 
 okNeg('neg: 录音绕过端口直连 DSP 必须被拒', () => {
-  const bad = { ...SRC, recorder: SRC.recorder + '\nconst clean = suppressVoiceNoisePcm(pcm);\n' };
-  assert.throws(() => assertDecoupling(bad), /不得直连具体降噪后端/);
+  const env = decouplingEnv();
+  assert.throws(() => {
+    const b = decouplingViolations({ ...env, recIds: [...env.recIds, 'suppressVoiceNoisePcm'] });
+    if (b.length) throw new Error(b.join('; '));
+  }, /不得直连具体降噪后端/);
 });
 
 okNeg('neg: 主线程直接 import ORT（不进 Worker）必须被拒', () => {
-  const bad = { ...SRC, runtime: SRC.runtime + '\nimport * as ort from "./vendor/ort-1.20.1/ort.webgpu.bundle.min.mjs";\n' };
-  assert.throws(() => assertDecoupling(bad), /主线程不得执行 ONNX/);
+  const env = decouplingEnv();
+  assert.throws(() => {
+    const b = decouplingViolations({ ...env, rtIds: [...env.rtIds, 'InferenceSession'] });
+    if (b.length) throw new Error(b.join('; '));
+  }, /主线程不得执行 ONNX/);
 });
 
 function assertOrtCsp(headers = read('_headers')) {
@@ -478,50 +505,59 @@ await ok('Worker 整条编码管线：encode 消息 transfer 原始声道并回�
 /** P2 预热门控契约：身份就绪不再拉 26MB DTLN；首次语音入口意图 → 设备/网络门控 → warmup */
 import { shouldPreheatDenoise, readPreheatEnv } from '../src/ui/voice/denoisePreheatPolicy.ts';
 
-function assertIdentityPreloadWiring(bridgeSrc, mainSrc, runtimeSrc, workerSrc, serviceSrc, hudSrc) {
-  assert.match(bridgeSrc, /onIdentityReady\?\(\): void/, 'IdentityBridgeDeps 保留身份就绪旁路回调');
-  assert.match(bridgeSrc, /deps\.onIdentityReady\?\.\(\)/, 'install() 须在身份注入完成时触发旁路回调');
-  assert.doesNotMatch(mainSrc, /onIdentityReady:\s*\(\)\s*=>\s*(?:preloadSpeechDenoise|preheatSpeechDenoiseOnIntent)\(/,
-    'P2：身份就绪不得触发 26MB DTLN 预热（只建身份 ≠ 会用语音）');
-  assert.match(mainSrc, /onVoiceIntent:\s*\(\)\s*=>\s*preheatSpeechDenoiseOnIntent\(\)/, 'main 须把首次语音入口意图接到预热');
-  assert.match(runtimeSrc, /export function preloadSpeechDenoise\(\)/, '须有独立预热入口');
-  assert.match(runtimeSrc, /shouldPreheatDenoise\(readPreheatEnv\(/, '预热入口须过设备/网络门控（saveData/2g/低内存/离线）');
-  assert.match(runtimeSrc, /export function preheatSpeechDenoiseOnIntent\(\)/, '须有语音入口意图预热入口');
-  assert.match(runtimeSrc, /svc\.warmup\?\.\(\)/, '预热入口须调用 warmup，而非首次录音才加载');
-  assert.match(workerSrc, /type === 'warmup'/, 'Worker 须支持 warmup 消息');
-  assert.match(serviceSrc, /provider\.processHop\(new Float32Array\(DTLN_BLOCK_SHIFT\)\)/, '预热须跑一次静音 hop 完成 ORT/GPU pipeline 初始化');
-  const bindIdx = hudSrc.indexOf('const bindMic');
-  assert.ok(bindIdx >= 0 && /pointerenter[\s\S]{0,240}voiceIntent/.test(hudSrc.slice(bindIdx, bindIdx + 1500)),
-    'HUD 麦克风入口须在悬停/按下时派发 onVoiceIntent');
+function preheatWiringViolations(env) {
+  const bad = [];
+  if (!(env.bridgeIds.includes('onIdentityReady') && env.bridgeCalls.includes('deps.onIdentityReady'))) {
+    bad.push('身份就绪旁路回调 onIdentityReady 须保留并在 install() 触发');
+  }
+  if (env.mainIdReadyCallees.some((c) => c === 'preloadSpeechDenoise' || c === 'preheatSpeechDenoiseOnIntent')) {
+    bad.push('P2：身份就绪不得触发 26MB DTLN 预热');
+  }
+  if (!env.mainVoiceCallees.includes('preheatSpeechDenoiseOnIntent')) bad.push('main 须把首次语音入口意图接到预热');
+  if (!env.rtHasPreload) bad.push('须有独立预热入口 preloadSpeechDenoise');
+  if (!env.rtHasIntent) bad.push('须有语音入口意图预热入口 preheatSpeechDenoiseOnIntent');
+  if (!env.preloadCalls.includes('shouldPreheatDenoise')) bad.push('预热入口须过设备/网络门控（shouldPreheatDenoise）');
+  if (!env.preloadCalls.includes('readPreheatEnv')) bad.push('预热入口须读取环境做门控（readPreheatEnv）');
+  if (!env.preloadCalls.includes('svc.warmup')) bad.push('预热入口须调用 warmup');
+  if (!env.intentCalls.includes('preloadSpeechDenoise')) bad.push('入口意图预热须汇聚到 preloadSpeechDenoise');
+  if (!env.wkLits.includes('warmup')) bad.push('Worker 须支持 warmup 消息');
+  if (!env.svcHasQuietHop) bad.push('预热须跑一次静音 hop（provider.processHop(new Float32Array(DTLN_BLOCK_SHIFT))）');
+  if (!env.bindMicLits.includes('pointerenter')) bad.push('HUD 麦克风入口须监听 pointerenter');
+  if (!env.bindMicMembers.includes('this.opts.onVoiceIntent')) bad.push('HUD 麦克风入口须派发 onVoiceIntent');
+  return bad;
+}
+const preheatEnv = () => ({
+  bridgeIds: identifiersOfFile('src/im/identityBridge.ts'),
+  bridgeCalls: calleesOfFile('src/im/identityBridge.ts'),
+  mainIdReadyCallees: propertyInitializerCallees('src/main.ts', 'onIdentityReady'),
+  mainVoiceCallees: propertyInitializerCallees('src/main.ts', 'onVoiceIntent'),
+  rtHasPreload: hasFunction('src/ui/voice/denoiseRuntime.ts', 'preloadSpeechDenoise'),
+  rtHasIntent: hasFunction('src/ui/voice/denoiseRuntime.ts', 'preheatSpeechDenoiseOnIntent'),
+  preloadCalls: calleesOf('src/ui/voice/denoiseRuntime.ts', 'preloadSpeechDenoise'),
+  intentCalls: calleesOf('src/ui/voice/denoiseRuntime.ts', 'preheatSpeechDenoiseOnIntent'),
+  wkLits: stringLiteralsIn(astOf('src/ui/voice/denoiseWorker.ts')),
+  svcHasQuietHop: callArgsContain('src/denoise/denoiseService.ts', 'provider.processHop', 'DTLN_BLOCK_SHIFT'),
+  bindMicLits: stringLiteralsIn(fnBody('src/ui/hud.ts', 'bindMic')),
+  bindMicMembers: memberAccessesIn(fnBody('src/ui/hud.ts', 'bindMic'))
+});
+function assertIdentityPreloadWiring(env) {
+  const bad = preheatWiringViolations(env);
+  assert.deepEqual(bad, [], 'P2 预热门控接线违规：' + bad.join('; '));
 }
 
-const readDenoiseSrc = () => [
-  read('src/im/identityBridge.ts'), read('src/main.ts'),
-  read('src/ui/voice/denoiseRuntime.ts'), read('src/ui/voice/denoiseWorker.ts'),
-  read('src/denoise/denoiseService.ts'), read('src/ui/hud.ts')
-];
-
-await ok('P2 语音入口意图 + 门控预热 DTLN（不再随身份就绪下载 26MB）：全链接线', () => {
-  assertIdentityPreloadWiring(...readDenoiseSrc());
+await ok('P2 语音入口意图 + 门控预热 DTLN（不再随身份就绪下载 26MB）：全链接线（结构·AST）', () => {
+  assertIdentityPreloadWiring(preheatEnv());
 });
 
 okNeg('neg: 身份就绪直接触发 DTLN 预热（P2 回归）必须被拒', () => {
-  const [b, , r, w, s, h] = readDenoiseSrc();
-  const badMain = read('src/main.ts').replace(
-    'driveChatHandshake: () => driveChatHandshake()',
-    'driveChatHandshake: () => driveChatHandshake(), onIdentityReady: () => preloadSpeechDenoise()'
-  );
-  assert.notEqual(badMain, read('src/main.ts'), '负样本替换须生效');
-  assert.throws(() => assertIdentityPreloadWiring(b, badMain, r, w, s, h), /身份就绪不得触发/);
+  const bad = preheatWiringViolations({ ...preheatEnv(), mainIdReadyCallees: ['preloadSpeechDenoise'] });
+  assert.equal(bad.some((x) => /身份就绪不得触发/.test(x)), true, '判据须识别身份就绪预热回归');
 });
 
 okNeg('neg: 预热入口绕过设备/网络门控必须被拒', () => {
-  const [b, m, , w, s, h] = readDenoiseSrc();
-  const badRt = read('src/ui/voice/denoiseRuntime.ts').replace(
-    'shouldPreheatDenoise(readPreheatEnv(', '({ ok: true })(null && ('
-  );
-  assert.notEqual(badRt, read('src/ui/voice/denoiseRuntime.ts'), '负样本替换须生效');
-  assert.throws(() => assertIdentityPreloadWiring(b, m, badRt, w, s, h), /设备\/网络门控/);
+  const env = preheatEnv();
+  const bad = preheatWiringViolations({ ...env, preloadCalls: env.preloadCalls.filter((c) => c !== 'shouldPreheatDenoise') });
+  assert.throws(() => { if (bad.length) throw new Error(bad.join('; ')); }, /设备\/网络门控/);
 });
 
 /** 门控纯策略：正样本 + 负样本（注入恒真实现必须被拒） */

@@ -20,6 +20,7 @@ import {
 import {
   PRELOAD_MARKER, ENTRY_HREF, stripImportmapTag, injectModulePreloads, collectStaticImportClosure
 } from './site-build-plan.mjs';
+import { importGraph } from './lib/static-graph.mjs';
 
 let pass = 0;
 function ok(name, fn) {
@@ -142,13 +143,18 @@ ok('force override ?webgpu=1 / ?webgpu=0 beats device policy', () => {
   assert.equal(allowWebgpuByDevice({ search: '?webgpu=0', saveData: false, coarsePointer: false, viewportWidth: 1920 }), false);
 });
 
-ok('jsQR/qrScan not in first screen: dynamic import only (import-boundary structure)', () => {
-  const main = load('src/main.ts');
-  const hud = load('src/ui/hud.ts');
-  assert.match(hud, /await import\('\.\/qr\/qrScan\.ts'\)/, 'hud must dynamically import qrScan');
-  const staticImports = (src) => src.split('\n').filter(l => /^import\s/.test(l)).join('\n');
-  assert.equal(/qrScan|jsqr/.test(staticImports(main)), false, 'main must not statically import qrScan/jsqr');
-  assert.equal(/qrScan|jsqr/.test(staticImports(hud)), false, 'hud must not statically import qrScan/jsqr');
+ok('jsQR/qrScan 首屏隔离（结构·esbuild 依赖图）：hud 动态 import 懒加载；main/hud 静态闭包均不含 qrScan/jsqr', () => {
+  const gh = importGraph('src/ui/hud.ts');
+  const staticH = [...gh.staticReachable('src/ui/hud.ts')];
+  assert.equal(staticH.some((p) => /qrScan|jsqr/i.test(p)), false, 'hud 静态闭包不得含 qrScan/jsqr');
+  const dynH = gh.dynamicChunkInputs('src/ui/hud.ts');
+  assert.ok(dynH.some((d) => d.inputs.some((p) => p.includes('src/ui/qr/qrScan.ts'))),
+    'hud 须以动态 import 懒加载 qrScan chunk');
+  const gm = importGraph('src/main.ts');
+  const staticM = [...gm.staticReachable('src/main.ts')];
+  assert.equal(staticM.some((p) => /qrScan|jsqr/i.test(p)), false, 'main 静态闭包不得含 qrScan/jsqr');
+  const directM = gm.edges.filter((e) => e.from === 'src/main.ts' && /qrScan|jsqr/i.test(e.to));
+  assert.equal(directM.length, 0, 'main 不得直接 import（静态/动态）qrScan/jsqr（懒加载由 hud 负责）');
 });
 
 okNeg('neg: 模板缺少入口 modulepreload 必须被拒', () => {

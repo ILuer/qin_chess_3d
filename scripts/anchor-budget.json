@@ -1,24 +1,17 @@
 {
   "note": "A9/G3 文本锚点账本（只降不升）。度量=scripts/anchor-audit.mjs：读 src/** 文本后传播到 assert/if-throw 的触达点。新增锚点必须改行为断言；还债后 --update 下调。",
   "metric": "scripts/anchor-audit.mjs (TS AST taint from src/** reads -> assert/if-throw sinks)",
-  "total": 337,
+  "total": 207,
   "gates": {
     "check-a11y.mjs": 52,
-    "check-denoise.mjs": 38,
-    "check-firstload.mjs": 6,
+    "check-denoise.mjs": 6,
+    "check-firstload.mjs": 3,
     "check-flip-endgame.mjs": 6,
-    "check-imruntime.mjs": 13,
-    "check-lazy-resources.mjs": 10,
     "check-mode-stage.mjs": 62,
     "check-mode-transition.mjs": 52,
-    "check-netux.mjs": 48,
+    "check-netux.mjs": 15,
     "check-procrig.mjs": 0,
     "check-publish-surface.mjs": 6,
-    "check-room.mjs": 4,
-    "check-roomlink.mjs": 6,
-    "check-serviceprobe.mjs": 13,
-    "check-signal-v3.mjs": 10,
-    "check-voice.mjs": 7,
-    "check-wire-binding.mjs": 4
+    "check-serviceprobe.mjs": 5
   }
 }

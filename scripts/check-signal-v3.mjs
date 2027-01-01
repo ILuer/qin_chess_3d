@@ -23,6 +23,9 @@ import {
 import { SignalingSession, decodeSignalMessage, encodeSignalMessage } from '../src/net/signaling.ts';
 import { createRoomSecret } from '../src/net/roomLink.ts';
 import {
+  astOf, fnBody, calleesOf, calleesOfFile, identifiersOf, stringLiteralsIn, propertyAssignedInCallTo, callArgsContain, parseVirtual
+} from './lib/static-graph.mjs';
+import {
   wrapSignalSecret, unwrapSignalSecret, deleteSignalSecret, createMemoryVaultStore
 } from '../src/net/signalVault.ts';
 
@@ -195,23 +198,52 @@ await ok('保险箱负样本：环境不可用/坏 sec/缺密钥时安全降级�
   assert.equal(await unwrapSignalSecret(RID, { store, crypto: globalThis.crypto }), null, '坏密文必须返回 null 不抛错');
 });
 
-console.log('── 主程接线锚点（S5/sec v3）──');
-await ok('主程：每局轮换触发 + signal-key 帧处理 + epoch 参数 + 恢复记录无明文 sec', () => {
-  const main = read('src/main.ts');
-  assert.match(main, /if \(okNext\) rotateSignalSecretForNextGame\(\);/, 'netNextGame 成功后须触发 sec 轮换');
-  assert.match(main, /function rotateSignalSecretForNextGame\(\)/, '须有轮换实现');
-  assert.match(main, /t: 'signal-key', gi, sec: newSec/, '房主须经 DTLS 通道分发新 sec');
-  assert.match(main, /text\.startsWith\('\{"t":"signal-key"'\)/, 'guest 须识别 signal-key 控制帧');
-  assert.match(main, /net\.roomLinkIsLegacy \? undefined : \{ gameIndex: net\.matchSession\?\.gameIndex \?\? 1 \}/, '信令 transport 须传 epoch 局号');
-  assert.doesNotMatch(main, /createResumeRecord\(\{[\s\S]{0,160}\bsec\s*:/, '恢复记录不得写 sec 明文');
-  assert.match(main, /wrapSignalSecret\(rid, net\.roomSecret\)/, '入房须包裹 sec 进保险箱');
-  assert.match(main, /await unwrapSignalSecret\(resume\.record\.rid\)/, '刷新恢复须从保险箱取 sec');
+console.log('── 主程接线（结构·AST，S5/sec v3）──');
+const signalEnv = () => ({
+  callsNetNext: calleesOf('src/main.ts', 'netNextGame'),
+  rotateCalls: calleesOf('src/main.ts', 'rotateSignalSecretForNextGame'),
+  rotateLits: stringLiteralsIn(fnBody('src/main.ts', 'rotateSignalSecretForNextGame')),
+  hnwtCalls: calleesOf('src/main.ts', 'handleNetWireText'),
+  hnwtLits: stringLiteralsIn(fnBody('src/main.ts', 'handleNetWireText')),
+  sstIds: identifiersOf('src/main.ts', 'startSignalTransport'),
+  fileCalls: calleesOfFile('src/main.ts'),
+  hasResumeSec: propertyAssignedInCallTo(astOf('src/main.ts'), 'createResumeRecord', 'sec'),
+  wrapArgs: callArgsContain('src/main.ts', 'wrapSignalSecret', 'roomSecret'),
+  unwrapArgs: callArgsContain('src/main.ts', 'unwrapSignalSecret', 'rid')
 });
-okNeg('负样本：主程写回明文 sec 到恢复记录必须被上述判据拒绝', () => {
-  const bad = read('src/main.ts').replace('const rec = createResumeRecord({', 'const rec = createResumeRecord({ sec: net.roomSecret,');
-  assert.notEqual(bad, read('src/main.ts'));
-  assert.throws(() => assert.doesNotMatch(bad, /createResumeRecord\(\{[\s\S]{0,160}\bsec\s*:/, '恢复记录不得写 sec 明文'), /恢复记录不得写 sec 明文/);
+function signalWiringViolations(env) {
+  const bad = [];
+  if (!env.callsNetNext.includes('rotateSignalSecretForNextGame')) bad.push('netNextGame 成功后须触发 sec 轮换');
+  if (!env.rotateCalls.includes('createRoomSecret')) bad.push('轮换须生成新 sec（createRoomSecret）');
+  if (!env.rotateCalls.includes('net.peer.send')) bad.push('房主须经 DTLS 通道分发新 sec');
+  if (!env.rotateLits.includes('signal-key')) bad.push('分发帧须为 signal-key 控制帧');
+  if (!env.hnwtCalls.includes('text.startsWith')) bad.push('guest 须识别 signal-key 控制帧');
+  if (!env.hnwtLits.some((t) => t.includes('signal-key'))) bad.push('guest 须识别 signal-key 控制帧');
+  if (!env.hnwtCalls.includes('startSignalTransport')) bad.push('guest 收到新 sec 须重建信令传输');
+  if (!(env.sstIds.includes('roomLinkIsLegacy') && env.sstIds.includes('gameIndex'))) bad.push('信令 transport 须传 epoch 局号');
+  if (env.hasResumeSec) bad.push('恢复记录不得写 sec 明文');
+  if (!env.wrapArgs) bad.push('入房须包裹 sec 进保险箱');
+  if (!env.unwrapArgs) bad.push('刷新恢复须从保险箱取 sec');
+  return bad;
+}
+await ok('主程（结构·AST）：每局轮换触发/分发 + guest signal-key 处理 + epoch 局号 + 恢复记录无明文 sec + 保险箱包裹/取回', () => {
+  const bad = signalWiringViolations(signalEnv());
+  assert.deepEqual(bad, [], '主程 sec 接线违规：' + bad.join('; '));
 });
+okNeg('负样本：主程写回明文 sec 到恢复记录必须被拒绝', () => {
+  assert.equal(propertyAssignedInCallTo(parseVirtual("createResumeRecord({ sec: net.roomSecret, foo: 1 })"), 'createResumeRecord', 'sec'), true,
+    '检测器须能识别 createResumeRecord({ sec: … })');
+  const bad = signalWiringViolations({ ...signalEnv(), hasResumeSec: true });
+  assert.throws(() => { if (bad.length) throw new Error(bad.join('; ')); }, /恢复记录不得写 sec 明文/);
+});
+okNeg('负样本：轮换后不触发 guest 换钥/不分发 signal-key 必须被拒', () => {
+  const env = signalEnv();
+  const noSend = signalWiringViolations({ ...env, rotateCalls: env.rotateCalls.filter((c) => c !== 'net.peer.send') });
+  assert.throws(() => { if (noSend.length) throw new Error(noSend.join('; ')); }, /DTLS 通道分发/);
+  const noKey = signalWiringViolations({ ...env, hnwtCalls: env.hnwtCalls.filter((c) => c !== 'startSignalTransport') });
+  assert.throws(() => { if (noKey.length) throw new Error(noKey.join('; ')); }, /重建信令传输/);
+});
+
 await okNegAsync('负样本：保险箱 key 若被改成可导出（extractable=true）必须被拒', async () => {
   const store = createMemoryVaultStore();
   const sec = createRoomSecret();
