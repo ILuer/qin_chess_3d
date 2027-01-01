@@ -82,5 +82,7 @@ export const GATES = [
   // ── G6 剩余（视觉 golden）：视觉基线工具纯逻辑门禁（PNG 往返/降采样/比对阈值/基线清单）──
   { file: 'check-visual-golden.mjs', how: 'direct', groups: ['meta'] },
   // ── A9/G3：门禁源码文本锚点预算锁（只降不升；度量 scripts/anchor-audit.mjs）──
-  { file: 'check-anchor-budget.mjs', how: 'direct', groups: ['meta'] }
+  { file: 'check-anchor-budget.mjs', how: 'direct', groups: ['meta'] },
+  // ── G8 补充：three 类型垫片 ↔ 源码 THREE.X 使用 ↔ vendor 运行时导出 三方一致性（含 addons）──
+  { file: 'check-three-types.mjs', how: 'direct', groups: ['meta', 'render'] }
 ];

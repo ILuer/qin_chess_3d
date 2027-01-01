@@ -28,7 +28,6 @@ declare module 'three' {
   export const Object3D: any;
   export const Camera: any;
   export const PerspectiveCamera: any;
-  export const WebGLRenderer: any;
   /** P4 方案 A：统一 three/webgpu 构建导出的渲染器（WebGPU / WebGL2 双后端） */
   export const WebGPURenderer: any;
   export const Raycaster: any;
