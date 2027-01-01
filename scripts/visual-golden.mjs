@@ -328,6 +328,57 @@ export const SHOTS = [
       await window.__vg.pump(30, 1000 / 60);
       return JSON.stringify({ res, side: g.gs.sideToMove, anim: !!(g.animator && g.animator.isBusy), combat: !!(g.combatDirector && g.combatDirector.isBusy), rout: !!(g.routSequence && g.routSequence.active) });
     })()`
+  },
+  {
+    // 09 承接 08（象棋已吃子）→ 打开帮助/规则面板（静态 UI 叠层，等 CSS 稳定）
+    name: '09-xiangqi-help',
+    pump: 60,
+    setup: `(async () => {
+      const g = window.__game;
+      g.hud.toggleHelp(true);
+      await new Promise((r) => setTimeout(r, 400));
+      return JSON.stringify({ helpOpen: !!(g.hud.helpPanel && g.hud.helpPanel.classList.contains('is-open')) });
+    })()`
+  },
+  {
+    // 10 关帮助 → 进入复盘态（历史 3 步，光标停在第 2 手）：验证复盘条/步进 HUD 与局面回看
+    name: '10-xiangqi-review',
+    pump: 90,
+    setup: `(async () => {
+      const g = window.__game;
+      g.hud.toggleHelp(false);
+      await new Promise((r) => setTimeout(r, 300));
+      g.enterReview(2);
+      await window.__vg.pump(20, 1000 / 60);
+      return JSON.stringify({ reviewActive: !!g.reviewActive, cursor: g.reviewCtrl ? g.reviewCtrl.cursor : null });
+    })()`
+  },
+  {
+    // 11 退出复盘 → 切换陷棋（等转场落定）：验证从有历史棋局进入陷棋的稳定初始盘面
+    name: '11-flip-reenter',
+    pump: 900,
+    setup: `(async () => {
+      const g = window.__game;
+      g.exitReview();
+      await window.__vg.pump(20, 1000 / 60);
+      g.switchMode('flip');
+      return JSON.stringify({ mode: g.gameMode });
+    })()`
+  },
+  {
+    // 12 陷棋连续翻两枚暗棋（井盖掀开 + 明棋混排 + 剩余池计数）：验证多枚翻牌后的稳定盘面
+    name: '12-flip-two-flips',
+    pump: 240,
+    setup: `(async () => {
+      const g = window.__game;
+      const r1 = !!(g.flipRuntime && g.flipRuntime.requestFlip({ file: 0, rank: 0 }));
+      await window.__vg.pump(120, 1000 / 60);
+      const r2 = !!(g.flipRuntime && g.flipRuntime.requestFlip({ file: 1, rank: 0 }));
+      await window.__vg.pump(120, 1000 / 60);
+      try { g.effects.clearAll(); } catch (e) {}
+      await window.__vg.pump(30, 1000 / 60);
+      return JSON.stringify({ r1, r2, flipNo: g.flipRuntime && g.flipRuntime.state ? g.flipRuntime.state.flipNo : null });
+    })()`
   }
 ];
 

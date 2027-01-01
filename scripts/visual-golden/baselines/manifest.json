@@ -12,7 +12,7 @@
   },
   "gpu": "nvidia/lovelace",
   "base": "https://dev.chess.game.iluer.com/?webgpu=1&debug",
-  "updatedAt": "2027-01-01T18:24:18.807Z",
+  "updatedAt": "2027-01-01T20:52:02.787Z",
   "shots": [
     {
       "name": "01-xiangqi-initial",
@@ -24,7 +24,7 @@
       "name": "02-xiangqi-move",
       "status": "baseline-written",
       "size": "1280x720 -> 640x360",
-      "bytes": 182938
+      "bytes": 182939
     },
     {
       "name": "03-flip-mode",
@@ -48,7 +48,7 @@
       "name": "06-xiangqi-resign",
       "status": "baseline-written",
       "size": "1280x720 -> 640x360",
-      "bytes": 88834
+      "bytes": 88835
     },
     {
       "name": "07-net-panel",
@@ -61,6 +61,30 @@
       "status": "baseline-written",
       "size": "1280x720 -> 640x360",
       "bytes": 182985
+    },
+    {
+      "name": "09-xiangqi-help",
+      "status": "baseline-written",
+      "size": "1280x720 -> 640x360",
+      "bytes": 149042
+    },
+    {
+      "name": "10-xiangqi-review",
+      "status": "baseline-written",
+      "size": "1280x720 -> 640x360",
+      "bytes": 180517
+    },
+    {
+      "name": "11-flip-reenter",
+      "status": "baseline-written",
+      "size": "1280x720 -> 640x360",
+      "bytes": 119848
+    },
+    {
+      "name": "12-flip-two-flips",
+      "status": "baseline-written",
+      "size": "1280x720 -> 640x360",
+      "bytes": 120108
     }
   ]
 }
