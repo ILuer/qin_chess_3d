@@ -129,6 +129,10 @@ import {
 import { createMatchWireBridge } from './net/matchWireBridge.ts';
 // T-32：联机收帧路由纯决策外迁（副作用仍留在 onNetWire 薄壳）
 import { planMatchWireRoute } from './net/matchWireRouter.ts';
+// A9/G3：收帧入口守卫（B4 try/catch + C9 突发闸）纯编排外迁，行为由 check-wire-binding 断言
+import { createNetWireIngress } from './net/wireIngress.ts';
+// A9/G3：象棋悔棋帧分派状态机外迁（观众见证 / 先校验后扇出 / 人工确认），main 仅依赖装配
+import { createXiangqiUndoWireHandler } from './net/xiangqiUndoWire.ts';
 import { planWireSenderGate, planDeclaredSeatGate, isMoveSenderOnTurn, peerSeatOf } from './net/wireSeatPolicy.ts';
 import { createBurstGuard } from './shared/rateLimit.ts';
 // T-33：对局复位纯决策外迁（副作用仍留在 resetBoardForMatch 薄壳）
@@ -2331,133 +2335,32 @@ function netCompleteUndo(baseLen: number, steps: number): void {
   hud.showToast(`已退回 ${steps} 步`, 'success', 2.6);
 }
 
-/** 四个悔棋帧的分派；观众只跟随 ack，任何上行在 onNetWire 已被丢弃。 */
-function handleUndoWire(wire: UndoWire, text: string): void {
-  // A3：悔棋共识统一查表（UndoConsensus）—— 象棋策略由本函数消费；陷棋等自持玩法经同一接口在运行时处理
-  const consensus = undoConsensusFor(activeModeId());
-  if (!consensus || consensus.modeId !== 'xiangqi') return;
-  const ms = net.matchSession;
-  if (!ms || net.halted) return;
-  if (wire.gameIndex !== ms.gameIndex) {
-    hud.showToast('收到上一局的悔棋消息，已忽略', 'warn', 2);
-    return;
-  }
-  // ── C4：观众端只跟随「与已见证 undo-req 同基准」的 ack；其余一律忽略 ─────────
-  // 此前观众对任意 undo-ack 直接 netCompleteUndo，一句伪造/乱序的 ack 即可把观众盘面单方面退回。
-  if (net.modeRole === 'spectator') {
-    switch (wire.t) {
-      case 'undo-req':
-        if (wire.from !== 'host' && wire.from !== 'guest') return;
-        net.spectatorUndo = { from: wire.from, baseLen: wire.baseLen, steps: wire.steps };
-        return;
-      case 'undo-ack': {
-        const sp = net.spectatorUndo;
-        if (!sp || sp.baseLen !== wire.baseLen || sp.steps !== wire.steps
-          || (wire.from !== 'host' && wire.from !== 'guest') || wire.from === sp.from) {
-          hud.showToast('收到无对应请求的悔棋同意，已忽略', 'warn', 2);
-          return;
-        }
-        net.spectatorUndo = null;
-        netCompleteUndo(wire.baseLen, wire.steps);
-        return;
-      }
-      case 'undo-nack':
-      case 'undo-cancel':
-        net.spectatorUndo = null;
-        return;
-      default:
-        return;
-    }
-  }
-  const p = net.undoPending;
-  switch (wire.t) {
-    case 'undo-req': {
-      // A3：请求预检决策统一走 UndoConsensus.planRequest（象棋策略=xiangqiUndoConsensus，行为与旧内联逐字等价）
-      const basisOk = verifyUndoBasis(gs, wire.baseLen);
-      // 批准方只判"能否安全批准"，不要求自己走过——对方可能一步未走却有权同意。
-      // steps 一律采用请求方发来的 wire.steps：双方座位不同，各自算 undoTargetFor
-      // 会得到不同步数，绝不能各算各的。
-      const approve = basisOk ? canApproveUndo(gs, wire.steps, undoRequestCtx()) : { ok: false, reason: '' };
-      const dReq = consensus.planRequest({
-        hasState: true, gameIndexOk: true, baseLen: wire.baseLen, steps: wire.steps,
-        actions: [], pending: p, requester: wire.from, mySeat: net.modeRole, executable: true,
-        basisOk, approveOk: basisOk ? approve.ok : true, approveReason: approve.ok ? '' : (approve.reason || '')
-      });
-      if (dReq.kind === 'ignore') return;
-      if (dReq.kind === 'halt') { netHalt(dReq.reason, 'DIVERGENCE'); return; }
-      if (dReq.kind === 'cancel-both') {
-        // 双方同时请求：对称撤回，不比先后，避免出现两个基准
-        undoSend('undo-cancel', p!.baseLen, p!.steps, dReq.reason);
-        netClearUndoPending();
-        hud.showToast(dReq.toast, 'info', 3);
-        return;
-      }
-      if (dReq.kind === 'nack') {
-        undoSend('undo-nack', wire.baseLen, wire.steps, dReq.reason);
-        if (dReq.toast) hud.showToast(dReq.toast, 'warn', 3);
-        return;
-      }
-      // C4：校验全部通过后才扇出给观众（此前在验证前扇出，伪造/被拒帧会直达观众）
-      netFanoutToSpectators(text);
-      net.undoPending = { requester: wire.from as Seat, baseLen: wire.baseLen, steps: wire.steps };
-      armUndoTimer();
-      hud.showUndoRequest({
-        requesterName: seatOwnerName(wire.from as Seat),
-        steps: wire.steps,
-        turn: gs.moveNumber,
-        onAccept: () => {
-          const cur = net.undoPending;
-          hud.hideUndoRequest();
-          if (!cur || cur.requester !== wire.from || cur.baseLen !== wire.baseLen || cur.steps !== wire.steps) return;
-          if (undoSend('undo-ack', cur.baseLen, cur.steps)) netCompleteUndo(cur.baseLen, cur.steps);
-        },
-        onReject: () => {
-          const cur = net.undoPending;
-          hud.hideUndoRequest();
-          if (!cur || cur.requester !== wire.from) return;
-          if (undoSend('undo-nack', cur.baseLen, cur.steps, '对方拒绝')) {
-            netClearUndoPending();
-            hud.showToast('已拒绝对方的悔棋请求', 'info', 2.4);
-          }
-        }
-      });
-      syncControls();
-      return;
-    }
-    case 'undo-ack': {
-      // A3：同意校验统一走 UndoConsensus.planAck（无挂起/非本人请求/错席/基准或步数不符 → halt）
-      const dAck = consensus.planAck({
-        pending: p, mySeat: net.modeRole, from: wire.from,
-        peer: p ? otherSeat(p.requester) : null, baseLen: wire.baseLen, steps: wire.steps,
-        actions: [], executable: true
-      });
-      if (dAck.kind === 'ignore') return;
-      if (dAck.kind === 'halt') { netHalt(dAck.reason, 'DIVERGENCE'); return; }
-      netFanoutToSpectators(text);   // C4：仅已通过校验的 ack 才转发给观众
-      netCompleteUndo(p!.baseLen, p!.steps);
-      return;
-    }
-    case 'undo-nack': {
-      if (!p || p.requester !== net.modeRole || wire.from !== otherSeat(p.requester)) {
-        netHalt('悔棋拒绝来自错误的座位', 'DIVERGENCE'); return;
-      }
-      netFanoutToSpectators(text);
-      netClearUndoPending();
-      hud.showToast('对方拒绝悔棋', 'warn', 2.6);
-      return;
-    }
-    case 'undo-cancel': {
-      netFanoutToSpectators(text);   // C4：撤回帧转发给观众，用于清掉其见证的挂起请求
-      if (!p || p.requester !== wire.from) {
-        hud.showToast('对方已撤回请求', 'info', 2.2);
-        return;
-      }
-      netClearUndoPending();
-      hud.showToast('对方已撤回悔棋请求', 'info', 2.6);
-      return;
-    }
-  }
-}
+/** 四个悔棋帧的分派：状态机在 net/xiangqiUndoWire（A9/G3 外迁），此处仅装配同一真源依赖。 */
+const handleUndoWire = createXiangqiUndoWireHandler({
+  activeModeId: () => activeModeId(),
+  gameIndex: () => net.matchSession?.gameIndex ?? null,
+  isHalted: () => net.halted,
+  modeRole: () => net.modeRole,
+  undoPending: () => net.undoPending,
+  setUndoPending: (p) => { net.undoPending = p; },
+  clearUndoPending: () => netClearUndoPending(),
+  spectatorUndo: () => (net.spectatorUndo as { from: 'host' | 'guest'; baseLen: number; steps: number } | null),
+  setSpectatorUndo: (w) => { net.spectatorUndo = w; },
+  verifyBasis: (baseLen) => verifyUndoBasis(gs, baseLen),
+  canApprove: (steps) => canApproveUndo(gs, steps, undoRequestCtx()),
+  moveNumber: () => gs.moveNumber,
+  showToast: (text, kind, duration) => { hud.showToast(text, kind, duration); },
+  showUndoRequest: (req) => { hud.showUndoRequest(req); },
+  hideUndoRequest: () => { hud.hideUndoRequest(); },
+  completeUndo: (baseLen, steps) => netCompleteUndo(baseLen, steps),
+  halt: (reason, code) => netHalt(reason, code),
+  fanout: (text) => netFanoutToSpectators(text),
+  sendUndo: (t, baseLen, steps, reason) => undoSend(t, baseLen, steps, reason),
+  armUndoTimer: () => armUndoTimer(),
+  seatOwnerName: (seat) => seatOwnerName(seat),
+  otherSeat: (seat) => otherSeat(seat),
+  syncControls: () => syncControls()
+});
 
 /** 联机认输：本地终局 + 记录认输事件 + 同步对端与观众。 */
 function netResign(): void {
@@ -2582,24 +2485,21 @@ function startNextGameLocal(): void {
   resetBoardForMatch(ms.sideToMove(), ms);
 }
 
-/** 收到线协议文本：按 t 分派；观众上行一律拒绝（只读）。 */
-function onNetWire(text: string): void {
-  if (!netMode() || net.halted || !net.controller || !net.matchSession) return;
+/** 收到线协议文本：按 t 分派；观众上行一律拒绝（只读）。入口门禁/突发闸/异常隔离见 net/wireIngress。 */
+const onNetWire = createNetWireIngress({
+  isBlocked: () => !netMode() || net.halted || !net.controller || !net.matchSession,
+  allowBurst: (now) => netWireBurstGuard.allow(now),
+  handle: (text) => handleNetWireText(text),
   // C9：非聊天联机帧入站突发闸（1s 窗口 > 120 帧判刷帧违规停局），防对端刷帧造成弹幕护屏/主线程过载
-  if (!netWireBurstGuard.allow(Date.now())) {
-    netHalt('收到异常高频的联机帧（疑似刷帧），已停局', 'DIVERGENCE');
-    return;
-  }
-  try {
-    handleNetWireText(text);
-  } catch (e) {
+  onBurstViolation: () => netHalt('收到异常高频的联机帧（疑似刷帧），已停局', 'DIVERGENCE'),
+  onError: (e) => {
     // B4：任何未预期异常不得冒泡到 DataChannel 监听器 → window.onerror 白屏；记日志 + 停局
     console.error('[MAIN:net] 处理联机帧异常', e);
     const msg = (e as Error)?.message || '未知错误';
     hud.showToast('收到无法处理的联机消息，已停局', 'error', 4);
     if (!net.halted) netHalt(`处理联机帧异常：${msg}`, 'DIVERGENCE');
   }
-}
+});
 
 function handleNetWireText(text: string): void {
   const ms = net.matchSession;
@@ -2814,9 +2714,10 @@ function dropSpectatorLink(link: NetSpectator): boolean {
 
 /** 观战席只订阅错误，不接 controller.bus，也不让观众状态事件覆盖主对局阶段。 */
 function wireSpectatorSession(link: NetSpectator): void {
-  link.session.on('net:error', (p: any) => {
+  link.session.on('net:error', (payload: unknown) => {
     if (dropSpectatorLink(link)) {
-      const ue = toUserError({ code: (p as any)?.code, raw: (p as any)?.detail, ctx: 'connect' });
+      const p = payload as { code?: string; detail?: string } | null | undefined;
+      const ue = toUserError({ code: p?.code, raw: p?.detail, ctx: 'connect' });
     hud.showToast(`观战席连接失败：${ue.title}。${ue.next}（席位已回收）`, 'warn', 4, ue.tech);
     }
   });
@@ -3678,6 +3579,15 @@ function raf(): Promise<void> {
  *   此时用户即使已开硬件加速也救不了，必须去 edge://gpu 看崩溃原因 + 更新驱动。
  * - 否则 → 常规「未启用/不支持」提示，给出开启硬件加速的链接。
  */
+/** 图形门禁错误：kind 判别 + 排查步骤 + 诊断链接（boot catch 透传给加载屏，不走通用 onFatal） */
+interface GraphicsGateError extends Error {
+  kind: 'graphics-gate';
+  detail: string;
+  links: { label: string; url: string }[];
+}
+function graphicsGateError(message: string, detail: string, links: { label: string; url: string }[]): GraphicsGateError {
+  return Object.assign(new Error(message), { kind: 'graphics-gate' as const, detail, links });
+}
 async function graphicsGate(): Promise<{
   webgpu: boolean; webgl: boolean; webgl2: boolean; gpuApi: boolean; gpuAdapter: boolean;
 }> {
@@ -3685,38 +3595,33 @@ async function graphicsGate(): Promise<{
   if (caps.webgpu || caps.webgl) return caps;
 
   if (caps.gpuApi) {
-    const e = new Error(
+    throw graphicsGateError(
       '当前浏览器的 GPU 加速已被强制关闭——WebGPU 与 WebGL 均无法初始化。' +
       '这通常是因为 GPU 进程反复崩溃后，浏览器出于保护自动禁用了所有图形硬件加速；' +
-      '即便已在「设置 → 系统」中打开硬件加速，该崩溃保护仍会强制关闭，并非开关没开。'
-    );
-    (e as any).kind = 'graphics-gate';
-    (e as any).detail =
+      '即便已在「设置 → 系统」中打开硬件加速，该崩溃保护仍会强制关闭，并非开关没开。',
       '建议排查步骤：\n' +
       '① 关闭所有 Edge 窗口后重新打开（崩溃计数器会在新会话重置）；\n' +
       '② 打开 edge://gpu，查看顶部 Graphics Feature Status 与底部 “Problems Detected”；\n' +
       '③ 若显示 “GPU process crashed too many times”，删除 Edge 的 ShaderCache 目录后重启；\n' +
       '④ 更新显卡驱动（务必用官网完整版，勿用 Windows 更新的精简驱动）；\n' +
-      '⑤ 排查是否在快捷方式 / 注册表中加了 --disable-gpu 等命令行参数。';
-    (e as any).links = [
-      { label: '在地址栏访问 edge://gpu 查看诊断', url: 'edge://gpu' },
-      { label: 'Chromium GPU 故障排查文档（新窗口）', url: 'https://support.google.com/chrome/answer/95290' }
-    ];
-    throw e;
+      '⑤ 排查是否在快捷方式 / 注册表中加了 --disable-gpu 等命令行参数。',
+      [
+        { label: '在地址栏访问 edge://gpu 查看诊断', url: 'edge://gpu' },
+        { label: 'Chromium GPU 故障排查文档（新窗口）', url: 'https://support.google.com/chrome/answer/95290' }
+      ]
+    );
   }
 
-  const e = new Error(
+  throw graphicsGateError(
     '当前浏览器未启用 WebGL 或 WebGPU，无法渲染 3D 画面。' +
     '请在「设置 → 系统 → 使用硬件加速」中开启后重启浏览器，' +
-    '或改用较新版本的 Chrome / Edge / Firefox / Safari。'
+    '或改用较新版本的 Chrome / Edge / Firefox / Safari。',
+    '',
+    [
+      { label: 'Chrome 帮助：启用硬件加速', url: 'https://support.google.com/chrome/answer/14087447' },
+      { label: 'Firefox 帮助：硬件加速', url: 'https://support.mozilla.org/kb/use-hardware-acceleration' }
+    ]
   );
-  (e as any).kind = 'graphics-gate';
-  (e as any).detail = '';
-  (e as any).links = [
-    { label: 'Chrome 帮助：启用硬件加速', url: 'https://support.google.com/chrome/answer/14087447' },
-    { label: 'Firefox 帮助：硬件加速', url: 'https://support.mozilla.org/kb/use-hardware-acceleration' }
-  ];
-  throw e;
 }
 
 /**
@@ -4154,7 +4059,7 @@ async function boot(): Promise<void> {
     }
 
     // 调试句柄
-    (window as any).__game = {
+    window.__game = {
       // T-006：复位会换 gs 实例，调试句柄必须 getter 实时跟随，否则 QA 仍读到旧残局棋盘。
       THREE, get gs() { return gs; }, sceneSys, effects, animator, aiEngine, input, hud, controls, SFX,
       get flipRuntime() { return flipRuntime; },
@@ -4208,24 +4113,24 @@ async function boot(): Promise<void> {
       // pass 口径未统一前，不可直接与 dc 260 / 满盘 217,200 tri 对比。
       stats: () => {
         if (!telemetryDebugEnabled()) return null;
-        const r: any = (sceneSys as any)?.renderer;
+        const r: any = sceneSys?.renderer;
         const info: any = r?.info;
         return {
-          backend: (sceneSys as any)?.backend ?? 'unknown',
-          quality: (sceneSys as any)?.qualityLevel ?? null,
-          qualityDegraded: (sceneSys as any)?.qualityDegraded ?? null,
+          backend: sceneSys?.backend ?? 'unknown',
+          quality: sceneSys?.qualityLevel ?? null,
+          qualityDegraded: sceneSys?.qualityDegraded ?? null,
           calls: info?.render?.calls ?? null,
           tris: info?.render?.triangles ?? null,
           geometries: info?.memory?.geometries ?? null,
           textures: info?.memory?.textures ?? null,
           programs: Array.isArray(info?.programs) ? info.programs.length : null,
           // L6 阴影按需更新（ADR 66 §4 可观测契约）：供 L2 探针断言「不漏触发/不误触发」
-          shadowOnDemand: (sceneSys as any)?.shadowOnDemand ?? null,
-          shadowUpdates: (sceneSys as any)?.shadowUpdates ?? null,
-          shadowSkips: (sceneSys as any)?.shadowSkips ?? null,
-          shadowCasters: (sceneSys as any)?.shadowCasters ?? null,
-          shadowInvalidations: (sceneSys as any)?.shadowInvalidations ?? null,
-          shadowIdleHz: (sceneSys as any)?.shadowIdleHz ?? null,
+          shadowOnDemand: sceneSys?.shadowOnDemand ?? null,
+          shadowUpdates: sceneSys?.shadowUpdates ?? null,
+          shadowSkips: sceneSys?.shadowSkips ?? null,
+          shadowCasters: sceneSys?.shadowCasters ?? null,
+          shadowInvalidations: sceneSys?.shadowInvalidations ?? null,
+          shadowIdleHz: sceneSys?.shadowIdleHz ?? null,
           timestamp: Date.now()
         };
       }
@@ -4238,10 +4143,11 @@ async function boot(): Promise<void> {
   } catch (err) {
     // 图形门禁失败：精准指引 + 诊断链接已在 graphicsGate 内构造，直接透传给加载屏，
     // 不走通用 onFatal（否则 links / detail 丢失，且会被当成未分类错误）。
-    if ((err as any)?.kind === 'graphics-gate') {
+    const gerr = err as Partial<GraphicsGateError> | null | undefined;
+    if (gerr?.kind === 'graphics-gate') {
       const msg = ((err as Error)?.message) || '当前浏览器不支持 3D 渲染';
-      const detail = (err as any)?.detail || '';
-      const links = (err as any)?.links || [];
+      const detail = gerr.detail || '';
+      const links = gerr.links || [];
       if (hud) hud.showFatalError(msg, detail, links);
       trackError('graphics_gate_failed', msg);
       console.error('[MAIN:boot] 图形门禁未通过', msg);
@@ -4448,7 +4354,7 @@ function startLoop(): void {
     } catch (err) {
       // WebGPU 阴影目标失效（depthTexture=null）会让每帧 render 被跳过 ⇒ 棋盘假卡死；
       // 首次命中即关闭阴影投影并自愈，DOM 与棋盘交互立即恢复。
-      const msg = `${err && typeof err === 'object' && 'message' in err ? (err as any).message : ''} ${String(err)}`;
+      const msg = `${err && typeof err === 'object' && 'message' in err ? (err as { message?: unknown }).message : ''} ${String(err)}`;
       if (shouldRecoverShadowOnLoopError(msg) && sceneSys) {
         sceneSys.recoverFromShadowError?.();
         try { sceneSys.render(); } catch (e) { console.warn('[MAIN:loop] 阴影自愈后首帧仍异常', e); }

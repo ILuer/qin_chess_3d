@@ -52,10 +52,6 @@ declare module 'three' {
   export const Bone: any;
   export const Skeleton: any;
   export const SkinnedMesh: any;
-  /** P4-PROC-01：procRig 代码建骨 */
-  export const Bone: any;
-  export const Skeleton: any;
-  export const SkinnedMesh: any;
 
   export const BoxGeometry: any;
   export const PlaneGeometry: any;

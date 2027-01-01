@@ -80,5 +80,7 @@ export const GATES = [
   // ── G6 剩余（逻辑部分）：象棋双端时序剧本（走子收敛/座位门禁/悔棋共识/轮红/观战同步）──
   { file: 'check-dual-xiangqi.mjs', how: 'esbuild', groups: ['net', 'meta'] },
   // ── G6 剩余（视觉 golden）：视觉基线工具纯逻辑门禁（PNG 往返/降采样/比对阈值/基线清单）──
-  { file: 'check-visual-golden.mjs', how: 'direct', groups: ['meta'] }
+  { file: 'check-visual-golden.mjs', how: 'direct', groups: ['meta'] },
+  // ── A9/G3：门禁源码文本锚点预算锁（只降不升；度量 scripts/anchor-audit.mjs）──
+  { file: 'check-anchor-budget.mjs', how: 'direct', groups: ['meta'] }
 ];

@@ -4,9 +4,14 @@
  *
  * 覆盖：
  *  1) 象棋帧发送方座位绑定：伪造认输（冒充本席位/对方席位）、替对方走棋、伪造 session/next 快照
- *  2) 陷棋哈希链锁尖：首尖接受 / 同尖幂等 / 换尖停局 / 未收到对端链尖不得发 flip-intent（由锚点约束）+ 纯策略
+ *  2) 陷棋哈希链锁尖：首尖接受 / 同尖幂等 / 换尖停局 / 未收到对端链尖不得发 flip-intent + 纯策略
  *  3) 陷棋悔棋共识：非可执行态必须 nack（先判后 ack）、ack 必须绑定本端 pending、未请求 ack 拒绝
- *  4) 注入式负样本：放宽任一条判据必须被同一断言函数拒绝
+ *  4) A9/G3 接线行为断言（取代源码正则锚点）：
+ *     - 收帧入口守卫 createNetWireIngress（源自主程 onNetWire）：门禁 / 突发违规停局 / 异常隔离；
+ *     - 象棋悔棋帧分派状态机 createXiangqiUndoWireHandler（源自主程 handleUndoWire）：先校验后扇出、
+ *       人工确认不自动 ack、ack 绑定 pending、观众同基准见证；
+ *     - 真实 FlipRuntime + 假传输：链尖 / 悔棋人工确认 / ack 绑定；main.ts 仅留 4 处装配薄锚点；
+ *  5) 注入式负样本：放宽任一条判据必须被同一断言函数拒绝（含 leaky 实现注入）。
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -22,6 +27,12 @@ import { planFlipUndoRequest, planFlipUndoAck, flipUndoConsensus } from '../src/
 import { undoConsensusFor } from '../src/core/undoConsensus.ts';
 import { xiangqiUndoConsensus } from '../src/core/xiangqiUndoConsensus.ts';
 import { createFlipChain, chainTipHex, hexToBytes } from '../src/net/flipChain.ts';
+import { createNetWireIngress } from '../src/net/wireIngress.ts';
+import { createXiangqiUndoWireHandler } from '../src/net/xiangqiUndoWire.ts';
+import { FlipRuntime } from '../src/flipRuntime.ts';
+import { buildFlipRuntimeDeps } from '../src/flipStageAssembly.ts';
+import { encodeFlipWire, decodeFlipWire } from '../src/net/flipWire.ts';
+import { animator } from '../src/render/animator.ts';
 
 let pos = 0, neg = 0;
 function ok(name, fn) {
@@ -248,76 +259,379 @@ okNeg('neg: ack 不一致时忽略而非停局（静默分叉）必须被拒', (
   assert.throws(() => assertFlipUndoAck(leaky), /基准不一致必须停局/);
 });
 
-console.log('[wire-binding] 接线锚点（main.ts / flipRuntime.ts / matchWireRouter.ts）');
-ok('main.ts onNetWire 包 try/catch（B4）+ 座位门禁先于路由 + 走法颜色校验 + 旧版信封同样绑定', () => {
+console.log('[wire-binding] 接线行为断言（A9/G3：真实模块行为取代 main.ts / flipRuntime.ts 源码正则锚点）');
+
+// ── ① 收帧入口守卫 createNetWireIngress（原 main.ts onNetWire 的 B4 异常隔离 + C9 突发闸）──
+function makeIngressHarness(create, over = {}) {
+  const calls = [];
+  const d = {
+    blocked: false, burst: true, throwOnHandle: false,
+    isBlocked: () => d.blocked,
+    allowBurst: (now) => { calls.push(['allowBurst', now]); return d.burst; },
+    handle: (text) => { calls.push(['handle', text]); if (d.throwOnHandle) throw new Error('boom:' + text); },
+    onBurstViolation: () => calls.push(['burstViolation']),
+    onError: (err) => calls.push(['error', err]),
+    now: () => 1234567,
+    ...over
+  };
+  return { d, calls, fn: create(d) };
+}
+
+/** 同一断言函数：正样本跑真实现；负样本注入坏实现必须被拒 */
+function assertIngressBehavior(create = createNetWireIngress) {
+  // 正常帧：先过闸再交处理器（注入时钟生效）
+  {
+    const { calls, fn } = makeIngressHarness(create);
+    fn('hello');
+    assert.deepEqual(calls, [['allowBurst', 1234567], ['handle', 'hello']], '正常帧须过闸后交 handle');
+  }
+  // 前置门禁拦下：不计突发额度、不交 handle
+  {
+    const { d, calls, fn } = makeIngressHarness(create);
+    d.blocked = true;
+    fn('x');
+    assert.deepEqual(calls, [], '被门禁拦下的帧不得计突发、不得交 handle');
+  }
+  // C9 突发违规：触发停局回调、不处理该帧
+  {
+    const { d, calls, fn } = makeIngressHarness(create);
+    d.burst = false;
+    fn('x');
+    assert.deepEqual(calls, [['allowBurst', 1234567], ['burstViolation']], '突发违规须停局且不处理该帧');
+  }
+  // B4 异常隔离：handle 抛错交 onError，不向外冒泡（DataChannel 监听器不得看到异常）
+  {
+    const { d, calls, fn } = makeIngressHarness(create);
+    d.throwOnHandle = true;
+    fn('bad');
+    assert.equal(calls.some((c) => c[0] === 'error' && /boom:bad/.test(String(c[1] && c[1].message))), true,
+      'handle 异常必须交 onError');
+  }
+}
+ok('收帧入口守卫行为：门禁拦截 / 突发违规停局 / 异常隔离不冒泡 / 正常放行', () => assertIngressBehavior());
+okNeg('neg: 入口守卫不捕获 handle 异常（异常冒泡到监听器）必须被拒', () => {
+  const leaky = (d) => (text) => {
+    if (d.isBlocked()) return;
+    if (!d.allowBurst(d.now())) { d.onBurstViolation(); return; }
+    d.handle(text);   // 故意缺 try/catch
+  };
+  assert.throws(() => assertIngressBehavior(leaky), /onError|boom/);
+});
+okNeg('neg: 入口守卫突发违规仍放行该帧必须被拒', () => {
+  const leaky = (d) => (text) => {
+    if (d.isBlocked()) return;
+    d.allowBurst(d.now());
+    d.handle(text);
+  };
+  assert.throws(() => assertIngressBehavior(leaky), /突发违规|burstViolation/);
+});
+ok('main.ts 收帧入口经 createNetWireIngress 装配（实现行为已由上一组断言覆盖）', () => {
   const main = loadFile('src/main.ts');
-  const start = main.indexOf('function onNetWire(text: string): void {');
-  assert.ok(start >= 0, '缺少 onNetWire');
-  const body = main.slice(start, main.indexOf('function handleNetWireText', start));
-  assert.match(body, /try\s*\{\s*handleNetWireText\(text\);/, 'onNetWire 必须整体 try/catch');
-  assert.match(body, /netHalt\(`处理联机帧异常/, '异常必须停局而非冒泡白屏');
-  const hStart = main.indexOf('function handleNetWireText(text: string): void {');
-  const hEnd = main.indexOf('function onNetIce', hStart);
-  const hBody = main.slice(hStart, hEnd);
-  const gateAt = hBody.indexOf('planWireSenderGate(wire, { modeRole: net.modeRole })');
-  const routeAt = hBody.indexOf('const plan = planMatchWireRoute(wire, {');
-  assert.ok(gateAt > 0 && routeAt > gateAt, '座位门禁必须在 planMatchWireRoute 之前');
-  assert.match(hBody, /isMoveSenderOnTurn\(ms\.redSeat\(\), gs\.sideToMove, wire\.from\)/, '走法须校验发送方=行棋方');
-  assert.match(hBody, /isMoveSenderOnTurn\(ms\.redSeat\(\), gs\.sideToMove, peer\)/, '旧版走法信封须同样绑定对端席位');
-  assert.match(hBody, /const haltReason = flipRuntime!\.handleWire\(text\);[\s\S]{0,80}if \(haltReason\) netHalt\(haltReason, 'DIVERGENCE'\);/, '陷棋停局信号必须回传 netHalt');
-});
-ok('flipRuntime：锁尖/悔棋预检/人工确认/ack 绑定全部接线', () => {
-  const rt = loadFile('src/flipRuntime.ts');
-  assert.match(rt, /planChainTipLock\(\{/, 'chain-tip 必须走锁尖策略');
-  assert.match(rt, /if \(tipPlan\.action === 'halt'\) \{ this\.signalHalt\(tipPlan\.reason\); return; \}/, '换尖必须 signalHalt');
-  assert.match(rt, /undoConsensusFor\('flip'\)/, 'A3：flip-undo-req/ack 必须查 UndoConsensus 策略表');
-  assert.match(rt, /consensus\.planRequest\(\{/, 'A3：flip-undo-req 走统一 UndoConsensus.planRequest');
-  assert.match(rt, /this\.hooks\.getHud\(\)\?\.showUndoRequest\?\.\(\{/, 'flip-undo-req 必须弹人工确认浮层');
-  assert.match(rt, /consensus\.planAck\(\{/, 'A3：flip-undo-ack 走统一 UndoConsensus.planAck（校验 pending）');
-  assert.match(rt, /if \(!peer \|\| !this\.tips\[peer\] \|\| !this\.verifiers\[peer\] \|\| this\.peerTipGameIndex !== gi\) \{/, '未收到对端链尖不得发 flip-intent');
-  assert.match(rt, /if \(!canFlipDarkCell\(this\.state\.board\.get\(w\.cell\.file, w\.cell\.rank\)\)\)/, 'flip-intent 必须校验目标为暗棋');
-  assert.match(rt, /if \(!this\.commitFlip\(cell, piece\)\) \{\s*this\.signalHalt\(/, '验证器推进后落子失败必须停局');
-  const reqStart = rt.indexOf("case 'flip-undo-req':");
-  const ackStart = rt.indexOf("case 'flip-undo-ack':");
-  const reqBody = rt.slice(reqStart, ackStart);
-  assert.equal(reqBody.includes("t: 'flip-undo-ack'"), false, '收到请求时不得直接发 ack');
-  assert.match(reqBody, /this\.hooks\.getHud\(\)\?\.showUndoRequest\?\.\(/, '先确认后同意');
-});
-ok('matchWireRouter：session/next 仅接受 from==="host"', () => {
-  const src = loadFile('src/net/matchWireRouter.ts');
-  const sessionCase = src.slice(src.indexOf("case 'session':"), src.indexOf("case 'next':"));
-  const nextCase = src.slice(src.indexOf("case 'next':"), src.indexOf("case 'undo-req':"));
-  assert.match(sessionCase, /if \(wire\.from !== 'host'\) return \{ kind: 'ignore' \};/, 'session 必须 host-only');
-  assert.match(nextCase, /if \(wire\.from !== 'host'\) return \{ kind: 'ignore' \};/, 'next 必须 host-only');
+  assert.match(main, /const onNetWire = createNetWireIngress\(\{/, 'main 须经 createNetWireIngress 生成收帧入口');
+  assert.match(main, /onMessage: onNetWire,/, 'transport 须挂载该入口');
 });
 
-ok('C4：悔棋帧先校验后扇出 + 观众 undo-ack 必须绑定已见证 undo-req 基准（main.ts 接线锚点）', () => {
+// ── ② 象棋悔棋帧分派状态机 createXiangqiUndoWireHandler（原 main.ts handleUndoWire）──
+function makeUndoHarness(create, over = {}) {
+  const log = [];
+  const st = {
+    modeId: 'xiangqi', gi: 3, halted: false, role: 'host', pending: null, spectator: null,
+    moveNumber: 7, basisOk: true, approve: { ok: true }, lastReq: null
+  };
+  const deps = {
+    activeModeId: () => st.modeId,
+    gameIndex: () => st.gi,
+    isHalted: () => st.halted,
+    modeRole: () => st.role,
+    undoPending: () => st.pending,
+    setUndoPending: (p) => { st.pending = p; log.push(['setPending', p]); },
+    clearUndoPending: () => { st.pending = null; log.push(['clearPending']); },
+    spectatorUndo: () => st.spectator,
+    setSpectatorUndo: (w) => { st.spectator = w; log.push(['setSpectator', w]); },
+    verifyBasis: () => st.basisOk,
+    canApprove: () => st.approve,
+    moveNumber: () => st.moveNumber,
+    showToast: (text, kind, duration) => log.push(['toast', text, kind, duration]),
+    showUndoRequest: (req) => { st.lastReq = req; log.push(['showUndoRequest', req]); },
+    hideUndoRequest: () => log.push(['hideUndoRequest']),
+    completeUndo: (baseLen, steps) => log.push(['completeUndo', baseLen, steps]),
+    halt: (reason, code) => log.push(['halt', reason, code]),
+    fanout: (text) => log.push(['fanout', text]),
+    sendUndo: (t, baseLen, steps, reason) => { log.push(['sendUndo', t, baseLen, steps, reason]); return true; },
+    armUndoTimer: () => log.push(['armTimer']),
+    seatOwnerName: (seat) => (seat === 'host' ? '房主' : '客人'),
+    otherSeat: (seat) => (seat === 'host' ? 'guest' : 'host'),
+    syncControls: () => log.push(['sync']),
+    ...over
+  };
+  const handle = create(deps);
+  return { log, st, deps, handle };
+}
+const idxOf = (log, name, pred = () => true) => log.findIndex((c) => c[0] === name && pred(c));
+const undoWireOf = (t, from, extra = {}) => ({ t, gameIndex: 3, baseLen: 4, steps: 2, from, ...extra });
+
+/** 同一断言函数：正样本跑真状态机；负样本注入坏实现必须被拒 */
+function assertUndoStateMachine(create = createXiangqiUndoWireHandler) {
+  // A) 棋手收到合法 undo-req：先校验 → present → 扇出 → 挂起 → 弹人工确认（顺序：fanout 在 setPending 之前）
+  {
+    const { log, st, handle } = makeUndoHarness(create);
+    handle(undoWireOf('undo-req', 'guest'), 'raw-req');
+    assert.ok(idxOf(log, 'fanout', (c) => c[1] === 'raw-req') >= 0, '通过校验的请求须扇出给观众');
+    assert.ok(idxOf(log, 'fanout') < idxOf(log, 'setPending'), 'C4：先校验通过再扇出，扇出在挂起之前');
+    assert.ok(idxOf(log, 'setPending') < idxOf(log, 'showUndoRequest'), '挂起后再弹人工确认浮层');
+    assert.equal(st.pending && st.pending.requester, 'guest');
+    assert.equal(st.pending && st.pending.steps, 2);
+    assert.equal(log.some((c) => c[0] === 'sendUndo'), false, '收到请求不得自动发 ack/nack');
+    assert.ok(log.some((c) => c[0] === 'armTimer'), '须登记无应答兜底定时器');
+    assert.equal(st.lastReq.requesterName, '客人');
+    assert.equal(st.lastReq.turn, 7);
+    // 人工同意：仅由浮层回调触发 → 发 ack + 本地回退
+    st.lastReq.onAccept();
+    assert.ok(log.some((c) => c[0] === 'sendUndo' && c[1] === 'undo-ack' && c[2] === 4 && c[3] === 2), '同意须发 undo-ack(基准,步数)');
+    assert.ok(log.some((c) => c[0] === 'completeUndo' && c[1] === 4 && c[2] === 2), '同意后须本地回退');
+  }
+  // B) 人工拒绝：发 nack + 清挂起 + 提示，不本地回退
+  {
+    const { log, st, handle } = makeUndoHarness(create);
+    handle(undoWireOf('undo-req', 'guest'), 'raw-req');
+    st.lastReq.onReject();
+    assert.ok(log.some((c) => c[0] === 'sendUndo' && c[1] === 'undo-nack' && c[4] === '对方拒绝'), '拒绝须发 undo-nack');
+    assert.equal(st.pending, null, '拒绝后须清挂起');
+    assert.equal(log.some((c) => c[0] === 'completeUndo'), false, '拒绝不得回退');
+  }
+  // C) 请求预检不过（basisOk=false）：回 nack、不扇出、不挂起、不弹浮层
+  {
+    const { log, st, handle } = makeUndoHarness(create);
+    st.basisOk = false;
+    handle(undoWireOf('undo-req', 'guest'), 'raw-req');
+    assert.ok(log.some((c) => c[0] === 'sendUndo' && c[1] === 'undo-nack'), '基准不符须回 nack');
+    assert.equal(idxOf(log, 'fanout'), -1, 'C4：被拒请求不得扇出给观众');
+    assert.equal(st.pending, null, '被拒请求不得挂起');
+    assert.equal(idxOf(log, 'showUndoRequest'), -1, '被拒请求不得弹确认浮层');
+  }
+  // D) 同意绑定本端 pending：无挂起收到 undo-ack → halt，不扇出、不回退
+  {
+    const { log, handle } = makeUndoHarness(create);
+    handle(undoWireOf('undo-ack', 'guest'), 'raw-ack');
+    assert.ok(log.some((c) => c[0] === 'halt' && /未请求的悔棋同意/.test(c[1])), '未请求的同意必须停局');
+    assert.equal(idxOf(log, 'fanout'), -1, 'C4：未通过校验的 ack 不得扇出');
+    assert.equal(idxOf(log, 'completeUndo'), -1, '未请求的同意不得回退');
+  }
+  // E) 本端是请求方时收到对端 ack：校验通过 → 先扇出后回退
+  {
+    const { log, st, handle } = makeUndoHarness(create);
+    st.pending = { requester: 'host', baseLen: 4, steps: 2 };
+    handle(undoWireOf('undo-ack', 'guest'), 'raw-ack');
+    assert.ok(idxOf(log, 'fanout', (c) => c[1] === 'raw-ack') >= 0, '合法 ack 须扇出给观众');
+    assert.ok(idxOf(log, 'fanout') < idxOf(log, 'completeUndo'), 'C4：校验通过后先扇出再回退');
+    assert.ok(log.some((c) => c[0] === 'completeUndo' && c[1] === 4 && c[2] === 2), '合法 ack 须按 pending 基准回退');
+    // 错席 ack：停局且不扇出
+    const h2 = makeUndoHarness(create);
+    h2.st.pending = { requester: 'host', baseLen: 4, steps: 2 };
+    h2.handle(undoWireOf('undo-ack', 'host'), 'raw-ack');
+    assert.ok(h2.log.some((c) => c[0] === 'halt'), '错席同意必须停局');
+    assert.equal(idxOf(h2.log, 'fanout'), -1, '错席同意不得扇出');
+  }
+  // F) 观众：仅跟随与已见证 undo-req 同基准的 ack（C4）
+  {
+    const { log, st, handle } = makeUndoHarness(create);
+    st.role = 'spectator';
+    handle(undoWireOf('undo-ack', 'guest'), 'ack0');           // 无见证 → 忽略
+    assert.equal(idxOf(log, 'completeUndo'), -1, '观众无见证的 ack 必须忽略');
+    assert.ok(log.some((c) => c[0] === 'toast' && /无对应请求/.test(c[1])), '须提示无对应请求');
+    handle(undoWireOf('undo-req', 'host'), 'req1');
+    assert.deepEqual(st.spectator, { from: 'host', baseLen: 4, steps: 2 }, '观众须记录合法 undo-req 作为 ack 前置');
+    handle(undoWireOf('undo-ack', 'host'), 'ack-self');        // 同席位伪造 → 忽略
+    assert.equal(idxOf(log, 'completeUndo'), -1, '观众须拒绝与请求同席位的 ack');
+    handle(undoWireOf('undo-ack', 'guest', { steps: 1 }), 'ack-badstep'); // 步数不符 → 忽略
+    assert.equal(idxOf(log, 'completeUndo'), -1, '观众须比对准入基准与步数');
+    handle(undoWireOf('undo-ack', 'guest'), 'ack-ok');         // 同基准对端 ack → 回退
+    assert.ok(log.some((c) => c[0] === 'completeUndo' && c[1] === 4 && c[2] === 2), '同基准 ack 须把观众盘面回退');
+    assert.equal(st.spectator, null, '回退后须清见证');
+    handle(undoWireOf('undo-req', 'guest'), 'req2');
+    handle(undoWireOf('undo-cancel', 'guest'), 'cancel2');
+    assert.equal(st.spectator, null, '撤回帧须清见证');
+    assert.equal(idxOf(log, 'completeUndo', (c) => c[1] === 4 && c[2] === 2) > 0, true);
+  }
+  // G) 上一局帧忽略；陷棋模式不消费（由 flipRuntime 自持）
+  {
+    const { log, handle } = makeUndoHarness(create);
+    handle(undoWireOf('undo-req', 'guest', { gameIndex: 2 }), 'stale');
+    assert.deepEqual(log.map((c) => c[0]), ['toast'], '上一局悔棋帧只提示忽略');
+    const h2 = makeUndoHarness(create);
+    h2.st.modeId = 'flip';
+    h2.handle(undoWireOf('undo-req', 'guest'), 'x');
+    assert.deepEqual(h2.log, [], '陷棋模式不得由象棋处理器消费');
+  }
+}
+ok('悔棋状态机行为：先校验后扇出 / 人工确认不自动 ack / ack 绑定 pending / 观众同基准见证 / 上一局忽略', () => assertUndoStateMachine());
+okNeg('neg: 悔棋被拒帧仍扇出给观众（C4 回退）必须被拒', () => {
+  const leaky = (deps) => {
+    const h = createXiangqiUndoWireHandler(deps);
+    return (wire, text) => { if (wire.t === 'undo-req') deps.fanout(text); h(wire, text); };
+  };
+  assert.throws(() => assertUndoStateMachine(leaky), /扇出|setPending/);
+});
+okNeg('neg: 收到 undo-req 自动同意（不等人确认即发 ack）必须被拒', () => {
+  const leaky = (deps) => {
+    const h = createXiangqiUndoWireHandler(deps);
+    return (wire, text) => {
+      h(wire, text);
+      if (wire.t === 'undo-req' && deps.undoPending()) {
+        deps.sendUndo('undo-ack', wire.baseLen, wire.steps);
+        deps.completeUndo(wire.baseLen, wire.steps);
+      }
+    };
+  };
+  assert.throws(() => assertUndoStateMachine(leaky), /不得自动发 ack|扇出/);
+});
+okNeg('neg: 观众不比对见证基准直接回退（C4）必须被拒', () => {
+  const leaky = (deps) => {
+    const h = createXiangqiUndoWireHandler(deps);
+    return (wire, text) => {
+      if (wire.t === 'undo-ack' && deps.modeRole() === 'spectator' && deps.undoPending() === null) {
+        deps.completeUndo(wire.baseLen, wire.steps);
+        return;
+      }
+      h(wire, text);
+    };
+  };
+  assert.throws(() => assertUndoStateMachine(leaky), /无见证的 ack 必须忽略/);
+});
+ok('main.ts 悔棋分派经 createXiangqiUndoWireHandler 装配（状态机行为已由上一组断言覆盖）', () => {
   const main = loadFile('src/main.ts');
-  const start = main.indexOf('function handleUndoWire(');
-  const end = main.indexOf('/** 联机认输', start);
-  assert.ok(start > 0 && end > start, '未找到 handleUndoWire');
-  const body = main.slice(start, end);
-  const spectatorAt = body.indexOf("if (net.modeRole === 'spectator')");
-  const restAt = body.indexOf('const p = net.undoPending;');
-  assert.ok(spectatorAt > 0 && restAt > spectatorAt, '观众分支须在棋手分支之前');
-  const head = body.slice(0, spectatorAt);
-  const spect = body.slice(spectatorAt, restAt);
-  const rest = body.slice(restAt);
-  assert.equal(head.includes('netFanoutToSpectators(text)'), false, 'C4：验证前不得无条件扇出悔棋帧');
-  assert.match(spect, /const sp = net\.spectatorUndo;/, 'C4：观众 undo-ack 须读取已见证 undo-req');
-  assert.match(spect, /sp\.baseLen !== wire\.baseLen \|\| sp\.steps !== wire\.steps/, 'C4：观众 undo-ack 须比对基准/步数');
-  assert.match(spect, /case 'undo-req':[\s\S]{0,160}net\.spectatorUndo = \{/, 'C4：观众须记录合法 undo-req 作为 ack 前置');
-  const reqCase = rest.slice(rest.indexOf("case 'undo-req':"), rest.indexOf("case 'undo-ack':"));
-  const gateAt = reqCase.indexOf('canApproveUndo(gs, wire.steps, undoRequestCtx())');
-  const planAt = reqCase.indexOf('consensus.planRequest({');
-  const fanAt = reqCase.indexOf('netFanoutToSpectators(text)');
-  assert.ok(gateAt > 0 && planAt > gateAt && fanAt > planAt, 'C4/A3：undo-req 须在 canApproveUndo + planRequest 通过（present 分支）后才扇出');
-  const ackCase = rest.slice(rest.indexOf("case 'undo-ack':"), rest.indexOf("case 'undo-nack':"));
-  const ackPlan = ackCase.indexOf('consensus.planAck({');
-  const ackFan = ackCase.indexOf('netFanoutToSpectators(text)');
-  assert.ok(ackPlan > 0 && ackFan > ackPlan, 'C4/A3：undo-ack 须在 planAck 判定通过后才扇出');
+  assert.match(main, /const handleUndoWire = createXiangqiUndoWireHandler\(\{/, 'main 须经 createXiangqiUndoWireHandler 装配');
+  assert.match(main, /case 'handle-undo': handleUndoWire\(plan\.wire, text\); return;/, '路由须交该处理器');
 });
 
+// ── ③ 陷棋运行时接线（真实 FlipRuntime + 假传输，替代 flipRuntime.ts 源码正则锚点）──
+const fakeFlipEl = () => ({
+  textContent: '', hidden: true, style: {}, attrs: {},
+  classList: { add() {}, remove() {}, contains() { return false; } },
+  setAttribute() {}, addEventListener() {}
+});
+
+function withFlipRuntime(fn, opts = {}) {
+  const hadDoc = Object.prototype.hasOwnProperty.call(globalThis, 'document');
+  const prevDoc = globalThis.document;
+  const hadWin = Object.prototype.hasOwnProperty.call(globalThis, 'window');
+  const prevWin = globalThis.window;
+  if (!hadWin || !globalThis.window?.location) globalThis.window = { location: { search: '' } };
+  const sent = [], toasts = [], hudCalls = [];
+  globalThis.document = { getElementById: () => fakeFlipEl(), querySelector: () => fakeFlipEl() };
+  const net = { ready: true, halted: false, disconnected: false, peer: { isOpen: true }, undoPending: false, modeRole: 'host', matchSession: { gameIndex: 1 } };
+  const hooks = {
+    getHud: () => ({
+      renderFlipStates() {}, setRuleMode() {}, hideGameOver() {}, syncAll() {},
+      showToast: (m, t, l) => { toasts.push([m, t, l]); },
+      showUndoRequest: (o) => { hudCalls.push(['showUndoRequest', o]); },
+      hideUndoRequest: () => { hudCalls.push(['hideUndoRequest']); }
+    }),
+    getEffects: () => ({ clearAllHints() {}, showLastMoveMarker() {}, setHintLayer() {} }),
+    getInput: () => ({ setEnabled() {}, reset() {} }),
+    getSceneSys: () => null,
+    getBoardGroup: () => null,
+    getNet: () => net,
+    getNetModeRole: () => 'host',
+    getMySeat: () => 'host',
+    getSeatColor: (seat) => (seat === 'host' ? 'r' : seat === 'guest' ? 'b' : null),
+    getAiEnabled: () => false,
+    getHumanSide: () => 'r',
+    getDifficulty: () => 2,
+    isNetGameInProgress: () => true,
+    sendPeer: (text) => { sent.push(decodeFlipWire(text)); return true; },
+    fanoutSpectators: () => {},
+    onGameReset: () => {},
+    playCombatMove: (m, mesh, victim, finish) => { finish(); },
+    playRoutEnd: (w, done) => { done && done(); }
+  };
+  const Ctor = opts.Ctor ?? FlipRuntime;
+  let rt = null;
+  try {
+    rt = new Ctor(hooks, buildFlipRuntimeDeps());
+    rt.enterFlipState();
+    return fn({ rt, sent, toasts, hudCalls, net, hooks });
+  } finally {
+    try { rt?.cancelNegotiations?.(); } catch { /* 清挂起/看门狗 */ }
+    try { animator.killAll(false); } catch { /* 全局补间清理 */ }
+    try { rt?.consentDialog?.clearTimer?.(); } catch { /* 忽略 */ }
+    if (hadDoc) globalThis.document = prevDoc; else delete globalThis.document;
+    if (hadWin) globalThis.window = prevWin; else delete globalThis.window;
+  }
+}
+const flipUndoReq = (from, baseLen, steps) => encodeFlipWire({ t: 'flip-undo-req', gameIndex: 1, baseLen, steps, from });
+const flipUndoAck = (from, baseLen, steps) => encodeFlipWire({ t: 'flip-undo-ack', gameIndex: 1, baseLen, steps, from });
+
+function assertFlipRuntimeWiring(opts = {}) {
+  // A5：未收到对端链尖不得发起翻牌（不得发 flip-intent）
+  withFlipRuntime(({ rt, sent, toasts }) => {
+    assert.equal(rt.requestFlip({ file: 0, rank: 0 }), false, '未收到对端链尖时 requestFlip 必须拒绝');
+    assert.equal(sent.some((w) => w && w.t === 'flip-intent'), false, '未收链尖不得发出 flip-intent');
+    assert.ok(toasts.some((x) => /链尖/.test(x[0])), '须提示等待对方链尖同步');
+  }, opts);
+  // A7：局中换链尖 → handleWire 返回停局原因（signalHalt）
+  withFlipRuntime(({ rt }) => {
+    const first = chainTipHex(createFlipChain(new Uint8Array(32).fill(7)));
+    const rogue = chainTipHex(createFlipChain(new Uint8Array(32).fill(9)));
+    assert.notEqual(first, rogue, '构造的两条链尖须不同');
+    assert.equal(rt.handleWire(encodeFlipWire({ t: 'chain-tip', gameIndex: 1, tip: first, from: 'guest' })), null,
+      '对端首尖须接受');
+    const reason = rt.handleWire(encodeFlipWire({ t: 'chain-tip', gameIndex: 1, tip: rogue, from: 'guest' }));
+    assert.equal(typeof reason, 'string', '换链尖必须返回停局原因');
+    assert.match(reason, /链尖|换/);
+  }, opts);
+  // A4/B1：悔棋请求预检不过 → 回 nack，不弹确认浮层
+  withFlipRuntime(({ rt, sent, hudCalls }) => {
+    rt.handleWire(flipUndoReq('guest', 2, 1));
+    assert.ok(sent.some((w) => w && w.t === 'flip-undo-nack'), '不可执行请求须回 nack');
+    assert.equal(hudCalls.some((c) => c[0] === 'showUndoRequest'), false, '预检不过不得弹确认浮层');
+  }, opts);
+  // A4：合法悔棋请求 → 弹人工确认浮层、不自动 ack；拒绝回调才发 nack
+  withFlipRuntime(({ rt, sent, hudCalls }) => {
+    rt.state.actions.push({ kind: 'flip' }, { kind: 'move' });
+    rt.handleWire(flipUndoReq('guest', 2, 1));
+    const reqCall = hudCalls.find((c) => c[0] === 'showUndoRequest');
+    assert.ok(reqCall, '合法悔棋请求须弹人工确认浮层');
+    assert.equal(sent.some((w) => w && w.t === 'flip-undo-ack'), false, '人工确认前不得自动发 ack');
+    reqCall[1].onReject();
+    assert.ok(sent.some((w) => w && w.t === 'flip-undo-nack' && w.reason === '对方拒绝'), '拒绝须发 flip-undo-nack');
+    assert.equal(sent.some((w) => w && w.t === 'flip-undo-ack'), false, '拒绝后不得出现 ack');
+  }, opts);
+  // ack 绑定本端 pending：未请求的 ack 不得回退、不推进 flipNo
+  withFlipRuntime(({ rt, sent, toasts }) => {
+    rt.state.actions.push({ kind: 'flip' }, { kind: 'move' });
+    const beforeActs = rt.state.actions.length;
+    const beforeFlipNo = rt.state.flipNo;
+    const r = rt.handleWire(flipUndoAck('guest', 2, 1));
+    assert.equal(r, null, '未请求的 ack 不得停局');
+    assert.equal(rt.state.actions.length, beforeActs, '未请求的 ack 不得回退动作历史');
+    assert.equal(rt.state.flipNo, beforeFlipNo, '未请求的 ack 不得改变 flipNo');
+    assert.ok(toasts.some((x) => /未请求的悔棋同意/.test(x[0])), '未请求的 ack 须提示忽略');
+    assert.equal(sent.some((w) => w && w.t === 'flip-undo-ack'), false, '收到 ack 不得回发 ack');
+  }, opts);
+}
+ok('陷棋运行时接线：未收链尖不发 intent / 换链尖停局 / 悔棋预检 nack / 人工确认不自动 ack / ack 绑定 pending', () => assertFlipRuntimeWiring());
+okNeg('neg: 陷棋运行时收到悔棋请求自动回 ack（绕过人工确认）必须被拒', () => {
+  class LeakyAutoAck extends FlipRuntime {
+    handleWire(text) {
+      const r = super.handleWire(text);
+      if (text.includes('flip-undo-req') && this.hasPendingNegotiation()) {
+        this.hooks.sendPeer(encodeFlipWire({ t: 'flip-undo-ack', gameIndex: 1, baseLen: 2, steps: 1, from: 'host' }));
+      }
+      return r;
+    }
+  }
+  assert.throws(() => assertFlipRuntimeWiring({ Ctor: LeakyAutoAck }), /自动发 ack/);
+});
+okNeg('neg: 陷棋运行时未校验对端链尖就放行翻牌必须被拒', () => {
+  class LeakyFlip extends FlipRuntime {
+    requestFlip(cell) {
+      try { this.send({ t: 'flip-intent', gameIndex: 1, flipNo: 1, cell, from: 'host' }); } catch { /* 忽略 */ }
+      return true;
+    }
+  }
+  assert.throws(() => assertFlipRuntimeWiring({ Ctor: LeakyFlip }), /requestFlip 必须拒绝|不得发出 flip-intent/);
+});
 
 console.log('[wire-binding] A3 悔棋共识策略表（UndoConsensus）：象棋/陷棋同一接口 + 查表');
 
