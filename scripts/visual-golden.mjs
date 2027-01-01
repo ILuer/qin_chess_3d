@@ -302,6 +302,32 @@ export const SHOTS = [
       await new Promise((r) => setTimeout(r, 700));
       return JSON.stringify({ open: g.hud.isNetPanelOpen ? g.hud.isNetPanelOpen() : null });
     })()`
+  },
+  {
+    // 08 关联机面板 → 中炮对黑马 → 炮五进四吃中卒：验证吃子战斗演出（combatDirector/rout 落定后的盘面与战果 HUD）
+    name: '08-xiangqi-capture',
+    pump: 120,
+    setup: `(async () => {
+      const g = window.__game;
+      if (g.hud.isNetPanelOpen && g.hud.isNetPanelOpen()) g.toggleNetPanel();
+      await new Promise((r) => setTimeout(r, 500));
+      const idle = () => !(g.animator && g.animator.isBusy) && !(g.combatDirector && g.combatDirector.isBusy);
+      // 固定段数 + 固定真实让步（不按 busy 提前退出）：战斗演出有 setTimeout 宏任务环节（顿帧/速度线），
+      // 纯微任务泵动会卡锁；而「按条件提前退出」会让泵帧数随宏任务时机抖动 → 虚拟时刻/待机相位漂移。
+      // 40 段 ×20 帧（13.3s 虚拟）+ 每段 10ms 真实让步，足够每步吃子演出走完且逐次帧数完全一致。
+      const waitSettled = async () => { for (let i = 0; i < 40; i++) { await window.__vg.pump(20, 1000 / 60); await new Promise((r) => setTimeout(r, 10)); } };
+      const moves = [[[1, 7], [4, 7]], [[7, 0], [6, 2]], [[4, 7], [4, 3]]];
+      const res = [];
+      for (const m of moves) {
+        res.push(g.applyMove({ file: m[0][0], rank: m[0][1] }, { file: m[1][0], rank: m[1][1] }));
+        await waitSettled();
+      }
+      // 清掉吃子演出的瞬态特效（闪白 CSS 过渡/粒子/刀光残留走墙钟，慢机偶发 >阈值）：
+      // 只留「吃子后的静止盘面 + 战果 HUD（吃子数/着法表）」，与运行速度无关。
+      try { g.effects.clearAll(); } catch (e) {}
+      await window.__vg.pump(30, 1000 / 60);
+      return JSON.stringify({ res, side: g.gs.sideToMove, anim: !!(g.animator && g.animator.isBusy), combat: !!(g.combatDirector && g.combatDirector.isBusy), rout: !!(g.routSequence && g.routSequence.active) });
+    })()`
   }
 ];
 
