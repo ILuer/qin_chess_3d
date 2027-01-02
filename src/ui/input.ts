@@ -40,11 +40,46 @@ const PICK_COARSE_RADIUS = 0.7;
  * @property {(cell:Object, piece:Object|null) => void} [onNoop]
  */
 
+/** 棋盘格坐标 */
+export interface BoardCell { file: number; rank: number; }
+/** 棋子规则面（只读字段） */
+export interface InputPiece { side: string; type: string; }
+/** 选中态（传给 game.onSelect / getSelection） */
+export interface InputSelection {
+  file: number; rank: number; side: string; type: string;
+  moves: BoardCell[]; blocked: BoardCell[]; mesh: THREE.Object3D | null;
+}
+/** game 适配器接口（由 main.ts 提供） */
+export interface InputGameAdapter {
+  isLocked?: () => boolean;
+  canControl(side: string): boolean;
+  pieceAt(file: number, rank: number): InputPiece | null;
+  legalMoves(file: number, rank: number): BoardCell[];
+  blockedPoints?(file: number, rank: number): BoardCell[];
+  whyIllegal?(from: BoardCell, to: BoardCell): string | null;
+  meshAt?(file: number, rank: number): THREE.Object3D | null;
+  onSelect(sel: InputSelection): void;
+  onDeselect?(reason: string): void;
+  onMove(from: BoardCell, to: BoardCell): void;
+  onIllegal(from: BoardCell, to: BoardCell, reason: string, mesh: THREE.Object3D | null): void;
+  onHover?(mesh: THREE.Object3D | null, cell: BoardCell | null): void;
+  onNoop?(cell: BoardCell, piece: InputPiece | null): void;
+  fromWorld?(x: number, z: number): BoardCell | null;
+  pickRadius?: number | null;
+}
+
+export interface InputSystemCfg {
+  domElement: HTMLElement;
+  camera: THREE.Camera;
+  piecesGroup: THREE.Object3D;
+  game: InputGameAdapter;
+}
+
 export class InputSystem {
   dom: HTMLElement;
   camera: THREE.Camera;
   piecesGroup: THREE.Object3D;
-  game: any;
+  game: InputGameAdapter;
   raycaster: THREE.Raycaster;
   boardPlane: THREE.Plane;
   _ndc: THREE.Vector2;
@@ -52,13 +87,13 @@ export class InputSystem {
   _hit: THREE.Vector3;
   _sphere: THREE.Sphere;
   _tmpVec: THREE.Vector3;
-  selected: any;
+  selected: InputSelection | null;
   enabled: boolean;
   _down: { x: number, y: number, id: number, time: number } | null;
   _dragging: boolean;
   _hoverDirty: boolean;
-  _hoverMesh: any;
-  _hoverCell: any;
+  _hoverMesh: THREE.Object3D | null;
+  _hoverCell: BoardCell | null;
   _pointerInside: boolean;
   _onPointerDown: (ev: PointerEvent) => void;
   _onPointerMove: (ev: PointerEvent) => void;
@@ -73,7 +108,7 @@ export class InputSystem {
    * @param {THREE.Object3D} cfg.piecesGroup
    * @param {InputGameAdapter} cfg.game
    */
-  constructor({ domElement, camera, piecesGroup, game }: { domElement: HTMLElement, camera: any, piecesGroup: any, game: any }) {
+  constructor({ domElement, camera, piecesGroup, game }: InputSystemCfg) {
     this.dom = domElement;
     this.camera = camera;
     this.piecesGroup = piecesGroup;
@@ -120,7 +155,7 @@ export class InputSystem {
   // -------------------------------------------------------------------------
 
   /** 客户端坐标 -> NDC */
-  _toNdc(ev: PointerEvent, out: any): any {
+  _toNdc(ev: PointerEvent, out: THREE.Vector2): THREE.Vector2 {
     const rect = this.dom.getBoundingClientRect();
     out.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
     out.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
@@ -134,7 +169,7 @@ export class InputSystem {
    *  Phase 2 细测：仅对候选根递归 raycast，向上找带 userData.pieceType 的根 Group。
    * @returns {{mesh:THREE.Object3D, cell:{file:number,rank:number}}|null}
    */
-  pickPiece(ndc: any): any {
+  pickPiece(ndc: THREE.Vector2): { mesh: THREE.Object3D; cell: BoardCell } | null {
     this.raycaster.setFromCamera(ndc, this.camera);
     const roots = this.piecesGroup.children;
     // 保证世界矩阵新鲜（动画/待机微动每帧改变棋子位置）
@@ -183,7 +218,7 @@ export class InputSystem {
    * 命中棋盘平面 -> 格子坐标
    * @returns {{file:number, rank:number}|null}
    */
-  pickCell(ndc: any): any {
+  pickCell(ndc: THREE.Vector2): BoardCell | null {
     this.raycaster.setFromCamera(ndc, this.camera);
     const p = this.raycaster.ray.intersectPlane(this.boardPlane, this._hit);
     if (!p) return null;
@@ -253,7 +288,7 @@ export class InputSystem {
   // 交互状态机（Oil）
   // -------------------------------------------------------------------------
 
-  handleClick(ndc: any): void {
+  handleClick(ndc: THREE.Vector2): void {
     const game = this.game;
     if (game.isLocked && game.isLocked()) return;
 
@@ -277,7 +312,7 @@ export class InputSystem {
       }
 
       // 3) 合法落点 -> 走子
-      const target = sel.moves.find((m: any) => m.file === cell.file && m.rank === cell.rank);
+      const target = sel.moves.find((m) => m.file === cell.file && m.rank === cell.rank);
       if (target) {
         const from = { file: sel.file, rank: sel.rank };
         const to = { file: cell.file, rank: cell.rank };
@@ -329,7 +364,7 @@ export class InputSystem {
   }
 
   /** 当前选中的格子 */
-  getSelection(): any { return this.selected; }
+  getSelection(): InputSelection | null { return this.selected; }
 
   /** 重新计算当前选中棋子的合法走法（局面变化后调用） */
   refreshSelection(): void {
@@ -346,7 +381,7 @@ export class InputSystem {
   // 悬停反馈
   // -------------------------------------------------------------------------
 
-  _setHover(mesh: any, cell: any): void {
+  _setHover(mesh: THREE.Object3D | null, cell: BoardCell | null): void {
     if (this._hoverMesh === mesh) return;
     this._hoverMesh = mesh;
     this._hoverCell = cell;
@@ -370,7 +405,7 @@ export class InputSystem {
         return;
       }
       // 敌方棋子：若是当前选中方的合法目标，也给 pointer
-      if (this.selected && this.selected.moves.some((m: any) => m.file === hit.cell.file && m.rank === hit.cell.rank)) {
+      if (this.selected && this.selected.moves.some((m) => m.file === hit.cell.file && m.rank === hit.cell.rank)) {
         this._setHover(null, hit.cell);
         this.dom.style.cursor = 'pointer';
         return;
@@ -381,7 +416,7 @@ export class InputSystem {
     }
 
     const cell = this.pickCell(this._hoverNdc);
-    if (cell && this.selected && this.selected.moves.some((m: any) => m.file === cell.file && m.rank === cell.rank)) {
+    if (cell && this.selected && this.selected.moves.some((m) => m.file === cell.file && m.rank === cell.rank)) {
       this._setHover(null, cell);
       this.dom.style.cursor = 'pointer';
       return;
@@ -403,6 +438,6 @@ export class InputSystem {
 /** 工具：格子 -> 世界坐标（供外部复用，避免重复 import） */
 export function cellToWorld(file: number, rank: number): { x: number, z: number } { return toWorld(file, rank); }
 
-export function createInputSystem(cfg: any): InputSystem { return new InputSystem(cfg); }
+export function createInputSystem(cfg: InputSystemCfg): InputSystem { return new InputSystem(cfg); }
 
 export default InputSystem;

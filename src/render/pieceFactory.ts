@@ -237,9 +237,9 @@ export function setPieceLod(group: any, lodLevel: number): boolean {
       // 🔴 P4-FIX-LODSKIN · 永不静默的防御断言：
       //   任何路径（LOD / GLB / 换装 / 实例复用）把**非蒙皮几何**塞进 SkinnedMesh，
       //   都在这里当场炸并回滚 —— 不要等 WebGPU 报 slot 4，也不要等人眼发现。
-      const dst = fromMeshes[i];
+      const dst = fromMeshes[i]!;
       const prev = dst.geometry;
-      dst.geometry = toMeshes[i].geometry;
+      dst.geometry = toMeshes[i]!.geometry;
       const at = dst.geometry && dst.geometry.attributes;
       if (dst.isSkinnedMesh && !(at && at.skinWeight)) {
         dst.geometry = prev;   // 回滚

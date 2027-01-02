@@ -113,13 +113,14 @@ function shadowOnDemandEnabled(): boolean {
 // ---------------------------------------------------------------------------
 
 /** WebGPU 探测：返回 API 是否存在 + 是否能拿到 adapter，用于精准区分两种失败场景。 */
+interface NavigatorWithGpu extends Navigator { gpu?: { requestAdapter?: () => Promise<unknown> } }
 async function webgpuProbe(): Promise<{ api: boolean; adapter: boolean }> {
   try {
-    if (typeof navigator === 'undefined' || !(navigator as any).gpu ||
-        typeof (navigator as any).gpu.requestAdapter !== 'function') {
+    const gpu = typeof navigator !== 'undefined' ? (navigator as NavigatorWithGpu).gpu : undefined;
+    if (!gpu || typeof gpu.requestAdapter !== 'function') {
       return { api: false, adapter: false };
     }
-    const adapter = await (navigator as any).gpu.requestAdapter();
+    const adapter = await gpu.requestAdapter();
     return { api: true, adapter: !!adapter };
   } catch (e) { return { api: true, adapter: false }; }
 }
@@ -184,7 +185,7 @@ export async function probeGraphics(): Promise<{
 function webgpuAllowedByDevice(): boolean {
   try {
     const search = typeof location !== 'undefined' ? location.search : '';
-    const nav = navigator as any;
+    const nav = navigator as Navigator & { connection?: { saveData?: boolean } };
     const saveData = !!(nav && nav.connection && nav.connection.saveData);
     const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
     const width = typeof window !== 'undefined' ? window.innerWidth : 0;
@@ -803,8 +804,10 @@ export class SceneSystem {
     this.renderer.shadowMap.enabled = allow;
     this.keyLight!.castShadow = allow;   // 构造函数 _setupLights 必建（保留原无空判语义）
     if (changed) {
-      this.scene.traverse((o: any) => {
-        if (o.isMesh && o.material && (o.castShadow || o.receiveShadow)) o.material.needsUpdate = true;
+      this.scene.traverse((o: THREE.Object3D) => {
+        if (!o.isMesh) return;
+        const m = o as THREE.Mesh;
+        if (m.material && (o.castShadow || o.receiveShadow)) m.material.needsUpdate = true;
       });
       // 阴影贴图重算一次即可，不触发无关材质重编译
       if (this.renderer?.shadowMap) this.renderer.shadowMap.needsUpdate = true;
@@ -864,7 +867,7 @@ export class SceneSystem {
 
   /** 全量同步棋子 castShadow（swap 引用一致性：递归覆盖全部子组，不留旧值） */
   _applyPieceShadows(on: boolean): void {
-    this.piecesGroup.traverse((o: any) => { if (o.isMesh) o.castShadow = !!on; });
+    this.piecesGroup.traverse((o: THREE.Object3D) => { if (o.isMesh) o.castShadow = !!on; });
     // L6 · T2/T3：32 枚棋子 castShadow 批量翻转 ⇒ caster 集合变化，必须重算阴影
     this.invalidateShadow('piece-shadow-flip');
   }

@@ -27,7 +27,7 @@ declare module 'three' {
 
   // ── 渲染对象 / 场景图 ──
   export interface Object3D {
-    name: string; visible: boolean; parent: Object3D | null;
+    name: string; uuid: string; visible: boolean; parent: Object3D | null;
     children: Object3D[];
     position: Vector3; rotation: Euler; quaternion: Quaternion; scale: Vector3;
     up: Vector3; matrix: Matrix4; matrixWorld: Matrix4; matrixAutoUpdate: boolean;
@@ -85,6 +85,7 @@ declare module 'three' {
 
   export interface SkinnedMesh extends Mesh {
     isSkinnedMesh?: boolean; skeleton: Skeleton;
+    bindMatrix: Matrix4; bindMatrixInverse: Matrix4;
     bind(skeleton: Skeleton, bindMatrix?: Matrix4): void;
     normalizeSkinWeights(): void;
   }
@@ -444,6 +445,7 @@ declare module 'three' {
     rotateX(a: number): this; rotateY(a: number): this; rotateZ(a: number): this;
     scale(x: number, y: number, z: number): this;
     applyMatrix4(matrix: Matrix4): this;
+    toNonIndexed(): BufferGeometry;
     dispose(): void;
     clone(): BufferGeometry;
     copy(source: BufferGeometry): this;

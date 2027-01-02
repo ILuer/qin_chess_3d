@@ -19,17 +19,27 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   animator, Easing, cloneMaterialsForFade, setTreeOpacity, restoreMaterials
 } from './animator.ts';
+import type { TweenHandle, MaterialBackup } from './animator.ts';
 import { getMaterials, PALETTE } from './materials.ts';
 import { TIMING } from '../core/constants.ts';
 import { flipToWorld, inFlipBoard } from '../core/flip/constants.ts';
 
 export interface FlipSiloHandle {
-  root: any;                              // THREE.Group，userData 仅可含 { kind:'flip-silo', cell }
+  root: THREE.Group;                      // userData 仅可含 { kind:'flip-silo', cell }
   setPressed(pressed: boolean): void;     // 被压状态视觉提示（仍可见、不可点翻）
   open(onReveal?: () => void): void;      // 两瓣对开滑离 → 消隐 → 触发 onReveal
   setSelected(selected: boolean): void;
-  faceCamera(camera: any): void;          // 盖面绕 Y 朝向相机，文字时刻正向可读
+  faceCamera(camera: THREE.Camera): void; // 盖面绕 Y 朝向相机，文字时刻正向可读
   dispose(): void;
+}
+
+/** 32 枚共享几何缓存形状 */
+export interface SiloGeos {
+  rim: THREE.BufferGeometry; pit: THREE.BufferGeometry; sel: THREE.BufferGeometry;
+  leftLeaf: THREE.BufferGeometry; rightLeaf: THREE.BufferGeometry;
+  leftSeam: THREE.BufferGeometry; rightSeam: THREE.BufferGeometry;
+  pressed: THREE.BufferGeometry;
+  glyphLeft: THREE.BufferGeometry; glyphRight: THREE.BufferGeometry;
 }
 
 /* ---------------- 尺寸常量（32 枚完全一致） ---------------- */
@@ -46,10 +56,10 @@ const TEX_SIZE = 512;
 
 /* ---------------- 单一共享贴图缓存 ---------------- */
 
-let _siloTexture: any = null;
+let _siloTexture: THREE.CanvasTexture | null = null;
 
 /** 按 createTextTexture 同源字风在 canvas 上刻单字（描边 + 阴影 + 鎏金辉） */
-function drawGlyph(ctx: any, ch: string, x: number, y: number, fs: number): void {
+function drawGlyph(ctx: CanvasRenderingContext2D, ch: string, x: number, y: number, fs: number): void {
   const color = '#e8d8a8';
   ctx.font = '700 ' + Math.round(fs) + 'px "STKaiti","KaiTi","STSong","SimSun","Songti SC",serif';
   ctx.textAlign = 'center';
@@ -80,7 +90,7 @@ function drawGlyph(ctx: any, ch: string, x: number, y: number, fs: number): void
  * 规格高宽比 ≥1.8 时每行两字竖排：左瓣「秦风」、右瓣「陷棋」；
  * 否则两词各自横排于本瓣。全局缓存单一 CanvasTexture，与 32 枚井盖共享。
  */
-export function createFlipSiloTexture(): any {
+export function createFlipSiloTexture(): THREE.CanvasTexture {
   if (!_siloTexture) {
     const cv = document.createElement('canvas');
     cv.width = TEX_SIZE;
@@ -118,9 +128,9 @@ export function createFlipSiloTexture(): any {
 }
 
 /* ---------------- 32 枚共享几何缓存（性能：避免 32×11 份重复 buffer） ---------------- */
-let _geos: any = null;
+let _geos: SiloGeos | null = null;
 
-function makeGlyphGeo(side: -1 | 1): any {
+function makeGlyphGeo(side: -1 | 1): THREE.BufferGeometry {
   const g = new THREE.PlaneGeometry(GLYPH_W, GLYPH_H);
   const uv = g.attributes.uv;
   for (let i = 0; i < uv.count; i++) {
@@ -133,7 +143,7 @@ function makeGlyphGeo(side: -1 | 1): any {
   return g;
 }
 
-export function siloGeos(): any {
+export function siloGeos(): SiloGeos {
   if (_geos) return _geos;
   const rim = new THREE.TorusGeometry(WELL_R, 0.042, 8, 28);
   rim.rotateX(Math.PI / 2); rim.translate(0, 0.045, 0);
@@ -160,13 +170,13 @@ export function siloGeos(): any {
   const pressed = mergeGeometries([b1, b2, sealMark], false);
   b1.dispose(); b2.dispose(); sealMark.dispose();
   _geos = {
-    rim, pit, sel, leftLeaf, rightLeaf, leftSeam, rightSeam, pressed,
+    rim, pit, sel, leftLeaf, rightLeaf, leftSeam, rightSeam, pressed: pressed!,
     glyphLeft: makeGlyphGeo(-1), glyphRight: makeGlyphGeo(1)
   };
   return _geos;
 }
 
-function makeGlyphPlane(side: -1 | 1, mat: any): any {
+function makeGlyphPlane(side: -1 | 1, mat: THREE.MaterialBase): THREE.Mesh {
   const g = siloGeos();
   const m = new THREE.Mesh(side < 0 ? g.glyphLeft : g.glyphRight, mat);
   m.name = side < 0 ? 'siloGlyphLeft' : 'siloGlyphRight';
@@ -177,7 +187,7 @@ function makeGlyphPlane(side: -1 | 1, mat: any): any {
 }
 
 /** 被压住的「锁纹」十字封记（仅表示公开态 pressed，无任何身份信息） */
-function makePressedMark(mat: any): any {
+function makePressedMark(mat: THREE.MaterialBase): THREE.Mesh {
   const m = new THREE.Mesh(siloGeos().pressed, mat);
   m.name = 'siloPressedMark';
   m.visible = false;
@@ -200,11 +210,11 @@ export function createFlipSilo(file: number, rank: number): FlipSiloHandle {
 
   // 每枚井盖独占材质副本（共享贴图不复制）：open() 的淡出只作用于本枚，
   // dispose() 可安全释放这些专属材质而不影响共享材质库。
-  const rimMat: any = M.common.bronze.clone();
-  const pitMat: any = M.common.ink.clone();
-  const leafMat: any = M.common.bronzeDark.clone();
-  const seamMat: any = M.board.frameGold.clone();
-  const glyphMat: any = new THREE.MeshStandardMaterial({
+  const rimMat: THREE.MeshStandardMaterial = M.common.bronze.clone();
+  const pitMat: THREE.MeshStandardMaterial = M.common.ink.clone();
+  const leafMat: THREE.MeshStandardMaterial = M.common.bronzeDark.clone();
+  const seamMat: THREE.MeshStandardMaterial = M.board.frameGold.clone();
+  const glyphMat: THREE.MeshStandardMaterial = new THREE.MeshStandardMaterial({
     map: tex,
     color: new THREE.Color(0xffffff),
     transparent: true,
@@ -213,12 +223,12 @@ export function createFlipSilo(file: number, rank: number): FlipSiloHandle {
     depthWrite: false,
     side: THREE.FrontSide
   });
-  const selectMat: any = M.fx.selectRing.clone();
-  const pressedMat: any = M.board.frame.clone();
+  const selectMat: THREE.MeshStandardMaterial = M.fx.selectRing.clone();
+  const pressedMat: THREE.MeshStandardMaterial = M.board.frame.clone();
   pressedMat.color.multiplyScalar(0.72);
 
-  const rimBaseColor: any = rimMat.color.clone();
-  const leafBaseColor: any = leafMat.color.clone();
+  const rimBaseColor: THREE.Color = rimMat.color.clone();
+  const leafBaseColor: THREE.Color = leafMat.color.clone();
 
   /* ---- 根 Group：🔴 userData 只允许 kind / cell ---- */
   const root = new THREE.Group();
@@ -292,8 +302,8 @@ export function createFlipSilo(file: number, rank: number): FlipSiloHandle {
   let opened = false;
   let pressed = false;
   let selected = false;
-  let tweenHandle: any = null;
-  let fadeBackup: Array<{ mesh: any; orig: any }> | null = null;
+  let tweenHandle: TweenHandle | null = null;
+  let fadeBackup: MaterialBackup[] | null = null;
   let lastYaw = NaN;
 
   /**
@@ -301,7 +311,7 @@ export function createFlipSilo(file: number, rank: number): FlipSiloHandle {
    * 相机在父空间相对本井盖的水平方向 d=(dx,dz) ⇒ yaw=atan2(dx,dz)。
    * 旋转整个圆形盖面（而非单块文字平面），保证两瓣半圆与文字边缘严格贴合。
    */
-  function faceCamera(camera: any): void {
+  function faceCamera(camera: THREE.Camera): void {
     if (disposed || opened || !root.parent || !camera?.getWorldPosition) return;
     const p = camera.getWorldPosition(new THREE.Vector3());
     root.parent.updateWorldMatrix(true, false);
@@ -321,7 +331,7 @@ export function createFlipSilo(file: number, rank: number): FlipSiloHandle {
     leafMat.color.copy(leafBaseColor).multiplyScalar(pressed ? 0.55 : 1);
     rimMat.color.copy(rimBaseColor).multiplyScalar(pressed ? 0.70 : 1);
     glyphMat.color.setHex(pressed ? 0x887c62 : 0xffffff);
-    (coverGroup.children.find((c: any) => c.name === 'siloPressedMark') as any).visible = pressed;
+    coverGroup.children.find((c) => c.name === 'siloPressedMark')!.visible = pressed;
   }
 
   function setSelected(next: boolean): void {
@@ -336,7 +346,7 @@ export function createFlipSilo(file: number, rank: number): FlipSiloHandle {
     if (opened) { if (onReveal) onReveal(); return; }
     opened = true;
     selectRing.visible = false;
-    const mark = coverGroup.children.find((c: any) => c.name === 'siloPressedMark') as any;
+    const mark = coverGroup.children.find((c) => c.name === 'siloPressedMark');
     if (mark) mark.visible = false;
     fadeBackup = cloneMaterialsForFade(coverGroup);
 
@@ -370,10 +380,11 @@ export function createFlipSilo(file: number, rank: number): FlipSiloHandle {
     disposed = true;
     if (tweenHandle) { animator.kill(tweenHandle); tweenHandle = null; }
     if (fadeBackup) { restoreMaterials(fadeBackup); fadeBackup = null; }
-    const mats = new Set<any>();
-    root.traverse((o: any) => {
-      if (o.material) {
-        const arr = Array.isArray(o.material) ? o.material : [o.material];
+    const mats = new Set<THREE.MaterialBase>();
+    root.traverse((o: THREE.Object3D) => {
+      const mat = (o as THREE.Mesh).material;
+      if (mat) {
+        const arr = Array.isArray(mat) ? mat : [mat];
         for (const m of arr) if (m) mats.add(m);
       }
     });

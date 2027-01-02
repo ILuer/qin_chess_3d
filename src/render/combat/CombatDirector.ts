@@ -18,15 +18,18 @@ import { execute as captureExecute } from './CaptureAction.ts';
 // 🔴 #153 C4：中断硬收——visibility API 是召唤骨 scale 唯一所有者
 import { applyGuardVisibility, applyMeteorVisibility } from '../procRig.ts';
 import { getImpactLevel } from './CombatConstants.ts';
+import type { Animator } from '../animator.ts';
+import type { SceneSystem } from '../scene.ts';
+import type { Effects } from '../effects.ts';
 
-/** CombatDirector 依赖注入形态（结构类型，避免与具体模块强耦合） */
+/** CombatDirector 依赖注入形态 */
 export interface CombatDirectorDeps {
-  animator: any;
-  sceneSys: any;
-  effects: any;
+  animator: Animator;
+  sceneSys: SceneSystem;
+  effects: Effects;
   sfx: any;
-  boardGroup: any;
-  piecesGroup: any;
+  boardGroup: THREE.Group;
+  piecesGroup: THREE.Group;
   /**
    * 🔴 2026-12-10 镜头仲裁回调：当前是否处于 followCam 跟随态。
    *   召唤镜头三件套的"微推"只在 fixed 态生效——follow 态下 followCam.update
@@ -45,12 +48,12 @@ export interface PlayOpts {
 }
 
 export class CombatDirector {
-  animator: any;
-  sceneSys: any;
-  effects: any;
+  animator: Animator;
+  sceneSys: SceneSystem;
+  effects: Effects;
   sfx: any;
-  boardGroup: any;
-  piecesGroup: any;
+  boardGroup: THREE.Group;
+  piecesGroup: THREE.Group;
   hitstop: HitstopManager;
   sequencer: BeatSequencer;
   /** 镜头仲裁回调（见 CombatDirectorDeps.isFollowActive）；缺省 fixed 态。 */
@@ -109,7 +112,7 @@ export class CombatDirector {
    * @param {Function} [opts.onComplete]
    * @returns {Promise<void>}
    */
-  async playMove(piece: any, fromCell: { file: number, rank: number }, toCell: { file: number, rank: number }, opts: PlayOpts = {}): Promise<void> {
+  async playMove(piece: THREE.Object3D, fromCell: { file: number, rank: number }, toCell: { file: number, rank: number }, opts: PlayOpts = {}): Promise<void> {
     this._state = 'CHARGE';
     this._ensureBaseScale(piece);
 
@@ -139,7 +142,7 @@ export class CombatDirector {
    * @param {Function} [opts.onComplete]
    * @returns {Promise<void>}
    */
-  async playCapture(attacker: any, victim: any, fromCell: { file: number, rank: number }, toCell: { file: number, rank: number }, opts: PlayOpts = {}): Promise<void> {
+  async playCapture(attacker: THREE.Object3D, victim: THREE.Object3D, fromCell: { file: number, rank: number }, toCell: { file: number, rank: number }, opts: PlayOpts = {}): Promise<void> {
     this._state = 'APPROACH';
     this._ensureBaseScale(attacker);
     if (victim) this._ensureBaseScale(victim);
@@ -217,7 +220,7 @@ export class CombatDirector {
   }
 
   /** 确保棋子有 __baseScale */
-  _ensureBaseScale(piece: any): void {
+  _ensureBaseScale(piece: THREE.Object3D): void {
     if (!piece.userData.__baseScale) {
       piece.userData.__baseScale = piece.scale.clone();
     }

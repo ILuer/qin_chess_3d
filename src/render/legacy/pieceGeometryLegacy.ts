@@ -120,23 +120,23 @@ const _lodSeg = {
 };
 const _lod = (table: Record<string, number>, v: number): number => (_lodLevel >= 1 && table[v] !== undefined) ? table[v]! : v;
 
-const cyl = (rt: number, rb: number, h: number, seg = 12): any => new THREE.CylinderGeometry(rt, rb, h, _lod(_lodSeg.cyl, seg), 1);
-const box = (w: number, h: number, d: number): any => new THREE.BoxGeometry(w, h, d);
-const sph = (r: number, w = 12, h = 10): any => new THREE.SphereGeometry(r, _lod(_lodSeg.sphW, w), _lod(_lodSeg.sphH, h));
-const dome = (r: number, w = 12, h = 7, frac = 0.6): any =>
+const cyl = (rt: number, rb: number, h: number, seg = 12): THREE.BufferGeometry => new THREE.CylinderGeometry(rt, rb, h, _lod(_lodSeg.cyl, seg), 1);
+const box = (w: number, h: number, d: number): THREE.BufferGeometry => new THREE.BoxGeometry(w, h, d);
+const sph = (r: number, w = 12, h = 10): THREE.BufferGeometry => new THREE.SphereGeometry(r, _lod(_lodSeg.sphW, w), _lod(_lodSeg.sphH, h));
+const dome = (r: number, w = 12, h = 7, frac = 0.6): THREE.BufferGeometry =>
   new THREE.SphereGeometry(r, _lod(_lodSeg.domeW, w), _lod(_lodSeg.domeH, h), 0, Math.PI * 2, 0, Math.PI * frac);
-const tor = (R: number, t: number, rs = 6, ts = 18): any => new THREE.TorusGeometry(R, t, rs, _lod(_lodSeg.torTS, ts));
+const tor = (R: number, t: number, rs = 6, ts = 18): THREE.BufferGeometry => new THREE.TorusGeometry(R, t, rs, _lod(_lodSeg.torTS, ts));
 
 /* 关键剪影件「不降段」变体（lod-spec §3 红线）——任何 LOD 级别保持现状段数。
  * 对应 R 车轮（tor/cyl/sph）、K 鹖冠（cyl/sph/strut）、K 王座（cyl/sph/strut）、C A 架（strut）。 */
-const cylKeep = (rt: number, rb: number, h: number, seg = 12): any => new THREE.CylinderGeometry(rt, rb, h, seg, 1);
-const sphKeep = (r: number, w = 12, h = 10): any => new THREE.SphereGeometry(r, w, h);
-const domeKeep = (r: number, w = 12, h = 7, frac = 0.6): any =>
+const cylKeep = (rt: number, rb: number, h: number, seg = 12): THREE.BufferGeometry => new THREE.CylinderGeometry(rt, rb, h, seg, 1);
+const sphKeep = (r: number, w = 12, h = 10): THREE.BufferGeometry => new THREE.SphereGeometry(r, w, h);
+const domeKeep = (r: number, w = 12, h = 7, frac = 0.6): THREE.BufferGeometry =>
   new THREE.SphereGeometry(r, w, h, 0, Math.PI * 2, 0, Math.PI * frac);
-const torKeep = (R: number, t: number, rs = 6, ts = 18): any => new THREE.TorusGeometry(R, t, rs, ts);
+const torKeep = (R: number, t: number, rs = 6, ts = 18): THREE.BufferGeometry => new THREE.TorusGeometry(R, t, rs, ts);
 
 /** 轻微弯曲的旗面（PlaneGeometry + 顶点位移，仍为 indexed 几何体） */
-function curvedBanner(w: number, h: number, bend: number, segs = 8): any {
+function curvedBanner(w: number, h: number, bend: number, segs = 8): THREE.BufferGeometry {
   const g = new THREE.PlaneGeometry(w, h, segs, 2);
   const p = g.attributes.position;
   for (let i = 0; i < p.count; i++) {
@@ -161,18 +161,19 @@ const _v2one = new THREE.Vector2(1, 1);
 
 /** 把 Canvas 贴图像素读入内存（仅木纹等单面贴图；banner 双面不在此路径）。
  *  返回 { w, h, data } 或 null（读取失败时退回纯色）。 */
-const _mapCache = new Map();
-function _sampleMap(tex: any): any {
-  if (_mapCache.has(tex)) return _mapCache.get(tex);
-  let entry = null;
+interface TexturePixels { w: number; h: number; data: Uint8ClampedArray }
+const _mapCache = new Map<THREE.Texture, TexturePixels | null>();
+function _sampleMap(tex: THREE.Texture): TexturePixels | null {
+  if (_mapCache.has(tex)) return _mapCache.get(tex) ?? null;
+  let entry: TexturePixels | null = null;
   try {
-    const img = tex && tex.image;
+    const img = tex && (tex.image as HTMLCanvasElement | null);
     const w = img && img.width ? img.width : 0;
     const h = img && img.height ? img.height : 0;
-    if (w > 0 && h > 0 && img.getContext) {
+    if (img && w > 0 && h > 0 && img.getContext) {
       // willReadFrequently: 该 canvas 仅用于多次 getImageData 采样贴图，
       // 启用后可避免浏览器在 GPU↔CPU 间反复搬运、消除 willReadFrequently 性能告警。
-      const id = img.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h);
+      const id = img.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, w, h);
       entry = { w: w, h: h, data: id.data };
     }
   } catch (e) { entry = null; }
@@ -180,8 +181,11 @@ function _sampleMap(tex: any): any {
   return entry;
 }
 
+interface PartItem { geom: THREE.BufferGeometry; mat: THREE.MaterialBase }
+interface PartPlaceOpts { pos?: number[]; rot?: number[]; scale?: number[] }
+
 class Parts {
-  list: any[];
+  list: PartItem[];
   /** 强制单材质族（Sprint1 PERF-1 回归修复）：build() 跳过 matte/metal 双族拆分，
    *  整个子组合并为单 mesh（用 matte 族代表材质，顶点色烘焙保留零件颜色）。
    *  代价：金属件（甲片/青铜/鎏金）失去金属高光，仅保留颜色。
@@ -193,15 +197,15 @@ class Parts {
   /** 放置一个零件：pos / rot(Euler XYZ) / scale
    *  ★ 去基座统一偏移：所有零件的 Y 坐标减 FOOT（0.086），
    *    即"整枚棋子身体下移 0.086"，靴/轮/蹄直接踩地（art-bible §5.1）。 */
-  add(geom: any, mat: any, opts: any): this {
+  add(geom: THREE.BufferGeometry, mat: THREE.MaterialBase, opts?: PartPlaceOpts): this {
     const o = opts || {};
     const pos = o.pos || [0, 0, 0];
     const rot = o.rot || [0, 0, 0];
     const scl = o.scale || [1, 1, 1];
     const m = new THREE.Matrix4().compose(
-      new THREE.Vector3(pos[0], pos[1] - FOOT, pos[2]),
-      new THREE.Quaternion().setFromEuler(new THREE.Euler(rot[0], rot[1], rot[2], 'XYZ')),
-      new THREE.Vector3(scl[0], scl[1], scl[2])
+      new THREE.Vector3(pos[0]!, pos[1]! - FOOT, pos[2]!),
+      new THREE.Quaternion().setFromEuler(new THREE.Euler(rot[0]!, rot[1]!, rot[2]!, 'XYZ')),
+      new THREE.Vector3(scl[0]!, scl[1]!, scl[2]!)
     );
     geom.applyMatrix4(m);
     this.list.push({ geom: geom, mat: mat });
@@ -209,18 +213,18 @@ class Parts {
   }
 
   /** 从 A 点到 B 点的圆柱（腿、臂、杆、索、支架）；Y 同减 FOOT */
-  strut(mat: any, a: any, b: any, rTop: number, rBot: number, seg: number = 12): this {
+  strut(mat: THREE.MaterialBase, a: number[], b: number[], rTop: number, rBot: number, seg: number = 12): this {
     return this._strutImpl(mat, a, b, rTop, rBot, seg, true);
   }
 
   /** 关键剪影件「不降段」变体（lod-spec §3 红线）：R 车轮辐条/K 鹖冠立缨/C A 架斜梁等保持现状段数 */
-  strutKeep(mat: any, a: any, b: any, rTop: number, rBot: number, seg: number = 12): this {
+  strutKeep(mat: THREE.MaterialBase, a: number[], b: number[], rTop: number, rBot: number, seg: number = 12): this {
     return this._strutImpl(mat, a, b, rTop, rBot, seg, false);
   }
 
-  _strutImpl(mat: any, a: any, b: any, rTop: number, rBot: number, seg: number, applyLod: boolean): this {
-    _v3a.set(a[0], a[1] - FOOT, a[2]);
-    _v3b.set(b[0], b[1] - FOOT, b[2]);
+  _strutImpl(mat: THREE.MaterialBase, a: number[], b: number[], rTop: number, rBot: number, seg: number, applyLod: boolean): this {
+    _v3a.set(a[0]!, a[1]! - FOOT, a[2]!);
+    _v3b.set(b[0]!, b[1]! - FOOT, b[2]!);
     const dir = _v3b.clone().sub(_v3a);
     const len = dir.length();
     if (len < 1e-6) return this;
@@ -254,29 +258,29 @@ class Parts {
    * 代价：同族零件 roughness/metalness 统一到族代表值（视觉差异极小）；
    *       metalRatio < 12% 回退子组内的少量金属件仍失去高金属光泽（颜色仍在）。
    */
-  build(): any {
+  build(): THREE.Mesh[] {
    try {
     const mats = getMaterials();
     // 第一步：统计本子组的族分布（matte / metal / 双面特殊件），并分桶
     let matteVerts = 0, metalVerts = 0;
-    const matteList = []; // {geom, mat} metalness < 0.5 的单面零件
-    const metalList = []; // {geom, mat} metalness >= 0.5 的单面零件
-    const specials = [];  // {geom, mat} 双面保持独立
+    const matteList: PartItem[] = []; // metalness < 0.5 的单面零件
+    const metalList: PartItem[] = []; // metalness >= 0.5 的单面零件
+    const specials: PartItem[] = [];  // 双面保持独立
     for (const p of this.list) {
       if (Array.isArray(p.mat) || !p.mat || p.mat.side === THREE.DoubleSide) {
         specials.push(p);
         continue;
       }
       const n = p.geom.attributes.position.count;
-      if (p.mat.metalness >= 0.5) { metalVerts += n; metalList.push(p); }
+      if ((p.mat.metalness || 0) >= 0.5) { metalVerts += n; metalList.push(p); }
       else { matteVerts += n; matteList.push(p); }
     }
     const totalVerts = matteVerts + metalVerts;
     const metalRatio = totalVerts > 0 ? metalVerts / totalVerts : 0;
 
     // 第二步：把单面零件按族分桶烘焙顶点色（颜色 = 材质色 × 贴图像素）
-    const bake = (list: any[]) => {
-      const geos = [];
+    const bake = (list: PartItem[]): THREE.BufferGeometry[] => {
+      const geos: THREE.BufferGeometry[] = [];
       for (const p of list) {
         let g = p.geom.clone(); // 不污染模板共享几何
         const pos = g.attributes.position;
@@ -289,7 +293,7 @@ class Parts {
         for (let i = 0; i < pos.count; i++) {
           let r = c.r, gg = c.g, bb = c.b;
           if (texData && uv) {
-            const rep = tex.repeat || _v2one;
+            const rep = tex!.repeat || _v2one;
             let u = uv.getX(i) * rep.x;
             let v = uv.getY(i) * rep.y;
             u = u - Math.floor(u);
@@ -297,9 +301,9 @@ class Parts {
             const px = Math.min(texData.w - 1, Math.max(0, Math.floor(u * texData.w)));
             const py = Math.min(texData.h - 1, Math.max(0, Math.floor(v * texData.h)));
             const idx = (py * texData.w + px) * 4;
-            r = (texData.data[idx] / 255) * c.r;
-            gg = (texData.data[idx + 1] / 255) * c.g;
-            bb = (texData.data[idx + 2] / 255) * c.b;
+            r = (texData.data[idx]! / 255) * c.r;
+            gg = (texData.data[idx + 1]! / 255) * c.g;
+            bb = (texData.data[idx + 2]! / 255) * c.b;
           }
           col[i * 3] = r; col[i * 3 + 1] = gg; col[i * 3 + 2] = bb;
         }
@@ -320,15 +324,14 @@ class Parts {
       arr.push(p.geom);
     }
 
-    const out: any[] = [];
-    const emit = (geos: any[], mat: any): void => {
+    const out: THREE.Mesh[] = [];
+    const emit = (geos: THREE.BufferGeometry[], mat: THREE.MaterialBase): void => {
       if (!geos.length) return;
-      let merged;
-      if (geos.length === 1) merged = geos[0];
+      let merged: THREE.BufferGeometry;
+      if (geos.length === 1) merged = geos[0]!;
       else {
-        merged = mergeGeometries(geos, false);
-        if (!merged) { merged = geos[0]; }
-        else { for (const g of geos) g.dispose(); }
+        merged = mergeGeometries(geos, false) ?? geos[0]!;
+        if (merged !== geos[0]) { for (const g of geos) g.dispose(); }
       }
       merged.computeBoundingSphere();
       const mesh = new THREE.Mesh(merged, mat);
@@ -421,19 +424,19 @@ class MultiParts {
   /** 取指定名称的 Parts 收集器；不存在则创建。
    *  ★ ADR-α：命中白名单的配件子组传 forceSingle=false，走 matte/metal 双族拆分，
    *    恢复金属高光；其余子组继承 forceSingle（合并为 1 mesh）。 */
-  get(name: string): any {
+  get(name: string): Parts {
     if (!this.groups.has(name)) {
       this.groups.set(name, new Parts(this.forceSingle && !this.whitelist.has(name)));
     }
-    return this.groups.get(name);
+    return this.groups.get(name)!;
   }
 
   /** 默认收集器（不归属动画子组的公共零件） */
-  get base(): any { return this.get(this.defaultName); }
+  get base(): Parts { return this.get(this.defaultName); }
 
   /** 全部构建 -> { groupName: [THREE.Mesh][] } */
-  buildAll(): Record<string, any> {
-    const result: Record<string, any> = {};
+  buildAll(): Record<string, THREE.Mesh[]> {
+    const result: Record<string, THREE.Mesh[]> = {};
     for (const [name, parts] of this.groups) {
       result[name] = parts.build();
     }
@@ -451,7 +454,7 @@ class MultiParts {
  */
 const HUMANOID_PRIMS = { cyl, box, sph, dome, tor };
 
-function buildPawn(mp: any, M: any, K: any, side: string): void {
+function buildPawn(mp: MultiParts, M: any, K: any, side: string): void {
   // ★ S1（M-08c）：人形改由 spec 驱动。数值逐点等于下方旧内联路径（零件级 diff 守护）。
   //   define=false 时保留旧路径；define=true 时旧路径被 DCE（不进产物）。
   //   ⚠ 开关表达式**必须内联**在此处（不可提出为 const，否则 esbuild 不折叠 —— 见顶部说明）。
@@ -528,7 +531,7 @@ function buildPawn(mp: any, M: any, K: any, side: string): void {
  * 'N' 马 —— 骑兵（人骑在马上）
  * ============================================================ */
 
-function buildHorse(mp: any, M: any, K: any, side: string): void {
+function buildHorse(mp: MultiParts, M: any, K: any, side: string): void {
   // Sprint 3：拆 mount → bodyHorse（马身/颈/头/鬃/面帘/尾/鞍，绕马身关节自转）
   // + legFL/legFR/legBL/legBR（各承载一条腿，绕各自髋 hip 锚点自转，四蹄步态）
   // 腿几何以绝对坐标写入对应子组；buildTemplate 多分组路径对带 joint 的子组
@@ -638,7 +641,7 @@ function buildHorse(mp: any, M: any, K: any, side: string): void {
  * 'B' 象/相 —— 书生（宽袖深衣 + 捧简牍）
  * ============================================================ */
 
-function buildElephant(mp: any, M: any, K: any, side: string): void {
+function buildElephant(mp: MultiParts, M: any, K: any, side: string): void {
   const robeP = mp.get('bodyRobe'); // 袍身躯干 + 头 + 帽（静止主体，绕袍身关节微动）
   const hemP = mp.get('hem');       // 下摆（独立子组，绕腰 pivot [0,0.200,0] 飘动）
   const armsP = mp.get('arms');     // 宽袖大臂 + 双手 + 简牍（绕肩关节摆动）
@@ -738,7 +741,7 @@ function buildElephant(mp: any, M: any, K: any, side: string): void {
  * 'A' 士/仕 —— 宫廷卫士（筒袖铠 + 双手拄剑）
  * ============================================================ */
 
-function buildAdvisor(mp: any, M: any, K: any, side: string): void {
+function buildAdvisor(mp: MultiParts, M: any, K: any, side: string): void {
   // ★ S1（M-08c）：人形改由 spec 驱动（A 现状 = 双腿并入 body / 双臂共享单 arms）。
   //   数值逐点等于下方旧内联路径（零件级 diff 守护）；define=false 时保留旧路径。
   //   ⚠ 开关表达式**必须内联**在此处（见 buildPawn / 顶部说明）。
@@ -824,7 +827,7 @@ function buildAdvisor(mp: any, M: any, K: any, side: string): void {
  * 分组：horses | body(车体) | driver(御马兵) | spearman(持戈兵)
  * ============================================================ */
 
-function buildChariot(mp: any, M: any, K: any, side: string): void {
+function buildChariot(mp: MultiParts, M: any, K: any, side: string): void {
   const PB = mp.base;       // 底座等公共零件（车轮拆出后仅剩车轴）
   const Ph = mp.get('horses'); // 双马
   const Pc = mp.get('body');   // 车体
@@ -979,8 +982,8 @@ function buildOneHorse(P: any, M: any, K: any, ox: number, oz: number, scl: numb
 /** 御马兵（站姿，双手握缰绳状）
  *  ★ S2b：签名改为收 `mp`（真 MultiParts）+ `group` 组名 —— spec 的 driverHead 才能拆成
  *    独立子组；旧内联路径经 `P = mp.get(group)` 取同一收集器，逐字不变。 */
-function buildDriver(mp: any, M: any, K: any, group: string, ox: number, oz: number, s: number, oy = 0.086): void {
-  const P: any = mp.get(group);
+function buildDriver(mp: MultiParts, M: any, K: any, group: string, ox: number, oz: number, s: number, oy = 0.086): void {
+  const P = mp.get(group);
   // ★ S2（M-08d）：御手改由 spec 驱动（`driverSpec`，逐点等价；无武器 → 全量 spec）。
   //   （旧「假 MultiParts 单子组注入」已由真 mp + group 取代 —— S2b head 拆分需要真路由。）
   if ((typeof __HUMANOID_RIG__ === 'boolean') ? __HUMANOID_RIG__ : true) {
@@ -1032,8 +1035,8 @@ function buildDriver(mp: any, M: any, K: any, group: string, ox: number, oz: num
 /** 持戈兵（站姿，双手持长戈）
  *  ★ S2b：签名改为收 `mp` + `group`（同 buildDriver）；
  *    ⚠ 本人形**不拆 head** —— spearman 是 crew 变体槽位，applySlotOverrides 整组重建。 */
-function buildSpearman(mp: any, M: any, K: any, group: string, ox: number, oz: number, s: number, oy = 0.086): void {
-  const P: any = mp.get(group);
+function buildSpearman(mp: MultiParts, M: any, K: any, group: string, ox: number, oz: number, s: number, oy = 0.086): void {
+  const P = mp.get(group);
   const sc = s || 1.0;
   // ★ S2（M-08d）：持戈兵人形改由 spec 驱动（`spearmanSpec`，逐点等价；无武器→全量 spec）。
   //   **长戈为武器 → 仍内联**（旧位在两臂之间；spec 发射后长戈落在臂后，零件集合不变）。
@@ -1101,7 +1104,7 @@ function buildSpearman(mp: any, M: any, K: any, group: string, ox: number, oz: n
  * 分组：trebuchet | cart(木底座) | soldierL(左兵) | soldierR(右兵)
  * ============================================================ */
 
-function buildCannon(mp: any, M: any, K: any, side: string): void {
+function buildCannon(mp: MultiParts, M: any, K: any, side: string): void {
   const Pcart = mp.get('cart'); // 木底座（底梁 + 铁角 + 绞盘，DISSOLVE_POSE 散架）
   const Pt = mp.get('trebuchet');// 抛石机本体
   // ★ S2b：soldierL/R 的 Parts 改由 buildCannonSoldier 内部 mp.get(group) 创建
@@ -1264,8 +1267,8 @@ function buildCannon(mp: any, M: any, K: any, side: string): void {
 
 /** 炮兵（推车/操作绞盘姿态，mirrorX=-1 时镜像翻转）
  *  ★ S2b：签名改为收 `mp` + `group`（同 buildDriver；本型不拆 head）。 */
-function buildCannonSoldier(mp: any, M: any, K: any, group: string, ox: number, oy: number, s: number, mirrorX: number): void {
-  const P: any = mp.get(group);
+function buildCannonSoldier(mp: MultiParts, M: any, K: any, group: string, ox: number, oy: number, s: number, mirrorX: number): void {
+  const P = mp.get(group);
   // ★ S2（M-08d）：操作兵改由 spec 驱动（`cannonSoldierSpec`，逐点等价；无武器→全量 spec）。
   //   `group`（soldierL / soldierR）供 grouping 目标与契约 I2 使用。
   if ((typeof __HUMANOID_RIG__ === 'boolean') ? __HUMANOID_RIG__ : true) {
@@ -1333,7 +1336,7 @@ function buildCannonSoldier(mp: any, M: any, K: any, group: string, ox: number, 
  * 分组：body(坐姿人物) | throne(龙椅) | crown(鹖冠) | sword(佩剑) | banner(帅旗)
  * ============================================================ */
 
-function buildKing(mp: any, M: any, K: any, side: string): void {
+function buildKing(mp: MultiParts, M: any, K: any, side: string): void {
   const Pb = mp.get('body');      // 坐姿人物（dissolvePose 整体；右臂已拆给 rArm）
   const Pt = mp.get('throne');    // 秦式王座（windUp/strike/settle）t01~t07
   const Pcrown = mp.get('crown'); // 鹖冠 + 立缨（DISSOLVE_POSE 冕落）
@@ -1751,7 +1754,7 @@ export function buildTemplate(type: string, side: string, lodLevel: number, vari
       if (name === '_base') continue;
       const g = new THREE.Group();
       g.name = name;
-      const meshes = allGroups[name];
+      const meshes = allGroups[name]!;
       // 关节锚定：把子组几何整体平移 -joint，再把 Group 放到 joint，
       // 于是子组的旋转/缩放围绕"关节本身"进行，而非棋子根/棋盘中心
       // （修复障碍②：子组绕中心公转而非绕关节自转）。
@@ -1829,18 +1832,18 @@ export function buildTemplate(type: string, side: string, lodLevel: number, vari
  * 用于高低模模板/实例间的一一对应（结构由 buildTemplate 保证同构）。
  * @returns {Map<string, THREE.Mesh[]>}
  */
-export function _collectSubgroupMeshes(root: any): any {
+export function _collectSubgroupMeshes(root: THREE.Object3D): Map<string, THREE.Mesh[]> {
   const idle = root.getObjectByName('idleGroup') || root;
-  const map = new Map();
-  const base = [];
-  const subgroups = [];
+  const map = new Map<string, THREE.Mesh[]>();
+  const base: THREE.Mesh[] = [];
+  const subgroups: THREE.Object3D[] = [];
   for (const c of idle.children) {
-    if (c.isMesh) base.push(c); else subgroups.push(c);
+    if (c.isMesh) base.push(c as THREE.Mesh); else subgroups.push(c);
   }
   map.set('_base', base);
   for (const g of subgroups) {
-    const arr: any[] = [];
-    g.traverse((o: any) => { if (o.isMesh) arr.push(o); });
+    const arr: THREE.Mesh[] = [];
+    g.traverse((o: THREE.Object3D) => { if (o.isMesh) arr.push(o as THREE.Mesh); });
     map.set(g.name, arr);
   }
   return map;

@@ -229,7 +229,7 @@ export function clearCombatLight(host: LightingHost): void {
 /** 装饰点灯开关（rim/under/bottomR/bottomB；L0 关灯） */
 export function setDecorativeLights(host: LightingHost, on: boolean): void {
   for (const k of DECORATIVE_LIGHT_KEYS) {
-    const l = (host as any)[k];
+    const l = host[k];
     if (l) l.visible = !!on;
   }
 }

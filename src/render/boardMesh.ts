@@ -92,7 +92,7 @@ function addPositionMark(bin: Bin, file: number, rank: number): void {
  * createBoard()
  * ============================================================ */
 
-export function createBoard(): any {
+export function createBoard(): THREE.Group {
   const mats = getMaterials();
   const B = mats.board;
   const group = new THREE.Group();
@@ -170,7 +170,7 @@ export function createBoard(): any {
   group.add(lines);
 
   /* ---- 3. 河界文字：秦扫 / 六合 ---- */
-  const mkText = (mat: any, x: number) => {
+  const mkText = (mat: THREE.MaterialBase, x: number) => {
     const g = new THREE.PlaneGeometry(1.45, 0.72);
     g.rotateX(-Math.PI / 2);
     const m = new THREE.Mesh(g, mat);
@@ -223,7 +223,7 @@ export function createBoard(): any {
   // 提前翻转会让中途侧视时秦扫/六合沿视线排成一列而重叠。
   let riverTextSide: string | null = null;
   const riverTextMats = [B.riverText, B.riverText2];
-  group.userData.updateRiverText = function (camera: any, target: any): void {
+  group.userData.updateRiverText = function (camera: THREE.Camera, target: THREE.Vector3): void {
     const dx = camera.position.x - target.x;
     const dz = camera.position.z - target.z;
     const horiz = Math.hypot(dx, dz);
@@ -248,8 +248,8 @@ export function createBoard(): any {
 
   /* ---- dispose ---- */
   group.userData.dispose = function (): void {
-    group.traverse(function (o: any) {
-      if (o.isMesh && o.geometry) o.geometry.dispose();
+    group.traverse(function (o: THREE.Object3D) {
+      if (o.isMesh && (o as THREE.Mesh).geometry) (o as THREE.Mesh).geometry.dispose();
     });
     if (group.parent) group.parent.remove(group);
   };
@@ -263,7 +263,7 @@ export function createBoard(): any {
  *      且高度受控，不遮挡棋盘与相机轨道。
  * ============================================================ */
 
-function buildBrazier(mats: any, bin: Bin, flames: any[], x: number, z: number): any {
+function buildBrazier(mats: any, bin: Bin, flames: THREE.Mesh[], x: number, z: number): THREE.Mesh {
   const B = mats.board;
   const K = mats.common;
   // 础
@@ -289,7 +289,7 @@ function buildBrazier(mats: any, bin: Bin, flames: any[], x: number, z: number):
   return flame;
 }
 
-function buildBanner(mats: any, side: string, x: number, z: number, bins: any): any {
+function buildBanner(mats: any, side: string, x: number, z: number, bins: any): THREE.Group {
   const M = mats.side(side);
   const g = new THREE.Group();
   g.name = 'qinBanner_' + side;
@@ -304,7 +304,7 @@ function buildBanner(mats: any, side: string, x: number, z: number, bins: any): 
   const poleBin = bins.pole[side];   // woodDeep（红/黑分属）
   const tipBin = bins.tip[side];     // plume（红/黑分属）
   const flagBin = bins.flag[side];   // banner 材质（红/黑分属）
-  const pushGeom = (bin: any, geo: any) => {
+  const pushGeom = (bin: Bin, geo: THREE.BufferGeometry) => {
     geo.applyMatrix4(g.matrix);   // 烘焙组变换
     bin.geoms.push(geo);
   };
@@ -341,7 +341,7 @@ function buildBanner(mats: any, side: string, x: number, z: number, bins: any): 
   return g;
 }
 
-export function createEnvironment(): any {
+export function createEnvironment(): THREE.Group {
   const mats = getMaterials();
   const B = mats.board;
   const group = new THREE.Group();
@@ -377,7 +377,7 @@ export function createEnvironment(): any {
   group.add(edging);
 
   /* ---- 四角青铜灯柱（火焰可动画） ---- */
-  const flames: any[] = [];
+  const flames: THREE.Mesh[] = [];
   const brazierBin = new Bin();
   const BX = 6.35, BZ = 6.85;
   buildBrazier(mats, brazierBin, flames, BX, BZ);
@@ -406,8 +406,8 @@ export function createEnvironment(): any {
   mkBannerGroup('b', -6.10, -3.60);
   mkBannerGroup('b', 6.10, -3.60);
 
-  const mergedBannerMeshes: any[] = [];
-  const mkMerged = (bin: Bin, material: any, receiveShadow: boolean) => {
+  const mergedBannerMeshes: THREE.Mesh[] = [];
+  const mkMerged = (bin: Bin, material: THREE.MaterialBase, receiveShadow: boolean) => {
     const geo = bin.merge();
     if (!geo) return;
     const m = new THREE.Mesh(geo, material);
@@ -429,16 +429,16 @@ export function createEnvironment(): any {
   group.userData.flames = flames;
   group.userData.update = function (t: number): void {
     for (let i = 0; i < flames.length; i++) {
-      const f = flames[i];
+      const f = flames[i]!;
       const k = 1 + Math.sin(t * 6.1 + i * 1.7) * 0.13 + Math.sin(t * 11.3 + i * 3.1) * 0.07;
-      f.scale.set(1 + (k - 1) * 0.4, base[i] * k, 1 + (k - 1) * 0.4);
+      f.scale.set(1 + (k - 1) * 0.4, base[i]! * k, 1 + (k - 1) * 0.4);
       f.material.emissiveIntensity = 2.1 + Math.sin(t * 8.3 + i) * 0.45;
     }
   };
 
   group.userData.dispose = function (): void {
-    group.traverse(function (o: any) {
-      if (o.isMesh && o.geometry) o.geometry.dispose();
+    group.traverse(function (o: THREE.Object3D) {
+      if (o.isMesh && (o as THREE.Mesh).geometry) (o as THREE.Mesh).geometry.dispose();
     });
     if (group.parent) group.parent.remove(group);
   };

@@ -88,22 +88,25 @@ export const Easing = {
  * @param {THREE.Object3D} root
  * @returns {Array<{mesh:THREE.Mesh, orig:*}>}
  */
-export function cloneMaterialsForFade(root: any): Array<{ mesh: any, orig: any }> {
-  const backup: Array<{ mesh: any, orig: any }> = [];
-  root.traverse((o: any) => {
-    if (!o.isMesh || !o.material) return;
-    const orig = o.material;
-    backup.push({ mesh: o, orig });
+export type MaterialBackup = { mesh: THREE.Mesh; orig: THREE.MaterialBase | THREE.MaterialBase[] };
+
+export function cloneMaterialsForFade(root: THREE.Object3D): MaterialBackup[] {
+  const backup: MaterialBackup[] = [];
+  root.traverse((o: THREE.Object3D) => {
+    const mesh = o as THREE.Mesh;
+    if (!o.isMesh || !mesh.material) return;
+    const orig: THREE.MaterialBase | THREE.MaterialBase[] = mesh.material;
+    backup.push({ mesh, orig });
     if (Array.isArray(orig)) {
-      o.material = orig.map((m: any) => {
+      mesh.material = orig.map((m: THREE.MaterialBase) => {
         const c = m.clone();
         c.transparent = true; c.depthWrite = false; c.opacity = 1;
         return c;
-      });
+      }) as unknown as THREE.MaterialBase;
     } else {
       const c = orig.clone();
       c.transparent = true; c.depthWrite = false; c.opacity = 1;
-      o.material = c;
+      mesh.material = c;
     }
   });
   return backup;
@@ -121,22 +124,23 @@ function _normXZ(dir?: { x: number, z: number } | null): { x: number, z: number 
 }
 
 /** 设置整棵子树的不透明度（须先调用 cloneMaterialsForFade） */
-export function setTreeOpacity(root: any, v: number) {
-  root.traverse((o: any) => {
-    if (!o.isMesh || !o.material) return;
-    const ms = Array.isArray(o.material) ? o.material : [o.material];
+export function setTreeOpacity(root: THREE.Object3D, v: number) {
+  root.traverse((o: THREE.Object3D) => {
+    const mat = (o as THREE.Mesh).material;
+    if (!o.isMesh || !mat) return;
+    const ms: THREE.MaterialBase[] = Array.isArray(mat) ? mat : [mat];
     for (let i = 0; i < ms.length; i++) ms[i]!.opacity = v;
   });
 }
 
 /** 还原材质并释放 clone 出来的那份 */
-export function restoreMaterials(backup: Array<{ mesh: any, orig: any }> | null | undefined) {
+export function restoreMaterials(backup: MaterialBackup[] | null | undefined) {
   if (!backup) return;
   for (const b of backup) {
-    const cur = b.mesh.material;
+    const cur = b.mesh.material as THREE.MaterialBase | THREE.MaterialBase[];
     const arr = Array.isArray(cur) ? cur : [cur];
     for (const m of arr) { if (m && m !== b.orig && m.dispose) m.dispose(); }
-    b.mesh.material = b.orig;
+    b.mesh.material = b.orig as unknown as THREE.MaterialBase;
   }
 }
 
@@ -180,12 +184,12 @@ export interface TweenConfig {
 export interface ArcMoveOpts {
   duration?: number;
   lift?: number;
-  waypoints?: any[];
+  waypoints?: THREE.Vector3[];
   lock?: boolean;
   delay?: number;
   easing?: (t: number) => number;
   spin?: number;
-  onFlourish?: (t: number, raw: number, mesh: any) => void;
+  onFlourish?: (t: number, raw: number, mesh: THREE.Object3D) => void;
   onComplete?: () => void;
 }
 
@@ -194,7 +198,7 @@ export interface DissolveOpts {
   duration?: number;
   delay?: number;
   lock?: boolean;
-  onComplete?: (mesh: any, backup?: any) => void;
+  onComplete?: (mesh: THREE.Mesh, backup?: MaterialBackup[]) => void;
   /** ★ R-1 贴地败退：败退方向（世界 XZ，非单位向量亦可，内部归一化）。缺省 +Z。 */
   knockDir?: { x: number, z: number };
   /** ★ R-1 贴地败退：沿盘面的滑出距离（世界单位）。缺省 0.55。 */
@@ -299,7 +303,7 @@ export class Animator {
    * @param {Function} [easing]
    * @param {Function} [onComplete]
    */
-  tweenTo(object3D: any, targetPos: any, duration: number = TIMING.moveDuration, easing: (t: number) => number = Easing.easeInOutCubic, onComplete?: () => void): TweenHandle {
+  tweenTo(object3D: THREE.Object3D, targetPos: THREE.Vector3 | { x: number; y: number; z: number }, duration: number = TIMING.moveDuration, easing: (t: number) => number = Easing.easeInOutCubic, onComplete?: () => void): TweenHandle {
     const from = object3D.position.clone();
     const to = new THREE.Vector3(targetPos.x, targetPos.y, targetPos.z);
     return this.add({
@@ -319,7 +323,7 @@ export class Animator {
   }
 
   /** 缩放补间 */
-  tweenScale(object3D: any, target: any, duration: number, easing: (t: number) => number = Easing.easeOutCubic, onComplete?: () => void): TweenHandle {
+  tweenScale(object3D: THREE.Object3D, target: THREE.Vector3 | { x: number; y: number; z: number }, duration: number, easing: (t: number) => number = Easing.easeOutCubic, onComplete?: () => void): TweenHandle {
     const from = object3D.scale.clone();
     const to = new THREE.Vector3(target.x, target.y, target.z);
     return this.add({
@@ -344,7 +348,7 @@ export class Animator {
    * @param {boolean} [opts.lock]
    * @param {Function} [opts.onComplete]
    */
-  arcMove(mesh: any, to: any, opts: ArcMoveOpts = {}): TweenHandle {
+  arcMove(mesh: THREE.Object3D, to: THREE.Vector3, opts: ArcMoveOpts = {}): TweenHandle {
     const duration = opts.duration != null ? opts.duration : TIMING.moveDuration;
     // ★ R-1（冻结红线·最高优先级）：root 离地一律禁止，故**缺省 lift = 0**。
     //   原缺省为 TIMING.liftHeight（0.85）——任何未显式传 lift 的调用都会把整枚棋子
@@ -393,7 +397,7 @@ export class Animator {
    * @param {THREE.Object3D} mesh
    * @param {number} [strength]
    */
-  squashLand(mesh: any, strength = 0.22): TweenHandle {
+  squashLand(mesh: THREE.Object3D, strength = 0.22): TweenHandle {
     const base = mesh.userData.__baseScale || (mesh.userData.__baseScale = mesh.scale.clone());
     const squashed = new THREE.Vector3(base.x * (1 + strength * 0.8), base.y * (1 - strength), base.z * (1 + strength * 0.8));
     return this.add({
@@ -412,7 +416,7 @@ export class Animator {
   }
 
   /** 棋盘受击下沉回弹 */
-  boardImpact(boardGroup: any, amount = 0.055, duration = 0.34): TweenHandle | null {
+  boardImpact(boardGroup: THREE.Object3D | null | undefined, amount = 0.055, duration = 0.34): TweenHandle | null {
     if (!boardGroup) return null;
     const baseY = boardGroup.userData.__baseY != null
       ? boardGroup.userData.__baseY
@@ -433,7 +437,7 @@ export class Animator {
    * 被吃棋子的消散动画：下沉 + 缩小 + 旋转 + 透明
    * 完成后调用 onComplete（由调用方决定移除 / 保留以便悔棋）
    */
-  dissolvePiece(mesh: any, opts: DissolveOpts = {}): TweenHandle {
+  dissolvePiece(mesh: THREE.Object3D, opts: DissolveOpts = {}): TweenHandle {
     const duration = opts.duration != null ? opts.duration : TIMING.captureDissolve;
     const backup = cloneMaterialsForFade(mesh);
     mesh.userData.__fadeBackup = backup;
@@ -493,7 +497,7 @@ export class Animator {
         //    ⚠️ 整体倾倒（DISSOLVE_POSE 的 rotX/rotZ）仍为 0，原因见上「遗留待办」。
         try { applyDissolvePose(mesh, mesh.userData.pieceType, t); } catch (e) { /* 安全兜底 */ }
       },
-      onComplete: () => { if (opts.onComplete) opts.onComplete(mesh, backup); }
+      onComplete: () => { if (opts.onComplete) opts.onComplete(mesh as THREE.Mesh, backup); }
     });
   }
 
@@ -532,7 +536,7 @@ export class Animator {
    * @param {boolean} [selected] 是否选中（冻结降档保护）
    * @param {boolean} [farView] 是否远景（>12 单位；关 L2/L3）
    */
-  tickIdle(group: any, t: number, selected?: boolean, farView?: boolean): void {
+  tickIdle(group: THREE.Object3D | null | undefined, t: number, selected?: boolean, farView?: boolean): void {
     if (!group || !group.userData) return;
     const ud = group.userData;
     try {
@@ -676,7 +680,7 @@ export class Animator {
   }
 
   /** 非法操作时的左右抖动（Oil：明确的拒绝反馈） */
-  shakeMesh(mesh: any, amplitude = 0.13, duration = 0.32): TweenHandle {
+  shakeMesh(mesh: THREE.Object3D, amplitude = 0.13, duration = 0.32): TweenHandle {
     const base = mesh.userData.__homePos ? mesh.userData.__homePos.clone() : mesh.position.clone();
     return this.add({
       duration,
@@ -690,7 +694,7 @@ export class Animator {
   }
 
   /** 悬停确认（R-1：禁止整体浮起，故改为绕 root 原点的**压扁脉冲** —— 纯缩放、零位移） */
-  hover(mesh: any, strength = 0.12, duration = 0.18): TweenHandle {
+  hover(mesh: THREE.Object3D, strength = 0.12, duration = 0.18): TweenHandle {
     // ★ R-1（冻结红线）：原实现 `to.y = (__homeY||0) + height`（缺省上浮 0.16）在
     //   悬停时把整枚棋子抬起，直撞 US-8「悬停/拖拽/落子反馈/取消选中 → 全程零整体离地，
     //   无拿起、无浮空、无跳起」与 O1「选中/悬停/拖拽整体浮起」否决项。
@@ -708,7 +712,7 @@ export class Animator {
   }
 
   /** 解除悬停：缩放复位（与 hover 的压扁脉冲配对） */
-  unhover(mesh: any, duration = 0.16): TweenHandle {
+  unhover(mesh: THREE.Object3D, duration = 0.16): TweenHandle {
     const base = mesh.userData.__baseScale || (mesh.userData.__baseScale = mesh.scale.clone());
     const from = mesh.scale.clone();
     return this.add({
@@ -780,7 +784,7 @@ export class Animator {
    * （切玩法过 90° 中点复位共享舞台时，绝不能杀掉后半段翻转补间，否则
    *  onComplete 跳过、transitioning 永久为真、棋盘停在 90° 边缘）。
    */
-  killAll(runComplete = false, keep?: (tw: any) => boolean): void {
+  killAll(runComplete = false, keep?: (tw: TweenHandle) => boolean): void {
     const list = this.tweens.slice();
     this.tweens = keep ? list.filter(tw => keep(tw)) : [];
     this._lockCount = 0;
@@ -805,7 +809,7 @@ export function updateTweens(dt: number): void {
 }
 
 /** 契约风格的独立函数封装 */
-export function tweenTo(object3D: any, targetPos: any, duration?: number, easing?: (t: number) => number, onComplete?: () => void): TweenHandle {
+export function tweenTo(object3D: THREE.Object3D, targetPos: THREE.Vector3 | { x: number; y: number; z: number }, duration?: number, easing?: (t: number) => number, onComplete?: () => void): TweenHandle {
   return animator.tweenTo(object3D, targetPos, duration, easing, onComplete);
 }
 

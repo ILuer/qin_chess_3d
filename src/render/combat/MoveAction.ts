@@ -9,6 +9,7 @@
 import * as THREE from 'three';
 import { PT, PALETTE, cellWorld } from '../../core/constants.ts';
 import { headingYaw } from '../animator.ts';
+import type { CombatDirector } from './CombatDirector.ts';
 import {
   moveFlourish, resetMovePose,
   moveCharge, snapshotMovePose, settleMovePose
@@ -86,15 +87,16 @@ function yawRotate(offset: [number, number, number], yaw: number): [number, numb
  *   口径与 QA G-S9 真值一致（踝骨骨心近似 Δxz=0.0107wu 会真 FAIL）。
  *   取不到网格/骨时返回空数组，由 contactAnchors 的降级兜底处理。
  */
-function bootSoleAnchors(piece: any): any[] {
-  const out: any[] = [];
+function bootSoleAnchors(piece: THREE.Object3D): THREE.Vector3[] {
+  const out: THREE.Vector3[] = [];
   piece.updateMatrixWorld(true);
-  let mesh: any = null;
-  piece.traverse((o: any) => { if (o.isSkinnedMesh && !mesh) mesh = o; });
-  if (!mesh || !mesh.geometry || !mesh.geometry.attributes || !mesh.geometry.attributes.skinIndex) return out;
-  const pos = mesh.geometry.attributes.position;
-  const sidx = mesh.geometry.attributes.skinIndex;
-  const bones = mesh.skeleton && mesh.skeleton.bones;
+  let mesh: THREE.SkinnedMesh | null = null;
+  piece.traverse((o: THREE.Object3D) => { if (o.isSkinnedMesh && !mesh) mesh = o as THREE.SkinnedMesh; });
+  const sm = mesh as THREE.SkinnedMesh | null;   // traverse 回调内赋值，TS 控制流不追踪
+  if (!sm || !sm.geometry || !sm.geometry.attributes || !sm.geometry.attributes.skinIndex) return out;
+  const pos = sm.geometry.attributes.position;
+  const sidx = sm.geometry.attributes.skinIndex;
+  const bones = sm.skeleton && sm.skeleton.bones;
   if (!bones) return out;
   for (const key of ['footL', 'footR']) {
     const bone = (piece.userData && piece.userData.subGroups && piece.userData.subGroups[key]) || null;
@@ -114,7 +116,7 @@ function bootSoleAnchors(piece: any): any[] {
     for (const i of ids) {
       if (pos.getY(i) > mn + 0.005) continue;
       const p = new THREE.Vector3().fromBufferAttribute(pos, i)
-        .applyMatrix4(mesh.skeleton.boneInverses[boneIdx]).applyMatrix4(bones[boneIdx].matrixWorld);
+        .applyMatrix4(sm.skeleton.boneInverses[boneIdx]!).applyMatrix4(bones[boneIdx]!.matrixWorld);
       v.add(p); n++;
     }
     if (!n) continue;
@@ -125,9 +127,9 @@ function bootSoleAnchors(piece: any): any[] {
 }
 
 /** 导出供 QA G-S9 直接调用实测（不猜源码意图） */
-export function contactAnchors(piece: any, type: string): any[] {
+export function contactAnchors(piece: THREE.Object3D, type: string): THREE.Vector3[] {
   const sub = (piece.userData && piece.userData.subGroups) || {};
-  const out: any[] = [];
+  const out: THREE.Vector3[] = [];
   // 🔴 #124-2：B 环锚点走靴底真顶点；其它兵种口径不动避免回归。
   if (type === PT.ELEPHANT) return bootSoleAnchors(piece);
   const addBone = (key: string) => {
@@ -180,7 +182,7 @@ export function contactAnchors(piece: any, type: string): any[] {
  * @param {Function} [opts.onComplete]
  * @returns {Promise<void>}
  */
-export function execute(cd: any, piece: any, fromCell: { file: number, rank: number }, toCell: { file: number, rank: number }, opts: { aiFast?: boolean, onComplete?: () => void } = {}): Promise<void> {
+export function execute(cd: CombatDirector, piece: THREE.Object3D, fromCell: { file: number, rank: number }, toCell: { file: number, rank: number }, opts: { aiFast?: boolean, onComplete?: () => void } = {}): Promise<void> {
   return new Promise<void>((resolve) => {
    try {
     const animator = cd.animator;
@@ -299,7 +301,7 @@ export function execute(cd: any, piece: any, fromCell: { file: number, rank: num
     //   尘雾改由 M2 onUpdate 的真实水平位移累计 slip 触发，见下方 walkDust 状态。
     let afterTimer = 0;
     // 尘雾位移触发：prevDustPos 由 M2 onStart 初始化，dustSlip 累计真实水平位移
-    let prevDustPos: any = null;
+    let prevDustPos: THREE.Vector3 | null = null;
     let dustSlip = 0;
     let dustBursts = 0; // 本次走子已喷次数（上限 DUST_MAX_BURSTS_PER_MOVE）
     // 🔴 B 相腾空两次环形沙尘（88 号）：t≈0.10 起跳圈 / t≈0.90 落地前圈，各只一次
@@ -377,7 +379,7 @@ export function execute(cd: any, piece: any, fromCell: { file: number, rank: num
         //   K 另记 rise=M2 前 25% 起身进度。姿态由 main.ts 在 tickIdle 之后写。
         if (type === PT.CANNON || type === PT.ROOK || type === PT.KING) {
           const total = Math.hypot(endPos.x - startPos.x, endPos.z - startPos.z);
-          const st: any = { dist: 0, distPerCell: total, phi: 0, rise: 0 };
+          const st: { dist: number; distPerCell: number; phi: number; rise: number; u?: number; seatV?: number; sitPhase?: boolean } = { dist: 0, distPerCell: total, phi: 0, rise: 0 };
           // 🔴 #120 K 五步序列：u 分段进度 + seatV（席位可见度），与 rise 一并交给 main 在 tickIdle 后写。
           if (type === PT.KING) { st.u = 0; st.seatV = 1; st.sitPhase = false; }
           if (type === PT.CANNON) piece.userData._cannonGait = st;

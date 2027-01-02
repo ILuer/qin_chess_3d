@@ -16,18 +16,18 @@ import { flipIndex, inFlipBoard } from '../core/flip/constants.ts';
 import { createFlipSiloTexture, siloGeos, SLIDE } from './flipSilo.ts';
 
 export interface FlipSiloHandle {
-  root: any;                              // 兼容字段：仅供锚点读取，不再单独 add 到场景
+  root: THREE.Group;                      // 兼容字段：仅供锚点读取，不再单独 add 到场景
   setPressed(pressed: boolean): void;
   open(onReveal?: () => void): void;
   setSelected(selected: boolean): void;
-  faceCamera(camera: any): void;
+  faceCamera(camera: THREE.Camera): void;
   dispose(): void;
 }
 
 export interface FlipSiloBatch {
   root: THREE.Group;                      // 一次性 add 到 boardGroup
   get(file: number, rank: number): FlipSiloHandle;
-  faceAll(camera: any): void;
+  faceAll(camera: THREE.Camera): void;
   /** 转场盖落：设置单枚盖板离盘高度（0=落位） */
   setDrop(file: number, rank: number, y: number): void;
   /** 转场盖落：批量设置全部 32 枚盖板离盘高度 */
@@ -67,7 +67,11 @@ export function createFlipSiloBatch(): FlipSiloBatch {
   const M = getMaterials();
   const tex = createFlipSiloTexture();
 
-  const mat: Record<string, any> = {
+  const mat: {
+    rim: THREE.MeshStandardMaterial; pit: THREE.MeshStandardMaterial; sel: THREE.MeshStandardMaterial;
+    pressed: THREE.MeshStandardMaterial; leaf: THREE.MeshStandardMaterial; seam: THREE.MeshStandardMaterial;
+    glyph: THREE.MeshStandardMaterial;
+  } = {
     rim: M.common.bronze.clone(),
     pit: M.common.ink.clone(),
     sel: M.fx.selectRing.clone(),
@@ -84,7 +88,7 @@ export function createFlipSiloBatch(): FlipSiloBatch {
   const root = new THREE.Group();
   root.name = 'flipSiloBatch';
   const meshes: Record<string, THREE.InstancedMesh> = {};
-  const mapMat = (k: string): any => k === 'rim' ? mat.rim : k === 'pit' ? mat.pit
+  const mapMat = (k: string): THREE.MeshStandardMaterial => k === 'rim' ? mat.rim : k === 'pit' ? mat.pit
     : k === 'sel' ? mat.sel : k === 'pressed' ? mat.pressed
       : k === 'leaf' || k === 'leftLeaf' || k === 'rightLeaf' ? mat.leaf
         : k === 'seam' || k === 'leftSeam' || k === 'rightSeam' ? mat.seam : mat.glyph;
@@ -213,7 +217,7 @@ export function createFlipSiloBatch(): FlipSiloBatch {
   }
   reset();
 
-  function faceAll(camera: any): void {
+  function faceAll(camera: THREE.Camera): void {
     if (!root.parent || !camera?.getWorldPosition) return;
     const p = camera.getWorldPosition(new THREE.Vector3());
     root.parent.updateWorldMatrix(true, false);
@@ -293,7 +297,7 @@ export function createFlipSiloBatch(): FlipSiloBatch {
           }
         });
       },
-      faceCamera(camera: any) { faceAll(camera); },
+      faceCamera(camera: THREE.Camera) { faceAll(camera); },
       dispose() {
         handles.delete(i);
         st.pressed = false; st.selected = false; st.yaw = 0; st.shift = 0;

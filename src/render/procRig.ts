@@ -694,13 +694,15 @@ interface Acc {
     zTop: number; zBot: number;
     /** 可选语义标（如 'neck'） */
     tag?: string;
+    /** 多人型构件的员序 / 语义角色（bbox 断言用） */
+    fig?: number; role?: string;
   }>;
 }
 
 function newAcc(bi: Record<string, number>): Acc { return { pos: [], nrm: [], col: [], bidx: [], bi, parts: [] }; }
 
 /** 把一个 three 几何体（已变换）追加进累积器；刚性绑到单骨 + AO 烘进顶点色。 */
-function push(acc: Acc, geo: any, bone: string, color: number[], aoShade = true, scale = 1, tag?: string) {
+function push(acc: Acc, geo: THREE.BufferGeometry, bone: string, color: number[], aoShade = true, scale = 1, tag?: string) {
   let g = geo;
   if (g.index) g = g.toNonIndexed();
   const p = g.attributes.position;
@@ -760,7 +762,7 @@ function push(acc: Acc, geo: any, bone: string, color: number[], aoShade = true,
  */
 const TORSO_D = 0.68;
 /** 把一件圆筒躯干压扁成椭圆（放在 translate 之后：z≠0 的件会顺带贴回扁面） */
-function squashTorso(g: any) { g.scale(1, 1, TORSO_D); return g; }
+function squashTorso(g: THREE.BufferGeometry) { g.scale(1, 1, TORSO_D); return g; }
 
 function cyl(rTop: number, rBot: number, h: number, seg: number, openEnded = false) {
   return new THREE.CylinderGeometry(rTop, rBot, h, seg, 1, openEnded);
@@ -781,7 +783,7 @@ function sph(r: number, w: number, h: number) { return new THREE.SphereGeometry(
  * transform = [tx,ty,tz, rx,ry,rz]（piece-local，y=0 为脚底）
  */
 /** 单个手搓构件：几何 + 所属骨 + 基色 + 是否烘 AO + 可选角色标（车战分械用）。 */
-type ProcPart = { geo: any; bone: string; color: number[]; ao?: boolean; role?: string; tag?: string };
+type ProcPart = { geo: THREE.BufferGeometry; bone: string; color: number[]; ao?: boolean; role?: string; tag?: string };
 
 /**
  * 🔴 P4-MOTION-26（L3：「弓弦和箭尾应当跟着右手走」）：
@@ -831,7 +833,7 @@ function armChain(sx: number, arm: [number, number, number] | undefined, fore: [
  *   ⇒ 掌心    P0 → Rsh·[ Mf·(P0−E0) + (E0−S) ] + S
  *   第三行即 armChain()，两者是同一式子（已数值验证）。
  */
-function rotBetween(a: any, b: any) {
+function rotBetween(a: THREE.Vector3, b: THREE.Vector3) {
   const u = a.clone().normalize(), v = b.clone().normalize();
   const d = THREE.MathUtils.clamp(u.dot(v), -1, 1);
   if (d > 0.9999995) return new THREE.Matrix4();
@@ -844,10 +846,10 @@ function rotBetween(a: any, b: any) {
   return new THREE.Matrix4().makeRotationAxis(ax, Math.acos(d));
 }
 /** Matrix4 → [rx, ry, rz]，满足 Rz(rz)·Ry(ry)·Rx(rx) === M（Euler order 'ZYX'） */
-function eulerZYX(M: any): [number, number, number] {
+function eulerZYX(M: THREE.Matrix4): [number, number, number] {
   const e = M.elements;                       // column-major：e[col*4+row]
-  const ry = Math.asin(THREE.MathUtils.clamp(-e[2], -1, 1));
-  return [Math.atan2(e[6], e[10]), ry, Math.atan2(e[1], e[0])];
+  const ry = Math.asin(THREE.MathUtils.clamp(-e[2]!, -1, 1));
+  return [Math.atan2(e[6]!, e[10]!), ry, Math.atan2(e[1]!, e[0]!)];
 }
 /**
  * @param sx        −1 = 左臂，+1 = 右臂
@@ -911,7 +913,7 @@ function buildParts(side: string = 'r', type: string = 'P', bowDraw: number = 0.
   const KIT: ArmorKit = ARMOR_KITS[LEVEL];
   const isA = type === 'A';   // 仅用于少量 A 专属微调
   const P: ProcPart[] = [];
-  const add = (geo: any, bone: string, color: number[], ao = true, role?: string, tag?: string) => P.push({ geo, bone, color, ao, role, tag });
+  const add = (geo: THREE.BufferGeometry, bone: string, color: number[], ao = true, role?: string, tag?: string) => P.push({ geo, bone, color, ao, role, tag });
 
   // ── 头：巾帻 dome + 檐 + 面 + 眼 ──
   // 🔴 P4-PROC-CAP-B2：robe（B 文官）**头上一处圆弧都不能留**。
@@ -1107,7 +1109,7 @@ function buildParts(side: string = 'r', type: string = 'P', bowDraw: number = 0.
   }
 
   /** 绕 (px,py) 在 XY 平面旋转（用于把 P 的戈斜拄；rotateZ 绕原点，故先平移到原点再转）。 */
-  const rotAbout = (g: any, ang: number, px: number, py: number) => {
+  const rotAbout = (g: THREE.BufferGeometry, ang: number, px: number, py: number) => {
     g.translate(-px, -py, 0); g.rotateZ(ang); g.translate(px, py, 0);
     return g;
   };
@@ -1448,7 +1450,7 @@ const HORSE_SCALE_M = new THREE.Matrix4().makeScale(HORSE_SX, HORSE_SY, HORSE_SZ
  * @param seg 每环段数
  * @param caps 两端是否封盖（rump / 鼻端）
  */
-function tubeGeo(st: Array<{ p: [number, number, number]; rx: number; ry: number }>, seg = 12, caps = true): any {
+function tubeGeo(st: Array<{ p: [number, number, number]; rx: number; ry: number }>, seg = 12, caps = true): THREE.BufferGeometry {
   const n = st.length;
   const tan: Array<[number, number, number]> = [];
   for (let i = 0; i < n; i++) {
@@ -1536,7 +1538,7 @@ function tubeGeo(st: Array<{ p: [number, number, number]; rx: number; ry: number
  * @param th 板厚
  * @param z0,z1 板在 z 向的跨度
  */
-function arcPad(arc: Array<[number, number]>, cx: number, cy: number, th: number, z0: number, z1: number, inward = th / 2): any {
+function arcPad(arc: Array<[number, number]>, cx: number, cy: number, th: number, z0: number, z1: number, inward = th / 2): THREE.BufferGeometry {
   const n = arc.length;
   const verts: number[] = [];
   const rings: number[][] = [];
@@ -1572,10 +1574,10 @@ function arcPad(arc: Array<[number, number]>, cx: number, cy: number, th: number
   return g;
 }
 
-function buildHorse(C: Palette): Array<{ geo: any; color: number[]; ao?: boolean; tag?: string; bone?: string }> {
-  const H: Array<{ geo: any; color: number[]; ao?: boolean; tag?: string; bone?: string }> = [];
+function buildHorse(C: Palette): Array<{ geo: THREE.BufferGeometry; color: number[]; ao?: boolean; tag?: string; bone?: string }> {
+  const H: Array<{ geo: THREE.BufferGeometry; color: number[]; ao?: boolean; tag?: string; bone?: string }> = [];
   // 🔴 L1（#71）：bone 参数只给四条腿；躯干/鞍/尾仍绑整马骨 horse（缺省）。
-  const add = (geo: any, color: number[], ao = true, tag?: string, bone?: string) => {
+  const add = (geo: THREE.BufferGeometry, color: number[], ao = true, tag?: string, bone?: string) => {
     // 🔴 必须用 `applyMatrix4`，**不能用 `geo.scale()`**。
     //    `BufferGeometry.scale()` 只乘位置、**不动法线** —— 非等比缩放下法线是错的，
     //    而 AO 正是拿 `normal.y` 算的（`0.74 + 0.26*(ny*0.5+0.5)`）⇒ 明暗全错。
@@ -1777,13 +1779,13 @@ const ARMREST_X = 0.298;
  * 3) 座面 0.420→**0.470**，须弥座各层等比放宽，屏风抬到 **1.096**（原先 0.912，
  *    矮于帅的头顶太多，压不住场面）。
  */
-function buildDais(C: Palette): Array<{ geo: any; color: number[]; ao?: boolean; tag?: string; bone?: string }> {
-  const D: Array<{ geo: any; color: number[]; ao?: boolean; tag?: string; bone?: string }> = [];
+function buildDais(C: Palette): Array<{ geo: THREE.BufferGeometry; color: number[]; ao?: boolean; tag?: string; bone?: string }> {
+  const D: Array<{ geo: THREE.BufferGeometry; color: number[]; ao?: boolean; tag?: string; bone?: string }> = [];
   // 🔴 #140：席位"家具"（须弥座/座屏/扶手）绑 `seat`，**台面 2 件绑 `seatBase`**；
   //    两骨由 applySeatVisibility 同步缩放 ⇒ 整体消失（用户 L3 要求）。
   //    A5 支撑载体口径（root→root|seatBase）由 QA 同步；v=1 时台面坐标逐位不变。
   //    flag 座在 buildBanner 里绑 seatBase（旗骨 banner 本体不动）。tag 保留供判据用。
-  const add = (geo: any, color: number[], ao = true, tag?: string, bone?: string) => D.push({ geo, color, ao, tag, bone });
+  const add = (geo: THREE.BufferGeometry, color: number[], ao = true, tag?: string, bone?: string) => D.push({ geo, color, ao, tag, bone });
   const SEAT = 'seat', BASE = 'seatBase';
   // ── 台（唯一一层，顶 = DECK_TOP = 坐姿脚底）── 绑 seatBase（随席位整体消隐）
   { const g = box(0.720, 0.113, 0.700); g.translate(0, 0.0565, -0.020); add(g, C.clothDeep, true, undefined, BASE); }
@@ -1819,9 +1821,9 @@ function buildDais(C: Palette): Array<{ geo: any; color: number[]; ao?: boolean;
  *   全部顶点仍 push 进 K 的同一个 SkinnedMesh ⇒ 1 Skeleton / 1 dc；不改 BONES_EXTRA.K 骨链。
  *   `buildParts('r','A')` 的几何与 A 本体逐位相同（含 4 件殳）；只换骨名和站位，不改缩放。
  */
-function buildGuards(C: Palette): Array<{ geo: any; color: number[]; bone: string; tag?: string }> {
-  const G: Array<{ geo: any; color: number[]; bone: string; tag?: string }> = [];
-  const put = (geo: any, color: number[], bone: string, tag?: string) => G.push({ geo, color, bone, tag });
+function buildGuards(C: Palette): Array<{ geo: THREE.BufferGeometry; color: number[]; bone: string; tag?: string }> {
+  const G: Array<{ geo: THREE.BufferGeometry; color: number[]; bone: string; tag?: string }> = [];
+  const put = (geo: THREE.BufferGeometry, color: number[], bone: string, tag?: string) => G.push({ geo, color, bone, tag });
   const A = buildParts('r', 'A');
   for (const n of [1, 2]) {
     const dx = n === 1 ? -0.28 : 0.28, dz = 0.02;
@@ -1851,9 +1853,9 @@ function buildGuards(C: Palette): Array<{ geo: any; color: number[]; bone: strin
  * 🔴 用户 2026-12-09 L3「陨石放大一倍」：主岩半径 0.110→0.220、碎岩 r/偏移同比 ×2，
  *    骨 rest 与落点不动（击杀锚点/victim 定位红线不受影响）；tri 数不变（缩放不改拓扑）。
  */
-function buildMeteor(C: Palette): Array<{ geo: any; color: number[]; bone: string; tag?: string }> {
-  const M: Array<{ geo: any; color: number[]; bone: string; tag?: string }> = [];
-  const put = (geo: any, color: number[], tag?: string) => M.push({ geo, color, bone: 'meteor', tag });
+function buildMeteor(C: Palette): Array<{ geo: THREE.BufferGeometry; color: number[]; bone: string; tag?: string }> {
+  const M: Array<{ geo: THREE.BufferGeometry; color: number[]; bone: string; tag?: string }> = [];
+  const put = (geo: THREE.BufferGeometry, color: number[], tag?: string) => M.push({ geo, color, bone: 'meteor', tag });
   const CX = 0, CY = 1.78, CZ = 0.10; // 与 BONES_EXTRA.B.meteor rest 一致（G4 高度上限内）
   const METEOR_SCALE = 2;             // 用户 L3 放大一倍（线性尺寸 ×2，体积 ×8）
   // 主岩：二十面体，顶点微扰成不规则石块（确定性，无随机）
@@ -1882,10 +1884,10 @@ function buildMeteor(C: Palette): Array<{ geo: any; color: number[]; bone: strin
 }
 
 /** 帅旗：旗座 + 杆 + 杆箍 + 缚结 + 旗面（薄板，**不飘动**）。绑 `root`。 */
-function buildBanner(C: Palette): Array<{ geo: any; color: number[]; ao?: boolean; bone?: string }> {
-  const B: Array<{ geo: any; color: number[]; ao?: boolean; bone?: string }> = [];
+function buildBanner(C: Palette): Array<{ geo: THREE.BufferGeometry; color: number[]; ao?: boolean; bone?: string }> {
+  const B: Array<{ geo: THREE.BufferGeometry; color: number[]; ao?: boolean; bone?: string }> = [];
   // 🔴 L1（#71）：旗座留 root（压在席位上、D-Z2 席位静止），杆+箍+缚结+旗面绑 banner 骨。
-  const add = (geo: any, color: number[], ao = true, bone?: string) => B.push({ geo, color, ao, bone });
+  const add = (geo: THREE.BufferGeometry, color: number[], ao = true, bone?: string) => B.push({ geo, color, ao, bone });
   // 🔴 #140：旗座绑 seatBase（随席位整体消隐）；旗杆/旗面仍绑 banner 骨、本体不动
   { const g = box(0.100, 0.090, 0.100); g.translate(0.300, 0.115, -0.290); add(g, C.bronzeDark, true, 'seatBase'); }  // 旗座（压住 Dais_Low 顶 0.14）
   { const g = cyl(0.012, 0.010, 1.560, 8, false); g.translate(0.300, 0.940, -0.290); add(g, C.wood, true, 'banner'); } // 杆 0.16–1.72
@@ -1910,11 +1912,11 @@ function buildBanner(C: Palette): Array<{ geo: any; color: number[]; ao?: boolea
  *    车轮↔轴↔纵梁↔横梁 / A 架腿↔纵梁 & 顶轴 / 抛臂↔顶轴 / 兜↔抛臂 / 石弹↔兜 / 石堆↔横梁。
  * 🔴 G1（垂直覆盖连续）要求 root 组 y 区间无缝 ⇒ 石弹 y0 0.818 必须落在兜 y1 0.8525 内。
  */
-function buildCatapult(C: Palette): Array<{ geo: any; color: number[]; ao?: boolean; bone?: string }> {
-  const K: Array<{ geo: any; color: number[]; ao?: boolean; bone?: string }> = [];
+function buildCatapult(C: Palette): Array<{ geo: THREE.BufferGeometry; color: number[]; ao?: boolean; bone?: string }> {
+  const K: Array<{ geo: THREE.BufferGeometry; color: number[]; ao?: boolean; bone?: string }> = [];
   // 🔴 L1（#71）：器械全件改绑 —— 车架件/贯通轴/顶轴/备用石弹绑 cart，
   //    抛臂+兜+石弹+曳索绑 throwArm，双轮绑 cannonWheelL/R。root 组在 C 内不再有件。
-  const add = (geo: any, color: number[], ao = true, bone?: string) => K.push({ geo, color, ao, bone });
+  const add = (geo: THREE.BufferGeometry, color: number[], ao = true, bone?: string) => K.push({ geo, color, ao, bone });
   const CART = 'cart', ARM = 'throwArm';
 
   // ── 底盘：2 纵梁（x ±0.20）+ 2 横梁（z -0.02 / -0.34）──
@@ -1978,10 +1980,10 @@ function buildCatapult(C: Palette): Array<{ geo: any; color: number[]; ao?: bool
  *    底板↔辕↔衡↔轭、侧栏↔旆杆↔旆面。**轮牙 x 0.313–0.357 与底板 x ±0.30 不相交 ⇒
  *    必须靠"轴"把轮子接进车体**，否则 G3 直接报悬空。
  */
-function buildChariot(C: Palette): Array<{ geo: any; color: number[]; ao?: boolean; bone?: string }> {
-  const H: Array<{ geo: any; color: number[]; ao?: boolean; bone?: string }> = [];
+function buildChariot(C: Palette): Array<{ geo: THREE.BufferGeometry; color: number[]; ao?: boolean; bone?: string }> {
+  const H: Array<{ geo: THREE.BufferGeometry; color: number[]; ao?: boolean; bone?: string }> = [];
   // 🔴 L1（#71）：bone 只给轮牙/毂/辐；轴与车体仍绑 root（G3 连通链不变）。
-  const add = (geo: any, color: number[], ao = true, bone?: string) => H.push({ geo, color, ao, bone });
+  const add = (geo: THREE.BufferGeometry, color: number[], ao = true, bone?: string) => H.push({ geo, color, ao, bone });
 
   const WY = 0.180;       // 轮心高 = 轮半径 ⇒ 接地
   const WR = 0.175;       // 轮牙中心线半径（tube 0.022 ⇒ 内 0.153 / 外 0.197）
@@ -2054,8 +2056,8 @@ export interface ProcRigOpts {
  * 骨骼树 / Skeleton / root 层级 / 材质仍逐实例新建，动画与消散完全独立。
  * 触发点：rebuildPieces() 每步悔棋全量重建 32 枚，实测 600–800ms 主线程阻塞。
  */
-const PROC_GEO_CACHE = new Map<string, { geo: any, tri: number, parts: any[] }>();
-function _buildProcGeo(type: string, side: string, noAO: boolean, BI: Record<string, number>): { geo: any, tri: number, parts: any[] } {
+const PROC_GEO_CACHE = new Map<string, { geo: THREE.BufferGeometry, tri: number, parts: Acc['parts'] }>();
+function _buildProcGeo(type: string, side: string, noAO: boolean, BI: Record<string, number>): { geo: THREE.BufferGeometry, tri: number, parts: Acc['parts'] } {
   const key = type + '|' + side + '|' + (noAO ? '1' : '0');
   const hit = PROC_GEO_CACHE.get(key);
   if (hit) return hit;
@@ -2169,7 +2171,7 @@ function _buildProcGeo(type: string, side: string, noAO: boolean, BI: Record<str
            *   局部 Y → 世界竖直在垂直面内的分量；局部 X = Y × Z（弓面法线）
            *   R_aim = R_des · (R_foreL·R_armL)⁻¹  ⇒ 弓/弦/箭整体随右手走，改手臂不用再重解。
            */
-          let aimM: any = null;
+          let aimM: THREE.Matrix4 | null = null;
           if (isArmL && p.role === 'bow' && pose.armL && pose.armR) {
             const chL = armChain(-1, pose.armL as any, pose.foreL as any);
             const chR = armChain(1, pose.armR as any, pose.foreR as any);
@@ -2238,7 +2240,7 @@ function _buildProcGeo(type: string, side: string, noAO: boolean, BI: Record<str
             const E = new THREE.Vector3(sx * 0.046, 0.058, 0.004);
             const pivotKnee = new THREE.Vector3(sx * 0.046, 0.182, 0);
             const pivotHip = new THREE.Vector3(sx * 0.046, 0.300, 0);
-            const rot = (v: any, ang: number, pv: any) => v.sub(pv).applyAxisAngle(new THREE.Vector3(1, 0, 0), ang).add(pv);
+            const rot = (v: THREE.Vector3, ang: number, pv: THREE.Vector3) => v.sub(pv).applyAxisAngle(new THREE.Vector3(1, 0, 0), ang).add(pv);
             rot(E, bb, pivotKnee); rot(E, a, pivotHip);
             g.translate(-E.x, -E.y, -E.z);
             g.rotateX(-(a + bb));
@@ -2271,7 +2273,7 @@ function _buildProcGeo(type: string, side: string, noAO: boolean, BI: Record<str
           ? ('crew' + (fi + 1) + '_' + p.bone) : p.bone;
         push(acc, g, figBone, p.color, noAO ? false : (p.ao !== false), SP2.figureScale || 1);
         // 给 bbox 记录打上 role/fig 标（只供 check:procrig 的 A6 判据用，不参与渲染）
-        const last = acc.parts[acc.parts.length - 1] as any;
+        const last = acc.parts[acc.parts.length - 1];
         if (last) { last.fig = fi; if (p.role) last.role = p.role; if (p.tag) last.tag = p.tag; }
       }
     }
@@ -2287,7 +2289,7 @@ function _buildProcGeo(type: string, side: string, noAO: boolean, BI: Record<str
       const guardParts = buildGuards(pal);
       for (const p of guardParts) {
         push(acc, p.geo, p.bone, p.color, noAO ? false : true, 1, p.tag);
-        const last = acc.parts[acc.parts.length - 1] as any;
+        const last = acc.parts[acc.parts.length - 1];
         if (last) { last.fig = p.bone.indexOf('guard2_') === 0 ? 1 : 0; last.tag = p.tag; }
       }
       for (const p of guardParts) if (p.geo.dispose) p.geo.dispose();
@@ -2370,7 +2372,7 @@ function _buildProcGeo(type: string, side: string, noAO: boolean, BI: Record<str
     }
     geo.setAttribute('skinIndex', new THREE.BufferAttribute(siU16, 4, false));
     // 记录创建时刻的真实类型（用于判定是否是 three 渲染期升位）
-    (geo as any).__siTypeAtCreate = siU16.constructor.name;
+    (geo as THREE.BufferGeometry & { __siTypeAtCreate?: string }).__siTypeAtCreate = siU16.constructor.name;
     geo.setAttribute('skinWeight', new THREE.BufferAttribute(swU16, 4, true));
 
     geo.computeBoundingSphere();
@@ -2402,7 +2404,7 @@ export function createProcRigPieceMesh(type: string, side: string, opts: ProcRig
     const figs = (SP2.figures && SP2.figures.length) ? SP2.figures : [{ dx: 0, dz: 0, dy: 0 }];
 
     // 2) 建骨
-    const bones: any[] = [];
+    const bones: THREE.Bone[] = [];
     for (const b of BONES) {
       const bone = new THREE.Bone();
       bone.name = b.name;
@@ -2416,7 +2418,7 @@ export function createProcRigPieceMesh(type: string, side: string, opts: ProcRig
       if (par >= 0) {
         // 相对父骨（figureScale 下几何与骨位同乘，姿势与枢轴都保持一致）
         bone.position.set(-(b.x * fs), b.y * fs, b.z * fs);   // 与几何同镜像
-        bones[par].add(bone);
+        bones[par]!.add(bone);
       } else {
         bone.position.set(-(b.x * fs), b.y * fs, b.z * fs);
       }
@@ -2428,13 +2430,13 @@ export function createProcRigPieceMesh(type: string, side: string, opts: ProcRig
       vertexColors: true,
       roughness: 0.82,
       metalness: 0.12
-    } as any);
+    });
 
     const mesh = new THREE.SkinnedMesh(geo, mat);
     mesh.castShadow = true;
     mesh.receiveShadow = false;
     mesh.frustumCulled = false;   // 蒙皮包围盒随骨变形，关剔除防走子时消失
-    mesh.add(bones[0]);
+    mesh.add(bones[0]!);
     mesh.bind(new THREE.Skeleton(bones));
     // 🔴 figLift：**必须在 bind() 之后**改 hips 骨 position。
     //    bind 时已把各骨世界矩阵求逆冻结成 boneInverse；此后移骨 = 骨链（髋→胸→头/臂，
@@ -2522,7 +2524,7 @@ export function createProcRigPieceMesh(type: string, side: string, opts: ProcRig
      *   仅供动作侧「把武器从手上摘下再挂到世界/另一节点」用；**不进 BONES / 不进 skeleton /
      *   不改 skinIndex / 零 tri / 零 dc / 零骨骼上传**。持械型 P/A/N/R/C 才有（B/K 无 spear 几何）。
      */
-    const anchors: Record<string, any> = {};
+    const anchors: Record<string, THREE.Object3D> = {};
     const spearBone = bones[BI.spear as number];
     if (spearBone && SP.weapon) {
       const a = new THREE.Object3D();
@@ -2541,7 +2543,7 @@ export function createProcRigPieceMesh(type: string, side: string, opts: ProcRig
      *   **零 tri / 零 dc / 不入 skeleton / 不改 skinIndex / 不改 subGroups 既有键**。
      *   注意：A19 只查持械型 P/A/N/R 的 detachAnchors，本组独立挂 summonAnchors 不触发。
      */
-    const summonAnchors: Record<string, any> = {};
+    const summonAnchors: Record<string, THREE.Object3D> = {};
     if (type === 'K') {
       for (const n of [1, 2]) {
         const sb = bones[BI['guard' + n + '_spear'] as number];
@@ -2679,7 +2681,7 @@ export function createProcRigPieceMesh(type: string, side: string, opts: ProcRig
        * hips 骨的**出厂** y（figLift 之后取值）—— 步态下沉以它为基准，每帧不回读，
        * 避免「读现值再减」的累积漂移。
        */
-      hipsBaseY: bones[BI.hips as number].position.y
+      hipsBaseY: bones[BI.hips as number]!.position.y
     };
     /**
      * 🔴 #86 B：多人形型的动作链兼容 —— **规范名（armL/footL/hips…）指向第 1 员的骨链**
@@ -2696,7 +2698,7 @@ export function createProcRigPieceMesh(type: string, side: string, opts: ProcRig
       }
       // `body` 是 chest 的通道别名（key≠bone.name），也必须指向本员胸骨
       if (BI.crew1_chest !== undefined) sg.body = bones[BI.crew1_chest];
-      sg.hipsBaseY = (bones[BI.crew1_hips as number] || bones[BI.hips as number]).position.y;
+      sg.hipsBaseY = (bones[BI.crew1_hips as number] || bones[BI.hips as number])!.position.y;
       // 暴露第 2/3 员
       for (const n of [2, 3]) for (const k of HUMAN_KEYS) {
         const idx = BI['crew' + n + '_' + k];
@@ -2704,7 +2706,7 @@ export function createProcRigPieceMesh(type: string, side: string, opts: ProcRig
       }
     }
     if (type === 'B' && BI.hemReal !== undefined) {
-      (root.userData.subGroups as any).hem = bones[BI.hemReal as number];
+      root.userData.subGroups.hem = bones[BI.hemReal as number]!;
     }
     root.userData.baseMesh = null;
     root.userData._tpl = null;
@@ -2761,7 +2763,7 @@ export function createProcRigPieceMesh(type: string, side: string, opts: ProcRig
  *   1e-5 倍席位（原高 1.1wu ⇒ 1.1e-5wu）在 7 格视距下远小于 1 像素，视觉上完全不可见。
  *   人形骨不在 seat 子树（seat 是 root 的 leaf），故人物顶点不受本 API 影响。
  */
-export function applySeatVisibility(sub: any, v: number): void {
+export function applySeatVisibility(sub: Record<string, { scale: { setScalar(v: number): void } }> | null | undefined, v: number): void {
   const s = Math.max(1e-5, Math.min(1, Number.isFinite(v) ? v : 1));
   // 🔴 #140：seat（家具）+ seatBase（台面+旗座）同步缩放 ⇒ 席位整体消失；
   //    两骨都是 root 的 leaf、人形不在其子树 ⇒ 人物顶点零影响。
@@ -2776,7 +2778,7 @@ export function applySeatVisibility(sub: any, v: number): void {
  *   与席位同口径：原地等比缩 `guardN_hips`（root 的 leaf），v=0 收 1e-5 防 NaN、v=1 原样。
  *   两员骨链独立 ⇒ 可分别出现/击杀/消散；人形（K 本尊）不在其子树 ⇒ 零影响。
  */
-export function applyGuardVisibility(sub: any, i: 1 | 2, v: number): void {
+export function applyGuardVisibility(sub: Record<string, { scale: { setScalar(v: number): void } }> | null | undefined, i: 1 | 2, v: number): void {
   const bone = sub && sub['guard' + i + '_hips'];
   if (!bone || !bone.scale) return;
   bone.scale.setScalar(Math.max(1e-5, Math.min(1, Number.isFinite(v) ? v : 1)));
@@ -2788,7 +2790,7 @@ export function applyGuardVisibility(sub: any, i: 1 | 2, v: number): void {
  *   v=1 原样。位置/翻滚由动作侧直接写 subGroups.meteor.position.y / rotation。
  *   meteor 是 root 的 leaf，不在 B 人形/袍摆骨链内 ⇒ 顶点集独占、人物零影响。
  */
-export function applyMeteorVisibility(sub: any, v: number): void {
+export function applyMeteorVisibility(sub: Record<string, { scale: { setScalar(v: number): void } }> | null | undefined, v: number): void {
   const bone = sub && sub.meteor;
   if (!bone || !bone.scale) return;
   bone.scale.setScalar(Math.max(1e-5, Math.min(1, Number.isFinite(v) ? v : 1)));
@@ -2817,12 +2819,13 @@ export function skinnedFigureBBox(type: string, side = 'r'):
   try {
     const root = createProcRigPieceMesh(type, side, {});
     if (!root) return null;
-    let mesh: any = null;
-    root.traverse((o: any) => { if (o.isSkinnedMesh && !mesh) mesh = o; });
-    if (!mesh || !mesh.skeleton) return null;
-    mesh.updateMatrixWorld(true);
-    const geo = mesh.geometry;
-    const si = geo.attributes.skinIndex;
+    let mesh: THREE.SkinnedMesh | null = null;
+    root.traverse((o: THREE.Object3D) => { if (o.isSkinnedMesh && !mesh) mesh = o as THREE.SkinnedMesh; });
+    const sm = mesh as THREE.SkinnedMesh | null;   // traverse 回调内赋值，TS 控制流不追踪
+    if (!sm || !sm.skeleton) return null;
+    sm.updateMatrixWorld(true);
+    const geo = sm.geometry;
+    const si = geo.attributes.skinIndex!;
     const pos = geo.attributes.position;
     // 🔴 只算**人形骨**，不含 'horse'：R 的两匹马站在地面上（y≈0.002），而载员站在车舆地板上（0.225），
     //    把马算进来会让 A8 把 0.002 当成"载员最低点"而误报陷入 22cm。
@@ -2832,7 +2835,7 @@ export function skinnedFigureBBox(type: string, side = 'r'):
     //    不能计入 A8/A11 的载员包围盒（否则脚底 0.050 被判陷入座面 7.5cm）。
     const isSummon = (n: string) => n.startsWith('guard1_') || n.startsWith('guard2_');
     const isHuman = (n: string) => !isSummon(n) && HUMAN_SUFFIXES.some((s) => n === s || n.endsWith('_' + s));
-    const sk = mesh.skeleton;
+    const sk = sm.skeleton;
     const m4 = new THREE.Matrix4();
     const v = new THREE.Vector3();
     let y0 = Infinity, y1 = -Infinity, z0 = Infinity, z1 = -Infinity;
@@ -2848,11 +2851,11 @@ export function skinnedFigureBBox(type: string, side = 'r'):
       const b = sk.bones[bi];
       if (!b || !isHuman(b.name)) continue;
       // 自己乘 bindMatrix → boneWorld·boneInverse → bindMatrixInverse，与 GPU 顶点着色器同式。
-      m4.multiplyMatrices(b.matrixWorld, sk.boneInverses[bi]);
+      m4.multiplyMatrices(b.matrixWorld, sk.boneInverses[bi]!);
       v.fromBufferAttribute(pos, i)
-        .applyMatrix4(mesh.bindMatrix)
+        .applyMatrix4(sm.bindMatrix)
         .applyMatrix4(m4)
-        .applyMatrix4(mesh.bindMatrixInverse);
+        .applyMatrix4(sm.bindMatrixInverse);
       if (v.y < y0) y0 = v.y;
       if (v.y > y1) y1 = v.y;
       if (v.z < z0) z0 = v.z;
@@ -2876,21 +2879,21 @@ export function skinnedFigureBBox(type: string, side = 'r'):
       handR.xAtBottom = n ? sum / n : (handR.x0 + handR.x1) / 2;
     }
     // hips→head 骨间距：只由 figureScale 决定，坐/站姿态都不影响 ⇒ 可作"体型"的干净度量
-    const pickBone = (n: string) => mesh.skeleton.bones.findIndex((x: any) => x.name === n)
-      >= 0 ? mesh.skeleton.bones.findIndex((x: any) => x.name === n)
-      : mesh.skeleton.bones.findIndex((x: any) => x.name.endsWith('_' + n));
+    const pickBone = (n: string) => sm.skeleton.bones.findIndex((x: THREE.Bone) => x.name === n)
+      >= 0 ? sm.skeleton.bones.findIndex((x: THREE.Bone) => x.name === n)
+      : sm.skeleton.bones.findIndex((x: THREE.Bone) => x.name.endsWith('_' + n));
     const ib = pickBone('hips');
     const hb = pickBone('head');
     let hipHead = 0;
     if (ib >= 0 && hb >= 0) {
-      const a = mesh.skeleton.bones[ib].getWorldPosition(new THREE.Vector3());
-      const c = mesh.skeleton.bones[hb].getWorldPosition(new THREE.Vector3());
+      const a = sm.skeleton.bones[ib]!.getWorldPosition(new THREE.Vector3());
+      const c = sm.skeleton.bones[hb]!.getWorldPosition(new THREE.Vector3());
       hipHead = a.distanceTo(c);
     }
     let hipJointY = 0;
     {
       const ih = pickBone('hips');
-      if (ih >= 0) hipJointY = mesh.skeleton.bones[ih].getWorldPosition(new THREE.Vector3()).y;
+      if (ih >= 0) hipJointY = sm.skeleton.bones[ih]!.getWorldPosition(new THREE.Vector3()).y;
     }
     return { y0, y1, z0, z1, supportY: root.userData.supportY || 0, hasDeck: !!root.userData.hasDeck, hipHead, handR, legLow, hipsLow, hipJointY };
   } catch (e) {

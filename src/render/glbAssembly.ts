@@ -42,8 +42,8 @@ async function loadLoaderModules(): Promise<boolean> {
       import('three/addons/loaders/GLTFLoader.js'),
       import('three/addons/utils/SkeletonUtils.js')
     ]);
-    _GLTFLoader = (m1 as any).GLTFLoader;
-    _skeletonClone = (m2 as any).clone;
+    _GLTFLoader = m1.GLTFLoader;
+    _skeletonClone = m2.clone;
     return !!(_GLTFLoader && _skeletonClone);
   } catch (e) {
     console.warn('[RENDER:glb] loader 动态加载失败，回退程序化', e);
@@ -137,7 +137,7 @@ export function preloadGlbTemplate(type: string, side: string, lod: number = 0):
       try {
         getLoader().load(
           GLB_PIECE_URL,
-          (gltf: any) => {
+          (gltf) => {
             try {
               const tpl = measureTemplate(gltf.scene);
               _cache.set(key, tpl);
@@ -154,9 +154,9 @@ export function preloadGlbTemplate(type: string, side: string, lod: number = 0):
             }
           },
           undefined,
-          (err: any) => {
+          (err) => {
             console.warn('[RENDER:glb] 加载失败，回退程序化', {
-              url: GLB_PIECE_URL, message: err && (err.message || String(err))
+              url: GLB_PIECE_URL, message: err && ((err as { message?: string }).message || String(err))
             });
             _cache.set(key, null);
             resolve(null);
@@ -218,10 +218,17 @@ const BONE_SUBGROUP_MAP: Record<string, string> = {
   legR: 'thigh_R'
 };
 
-function makeBoneProxy(bone: any): any {
-  const rest: any = { x: bone.rotation.x, y: bone.rotation.y, z: bone.rotation.z };
-  const rotation: any = {};
-  for (const axis of ['x', 'y', 'z']) {
+/** 骨代理：rotation[axis] 读写相对 rest 的增量；animator 把它当普通子组驱动 */
+export interface BoneProxy {
+  rotation: Record<'x' | 'y' | 'z', number>;
+  bone: THREE.Bone;
+  name: string;
+  isBoneProxy: true;
+}
+function makeBoneProxy(bone: THREE.Bone): BoneProxy {
+  const rest = { x: bone.rotation.x, y: bone.rotation.y, z: bone.rotation.z };
+  const rotation = {} as Record<'x' | 'y' | 'z', number>;
+  for (const axis of ['x', 'y', 'z'] as const) {
     Object.defineProperty(rotation, axis, {
       enumerable: true,
       get() { return bone.rotation[axis] - rest[axis]; },
@@ -231,10 +238,10 @@ function makeBoneProxy(bone: any): any {
   return { rotation, bone, name: bone.name, isBoneProxy: true };
 }
 
-function buildBoneSubGroups(root: any): Record<string, any> {
-  const out: Record<string, any> = {};
-  const byName = new Map<string, any>();
-  root.traverse((o: any) => { if (o.isBone) byName.set(o.name, o); });
+function buildBoneSubGroups(root: THREE.Object3D): Record<string, BoneProxy> {
+  const out: Record<string, BoneProxy> = {};
+  const byName = new Map<string, THREE.Bone>();
+  root.traverse((o: THREE.Object3D) => { if (o.isBone) byName.set(o.name, o as THREE.Bone); });
   for (const sub in BONE_SUBGROUP_MAP) {
     const bone = byName.get(BONE_SUBGROUP_MAP[sub]!);
     if (bone) out[sub] = makeBoneProxy(bone);
@@ -265,7 +272,7 @@ export interface GlbPieceOpts {
  *   userData: pieceType / pieceSide / lodLevel / glyph / topY /
  *             _orient / _idleGroup / subGroups（骨映射）/ baseMesh=null / dispose()
  */
-export function createGlbPieceMesh(type: string, side: string, opts: GlbPieceOpts = {}): any | null {
+export function createGlbPieceMesh(type: string, side: string, opts: GlbPieceOpts = {}): THREE.Group | null {
   try {
     if (!glbAssemblyEnabled()) return null;              // 开关关闭 → 完全走程序化
     if (!GLB_TYPES.has(type)) return null;               // 本轮只接 P
@@ -296,7 +303,7 @@ export function createGlbPieceMesh(type: string, side: string, opts: GlbPieceOpt
     root.add(orient);
 
     // 阴影：与程序化契约一致（棋子投影、不接收）
-    content.traverse((o: any) => {
+    content.traverse((o: THREE.Object3D) => {
       if (o.isMesh) { o.castShadow = true; o.receiveShadow = false; }
       // 蒙皮网格的包围盒会随骨变形失效 → 关掉视锥剔除，避免"走子时整枚消失"
       if (o.isSkinnedMesh) o.frustumCulled = false;

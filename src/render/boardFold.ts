@@ -35,18 +35,18 @@ const FRAME_H = 0.055;
 let activeTweens = 0;
 export function abortBoardFold(): void { activeTweens = 0; }
 export function isBoardFoldAlive(): boolean { return activeTweens > 0; }
-function tag(t: any): any {
+function tag<T extends { tag?: string } | null>(t: T): T {
   if (t) { t.tag = FOLD_TAG; activeTweens++; }
   return t;
 }
 
 /** 常驻不透明朱漆外框代理：随进度连续形变，红边绝不收缩消失或突现 */
-function createFrameProxy(): { root: any; set(hx: number, hz: number, rail: number): void; dispose(): void } {
+function createFrameProxy(): { root: THREE.Group; set(hx: number, hz: number, rail: number): void; dispose(): void } {
   const M = getMaterials().board;
   const root = new THREE.Group();
   root.name = 'frameProxy';
   const box = new THREE.BoxGeometry(1, 1, 1);
-  const make = (name: string, mat: any) => {
+  const make = (name: string, mat: THREE.MaterialBase): THREE.Mesh => {
     const m = new THREE.Mesh(box, mat);
     m.name = name; root.add(m); return m;
   };
@@ -79,26 +79,28 @@ function createFrameProxy(): { root: any; set(hx: number, hz: number, rail: numb
 }
 
 /** 陷棋 4×8 格线/位标渐变叠层（与台面同比缩放，透明度随收缩进度同步上升） */
-function createFlipGridOverlay(): { root: any; meshes: any[]; dispose(): void } {
-  const root = createFlipBoard();
+function createFlipGridOverlay(): { root: THREE.Group; meshes: THREE.Mesh[]; dispose(): void } {
+  const root: THREE.Group = createFlipBoard();
   root.name = 'flipGridOverlay';
-  const meshes: any[] = [];
-  root.traverse((o: any) => {
+  const meshes: THREE.Mesh[] = [];
+  root.traverse((o: THREE.Object3D) => {
     if (!o.isMesh) return;
-    if (/lines|gold/i.test(o.name || '')) {
-      const c = o.material.clone();
+    const m = o as THREE.Mesh;
+    if (/lines|gold/i.test(m.name || '')) {
+      const c = m.material.clone();
       c.transparent = true; c.depthWrite = false; c.opacity = 0;
-      o.material = c;
-      meshes.push(o);
-    } else o.visible = false;
+      m.material = c;
+      meshes.push(m);
+    } else m.visible = false;
   });
   return {
     root, meshes,
     dispose(): void {
-      root.traverse((o: any) => {
+      root.traverse((o: THREE.Object3D) => {
         if (!o.isMesh) return;
-        if (meshes.includes(o)) o.material.dispose();
-        o.geometry.dispose();
+        const m = o as THREE.Mesh;
+        if (meshes.includes(m)) m.material.dispose();
+        m.geometry.dispose();
       });
       if (root.parent) root.parent.remove(root);
     }
@@ -106,26 +108,27 @@ function createFlipGridOverlay(): { root: any; meshes: any[]; dispose(): void } 
 }
 
 /** 盘面格线/河字（保留木台面与侧壁不透明） */
-function gridMeshes(board: any): any[] {
-  const out: any[] = [];
-  board?.traverse?.((o: any) => {
-    if (o?.isMesh && /lines|gold|riverText/i.test(o.name || '')) out.push(o);
+function gridMeshes(board: THREE.Object3D | null | undefined): THREE.Mesh[] {
+  const out: THREE.Mesh[] = [];
+  board?.traverse?.((o: THREE.Object3D) => {
+    if (o && o.isMesh && /lines|gold|riverText/i.test(o.name || '')) out.push(o as THREE.Mesh);
   });
   return out;
 }
 
 /** 转场期间隐藏真盘 frame/corners，由常驻红框代理统一绘制，避免双描边 */
-function hideFrame(board: any): any[] {
-  const hidden: any[] = [];
-  board?.traverse?.((o: any) => {
-    if (o?.isMesh && /frame|corner/i.test(o.name || '')) { o.visible = false; hidden.push(o); }
+function hideFrame(board: THREE.Object3D | null | undefined): THREE.Mesh[] {
+  const hidden: THREE.Mesh[] = [];
+  board?.traverse?.((o: THREE.Object3D) => {
+    if (o && o.isMesh && /frame|corner/i.test(o.name || '')) { o.visible = false; hidden.push(o as THREE.Mesh); }
   });
   return hidden;
 }
-function restoreVisible(list: any[]): void { for (const o of list) o.visible = true; }
+function restoreVisible(list: THREE.Object3D[]): void { for (const o of list) o.visible = true; }
 
-function prepareFade(meshes: any[]): Array<{ mesh: any; orig: any }> {
-  const backup: Array<{ mesh: any; orig: any }> = [];
+type FoldBackup = Array<{ mesh: THREE.Mesh; orig: THREE.MaterialBase }>;
+function prepareFade(meshes: THREE.Mesh[]): FoldBackup {
+  const backup: FoldBackup = [];
   for (const o of meshes) {
     const orig = o.material;
     const c = orig.clone();
@@ -135,10 +138,11 @@ function prepareFade(meshes: any[]): Array<{ mesh: any; orig: any }> {
   }
   return backup;
 }
-function setFade(meshes: any[], v: number): void {
+function setFade(meshes: THREE.Mesh[], v: number): void {
   const op = Math.min(1, Math.max(0, v));
   for (const o of meshes) {
-    const ms = Array.isArray(o.material) ? o.material : [o.material];
+    const mat = o.material as THREE.MaterialBase | THREE.MaterialBase[];
+    const ms = Array.isArray(mat) ? mat : [mat];
     for (const m of ms) if (m) m.opacity = op;
   }
 }
@@ -153,9 +157,9 @@ function lerpFrame(t: number): [number, number, number] {
 
 /** 阶段②（象棋→陷棋）：台面收缩 + 红框连续形变 + 双盘格子同步交叉渐变 */
 export function playBoardContractTransition(opts: {
-  holder: any;
-  oldBoard: any;
-  onMidpoint: () => any;
+  holder: THREE.Object3D;
+  oldBoard: THREE.Object3D;
+  onMidpoint: () => THREE.Object3D;
   onComplete: () => void;
 }): void {
   const { holder, oldBoard, onMidpoint, onComplete } = opts;
@@ -195,16 +199,16 @@ export function playBoardContractTransition(opts: {
 
 /** 逆向（陷棋→象棋）：红框连续外扩 + 台面延伸 + 双盘格子同步交叉渐变 */
 export function playBoardExpandTransition(opts: {
-  holder: any;
-  sourceBoard: any;
-  onMidpoint: () => any;
+  holder: THREE.Object3D;
+  sourceBoard: THREE.Object3D;
+  onMidpoint: () => THREE.Object3D;
   /** 延伸进度回调（A2-1）：供阶段③与延伸同帧接棒起落 */
   onProgress?: (t: number) => void;
   onComplete: () => void;
 }): void {
   const { holder, onMidpoint, onProgress, onComplete } = opts;
   abortBoardFold();
-  const oldBoard = holder.children.find((c: any) => c.name === 'flipBoard') || holder.children[0];
+  const oldBoard = holder.children.find((c) => c.name === 'flipBoard') || holder.children[0];
   const hiddenOldFrame = hideFrame(oldBoard);
   const oldGrid = gridMeshes(oldBoard);
   const ob = prepareFade(oldGrid);

@@ -8,6 +8,8 @@
 import * as THREE from 'three';
 import { PT, PALETTE, cellWorld } from '../../core/constants.ts';
 import { headingYaw } from '../animator.ts';
+import type { Animator, TweenConfig, MaterialBackup } from '../animator.ts';
+import type { CombatDirector } from './CombatDirector.ts';
 import {
   getCaptureBeat, clampA0,
   MOVE_LEAN, M0_LEAN_BACK, M0_SQUASH,
@@ -55,7 +57,7 @@ function applyStrikeLunge(sub: any, k: number): void {
  * 只写 victim 根 Group.rotation.y（红黑 180° 已在 orient 内），命中帧前锁定，消散期不再写。
  * 用导演时长的 tween（非帧率相关的逐帧 lerp），保证快进/掉帧下仍在受击前到位。
  */
-function faceVictimToAttacker(animator: any, victim: any, victimSide: string,
+function faceVictimToAttacker(animator: Animator, victim: THREE.Object3D, victimSide: string,
   from: { x: number, z: number }, to: { x: number, z: number }, duration: number, delay = 0): void {
   if (!victim || !victim.rotation || !duration) return;
   const startYaw = victim.rotation.y;
@@ -85,7 +87,7 @@ function faceVictimToAttacker(animator: any, victim: any, victimSide: string,
  * @param {Function} [opts.onComplete]
  * @returns {Promise<void>}
  */
-export function execute(cd: any, attacker: any, victim: any, fromCell: { file: number, rank: number }, toCell: { file: number, rank: number }, opts: { aiFast?: boolean, impactLevel?: string, onComplete?: () => void } = {}): Promise<void> {
+export function execute(cd: CombatDirector, attacker: THREE.Object3D, victim: THREE.Object3D, fromCell: { file: number, rank: number }, toCell: { file: number, rank: number }, opts: { aiFast?: boolean, impactLevel?: string, onComplete?: () => void } = {}): Promise<void> {
   // ── 炮远程攻击走特殊分支 ──
   const aType = attacker.userData.pieceType;
   if (aType === PT.CANNON) {
@@ -278,7 +280,7 @@ export function execute(cd: any, attacker: any, victim: any, fromCell: { file: n
           lock: true,
           // ★ R-1 贴地败退：败退方向 = 攻方突进向量（受害者被沿攻方前进方向击退滑出）
           knockDir: { x: endPos.x - startPos.x, z: endPos.z - startPos.z },
-          onComplete: (m: any) => {
+          onComplete: (m) => {
             try { cd.piecesGroup.remove(m); } catch (e) {}
           }
         });
@@ -454,7 +456,7 @@ export function execute(cd: any, attacker: any, victim: any, fromCell: { file: n
  * S0 令 → S1 现 → S2 击（T_ZERO）→ S3 散，击杀完成后走 #141 移动（"击杀后移动"）。
  * 复用 A0–A5 拍长（CAPTURE_BEAT.K/B），不写死绝对秒数；击杀段 attacker.position 恒在 fromCell。
  */
-function executeSummon(cd: any, attacker: any, victim: any, fromCell: { file: number, rank: number }, toCell: { file: number, rank: number }, opts: { aiFast?: boolean, impactLevel?: string, onComplete?: () => void } = {}): Promise<void> {
+function executeSummon(cd: CombatDirector, attacker: THREE.Object3D, victim: THREE.Object3D, fromCell: { file: number, rank: number }, toCell: { file: number, rank: number }, opts: { aiFast?: boolean, impactLevel?: string, onComplete?: () => void } = {}): Promise<void> {
   return new Promise<void>((resolve) => {
    try {
     const animator = cd.animator;
@@ -463,7 +465,7 @@ function executeSummon(cd: any, attacker: any, victim: any, fromCell: { file: nu
     const isK = attacker.userData.pieceType === PT.KING;
     const kind = isK ? 'K' : 'B';
     const speedMul = (opts.aiFast ? AI_SPEED_MUL : 1) * beatSpeedMul(attacker.userData.pieceType);
-    const beat = (CAPTURE_BEAT as any)[kind] || (CAPTURE_BEAT as any).K;
+    const beat = (CAPTURE_BEAT as unknown as Record<string, typeof CAPTURE_BEAT.K>)[kind] || CAPTURE_BEAT.K;
     const S0 = Math.max(0.06, (beat.A1 || 0.21) * speedMul);
     const S1 = Math.max(0.06, SUMMON_S1[kind] * speedMul);   // 🔴 #161/93：单列 .30/.34，不再复用 A0_clamp[0]
     const S2 = Math.max(0.06, (beat.A2 || 0.20) * speedMul);
@@ -562,7 +564,7 @@ function executeSummon(cd: any, attacker: any, victim: any, fromCell: { file: nu
         }
       } catch (e) { /* 特效桩兼容 */ }
     };
-    const steps: any[] = [];
+    const steps: TweenConfig[] = [];
     steps.push({ duration: S0, lock: true, easing: animator.EASE.easeInOutQuad,
       onStart: () => { camBeat('S0'); setStage('S0', 0, isK ? undefined : 'METEOR_TELEGRAPH'); },
       onUpdate: (t: number) => setStage('S0', t), onComplete: () => setStage('S0', 1) });
@@ -584,7 +586,7 @@ function executeSummon(cd: any, attacker: any, victim: any, fromCell: { file: nu
         try { cd.sfx && cd.sfx.capture && cd.sfx.capture(attacker.userData.pieceType, { pan: cellPan(toCell) }); } catch (e) { /* 桩 */ }
         try { cd.sfx && cd.sfx.captured && cd.sfx.captured(vType, victim.userData.pieceSide, { pan: cellPan(toCell) }); } catch (e) { /* 桩 */ }
         try { animator.dissolvePiece(victim, { delay: 0, duration: 0.30,
-          onComplete: (m: any) => { try { cd.piecesGroup.remove(m); } catch (e) { /* 已移除 */ } } }); } catch (e) { /* 桩 */ }
+          onComplete: (m) => { try { cd.piecesGroup.remove(m); } catch (e) { /* 已移除 */ } } }); } catch (e) { /* 桩 */ }
       } });
     steps.push({ duration: S3, lock: true, easing: animator.EASE.easeOutQuad,
       onStart: () => setStage('S3', 0, isK ? 'GUARD_DISSOLVE_L' : 'METEOR_DISSOLVE'),
@@ -633,7 +635,7 @@ function executeSummon(cd: any, attacker: any, victim: any, fromCell: { file: nu
  *   - 保留「全程输入锁 + onLand(_busy 释放) 回调」收尾契约；命中帧 T 落 FIRE 末
  *   - AN-14 核证：旧 animator.cannonCapture 无调用点已删除，本路径为炮吃子唯一实现
  */
-function executeCannon(cd: any, attacker: any, victim: any, fromCell: { file: number, rank: number }, toCell: { file: number, rank: number }, opts: { aiFast?: boolean, impactLevel?: string, onComplete?: () => void } = {}): Promise<void> {
+function executeCannon(cd: CombatDirector, attacker: THREE.Object3D, victim: THREE.Object3D, fromCell: { file: number, rank: number }, toCell: { file: number, rank: number }, opts: { aiFast?: boolean, impactLevel?: string, onComplete?: () => void } = {}): Promise<void> {
   return new Promise<void>((resolve) => {
    try {
     const animator = cd.animator;
@@ -697,7 +699,7 @@ function executeCannon(cd: any, attacker: any, victim: any, fromCell: { file: nu
     faceVictimToAttacker(animator, victim, victim.userData.pieceSide, fromVec, toVec, loadDur + aimDur);
 
     // ── 命中帧集中触发（FIRE 末 = 弹丸着点；SFX/VFX/hitstop/受害者崩解全部对齐）──
-    const fireImpact = (v: any): void => {
+    const fireImpact = (v: THREE.Object3D): void => {
       const pos = toVec.clone();
       try { cd.sequencer && cd.sequencer.fire('T_ZERO'); } catch (e) { /* sequencer 未就绪 */ }
       // SFX（炮吃子命中音）
@@ -726,7 +728,7 @@ function executeCannon(cd: any, attacker: any, victim: any, fromCell: { file: nu
           delay: 0, duration: 0.42,
           // ★ R-1 贴地败退：炮击为远程压制，败退方向 = 弹道方向（炮位 → 目标格）
           knockDir: { x: toVec.x - fromVec.x, z: toVec.z - fromVec.z },
-          onComplete: (m: any) => { try { cd.piecesGroup.remove(m); } catch (e) { /* 已移除 */ } }
+          onComplete: (m) => { try { cd.piecesGroup.remove(m); } catch (e) { /* 已移除 */ } }
         });
       } catch (e) { /* 安全兜底 */ }
       // VFX
@@ -741,8 +743,8 @@ function executeCannon(cd: any, attacker: any, victim: any, fromCell: { file: nu
 
     // ── 弹丸（场景缺失时安全跳过 —— node 测试桩无 parent）──
     const scene = attacker.parent;
-    let proj: any = null;
-    let arc: any = null;
+    let proj: THREE.Mesh | null = null;
+    let arc: THREE.CatmullRomCurve3 | null = null;
     const tmp = new THREE.Vector3();
 
     const steps = [];
@@ -854,7 +856,7 @@ function executeCannon(cd: any, attacker: any, victim: any, fromCell: { file: nu
     // 所以用「原位淡出 → 目标位淡入」表达换位，而非平移穿越挡子。
     // ★ 这是上一轮重构丢失的动作（旧已删 animator.cannonCapture 曾有，executeCannon 漏了），
     //   导致画面里炮停在原格、与棋局状态脱节。此处复原。
-    let fadeBackup: Array<{ mesh: any, orig: any }> | null = null;
+    let fadeBackup: MaterialBackup[] | null = null;
     steps.push({
       duration: VANISH_OUT,
       lock: true,

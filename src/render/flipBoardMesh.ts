@@ -37,7 +37,7 @@ const gz = (i: number) => (i - FLIP_RANKS / 2) * GRID;
 
 /** 轴对齐线段盒合并收集器 */
 class Bin {
-  geoms: any[];
+  geoms: THREE.BufferGeometry[];
   constructor() { this.geoms = []; }
   seg(x1: number, z1: number, x2: number, z2: number, w: number, y = LINE_Y): this {
     const dx = x2 - x1, dz = z2 - z1;
@@ -53,12 +53,12 @@ class Bin {
     this.geoms.push(g);
     return this;
   }
-  merge(): any {
+  merge(): THREE.BufferGeometry | null {
     if (this.geoms.length === 0) return null;
-    if (this.geoms.length === 1) return this.geoms[0];
+    if (this.geoms.length === 1) return this.geoms[0]!;
     const m = mergeGeometries(this.geoms, false);
     if (m) { for (const g of this.geoms) g.dispose(); return m; }
-    return this.geoms[0];
+    return this.geoms[0]!;
   }
 }
 
@@ -76,7 +76,7 @@ function addCellMark(bin: Bin, file: number, rank: number): void {
  * createFlipBoard()
  * ============================================================ */
 
-export function createFlipBoard(): any {
+export function createFlipBoard(): THREE.Group {
   const B = getMaterials().board;
   const group = new THREE.Group();
   group.name = 'flipBoard';
@@ -108,7 +108,7 @@ export function createFlipBoard(): any {
     const w = (i === 0 || i === FLIP_RANKS) ? EDGE_W : LINE_W;
     gridBin.seg(-HALF_W, gz(i), HALF_W, gz(i), w);
   }
-  const gridLines = new THREE.Mesh(gridBin.merge(), B.line);
+  const gridLines = new THREE.Mesh(gridBin.merge()!, B.line);
   gridLines.name = 'flipBoardLines';
   gridLines.receiveShadow = true;
   gridLines.castShadow = false;
@@ -127,7 +127,7 @@ export function createFlipBoard(): any {
   for (let f = 0; f < FLIP_FILES; f++) {
     for (let r = 0; r < FLIP_RANKS; r++) addCellMark(goldBin, f, r);
   }
-  const goldLines = new THREE.Mesh(goldBin.merge(), B.frameGold);
+  const goldLines = new THREE.Mesh(goldBin.merge()!, B.frameGold);
   goldLines.name = 'flipBoardGold';
   goldLines.receiveShadow = true;
   goldLines.castShadow = false;
@@ -142,7 +142,7 @@ export function createFlipBoard(): any {
   frameBin.geoms.push(new THREE.BoxGeometry(TOP_W, fh, fw).translate(0, fh / 2, -(innerZ + fw / 2)));
   frameBin.geoms.push(new THREE.BoxGeometry(fw, fh, innerZ * 2).translate(innerX + fw / 2, fh / 2, 0));
   frameBin.geoms.push(new THREE.BoxGeometry(fw, fh, innerZ * 2).translate(-(innerX + fw / 2), fh / 2, 0));
-  const frame = new THREE.Mesh(frameBin.merge(), B.frame);
+  const frame = new THREE.Mesh(frameBin.merge()!, B.frame);
   frame.name = 'flipBoardFrame';
   frame.receiveShadow = true;
   frame.castShadow = false;
@@ -156,7 +156,7 @@ export function createFlipBoard(): any {
       ));
     }
   }
-  const corners = new THREE.Mesh(cornerBin.merge(), B.frameGold);
+  const corners = new THREE.Mesh(cornerBin.merge()!, B.frameGold);
   corners.name = 'flipBoardCorners';
   corners.receiveShadow = true;
   corners.castShadow = false;
@@ -164,8 +164,8 @@ export function createFlipBoard(): any {
 
   /* ---- dispose：只释放本棋盘专属几何；材质来自共享 getMaterials() ---- */
   group.userData.dispose = function (): void {
-    group.traverse(function (o: any) {
-      if (o.isMesh && o.geometry) o.geometry.dispose();
+    group.traverse(function (o: THREE.Object3D) {
+      if (o.isMesh && (o as THREE.Mesh).geometry) (o as THREE.Mesh).geometry.dispose();
     });
     if (group.parent) group.parent.remove(group);
   };

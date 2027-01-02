@@ -17,6 +17,7 @@ import { VFX_INTERVAL } from './combat/CombatConstants.ts';
 import { prefersReducedMotion } from './motionPrefs.ts';
 // G-03b：落点/击杀提示层级覆写纯策略
 import { planHintLayer, applyHintLayerToRoot } from './hintLayerPolicy.ts';
+import type { SceneSystem } from './scene.ts';
 
 /**
  * 地面灰尘雾档位（2026-12-02 治本重做：L3 反馈「还是雾墙」后收口）。
@@ -50,15 +51,23 @@ const DUST_COUNT_MAX = 3;
 const HINT_Y = 0.016;          // 提示贴地高度，避免与棋盘 z-fighting
 const MARKER_Y = 0.010;
 
+/** 位置/锚点入参：THREE.Vector3 或 plain {x,y,z} 字面量（Node 探针直传） */
+export type Vec3Like = { x: number; y: number; z: number; isVector3?: boolean };
+/** 动态挂载子网格的容器（children 统一按 Mesh 消费） */
+type MeshGroup = THREE.Group & { children: THREE.Mesh[] };
+function meshGroup(name: string): MeshGroup {
+  const g = new THREE.Group(); g.name = name; return g as MeshGroup;
+}
+
 /** 共享几何体（模块级缓存，dispose 时统一释放） */
-const GEO: Record<string, any> = {};
-function geo(key: string, factory: () => any): any {
+const GEO: Record<string, THREE.BufferGeometry> = {};
+function geo(key: string, factory: () => THREE.BufferGeometry): THREE.BufferGeometry {
   if (!GEO[key]) GEO[key] = factory();
   return GEO[key];
 }
 
 /** 平铺到 XZ 平面 */
-function flat(mesh: any, y: number = HINT_Y): any {
+function flat<T extends THREE.Object3D>(mesh: T, y: number = HINT_Y): T {
   mesh.rotation.x = -Math.PI / 2;
   mesh.position.y = y;
   mesh.renderOrder = 3;
@@ -281,10 +290,10 @@ class DustBurst {
 class GroundFlash {
   t: number;
   life: number;
-  meshes: any[];
-  mats: any[];
+  meshes: THREE.Mesh[];
+  mats: THREE.MeshBasicMaterial[];
 
-  constructor(origin: any, opts: Record<string, any> = {}) {
+  constructor(origin: Vec3Like, opts: Record<string, any> = {}) {
     this.t = 0;
     this.life = opts.life || 0.42;
     this.meshes = [];
@@ -339,8 +348,10 @@ class GroundFlash {
 
   dispose(): void {
     for (let i = 0; i < this.meshes.length; i++) {
-      if (this.meshes[i] && this.meshes[i].geometry) this.meshes[i].geometry.dispose();
-      if (this.mats[i]) this.mats[i].dispose();
+      const m = this.meshes[i];
+      if (m && m.geometry) m.geometry.dispose();
+      const mat = this.mats[i];
+      if (mat) mat.dispose();
     }
   }
 }
@@ -350,25 +361,25 @@ class GroundFlash {
 // ---------------------------------------------------------------------------
 
 export class Effects {
-  sceneSys: any;
-  root: any;
-  selectionGroup: any;
-  hintGroup: any;
-  blockedGroup: any;
-  markerGroup: any;
-  checkGroup: any;
-  particleGroup: any;
-  rippleGroup: any;
-  dustGroup: any;
-  weaponTrailGroup: any;
-  flashGroup: any;
-  flashes: any[];
+  sceneSys: SceneSystem;
+  root: THREE.Group;
+  selectionGroup: MeshGroup;
+  hintGroup: MeshGroup;
+  blockedGroup: MeshGroup;
+  markerGroup: MeshGroup;
+  checkGroup: MeshGroup;
+  particleGroup: MeshGroup;
+  rippleGroup: MeshGroup;
+  dustGroup: MeshGroup;
+  weaponTrailGroup: MeshGroup;
+  flashGroup: MeshGroup;
+  flashes: GroundFlash[];
   bursts: ParticleBurst[];
   ripples: Array<{ mesh: THREE.Mesh, mat: THREE.MeshBasicMaterial, t: number, life: number }>;
   _time: number;
   _selectedMesh: THREE.Object3D | null;
   _checkedMesh: THREE.Object3D | null;
-  _flashEl: any;
+  _flashEl: HTMLElement | null;
   _flashT: number;
   /** 格子→世界坐标映射（迷阵 4×8 覆写为 flipToWorld；默认 9×10 toWorld） */
   _coord: (file: number, rank: number) => { x: number; z: number } = toWorld;
@@ -422,20 +433,20 @@ export class Effects {
   /**
    * @param {import('./scene.ts').SceneSystem} sceneSys
    */
-  constructor(sceneSys: any) {
+  constructor(sceneSys: SceneSystem) {
     this.sceneSys = sceneSys;
     this.root = sceneSys.effectsGroup;
 
-    this.selectionGroup = new THREE.Group(); this.selectionGroup.name = 'fx-selection';
-    this.hintGroup = new THREE.Group(); this.hintGroup.name = 'fx-hints';
-    this.blockedGroup = new THREE.Group(); this.blockedGroup.name = 'fx-blocked';
-    this.markerGroup = new THREE.Group(); this.markerGroup.name = 'fx-lastmove';
-    this.checkGroup = new THREE.Group(); this.checkGroup.name = 'fx-check';
-    this.particleGroup = new THREE.Group(); this.particleGroup.name = 'fx-particles';
-    this.rippleGroup = new THREE.Group(); this.rippleGroup.name = 'fx-ripples';
-    this.dustGroup = new THREE.Group(); this.dustGroup.name = 'fx-dust';
-    this.weaponTrailGroup = new THREE.Group(); this.weaponTrailGroup.name = 'fx-weapontrail';
-    this.flashGroup = new THREE.Group(); this.flashGroup.name = 'fx-groundflash';
+    this.selectionGroup = meshGroup('fx-selection');
+    this.hintGroup = meshGroup('fx-hints');
+    this.blockedGroup = meshGroup('fx-blocked');
+    this.markerGroup = meshGroup('fx-lastmove');
+    this.checkGroup = meshGroup('fx-check');
+    this.particleGroup = meshGroup('fx-particles');
+    this.rippleGroup = meshGroup('fx-ripples');
+    this.dustGroup = meshGroup('fx-dust');
+    this.weaponTrailGroup = meshGroup('fx-weapontrail');
+    this.flashGroup = meshGroup('fx-groundflash');
     this.root.add(
       this.markerGroup, this.hintGroup, this.blockedGroup,
       this.selectionGroup, this.checkGroup, this.particleGroup, this.rippleGroup,
@@ -463,7 +474,7 @@ export class Effects {
     this._buildEnvironmentFX();
   }
 
-  _reg(m: any): any { this._materials.push(m); return m; }
+  _reg<T extends THREE.MaterialBase>(m: T): T { this._materials.push(m); return m; }
 
   _buildMaterials(): void {
    try {
@@ -517,7 +528,7 @@ export class Effects {
    * 选中棋子的旋转光环 + 底座脉冲
    * @param {THREE.Object3D} mesh 棋子 Group（可为 null 表示清除）
    */
-  highlightSelected(mesh: any): void {
+  highlightSelected(mesh: THREE.Object3D | null): void {
     this.clearSelection();
     if (!mesh) return;
     this._selectedMesh = mesh;
@@ -593,7 +604,7 @@ export class Effects {
     this._hintOrder = layer.order;
   }
 
-  _applyHintLayer(root: any): void {
+  _applyHintLayer(root: THREE.Object3D): void {
     applyHintLayerToRoot(root, { lift: this._hintLift, order: this._hintOrder });
   }
 
@@ -615,7 +626,7 @@ export class Effects {
     }
   }
 
-  _makeEmptyHint(): any {
+  _makeEmptyHint(): THREE.Group {
     const g = new THREE.Group();
     const disc = new THREE.Mesh(
       geo('hintDisc', () => new THREE.CircleGeometry(0.17, 28)),
@@ -632,7 +643,7 @@ export class Effects {
     return g;
   }
 
-  _makeCaptureHint(): any {
+  _makeCaptureHint(): THREE.Group {
     const g = new THREE.Group();
     // 红色危险圆环（较粗）
     const ring = new THREE.Mesh(
@@ -711,7 +722,7 @@ export class Effects {
   showLastMoveMarker(from: { file: number, rank: number }, to: { file: number, rank: number }): void {
     this.clearLastMoveMarker();
     if (!from || !to) return;
-    const mk = (pos: any, mat: any, inner: number, outer: number) => {
+    const mk = (pos: { file: number; rank: number }, mat: THREE.MaterialBase, inner: number, outer: number) => {
       const { x, z } = cellWorld(pos.file, pos.rank);
       const m = new THREE.Mesh(new THREE.RingGeometry(inner, outer, 4, 1), mat);
       flat(m, MARKER_Y);
@@ -739,7 +750,7 @@ export class Effects {
   /**
    * @param {THREE.Object3D|null} mesh 被将军一方的将/帅 Group
    */
-  setCheckedKing(mesh: any): void {
+  setCheckedKing(mesh: THREE.Object3D | null): void {
     disposeChildren(this.checkGroup, true);
     this._checkedMesh = mesh || null;
     if (!mesh) return;
@@ -765,8 +776,8 @@ export class Effects {
    * @param {number} [color]
    * @param {Object} [opts]
    */
-  spawnImpactParticles(position: any, color: number = PALETTE.liuJin, opts: Record<string, any> = {}): any {
-    const origin = position.isVector3 ? position : new THREE.Vector3(position.x, position.y || 0, position.z);
+  spawnImpactParticles(position: Vec3Like, color: number = PALETTE.liuJin, opts: Record<string, any> = {}): ParticleBurst {
+    const origin = position.isVector3 ? position as THREE.Vector3 : new THREE.Vector3(position.x, position.y || 0, position.z);
     // T-04：减弱动效下粒子数减半（下限 2；不改 ripple/寿命）
     const effOpts = prefersReducedMotion()
       ? { ...opts, count: Math.max(2, Math.floor((Number(opts.count) || 44) / 2)) }
@@ -784,8 +795,8 @@ export class Effects {
    * @param {THREE.Vector3|{x:number,y:number,z:number}} position
    * @param {Object} [opts]
    */
-  spawnImpactDust(position: any, opts: Record<string, any> = {}): any {
-    const origin = position.isVector3 ? position : new THREE.Vector3(position.x, position.y || 0, position.z);
+  spawnImpactDust(position: Vec3Like, opts: Record<string, any> = {}): DustBurst {
+    const origin = position.isVector3 ? position as THREE.Vector3 : new THREE.Vector3(position.x, position.y || 0, position.z);
     const burst = new DustBurst(origin, opts);
     this.particleGroup.add(burst.points);
     this.bursts.push(burst);
@@ -797,16 +808,16 @@ export class Effects {
    * @param {THREE.Vector3|{x:number,y:number,z:number}} position
    * @param {Object} [opts]
    */
-  spawnGroundFlash(position: any, opts: Record<string, any> = {}): any {
-    const origin = position.isVector3 ? position : new THREE.Vector3(position.x, position.y || 0, position.z);
+  spawnGroundFlash(position: Vec3Like, opts: Record<string, any> = {}): GroundFlash {
+    const origin = position.isVector3 ? position as THREE.Vector3 : new THREE.Vector3(position.x, position.y || 0, position.z);
     const flash = new GroundFlash(origin, opts);
-    for (let i = 0; i < flash.meshes.length; i++) this.flashGroup.add(flash.meshes[i]);
+    for (let i = 0; i < flash.meshes.length; i++) this.flashGroup.add(flash.meshes[i]!);
     this.flashes.push(flash);
     return flash;
   }
 
   /** 扩散涟漪圆环 */
-  spawnRipple(position: any, color: number = PALETTE.liuJinLight, life = 0.6): any {
+  spawnRipple(position: Vec3Like, color: number = PALETTE.liuJinLight, life = 0.6): THREE.Mesh {
     const mat = this.matRipple.clone();
     mat.color = new THREE.Color(color);
     const mesh = new THREE.Mesh(geo('ripple', () => new THREE.RingGeometry(0.3, 0.36, 36)), mat);
@@ -838,7 +849,7 @@ export class Effects {
     this._flashStrength = prefersReducedMotion() ? strength * 0.35 : strength;
   }
 
-  _ensureFlashEl(): any {
+  _ensureFlashEl(): HTMLElement | null {
     if (this._flashEl && this._flashEl.isConnected) return this._flashEl;
     if (typeof document === 'undefined') return null;
     let el = document.getElementById('check-flash');
@@ -924,7 +935,7 @@ export class Effects {
   }
 
   /** 帅旗常驻对象：旗杆 + 顶点色布面；angleDeg=0 竖直，≥75° 倒伏（59 §8 G8）。 */
-  showBattleBanner(side: string, position: any, opts: Record<string, any> = {}): any {
+  showBattleBanner(side: string, position: Vec3Like | null | undefined, opts: Record<string, any> = {}): THREE.Group {
     this._buildEnvironmentFX();
     const old = this._battleBanners.get(side);
     if (old) this._routBannerGroup!.remove(old);
@@ -971,7 +982,7 @@ export class Effects {
   }
 
   /** 终局旗角写入；微摆只叠加在竖直旗上，倒伏/和棋降旗保留终态角。 */
-  setBattleBannerAngle(side: string, angleDeg: number): any {
+  setBattleBannerAngle(side: string, angleDeg: number): THREE.Group | null {
     const g = this._battleBanners.get(side);
     if (!g) return null;
     g.userData.angleDeg = Math.max(0, Math.min(90, angleDeg));
@@ -983,9 +994,10 @@ export class Effects {
     if (!this._routBannerGroup) return;
     for (const g of this._battleBanners.values()) {
       this._routBannerGroup.remove(g);
-      g.traverse?.((o: any) => {
-        if (o.geometry) o.geometry.dispose();
-        if (o.material) o.material.dispose();
+      g.traverse?.((o: THREE.Object3D) => {
+        const m = o as THREE.Mesh;
+        if (m.geometry) m.geometry.dispose();
+        if (m.material) m.material.dispose();
       });
     }
     this._battleBanners.clear();
@@ -1066,7 +1078,7 @@ export class Effects {
     // 落点呼吸
     const hints = this.hintGroup.children;
     for (let i = 0; i < hints.length; i++) {
-      const n = hints[i];
+      const n = hints[i]!;
       const ph = n.userData.phase || 0;
       if (n.userData.capture) {
         const s = 1 + 0.09 * Math.sin(t * 5.2 + ph);
@@ -1082,7 +1094,7 @@ export class Effects {
     const blocked = this.blockedGroup.children;
     for (let i = 0; i < blocked.length; i++) {
       const s = 0.92 + 0.08 * Math.sin(t * 2.4 + i);
-      blocked[i].scale.set(s, 1, s);
+      blocked[i]!.scale.set(s, 1, s);
     }
 
     // 上一步终点标记轻微脉冲
@@ -1133,7 +1145,7 @@ export class Effects {
     for (let i = this.flashes.length - 1; i >= 0; i--) {
       const f = this.flashes[i]!;
       if (f.update(dt)) {
-        for (let j = 0; j < f.meshes.length; j++) this.flashGroup.remove(f.meshes[j]);
+        for (let j = 0; j < f.meshes.length; j++) this.flashGroup.remove(f.meshes[j]!);
         f.dispose();
         this.flashes.splice(i, 1);
       }
@@ -1155,7 +1167,7 @@ export class Effects {
 
     // 尘土拖尾衰减
     for (let i = this.dustGroup.children.length - 1; i >= 0; i--) {
-      const c = this.dustGroup.children[i];
+      const c = this.dustGroup.children[i]!;
       const ud = c.userData;
       ud.t += dt;
       const k = ud.t / ud.life;
@@ -1181,7 +1193,7 @@ export class Effects {
 
     // 武器拖痕淡出
     for (let i = this.weaponTrailGroup.children.length - 1; i >= 0; i--) {
-      const c = this.weaponTrailGroup.children[i];
+      const c = this.weaponTrailGroup.children[i]!;
       const ud = c.userData;
       ud.t += dt;
       const k = ud.t / ud.life;
@@ -1214,12 +1226,12 @@ export class Effects {
    * @param slipAmount 本次滑移量（相对 step 的倍数），仅微调粒子数
    * @param moveDirX/moveDirZ 移动方向单位向量 —— 雾向运动反方向铺展（摩擦拖尾语义）
    */
-  private _emitDustPuff(anchor: any, pieceType: string, slipAmount: number, moveDirX = 0, moveDirZ = 0): void {
+  private _emitDustPuff(anchor: Vec3Like, pieceType: string, slipAmount: number, moveDirX = 0, moveDirZ = 0): void {
     const p = DUST_PROFILE[pieceType] || DUST_DEFAULT!;
     const cap = VFX_INTERVAL.dustPuffCount;
     // 池上限：满则回收最老一片（护栏，正常由 life 衰减自然释放）
     while (this.dustGroup.children.length >= cap) {
-      const oldest = this.dustGroup.children[0];
+      const oldest = this.dustGroup.children[0]!;
       this.dustGroup.remove(oldest);
       if (oldest.material) oldest.material.dispose();
       if (oldest.geometry) oldest.geometry.dispose();
@@ -1270,7 +1282,7 @@ export class Effects {
    * @param pieceType PT 值
    * @param slipAmount 本次滑移 / step 的倍数
    */
-  spawnContactDust(anchorWorld: any, pieceType: string, slipAmount = 1, moveDirX = 0, moveDirZ = 0): void {
+  spawnContactDust(anchorWorld: Vec3Like, pieceType: string, slipAmount = 1, moveDirX = 0, moveDirZ = 0): void {
     this._emitDustPuff(anchorWorld, pieceType, slipAmount, moveDirX, moveDirZ);
   }
 
@@ -1280,7 +1292,7 @@ export class Effects {
    * @param side 'r'|'b'（保留签名兼容；尘色不按阵营区分）
    * @param pieceType PT 值 —— 现已真正消费（原实现未用）
    */
-  spawnDustTrail(position: any, side: string, pieceType: string): void {
+  spawnDustTrail(position: Vec3Like, side: string, pieceType: string): void {
     void side;
     this._emitDustPuff(position, pieceType, 1);
   }
@@ -1307,7 +1319,7 @@ export class Effects {
    * @param opts.colors  可选三阶色板；默认灰褐（B 腾空蹬地等常规扬尘），陨石落地单独传黄沙，互不串色
    * @returns 可测元信息 { count, anchor, radius, colors, positions } —— positions 为各粒子初始世界坐标
    */
-  spawnContactRing(anchor: any, opts: {
+  spawnContactRing(anchor: Vec3Like, opts: {
     radius?: number; dirs?: number; life?: number; count?: number; size?: number; opacity?: number; colors?: number[]
   } = {}): { count: number; anchor: { x: number; y: number; z: number }; radius: number; colors: number[]; positions: Array<{ x: number; y: number; z: number }> } {
     const p = DUST_PROFILE.B || DUST_DEFAULT!;
@@ -1330,7 +1342,7 @@ export class Effects {
       for (let k = 0; k < perDir; k++) {
         // 池上限护栏：满则回收最老一片（与其他尘一致）
         while (this.dustGroup.children.length >= cap) {
-          const oldest = this.dustGroup.children[0];
+          const oldest = this.dustGroup.children[0]!;
           this.dustGroup.remove(oldest);
           if (oldest.material) oldest.material.dispose();
           if (oldest.geometry) oldest.geometry.dispose();
@@ -1387,7 +1399,7 @@ export class Effects {
   // ══════════════════════════════════════════════════════════════════════
 
   /** 懒创建召唤专用 Group（冲击环/铜圈 telegraph），不改构造函数签名 */
-  private _summonRoot(): any {
+  private _summonRoot(): THREE.Group {
     if (!this._summonGroup) {
       this._summonGroup = new THREE.Group();
       this._summonGroup.name = 'fx-summon';
@@ -1400,19 +1412,19 @@ export class Effects {
    * NaN 锚点防护（team-lead 2026-12-02 要求）：非有限坐标不得进 BufferAttribute（会静默污染整批粒子）。
    * 所有召唤/陨石入口先过此闸；非有限直接拒绝并返回可测的 {count:0, rejected:true} 元信息。
    */
-  private _finiteAnchor(...pts: any[]): boolean {
+  private _finiteAnchor(...pts: Vec3Like[]): boolean {
     return pts.every((p) => p && Number.isFinite(p.x) && Number.isFinite(p.y != null ? p.y : 0) && Number.isFinite(p.z));
   }
 
   /** 回收陨石尾焰三层 Points（消散/重开局共用）；返回是否回收了至少一层 */
   private _clearMeteorTrail(): boolean {
     let removed = false;
-    for (const key of ['_meteorCore', '_meteorFlame', '_meteorSmoke']) {
-      const pts = (this as any)[key];
+    for (const key of ['_meteorCore', '_meteorFlame', '_meteorSmoke'] as const) {
+      const pts = this[key];
       if (pts) {
         this.particleGroup.remove(pts);
         pts.geometry.dispose(); pts.material.dispose();
-        (this as any)[key] = null;
+        this[key] = null;
         removed = true;
       }
     }
@@ -1427,7 +1439,7 @@ export class Effects {
    * @param phase 错相进度 0..1（motion 对 R 传延迟）；影响扬尘高度/甲片数，制造先后差
    * @returns 元信息 { anchor, side, phase, ringCount, sparkCount }
    */
-  spawnSummonRise(anchor: any, side: string, phase = 0): { anchor: any; side: string; phase: number; ringCount: number; sparkCount: number; rejected?: boolean } {
+  spawnSummonRise(anchor: Vec3Like, side: string, phase = 0): { anchor: Vec3Like; side: string; phase: number; ringCount: number; sparkCount: number; rejected?: boolean } {
     if (!this._finiteAnchor(anchor)) return { anchor, side, phase, ringCount: 0, sparkCount: 0, rejected: true };
     const ph = Math.max(0, Math.min(1, phase));
     // ① 破土尘环：复用 spawnContactRing（radius 0.16，8 向），是"蹬土"不是法阵
@@ -1437,7 +1449,7 @@ export class Effects {
     const upCount = Math.max(1, Math.round(dust.count * (1 - ph * 0.3))); // 错相：先起者扬得多
     for (let i = 0; i < upCount; i++) {
       while (this.dustGroup.children.length >= VFX_INTERVAL.dustPuffCount) {
-        const oldest = this.dustGroup.children[0];
+        const oldest = this.dustGroup.children[0]!;
         this.dustGroup.remove(oldest);
         if (oldest.material) oldest.material.dispose();
         if (oldest.geometry) oldest.geometry.dispose();
@@ -1475,7 +1487,7 @@ export class Effects {
    * @param side 'r'|'b'
    * @returns { anchor, sparkCount }
    */
-  spawnGuardStrike(anchor: any, side: string): { anchor: any; sparkCount: number; rejected?: boolean } {
+  spawnGuardStrike(anchor: Vec3Like, side: string): { anchor: { x: number; y: number; z: number }; sparkCount: number; rejected?: boolean } {
     if (!this._finiteAnchor(anchor)) return { anchor, sparkCount: 0, rejected: true };
     const chipColor = side === 'r' ? PALETTE.chiHong : PALETTE.qingTong;
     const sparkCount = 8;
@@ -1495,13 +1507,13 @@ export class Effects {
    * @param type 'guard'（保留扩展位；当前只实现 guard 收束）
    * @returns { anchor, count }
    */
-  spawnDissolveGather(anchor: any, type: string): { anchor: any; type: string; count: number; rejected?: boolean } {
+  spawnDissolveGather(anchor: Vec3Like, type: string): { anchor: Vec3Like; type: string; count: number; rejected?: boolean } {
     if (!this._finiteAnchor(anchor)) return { anchor, type, count: 0, rejected: true };
     const dust = DUST_PROFILE.B || DUST_DEFAULT!;
     const count = Math.max(2, dust.count);
     for (let i = 0; i < count; i++) {
       while (this.dustGroup.children.length >= VFX_INTERVAL.dustPuffCount) {
-        const oldest = this.dustGroup.children[0];
+        const oldest = this.dustGroup.children[0]!;
         this.dustGroup.remove(oldest);
         if (oldest.material) oldest.material.dispose();
         if (oldest.geometry) oldest.geometry.dispose();
@@ -1532,7 +1544,7 @@ export class Effects {
    * 陨石落点测算标记（METEOR_TELEGRAPH）：铜圈朱色地标（64tri telegraph，🔴非符文法阵）。
    * @returns { anchor, tri }
    */
-  spawnMeteorTelegraph(anchor: any): { anchor: any; tri: number; rejected?: boolean } {
+  spawnMeteorTelegraph(anchor: Vec3Like): { anchor: { x: number; y: number; z: number }; tri: number; rejected?: boolean } {
     if (!this._finiteAnchor(anchor)) return { anchor, tri: 0, rejected: true };
     const root = this._summonRoot();
     if (this._meteorMarker) { root.remove(this._meteorMarker); this._meteorMarker.geometry.dispose(); this._meteorMarker.material.dispose(); }
@@ -1560,8 +1572,8 @@ export class Effects {
    * @param t 飞行进度 0..1
    * @returns { from, to, t, poolSize, layers } —— layers 给出三层点数/混合/尾长供探针断言
    */
-  spawnMeteorTrail(from: any, to: any, t: number): {
-    from: any; to: any; t: number; poolSize: number; rejected?: boolean;
+  spawnMeteorTrail(from: Vec3Like, to: Vec3Like, t: number): {
+    from: Vec3Like; to: Vec3Like; t: number; poolSize: number; rejected?: boolean;
     layers: Array<{ name: string; points: number; blending: string; size: number; renderOrder: number; tail: number }>
   } {
     // 🔴 用户 2026-12-10 L3「尾焰太小，应和陨石尺寸对等」：焰尾 flame 直径 = 陨石主岩直径
@@ -1590,7 +1602,7 @@ export class Effects {
     // 🔴 三层各自显式 new THREE.Points（G-X3 门禁静态数字面量 ≥3；也是每层参数独立的面板式配置入口）。
     //    池上限各 1：if(!pts) 才创建，之后逐帧改写 position，不新建对象/不增 dc。
     //    焰尾的 CanvasTexture 懒创建（¥0 程序化渐变；无 document 的 Node 探针降级纯色）。
-    const writeLayer = (pts: any, N: number, head: number, tail: number, jitter: number) => {
+    const writeLayer = (pts: THREE.Points, N: number, head: number, tail: number, jitter: number) => {
       const pos = pts.geometry.attributes.position.array as Float32Array;
       for (let i = 0; i < N; i++) {
         const i3 = i * 3;
@@ -1672,7 +1684,7 @@ export class Effects {
    * @param level 'L2'|'L3'|'L4'|'L5'（分级粒子数）
    * @returns { anchor, level, ringTri, sparkCount, dustCount }
    */
-  spawnMeteorImpact(anchor: any, level: string): { anchor: any; level: string; ringTri: number; sparkCount: number; dustCount: number; rejected?: boolean } {
+  spawnMeteorImpact(anchor: Vec3Like, level: string): { anchor: { x: number; y: number; z: number }; level: string; ringTri: number; sparkCount: number; dustCount: number; rejected?: boolean } {
     if (!this._finiteAnchor(anchor)) return { anchor, level, ringTri: 0, sparkCount: 0, dustCount: 0, rejected: true };
     const lv = ['L2', 'L3', 'L4', 'L5'].includes(level) ? level : 'L4';
     const scale = { L2: 0.6, L3: 0.8, L4: 1.0, L5: 1.3 }[lv] || 1.0;
@@ -1704,7 +1716,7 @@ export class Effects {
    *    陨石消散后 12 个拖尾点会残留在落点直到重开局。此处配对移除（与铜圈一起）。
    * @returns { anchor, count, markerRemoved, trailRemoved }
    */
-  spawnMeteorDissolve(anchor: any): { anchor: any; count: number; markerRemoved: boolean; trailRemoved: boolean; rejected?: boolean } {
+  spawnMeteorDissolve(anchor: Vec3Like): { anchor: { x: number; y: number; z: number }; count: number; markerRemoved: boolean; trailRemoved: boolean; rejected?: boolean } {
     if (!this._finiteAnchor(anchor)) return { anchor, count: 0, markerRemoved: false, trailRemoved: false, rejected: true };
     const dust = DUST_PROFILE.C || DUST_DEFAULT!;
     const count = Math.max(2, dust.count);
@@ -1737,7 +1749,7 @@ export class Effects {
    * @param {THREE.Object3D} mesh  棋子根 Group
    * @param {string} type  PT 值
    */
-  spawnWeaponTrail(mesh: any, type: string): void {
+  spawnWeaponTrail(mesh: THREE.Object3D | null, type: string): void {
     if (!mesh) return;
     const count = 3;
     const color = 0xff3322; // 赤红拖痕
@@ -1810,7 +1822,7 @@ export class Effects {
     for (const m of this._materials) m.dispose();
     this._materials.length = 0;
     if (this._meteorFlameTex) { this._meteorFlameTex.dispose(); this._meteorFlameTex = null; }
-    for (const k of Object.keys(GEO)) { GEO[k].dispose(); delete GEO[k]; }
+    for (const k of Object.keys(GEO)) { GEO[k]!.dispose(); delete GEO[k]; }
     if (this.root.parent) this.root.parent.remove(this.root);
   }
 }
@@ -1820,22 +1832,23 @@ export class Effects {
  * @param {THREE.Object3D} group
  * @param {boolean} disposeGeometry 是否释放几何体（共享几何体不要释放）
  */
-function disposeChildren(group: any, disposeGeometry: boolean): void {
+function disposeChildren(group: THREE.Object3D, disposeGeometry: boolean): void {
   for (let i = group.children.length - 1; i >= 0; i--) {
-    const c = group.children[i];
+    const c = group.children[i]!;
     group.remove(c);
-    c.traverse((o: any) => {
+    c.traverse((o: THREE.Object3D) => {
       if (!o.isMesh) return;
-      if (disposeGeometry && o.geometry && !isSharedGeometry(o.geometry)) o.geometry.dispose();
+      const m = o as THREE.Mesh;
+      if (disposeGeometry && m.geometry && !isSharedGeometry(m.geometry)) m.geometry.dispose();
     });
   }
 }
 
-function isSharedGeometry(g: any): boolean {
+function isSharedGeometry(g: THREE.BufferGeometry): boolean {
   for (const k of Object.keys(GEO)) if (GEO[k] === g) return true;
   return false;
 }
 
-export function createEffects(sceneSys: any): Effects { return new Effects(sceneSys); }
+export function createEffects(sceneSys: SceneSystem): Effects { return new Effects(sceneSys); }
 
 export default Effects;

@@ -64,10 +64,25 @@ export const FOLLOW_CONFIG = {
 const _v = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
 
+/** update() 所需最小相机面（只读 position；Node 探针注入假相机） */
+export interface FollowCameraLike { position: THREE.Vector3; }
+/** update() 所需最小 OrbitControls 面（只读写 target / 距离区间 / enabled / update） */
+export interface FollowControlsLike {
+  target: THREE.Vector3;
+  enabled?: boolean;
+  minDistance?: number;
+  maxDistance?: number;
+  update?: () => unknown;
+}
+
+export type FollowTargetInput = THREE.Object3D | { x: number; y?: number; z: number } | null | undefined;
+
+export type FollowCameraConfig = typeof FOLLOW_CONFIG;
+
 export class FollowCamera {
-  config: Record<string, any>;
+  config: FollowCameraConfig;
   enabled: boolean;
-  _followObj: any;
+  _followObj: THREE.Object3D | null;
   _fixedTarget: { x: number, y: number, z: number } | null;
   _following: boolean;
   _radiusAuto: boolean;
@@ -93,7 +108,7 @@ export class FollowCamera {
   /**
    * @param {Partial<typeof FOLLOW_CONFIG>} [cfg]
    */
-  constructor(cfg: Record<string, any> = {}) {
+  constructor(cfg: Partial<FollowCameraConfig> = {}) {
     this.config = Object.assign({}, FOLLOW_CONFIG, cfg);
     /** 跟随功能总开关（默认开：选中棋子即跟随；T 键切换调试对比） */
     this.enabled = true;
@@ -152,15 +167,15 @@ export class FollowCamera {
    *   （UI-FIX-123：保证「选中棋子的全部落点标记」投影进视口；缺省用 followDistance）
    * @returns {boolean} 是否接受该目标
    */
-  setTarget(objOrVec: any, opts: { fitRadius?: number } = {}): boolean {
-    if (objOrVec && (typeof objOrVec.getWorldPosition === 'function' || objOrVec.position)) {
-      this._followObj = objOrVec;
+  setTarget(objOrVec: FollowTargetInput, opts: { fitRadius?: number } = {}): boolean {
+    if (objOrVec && (typeof (objOrVec as THREE.Object3D).getWorldPosition === 'function' || (objOrVec as THREE.Object3D).position)) {
+      this._followObj = objOrVec as THREE.Object3D;
       this._fixedTarget = null;
-    } else if (objOrVec && typeof objOrVec.x === 'number') {
+    } else if (objOrVec && typeof (objOrVec as { x?: number }).x === 'number') {
       this._fixedTarget = {
-        x: objOrVec.x,
-        y: objOrVec.y != null ? objOrVec.y : 0,
-        z: objOrVec.z != null ? objOrVec.z : 0
+        x: (objOrVec as { x: number }).x,
+        y: (objOrVec as { y?: number }).y != null ? (objOrVec as { y?: number }).y as number : 0,
+        z: (objOrVec as { z?: number }).z != null ? (objOrVec as { z?: number }).z as number : 0
       };
       this._followObj = null;
     } else {
@@ -231,7 +246,7 @@ export class FollowCamera {
   }
 
   /** 期望跟随点（世界坐标，含 Y 偏移：有 topY 的棋子按半高居中，否则用配置偏移） */
-  _resolveTarget(out: any): any {
+  _resolveTarget(out: THREE.Vector3): THREE.Vector3 {
     if (this._followObj) {
       if (typeof this._followObj.getWorldPosition === 'function') {
         this._followObj.getWorldPosition(out);
@@ -249,13 +264,13 @@ export class FollowCamera {
   }
 
   /** target 是否已收敛到棋盘中心（退出完成的必要条件之一） */
-  _targetAtHome(controls: any): boolean {
+  _targetAtHome(controls: { target: THREE.Vector3 }): boolean {
     const h = this.config.homeTarget;
     return Math.hypot(controls.target.x - h.x, controls.target.y - h.y, controls.target.z - h.z)
       <= this.config.targetEpsilon;
   }
 
-  _setLimits(controls: any, min: number, max: number): void {
+  _setLimits(controls: { minDistance?: number; maxDistance?: number }, min: number, max: number): void {
     if (controls.minDistance !== min) controls.minDistance = min;
     if (controls.maxDistance !== max) controls.maxDistance = max;
   }
@@ -271,7 +286,7 @@ export class FollowCamera {
    * @param {OrbitControls} controls
    * @param {number} [rawDt] 墙钟 dt；仅退出/强制回中使用，使回中不依赖 timeScale
    */
-  update(dt: number, camera: any, controls: any, rawDt?: number): void {
+  update(dt: number, camera: FollowCameraLike | null | undefined, controls: FollowControlsLike | null | undefined, rawDt?: number): void {
    try {
     const effDt = Number.isFinite(dt) ? dt : 0;
     const wallDt = rawDt == null ? effDt : (Number.isFinite(rawDt) ? Math.max(0, rawDt) : 0);
@@ -307,7 +322,7 @@ export class FollowCamera {
     // —— 首次捕获棋盘距离区间 ——
     if (!this._boardCaptured && typeof controls.minDistance === 'number') {
       this._boardMin = controls.minDistance;
-      this._boardMax = controls.maxDistance;
+      this._boardMax = controls.maxDistance!;
       this._boardCaptured = true;
     }
 
@@ -391,7 +406,7 @@ export class FollowCamera {
    }
   }
 
-  _maintainLimits(controls: any, actualRadius: number, radius: number): void {
+  _maintainLimits(controls: FollowControlsLike, actualRadius: number, radius: number): void {
     const cfg = this.config;
     if (!this._boardCaptured) return;
     if (this._following) {
@@ -424,7 +439,7 @@ export class FollowCamera {
   }
 }
 
-export function createFollowCamera(cfg?: Record<string, any>): FollowCamera { return new FollowCamera(cfg); }
+export function createFollowCamera(cfg?: Partial<FollowCameraConfig>): FollowCamera { return new FollowCamera(cfg); }
 
 // ---------------------------------------------------------------------------
 // 落点自适应距离（UI-FIX-123）
@@ -459,7 +474,7 @@ export const FIXED_VIEW_FIT = {
  * @param {{fov:number, aspect:number, dir:THREE.Vector3, target:THREE.Vector3, baseRadius:number}} cfg
  * @returns {number} 实际应用半径（≥ baseRadius）
  */
-export function computeFixedViewFitRadius({ fov, aspect, dir, target, baseRadius }: { fov: number, aspect: number, dir: any, target: any, baseRadius: number }): number {
+export function computeFixedViewFitRadius({ fov, aspect, dir, target, baseRadius }: { fov: number, aspect: number, dir: THREE.Vector3, target: THREE.Vector3, baseRadius: number }): number {
   if (aspect >= FIXED_VIEW_FIT.aspectThreshold) return baseRadius;
   const d = (dir && dir.isVector3) ? dir.clone().normalize() : new THREE.Vector3(dir.x, dir.y, dir.z).normalize();
   if (d.lengthSq() < 1e-9) d.set(0, 1, 0);
@@ -485,7 +500,7 @@ export function computeFixedViewFitRadius({ fov, aspect, dir, target, baseRadius
  *          points:Array<{x:number,y?:number,z:number}>, minR?:number, maxR?:number, margin?:number}} cfg
  * @returns {number} 适配半径（已 clamp 到 [minR, maxR]）
  */
-export function computeFitRadius({ fov, aspect, dir, target, points, minR = 0.8, maxR = 26, margin = 0.05 }: { fov: number, aspect: number, dir: any, target: any, points: Array<{ x: number, y?: number, z: number }>, minR?: number, maxR?: number, margin?: number }): number {
+export function computeFitRadius({ fov, aspect, dir, target, points, minR = 0.8, maxR = 26, margin = 0.05 }: { fov: number, aspect: number, dir: THREE.Vector3, target: THREE.Vector3, points: Array<{ x: number, y?: number, z: number }>, minR?: number, maxR?: number, margin?: number }): number {
   const cam = new THREE.PerspectiveCamera(fov, aspect, 0.1, 200);
   const tv = (target && target.isVector3) ? target : new THREE.Vector3(target.x, target.y || 0, target.z || 0);
   const d = (dir && dir.isVector3) ? dir.clone().normalize() : new THREE.Vector3(dir.x, dir.y, dir.z).normalize();
@@ -523,7 +538,7 @@ export function computeFitRadius({ fov, aspect, dir, target, points, minR = 0.8,
  *          margin?:number}} cfg
  * @returns {number} 适配半径
  */
-export function computeFollowFitRadius({ camera, controls, moves, piece, margin }: { camera: any, controls: any, moves: Array<{ file: number, rank: number }>, piece: any, margin?: number }): number {
+export function computeFollowFitRadius({ camera, controls, moves, piece, margin }: { camera: THREE.PerspectiveCamera, controls: { target: THREE.Vector3 }, moves: Array<{ file: number, rank: number }>, piece: THREE.Object3D, margin?: number }): number {
   const m = margin != null ? margin : FOLLOW_CONFIG.fitMargin;
   const fov = (camera && camera.fov) || 46;
   const aspect = (camera && camera.aspect) || 1.78;
