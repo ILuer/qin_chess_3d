@@ -2852,7 +2852,7 @@ function netBegin(role: Role): void {
   net.prevAiEnabled = aiEnabled;
   net.session = new SignalingSession({ role, gameIndex: net.matchSession.gameIndex, nickname,
     uid: im.identity?.uid, roomId: net.roomId ?? undefined,
-    roomSecret: net.roomSecret, signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy });
+    roomSecret: net.roomSecret, roomMacRequired: role === 'guest', signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy });
   net.controller = new MatchController(gs, {
     onAcceptedMove: (m: MovePayload) => applyMove(m.from, m.to, { fromRemote: true })
   });
@@ -3421,7 +3421,7 @@ async function netReconnect(): Promise<void> {
     const fresh = new SignalingSession({
       role, gameIndex: ms.gameIndex, nickname, sessionId,
       roomId: inheritRoomId(net.roomId), uid: im.identity?.uid,
-      roomSecret: net.roomSecret, roomMacRequired: net.session?.isRoomMacRequired() ?? true, signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy
+      roomSecret: net.roomSecret, roomMacRequired: role === 'guest', signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy
     });
     // T-IM：重连重建 E2EE 会话（双方重新握手，SAS 沿用信任表 TOFU）。
     im.createMainSession({ role, nick: nickname, gameIndex: ms.gameIndex, initiator: role === 'host' });
