@@ -96,6 +96,7 @@ export function signSignalMessage<T extends Record<string, any>>(
   base.signPk = bytesToBase64Url(signer.signPk);
   base.sig = bytesToBase64Url(sig);
   if (roomSecret) base.roomMac = computeSignalRoomMac(roomSecret, base as SignalCanonicalFields);
+  else delete base.roomMac;   // 重签时清掉旧 roomMac，避免残留过期绑定
   return base as T;
 }
 
@@ -110,7 +111,7 @@ export function createSignalVerifier(opts?: { now?: () => number; maxSkewMs?: nu
   const maxSkew = opts?.maxSkewMs ?? SIG_MAX_SKEW_MS;
   const lastByKey = new Map<string, { seq: number; sig: string }>();
 
-  function verify(msg: any, o?: { requireSignature?: boolean; roomSecret?: string | null }): SignalVerifyResult {
+  function verify(msg: any, o?: { requireSignature?: boolean; roomSecret?: string | null; roomMacRequired?: boolean }): SignalVerifyResult {
     const requireSig = o?.requireSignature !== false;
     const hasSig = typeof msg?.sig === 'string' && msg.sig.length > 0;
     if (!hasSig) {
@@ -136,15 +137,19 @@ export function createSignalVerifier(opts?: { now?: () => number; maxSkewMs?: nu
       valid = ml_dsa65.verify(sig, canonicalSignalPayload(msg), pk);
     } catch (e) { valid = false; }
     if (!valid) return { ok: false, reason: '签名校验失败' };
-    // B-N1：持有房间密钥时必须校验绑定 MAC（无密钥的中继无法伪造出有效 roomMac）
+    // B-N1：持有房间密钥时校验绑定 MAC。roomMacRequired=false（邀请码观众 / 信令失败转手动码）允许缺省；
+    // 但只要帧带了 roomMac 就必须校验通过（错误绑定一律拒）。
     if (o?.roomSecret) {
-      if (typeof msg.roomMac !== 'string' || !msg.roomMac || msg.roomMac.length > 256) {
+      const hasMac = typeof msg.roomMac === 'string' && msg.roomMac.length > 0;
+      if (hasMac) {
+        if (msg.roomMac.length > 256) return { ok: false, reason: '房间密钥绑定校验失败' };
+        let want: string;
+        try { want = computeSignalRoomMac(o.roomSecret, msg as SignalCanonicalFields); }
+        catch (e) { return { ok: false, reason: '房间密钥绑定校验失败' }; }
+        if (msg.roomMac !== want) return { ok: false, reason: '房间密钥绑定校验失败' };
+      } else if (o.roomMacRequired !== false) {
         return { ok: false, reason: '缺少房间密钥绑定（B-N1）' };
       }
-      let want: string;
-      try { want = computeSignalRoomMac(o.roomSecret, msg as SignalCanonicalFields); }
-      catch (e) { return { ok: false, reason: '房间密钥绑定校验失败' }; }
-      if (msg.roomMac !== want) return { ok: false, reason: '房间密钥绑定校验失败' };
     }
     const key = `${msg.roomId ?? ''}|${msg.kind}|${msg.sessionId}|${msg.role}|${msg.uid}`;
     const prev = lastByKey.get(key);

@@ -1980,6 +1980,8 @@ function startSignalTransport(role: RoomLinkRole): void {
         else if (status === 'fallback') hud.showToast('首选信令未响应，已自动切换备用节点；房间链接已同步更新', 'warn', 4);
         else if (status === 'failed') {
           net.signalLiveBroker = null;   // 实测失败：清掉在线标记
+          // B-N1 降级：信令不可用转手动贴码时，对端（无链接）没有 roomSecret → 放松 roomMac 强制（带了仍校验）
+          net.session?.setRoomMacRequired(false);
           paintBrokerMenu();
           // 全部 broker 失败：退出 signal-connecting（modalVisible=false），
           // 回退到对应角色的手动贴码阶段，浮层重新可用，不把用户锁死在空等待态。
@@ -2064,7 +2066,7 @@ async function netAutoAcceptSpectator(code: string): Promise<void> {
     role: 'host', gameIndex: msg.gameIndex, roomId: net.roomId,
     nickname: net.session?.nickname || ms.hostName,
     sessionId: msg.sessionId, uid: im.identity?.uid,
-    roomSecret: net.roomSecret, signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy
+    roomSecret: net.roomSecret, roomMacRequired: false, signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy
   });
   const specChat = im.createSpectatorSession({ nick: net.session?.nickname || ms.hostName, gameIndex: msg.gameIndex });
   const link: NetSpectator = {
@@ -3419,7 +3421,7 @@ async function netReconnect(): Promise<void> {
     const fresh = new SignalingSession({
       role, gameIndex: ms.gameIndex, nickname, sessionId,
       roomId: inheritRoomId(net.roomId), uid: im.identity?.uid,
-      roomSecret: net.roomSecret, signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy
+      roomSecret: net.roomSecret, roomMacRequired: net.session?.isRoomMacRequired() ?? true, signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy
     });
     // T-IM：重连重建 E2EE 会话（双方重新握手，SAS 沿用信任表 TOFU）。
     im.createMainSession({ role, nick: nickname, gameIndex: ms.gameIndex, initiator: role === 'host' });
@@ -3543,7 +3545,7 @@ async function netAcceptJoin(): Promise<void> {
     role: 'host', gameIndex: msg.gameIndex, roomId: net.roomId,
     nickname: net.session?.nickname || ms.hostName,
     sessionId: msg.sessionId, uid: im.identity?.uid,
-    roomSecret: net.roomSecret, signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy
+    roomSecret: net.roomSecret, roomMacRequired: false, signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy
   });
   const specChat = im.createSpectatorSession({ nick: net.session?.nickname || ms.hostName, gameIndex: ms.gameIndex });
   const link: NetSpectator = {

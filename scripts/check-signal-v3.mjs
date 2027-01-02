@@ -220,6 +220,47 @@ await ok('B-N1 真实会话：同 roomSecret 握手通过；攻击者别家 secr
   assert.equal(victim.state, 'idle', '缺绑定不得推进状态');
 });
 
+await ok('B-N1 时序修复：offer 先于 roomSecret 生成（快速房间路径），密钥到位后本地码自动重签带 roomMac', () => {
+  const host = new SignalingSession({ role: 'host', roomId: RID, signer: signerA });
+  const code0 = host.createOffer('v=0\r\nc=IN IP4 127.0.0.1\r\n');
+  assert.equal(decodeSignalMessage(code0).roomMac, undefined, '无 secret 时 offer 无 roomMac');
+  host.setRoomSecret(roomSec);
+  const code1 = host.createOffer('v=0\r\nc=IN IP4 127.0.0.1\r\n');
+  assert.notEqual(code1, code0, 'setRoomSecret 后缓存的本地 offer 码须刷新（新 seq + roomMac）');
+  const m1 = decodeSignalMessage(code1);
+  assert.ok(typeof m1.roomMac === 'string' && m1.roomMac.length > 0, '刷新后的 offer 须带 roomMac');
+  const guest = new SignalingSession({ role: 'guest', signer: signerB, roomSecret: roomSec });
+  guest.acceptOffer(code1);
+  assert.equal(guest.state, 'offerReceived', '持同一 roomSecret 的 guest 须接受刷新后的 offer');
+});
+
+await ok('B-N1 降级兼容：roomMacRequired=false（邀请码观众/信令失败转手动码）缺 roomMac 放行；错 roomMac 仍拒', () => {
+  // 无 roomSecret 的客端 ↔ 有 secret 但 roomMacRequired=false 的房主：无 mac 帧放行
+  const hostOpt = new SignalingSession({ role: 'host', roomId: RID, signer: signerA, roomSecret: roomSec, roomMacRequired: false });
+  const guestNoSec = new SignalingSession({ role: 'guest', signer: signerB });
+  const offer = hostOpt.createOffer('v=0\r\nc=IN IP4 127.0.0.1\r\n');
+  guestNoSec.acceptOffer(offer);
+  const ans = guestNoSec.createAnswer('v=0\r\nc=IN IP4 127.0.0.2\r\n');
+  assert.equal(decodeSignalMessage(ans).roomMac, undefined, '无 secret 的客端 answer 不带 roomMac');
+  hostOpt.acceptAnswer(ans);
+  assert.equal(hostOpt.state, 'connected', 'roomMacRequired=false 时无 mac 的 answer 须放行');
+  // 动态关闭（信令失败转手动码）
+  const hostDyn = new SignalingSession({ role: 'host', roomId: RID, signer: signerA, roomSecret: roomSec });
+  hostDyn.createOffer('v=0\r\nc=IN IP4 127.0.0.1\r\n');
+  assert.equal(hostDyn.isRoomMacRequired(), true);
+  hostDyn.setRoomMacRequired(false);
+  assert.equal(hostDyn.isRoomMacRequired(), false);
+});
+
+await ok('B-N1 降级负样本：roomMacRequired=false 时带错误 roomMac 仍必须被拒', () => {
+  const victimOpt = new SignalingSession({ role: 'guest', signer: signerA, roomSecret: roomSec, roomMacRequired: false });
+  const evil = new SignalingSession({ role: 'host', roomId: RID, signer: signerB, roomSecret: otherSec });
+  const evilOffer = evil.createOffer('v=0\r\nc=IN IP4 127.0.0.1\r\n');
+  assert.ok(typeof decodeSignalMessage(evilOffer).roomMac === 'string', '前置：evil offer 确有 roomMac');
+  assert.throws(() => victimOpt.acceptOffer(evilOffer), /房间密钥绑定/);
+  assert.equal(victimOpt.state, 'idle', '错绑定不得推进状态');
+});
+
 console.log('── signalVault（不可导出 CryptoKey 包裹）──');
 await ok('保险箱正样本：包裹→解密往返；密钥不可导出；密文不含明文 sec；删除后失效', async () => {
   const store = createMemoryVaultStore();

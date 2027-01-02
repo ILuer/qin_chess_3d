@@ -470,6 +470,8 @@ export class SignalingSession {
   private sigSeq = 0;
   /** B-N1：房间临时密钥（有链接/快速房间时非空；null=手动码/legacy 且不做绑定校验） */
   private _roomSecret: string | null;
+  /** B-N1：是否强制对端帧带 roomMac（观战邀请码 / 信令失败转手动码置 false：对端无 roomSecret） */
+  private _roomMacRequired: boolean;
 
   constructor(opts: {
     role: Role;
@@ -482,6 +484,8 @@ export class SignalingSession {
     requireSignature?: boolean;
     /** B-N1：握手帧房间密钥绑定；可由主程在密钥就绪/轮换后经 setRoomSecret 更新 */
     roomSecret?: string | null;
+    /** B-N1：是否强制对端带 roomMac（缺省 true；邀请码观众会话与手动码降级置 false） */
+    roomMacRequired?: boolean;
   }) {
     if (opts.role !== 'host' && opts.role !== 'guest' && opts.role !== 'spectator') {
       throw new SignalError('INVALID_MESSAGE', '未知角色');
@@ -497,11 +501,33 @@ export class SignalingSession {
     this.signer = opts.signer ?? null;
     this.requireSignature = opts.requireSignature ?? (opts.signer != null);
     this._roomSecret = typeof opts.roomSecret === 'string' && opts.roomSecret ? opts.roomSecret : null;
+    this._roomMacRequired = opts.roomMacRequired !== false;
   }
+
+  /** B-N1：设置是否强制对端帧带 roomMac（false 时允许缺省，但带了仍必须正确） */
+  setRoomMacRequired(req: boolean): void { this._roomMacRequired = !!req; }
+
+  /** B-N1：查询当前是否强制要求对端带 roomMac（重连新会话继承用） */
+  isRoomMacRequired(): boolean { return this._roomMacRequired; }
 
   /** B-N1：更新房间密钥（快速房间生成/链接入房/每局轮换后由主程同步）；null 表示无密钥不绑定 */
   setRoomSecret(sec: string | null): void {
-    this._roomSecret = typeof sec === 'string' && sec ? sec : null;
+    const next = typeof sec === 'string' && sec ? sec : null;
+    if (next === this._roomSecret) return;
+    this._roomSecret = next;
+    this.refreshLocalCodeWithSecret();
+  }
+
+  /**
+   * B-N1 时序修复：快速房间下 offer 先于 roomSecret 生成（netBegin 即出码，quickRoom 才建密钥）——
+   * 密钥到位后必须重签已缓存的本地握手码（新 seq + 重算 roomMac），否则对端持链接密钥验签必拒。
+   */
+  private refreshLocalCodeWithSecret(): void {
+    if (!this.localMessage || !this.signer) return;
+    this.sigSeq += 1;
+    const resigned = signSignalMessage(this.localMessage as any, this.signer, Date.now(), this.sigSeq, this._roomSecret) as SignalMessage;
+    this.localMessage = resigned;
+    this.localCode = encodeSignalMessage(resigned);
   }
 
   /** S6：给将要发出的握手帧附加签名（无 signer 原样返回；seq 单调递增） */
@@ -513,7 +539,7 @@ export class SignalingSession {
 
   /** S6：校验入站握手帧签名；失败抛 INVALID_MESSAGE（调用方 catch 后拒绝，不推进状态） */
   private verifyIncoming(msg: SignalMessage): void {
-    const vr = this.verifier.verify(msg, { requireSignature: this.requireSignature, roomSecret: this.requireSignature ? this._roomSecret : null });
+    const vr = this.verifier.verify(msg, { requireSignature: this.requireSignature, roomSecret: this.requireSignature ? this._roomSecret : null, roomMacRequired: this._roomMacRequired });
     if (!vr.ok) throw new SignalError('INVALID_MESSAGE', vr.reason || '信令帧签名校验失败');
   }
 
