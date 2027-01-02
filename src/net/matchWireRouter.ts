@@ -11,7 +11,8 @@
  */
 import { RED, BLACK } from '../core/constants.ts';
 import {
-  ScoreDivergenceError,
+  ScoreDivergenceError, reconcileSnapshotRecords,
+  type GameRecord,
   type MatchWire,
   type MovePayload,
   type Seat,
@@ -27,6 +28,8 @@ export interface MatchWireSession {
   sideToMove(): string;
   redSeat(): Seat;
   digest(): string;
+  /** A-N1：本地已有战绩（可选：缺省=无对账基线，仅测试桩可省） */
+  readonly records?: ReadonlyArray<GameRecord>;
 }
 
 export interface MatchWireToastSpec {
@@ -75,6 +78,11 @@ export function planMatchWireRoute(wire: MatchWire, ctx: MatchWireRouteCtx): Mat
       if (ctx.modeRole !== 'spectator' && wire.s.gameIndex !== ms.gameIndex) {
         return { kind: 'toast', toast: { text: '重连快照局号不符，已忽略', kind: 'warn' } };
       }
+      // A-N1：非观战端采纳快照前必须与本地已有战绩逐局对账（多出/不一致 → 停局）
+      if (ctx.modeRole !== 'spectator' && ms.records) {
+        const rc = reconcileSnapshotRecords(ms.records, wire.s.records);
+        if (!rc.ok) return { kind: 'halt', reason: `快照战绩对账失败：${rc.reason}`, code: 'DIVERGENCE' };
+      }
       return { kind: 'apply-snapshot', snapshot: wire.s };
     }
     case 'next': {
@@ -91,6 +99,11 @@ export function planMatchWireRoute(wire: MatchWire, ctx: MatchWireRouteCtx): Mat
         || wire.s.sideToMove !== ms.sideToMove()
         || wire.s.expectedSideToMove !== ms.sideToMove()) {
         return { kind: 'halt', reason: '下一局快照的 sideToMove 与执红判定不符', code: 'DIVERGENCE' };
+      }
+      // A-N1：下一局快照同样先与本地已有战绩逐局对账（多出/不一致 → 停局；观战端走见证账本）
+      if (ctx.modeRole !== 'spectator' && ms.records) {
+        const rc = reconcileSnapshotRecords(ms.records, wire.s.records);
+        if (!rc.ok) return { kind: 'halt', reason: `下一局快照战绩对账失败：${rc.reason}`, code: 'DIVERGENCE' };
       }
       return { kind: 'adopt-next', snapshot: wire.s };
     }

@@ -16,6 +16,7 @@ import {
   type RoomLink, type RoomLinkRole
 } from './roomLink.ts';
 import type { PreflightCheck } from './preflight.ts';
+import { DEFAULT_MODE_ID, isSupportedMode, type GameModeId } from '../core/defaultMode.ts';
 
 // ── 1) 地址栏 hash → RoomLink ─────────────────────────────────────────────
 
@@ -125,8 +126,8 @@ export interface RoomLinkPayloadFields {
   g: number;
   role: RoomLinkRole;
   sig?: string | null;
-  /** 仅显式 'flip' 写入 mode；缺省/象棋不写，保持老链接字段等价。 */
-  mode?: 'flip' | null;
+  /** 受支持的非默认玩法原样写入 mode；缺省/默认象棋不写，保持老链接字段等价（注册表驱动，不写死玩法）。 */
+  mode?: GameModeId | null;
 }
 
 /** 仅负责 encodeRoomLink 构造与异常兜底；字段录制的 v/rid/sec/g/role/sig/mode 完全等价。 */
@@ -135,11 +136,12 @@ export function buildRoomLinkPayload(base: string, fields: RoomLinkPayloadFields
   try {
     // 🔴 sec v3：新建房间链接必须写当前链接版本（v2）——写 v:1 会让入房端按旧链接走 legacy 信令（epochG=null），
     //    与新端的 v3 局级 topic/密钥错配，表现为「建房后房客永远连不上」。
+    const mode = fields.mode && fields.mode !== DEFAULT_MODE_ID && isSupportedMode(fields.mode) ? fields.mode : null;
     return encodeRoomLink(base, {
       v: ROOM_LINK_VERSION, rid: fields.rid, sec: fields.sec,
       g: fields.g, role: fields.role,
       ...(fields.sig ? { sig: fields.sig } : {}),
-      ...(fields.mode === 'flip' ? { mode: 'flip' as const } : {})
+      ...(mode ? { mode } : {})
     });
   } catch (e) { return null; }
 }

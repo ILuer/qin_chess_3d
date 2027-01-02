@@ -3,7 +3,7 @@
  * 行为断言取代 main.ts 源码文本扫描：判据为默认玩法契约 + 默认象棋初始态。
  */
 import assert from 'node:assert/strict';
-import { DEFAULT_MODE_ID, SUPPORTED_MODES, normalizeMode, isDefaultMode, isFlipMode } from '../src/core/defaultMode.ts';
+import { DEFAULT_MODE_ID, SUPPORTED_MODES, normalizeMode, isDefaultMode, isFlipMode, registerSupportedMode } from '../src/core/defaultMode.ts';
 import { GameState } from '../src/core/gameState.ts';
 import { FILES, RANKS, RED, INITIAL_FEN } from '../src/core/constants.ts';
 
@@ -77,6 +77,29 @@ okNegative('neg: default state with black-to-move or empty board must be rejecte
   const empty = new GameState();
   empty.board.cells.fill(null);
   assert.throws(() => assertDefaultXiangqiState(empty), /32/);
+});
+
+okPositive('SUPPORTED_MODES 注册表驱动 normalizeMode（北极星①：新玩法不被压回默认）', () => {
+  registerSupportedMode('test-variant');
+  try {
+    assert.equal(normalizeMode('test-variant'), 'test-variant', '已注册玩法必须原样保留');
+    assert.equal(isDefaultMode('test-variant'), false);
+    assert.equal(isFlipMode('test-variant'), false);
+  } finally {
+    const i = SUPPORTED_MODES.indexOf('test-variant');
+    if (i >= 0) SUPPORTED_MODES.splice(i, 1);
+  }
+});
+
+okNegative('neg: normalizeMode 写死只认 flip（新玩法被压回默认）必须被拒', () => {
+  const closed = (m) => (m === 'flip' ? 'flip' : DEFAULT_MODE_ID);
+  registerSupportedMode('test-variant');
+  try {
+    assert.throws(() => assert.equal(closed('test-variant'), 'test-variant'), '闭集归一函数拒绝受支持的新玩法');
+  } finally {
+    const i = SUPPORTED_MODES.indexOf('test-variant');
+    if (i >= 0) SUPPORTED_MODES.splice(i, 1);
+  }
 });
 
 console.log('G-02 gate PASS pos=' + pos + ' neg=' + neg);

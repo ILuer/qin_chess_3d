@@ -33,9 +33,9 @@ export function isSupportedMode(mode: unknown): mode is GameModeId {
   return typeof mode === 'string' && SUPPORTED_MODES.includes(mode);
 }
 
-/** 归一任意来源的玩法值：仅显式 'flip' 进陷棋，其余一律回默认象棋 */
+/** 归一任意来源的玩法值：已注册受支持的玩法原样保留（含新增玩法），未知/缺省一律回默认象棋 */
 export function normalizeMode(mode: unknown): GameModeId {
-  return mode === 'flip' ? 'flip' : DEFAULT_MODE_ID;
+  return isSupportedMode(mode) ? mode : DEFAULT_MODE_ID;
 }
 
 /** 是否处于默认玩法（象棋） */

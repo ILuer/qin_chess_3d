@@ -494,6 +494,61 @@ export function scoreDigest(records: ReadonlyArray<GameRecord>): string {
   return `sd-${h.toString(16).padStart(8, '0')}-${records.length}`;
 }
 
+/** A-N1：两条战绩记录是否逐字段等价（局号/起始 FEN/着法序列/终局事件）。 */
+export function sameGameRecord(a: GameRecord, b: GameRecord): boolean {
+  if (a.gameIndex !== b.gameIndex || a.startFen !== b.startFen) return false;
+  if (a.end.kind !== b.end.kind || (a.end.side || '') !== (b.end.side || '')) return false;
+  if (a.moves.length !== b.moves.length) return false;
+  for (let i = 0; i < a.moves.length; i++) {
+    const x = a.moves[i]!, y = b.moves[i]!;
+    if (x.from.file !== y.from.file || x.from.rank !== y.from.rank
+      || x.to.file !== y.to.file || x.to.rank !== y.to.rank) return false;
+  }
+  return true;
+}
+
+/** A-N1：战绩记录深拷贝（快照/对账隔离，防共享引用被外部改写）。 */
+function cloneGameRecord(r: GameRecord): GameRecord {
+  return {
+    gameIndex: r.gameIndex, startFen: r.startFen,
+    moves: r.moves.map(m => ({ from: { ...m.from }, to: { ...m.to } })),
+    end: { ...r.end }
+  };
+}
+
+export type SnapshotRecordReconcile = { ok: true } | { ok: false; reason: string };
+
+/**
+ * A-N1：快照战绩与本地已有战绩逐局对账（防恶意房主用自洽快照整单伪造/追加战绩）。
+ *  - 本地无历史（首次加入/首份快照）→ 无对账基线，直接接受；
+ *  - 本地有历史 → 快照必须逐局覆盖本地已知记录且逐字段一致，不得缺漏、不得多出（多出即停局）。
+ * 摘要（scoreDigest/scoreboard）只做自洽交叉校验，不能证明「账本本身不是编的」，故此对账是独立判据。
+ */
+export function reconcileSnapshotRecords(
+  local: ReadonlyArray<GameRecord>,
+  snapshot: ReadonlyArray<GameRecord>
+): SnapshotRecordReconcile {
+  if (local.length === 0) return { ok: true };
+  if (snapshot.length > local.length) {
+    const known = new Set(local.map(r => r.gameIndex));
+    const extra = snapshot.filter(r => !known.has(r.gameIndex)).map(r => r.gameIndex);
+    if (extra.length) return { ok: false, reason: `快照多出本地未见战绩（局号 ${extra.join(',')}）` };
+    return { ok: false, reason: '快照战绩局数多于本地' };
+  }
+  if (snapshot.length < local.length) {
+    const have = new Set(snapshot.map(r => r.gameIndex));
+    const missing = local.filter(r => !have.has(r.gameIndex)).map(r => r.gameIndex);
+    if (missing.length) return { ok: false, reason: `快照缺少本地已有战绩（局号 ${missing.join(',')}）` };
+    return { ok: false, reason: '快照战绩局数少于本地' };
+  }
+  for (let i = 0; i < local.length; i++) {
+    if (!sameGameRecord(local[i]!, snapshot[i]!)) {
+      return { ok: false, reason: `快照战绩与本地不一致（局号 ${local[i]!.gameIndex}）` };
+    }
+  }
+  return { ok: true };
+}
+
 // —— 全量会话快照：重连复原与观战广播共用同一个构造器 ——
 
 export interface SessionSnapshot {
@@ -589,14 +644,29 @@ export class MatchSession {
     if (s.redSeat !== redSeatOf(s.gameIndex)) {
       throw new SessionValidationError('快照执红座位与 gameIndex 不一致');
     }
+    // A-N1：与本地已有战绩逐局对账（本地为空=首次接受无基线；有本地记录则必须逐局一致且不得多出/缺失）
+    const rc = reconcileSnapshotRecords(this.records, s.records);
+    if (!rc.ok) throw new SessionValidationError(`快照战绩与本地不一致：${rc.reason}`);
     this.idx = s.gameIndex;
     this.hostName = s.hostName;
     this.guestName = s.guestName;
-    this.records = s.records.map(r => ({
-      gameIndex: r.gameIndex, startFen: r.startFen,
-      moves: r.moves.map(m => ({ from: { ...m.from }, to: { ...m.to } })),
-      end: { ...r.end }
-    }));
+    this.records = s.records.map(cloneGameRecord);
+  }
+
+  /**
+   * A-N1 观战记账：仅当 host/guest 双方 score 摘要一致且候选战绩重算摘要相符后，
+   * 观战端才提交（追认）这批战绩记录；只允许在已确认记录基础上追加/保持不变。
+   */
+  commitConfirmedRecords(records: ReadonlyArray<GameRecord>): void {
+    if (records.length < this.records.length) {
+      throw new SessionValidationError('观战记账候选短于已确认记录');
+    }
+    for (let i = 0; i < this.records.length; i++) {
+      if (!sameGameRecord(this.records[i]!, records[i]!)) {
+        throw new SessionValidationError('观战记账候选与已确认记录不一致');
+      }
+    }
+    this.records = records.map(cloneGameRecord);
   }
 
   /** 终局记账：只记局面事件（startFen+moves+认输事件），胜负留给 deriveResult 重算。 */

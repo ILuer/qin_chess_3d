@@ -174,6 +174,7 @@ import {
   canRequestUndo, canApproveUndo, verifyUndoBasis, applyAgreedUndo, undoTargetFor,
   type SessionSnapshot, type Seat, type UndoPending, type UndoRequestCtx, type UndoWire
 } from './net/match.ts';
+import { SpectatorScoreLedger } from './net/scoreWitness.ts';
 import { flipFromWorld } from './core/flip/constants.ts';
 import { isFlipWireText, decodeFlipWire, flipWireSeat } from './net/flipWire.ts';
 import type { GameModeId } from './core/defaultMode.ts';
@@ -374,6 +375,14 @@ const net: NetRuntime = {
   undoPending: null, undoTimer: null, undoWaitInterval: null, spectatorUndo: null,
   uiPhase: 'idle'
 };
+/** B-N1：统一写 roomSecret 并同步到已建 SignalingSession（宿主会话 + 全部观战席位会话） */
+function setNetRoomSecret(sec: string | null): void {
+  net.roomSecret = sec;
+  net.session?.setRoomSecret(sec);
+  for (const sp of net.spectators) sp.session.setRoomSecret(sec);
+}
+/** A-N1：观战端战绩账本（双端 score 一致才记账；进入/离开联机时重置） */
+const spectatorLedger = new SpectatorScoreLedger();
 /** T-29：身份胶水桥（getter 跟随 hud/net/storage 可变局部；薄壳函数一行委托） */
 const identityBridge = createIdentityBridge({
   getNet: () => net,
@@ -1808,7 +1817,7 @@ function enterFromRoomLink(link: RoomLink, restoredRole?: RoomLinkRole): void {
   // 把链接里的房间号 / 局号 / 信令地址接入当前会话，供码校验与后续信令层使用。
   net.roomId = link.rid;
   if (net.session) { net.session.roomId = link.rid; net.session.gameIndex = link.g; }
-  net.roomSecret = link.sec;                 // 会话临时密钥（信令帧加密用）
+  setNetRoomSecret(link.sec);                 // 会话临时密钥（信令帧加密用）
   // R-14：链接里的 sig 仅在白名单节点内才作为建连目标（自定义 wss 一律忽略，退回手动换码）
   net.signalUrl = isAllowedSignalUrl(link.sig) ? link.sig : null;
   // 🔴 无条件应用房间级玩法契约（缺省象棋）：房主象棋 + 房客陷棋时也必须把房客切回象棋（L3 反馈）
@@ -1894,7 +1903,7 @@ function attachRoomLinkToCurrent(link: RoomLink, target: 'guest' | 'spectator'):
   net.roomLinkIsLegacy = link.v === 1;
   net.roomId = link.rid;
   if (net.session) { net.session.roomId = link.rid; net.session.gameIndex = link.g; }
-  net.roomSecret = link.sec;
+  setNetRoomSecret(link.sec);
   net.signalUrl = isAllowedSignalUrl(link.sig) ? link.sig : null;   // R-14 白名单约束
   netRefreshPhase('signal-connecting', '', '');
   startSignalTransport(target);
@@ -2052,7 +2061,7 @@ async function netAutoAcceptSpectator(code: string): Promise<void> {
     role: 'host', gameIndex: msg.gameIndex, roomId: net.roomId,
     nickname: net.session?.nickname || ms.hostName,
     sessionId: msg.sessionId, uid: im.identity?.uid,
-    signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy
+    roomSecret: net.roomSecret, signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy
   });
   const specChat = im.createSpectatorSession({ nick: net.session?.nickname || ms.hostName, gameIndex: msg.gameIndex });
   const link: NetSpectator = {
@@ -2133,6 +2142,41 @@ function handleMoveWire(m: MovePayload, h: string): void {
   }
 }
 
+/**
+ * A-N1：观战端应用快照 —— 快照里新追加的战绩记录不直接记账，挂为候选；
+ * 只有 host/guest 双方 score 一致（见 handleSpectatorScore）后才由账本提交。
+ */
+function applySpectatorSnapshot(s: SessionSnapshot): boolean {
+  const ms = net.matchSession;
+  if (!ms) return false;
+  const res = spectatorLedger.proposeSnapshot(ms.records, s.records);
+  if (res.action === 'halt') { netHalt(`观战战绩对账失败：${res.reason}`, 'DIVERGENCE'); return false; }
+  if (res.action === 'commit') ms.commitConfirmedRecords(res.records);
+  try {
+    // 局号/执红/昵称照常采用；records 只保留已确认部分（未确认局留在账本候选里）
+    ms.adoptSnapshot({ ...s, records: ms.records.slice() });
+  } catch (e) {
+    netHalt(`观战快照校验失败：${(e as Error).message || '快照战绩对账失败'}`, 'DIVERGENCE');
+    return false;
+  }
+  return true;
+}
+
+/** A-N1：host 收到校验通过的 guest score 后转发给观众，供观战端做双端一致判定（非 host 不扇出） */
+function fanoutGuestScoreToSpectators(text: string): void {
+  if (net.modeRole !== 'host') return;
+  netFanoutToSpectators(text);
+}
+
+/** A-N1：观战端收到一帧 score —— 双端一致且与候选战绩相符才记账；分叉/不符停局 */
+function handleSpectatorScore(gameIndex: number, from: 'host' | 'guest', digest: string): void {
+  const ms = net.matchSession;
+  if (!ms) return;
+  const res = spectatorLedger.observeScore(gameIndex, from, digest, ms.records);
+  if (res.action === 'halt') { netHalt(`观战战绩对账失败：${res.reason}`, 'DIVERGENCE'); return; }
+  if (res.action === 'commit') ms.commitConfirmedRecords(res.records);
+}
+
 /** 把收到的全量会话快照回写唯一真源并复原局面；失败一律停局。 */
 function applySnapshotWire(raw: unknown): boolean {
   const ms = net.matchSession;
@@ -2145,7 +2189,16 @@ function applySnapshotWire(raw: unknown): boolean {
     netHalt(`会话复原失败：${r.errors.join('；') || '快照非法'}`, 'DIVERGENCE');
     return false;
   }
-  ms.adoptSnapshot(s);      // 回写同一个 MatchSession 实例，不 new 第二份 gameIndex
+  if (net.modeRole === 'spectator') {
+    if (!applySpectatorSnapshot(s)) return false;   // A-N1：观战端双端 score 一致才记账
+  } else {
+    try {
+      ms.adoptSnapshot(s);      // 回写同一个 MatchSession 实例，不 new 第二份 gameIndex
+    } catch (e) {
+      netHalt(`会话复原失败：${(e as Error).message || '快照战绩对账失败'}`, 'DIVERGENCE');
+      return false;
+    }
+  }
   gs = r.gs!;
   net.controller.replaceGame(gs);
   renderGs = gs;
@@ -2415,7 +2468,7 @@ function rotateSignalSecretForNextGame(): void {
   const gi = net.matchSession?.gameIndex ?? 1;
   if (gi < 2) return;
   const newSec = createRoomSecret();
-  net.roomSecret = newSec;
+  setNetRoomSecret(newSec);
   net.roomLinkIsLegacy = false;
   saveResumeRecord('host');
   try { if (net.peer?.isOpen) net.peer.send(JSON.stringify({ t: 'signal-key', gi, sec: newSec })); } catch (e) { /* 通道瞬断忽略 */ }
@@ -2514,7 +2567,7 @@ function handleNetWireText(text: string): void {
     try { k = JSON.parse(text); } catch (e) { return; }
     if (!k || k.t !== 'signal-key' || k.gi !== ms.gameIndex) return;
     if (typeof k.sec !== 'string' || k.sec.length !== 43) return;
-    net.roomSecret = k.sec;
+    setNetRoomSecret(k.sec);
     net.roomLinkIsLegacy = false;
     saveResumeRecord('guest');
     if (net.signalTransport) {
@@ -2573,6 +2626,11 @@ function handleNetWireText(text: string): void {
     netHalt(senderGate.reason, 'DIVERGENCE');
     return;
   }
+  // A-N1：观战端 score 帧走「双端一致见证账本」，不按单方摘要与本地摘要直接比对
+  if (net.modeRole === 'spectator' && wire.t === 'score') {
+    handleSpectatorScore(wire.gameIndex, wire.from === 'guest' ? 'guest' : 'host', wire.digest);
+    return;
+  }
   const plan = planMatchWireRoute(wire, {
     ms,
     modeRole: net.modeRole,
@@ -2604,7 +2662,16 @@ function handleNetWireText(text: string): void {
     }
     case 'apply-snapshot': applySnapshotWire(plan.snapshot); return;
     case 'adopt-next':
-      ms.adoptSnapshot(plan.snapshot);  // 回写同一个真源实例
+      if (net.modeRole === 'spectator') {
+        if (!applySpectatorSnapshot(plan.snapshot)) return;   // A-N1：观战端双端 score 一致才记账
+      } else {
+        try {
+          ms.adoptSnapshot(plan.snapshot);  // 回写同一个真源实例
+        } catch (e) {
+          netHalt(`下一局快照校验失败：${(e as Error).message || '战绩对账不一致'}`, 'DIVERGENCE');
+          return;
+        }
+      }
       startNextGameLocal();
       return;
     case 'handle-undo': handleUndoWire(plan.wire, text); return;
@@ -2621,7 +2688,10 @@ function handleNetWireText(text: string): void {
       netExchangeScore();
       return;
     }
-    case 'score-ok': return;
+    case 'score-ok':
+      // A-N1：host 收到校验通过的 guest score 须转发给观众（经专用薄壳，保持 move/resign 两处扇出风控计数不变）
+      if (wire.t === 'score') fanoutGuestScoreToSpectators(text);
+      return;
   }
 }
 
@@ -2738,6 +2808,7 @@ function netBegin(role: Role): void {
   if (net.modeRole) { hud.showToast('请先离开当前对局再切换角色', 'warn'); return; }
   if (role !== 'host' && role !== 'guest' && role !== 'spectator') return;
   exitReviewIfActive();
+  spectatorLedger.reset();
 
   // T-009：昵称真源取本地设置；输入框为空时回退设置值 / 默认'玩家'，点角色按钮即写回
   const typedNickname = hud.getNetNickname();
@@ -2769,7 +2840,7 @@ function netBegin(role: Role): void {
   net.prevAiEnabled = aiEnabled;
   net.session = new SignalingSession({ role, gameIndex: net.matchSession.gameIndex, nickname,
     uid: im.identity?.uid, roomId: net.roomId ?? undefined,
-    signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy });
+    roomSecret: net.roomSecret, signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy });
   net.controller = new MatchController(gs, {
     onAcceptedMove: (m: MovePayload) => applyMove(m.from, m.to, { fromRemote: true })
   });
@@ -2947,7 +3018,7 @@ function buildMyRoomLink(role: RoomLinkRole): string | null {
     rid: net.roomId, sec: net.roomSecret,
     g: net.matchSession?.gameIndex ?? 1, role,
     sig: net.signalUrl,
-    mode: flipRuntime?.requestedMode === 'flip' ? 'flip' : undefined
+    mode: flipRuntime?.requestedMode
   });
 }
 
@@ -3197,7 +3268,7 @@ async function netQuickRoom(): Promise<void> {
     hud.showToast('快速房间已开启，房间二维码已重新显示', 'info', 3);
     return;
   }
-  net.roomSecret = net.roomSecret || createRoomSecret();
+  if (!net.roomSecret) setNetRoomSecret(createRoomSecret());
   net.signalUrl = await selectBestSignalBroker();
   startSignalTransport('host');
   paintBrokerMenu();                      // 建房后锁定下拉与测速，状态单一真源
@@ -3209,7 +3280,7 @@ async function netQuickRoom(): Promise<void> {
 /** 房主开启「离线快速房间」：生成会话密钥但不启用信令，仅产出可扫码的房间链接。 */
 function netOfflineRoomLink(): string | null {
   if (!net.roomId) return null;
-  net.roomSecret = net.roomSecret || createRoomSecret();
+  if (!net.roomSecret) setNetRoomSecret(createRoomSecret());
   return buildMyRoomLink('guest');
 }
 
@@ -3338,7 +3409,7 @@ async function netReconnect(): Promise<void> {
     const fresh = new SignalingSession({
       role, gameIndex: ms.gameIndex, nickname, sessionId,
       roomId: inheritRoomId(net.roomId), uid: im.identity?.uid,
-      signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy
+      roomSecret: net.roomSecret, signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy
     });
     // T-IM：重连重建 E2EE 会话（双方重新握手，SAS 沿用信任表 TOFU）。
     im.createMainSession({ role, nick: nickname, gameIndex: ms.gameIndex, initiator: role === 'host' });
@@ -3462,7 +3533,7 @@ async function netAcceptJoin(): Promise<void> {
     role: 'host', gameIndex: msg.gameIndex, roomId: net.roomId,
     nickname: net.session?.nickname || ms.hostName,
     sessionId: msg.sessionId, uid: im.identity?.uid,
-    signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy
+    roomSecret: net.roomSecret, signer: getSignalSigner(), requireSignature: !net.roomLinkIsLegacy
   });
   const specChat = im.createSpectatorSession({ nick: net.session?.nickname || ms.hostName, gameIndex: ms.gameIndex });
   const link: NetSpectator = {
@@ -3509,6 +3580,7 @@ async function netAcceptJoin(): Promise<void> {
 
 function netLeave(): void {
   clearResumeRecord();                    // 主动离房清除刷新恢复凭据
+  spectatorLedger.reset();
   activeBehavior().leaveToDefault();   // 离场回到默认场景
   netClearUndoPending();
   flipRuntime?.cancelNegotiations();
@@ -3525,7 +3597,7 @@ function netLeave(): void {
   hud.setQuickRoom({ visible: false });
   net.roomId = null;
   net.roomHostUid = null;
-  net.roomSecret = null;
+  setNetRoomSecret(null);
   net.roomLinkIsLegacy = false;
   net.signalUrl = null;
   net.preferredBroker = null;   // 离场清除手动选择，下次建房重新以探测择优为默认

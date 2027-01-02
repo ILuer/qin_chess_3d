@@ -170,6 +170,56 @@ await ok('真实会话负样本：篡改 offer 的 sdp 重编码（不带有效�
   assert.equal(guest.state, 'idle', '验签失败不得推进状态');
 });
 
+console.log('── B-N1：握手帧与房间密钥绑定（防无密钥中继替换握手）──');
+const roomSec = createRoomSecret();
+const otherSec = createRoomSecret();
+
+await ok('B-N1 正样本：带 roomSecret 的签名帧附 roomMac 且同 secret 验签通过；无 roomSecret 旧路径仍兼容', () => {
+  const signed = signSignalMessage(baseMsg, signerA, NOW, 1, roomSec);
+  assert.ok(typeof signed.roomMac === 'string' && signed.roomMac.length > 0, '须附 roomMac');
+  assert.equal(createSignalVerifier({ now: () => NOW }).verify(signed, { roomSecret: roomSec }).ok, true);
+  const plain = signSignalMessage(baseMsg, signerA, NOW, 1);
+  assert.equal(plain.roomMac, undefined, '无 roomSecret 不附 roomMac（手动码/legacy 兼容）');
+  assert.equal(createSignalVerifier({ now: () => NOW }).verify(plain).ok, true);
+});
+
+await ok('B-N1 负样本：缺 roomMac / 别家 secret / 换 sdp 重签沿用旧 mac 必须被拒', () => {
+  const signed = signSignalMessage(baseMsg, signerA, NOW, 1, roomSec);
+  const stripped = { ...signed }; delete stripped.roomMac;
+  const r0 = createSignalVerifier({ now: () => NOW }).verify(stripped, { roomSecret: roomSec });
+  assert.equal(r0.ok, false, '缺绑定必拒');
+  assert.match(r0.reason || '', /房间密钥绑定|缺少/);
+  const forged = signSignalMessage({ ...baseMsg, sdp: 'v=0\r\na=candidate:evil 1 udp 1 evil\r\n' }, signerB, NOW, 1, otherSec);
+  const r1 = createSignalVerifier({ now: () => NOW }).verify(forged, { roomSecret: roomSec });
+  assert.equal(r1.ok, false, '别家 secret 计算的绑定必拒');
+  assert.match(r1.reason || '', /房间密钥绑定/);
+  const swapped = signSignalMessage({ ...baseMsg, sdp: 'v=0\r\na=candidate:evil 1 udp 1 evil\r\n' }, signerB, NOW, 1);
+  swapped.roomMac = signed.roomMac;   // 旧 mac 绑定的是原 sdp，换 sdp 必失配
+  assert.equal(createSignalVerifier({ now: () => NOW }).verify(swapped, { roomSecret: roomSec }).ok, false, '换 sdp 沿用旧 mac 必拒');
+});
+
+await ok('B-N1 真实会话：同 roomSecret 握手通过；攻击者别家 secret / 无密钥重签的 offer 被拒且不推进状态', () => {
+  const host = new SignalingSession({ role: 'host', roomId: RID, signer: signerA, roomSecret: roomSec });
+  const guest = new SignalingSession({ role: 'guest', signer: signerB, roomSecret: roomSec });
+  const offerCode = host.createOffer('v=0\r\nc=IN IP4 127.0.0.1\r\n');
+  const offerMsg = decodeSignalMessage(offerCode);
+  assert.ok(typeof offerMsg.roomMac === 'string' && offerMsg.roomMac.length > 0, '真实 offer 须带 roomMac');
+  guest.acceptOffer(offerCode);
+  const answerCode = guest.createAnswer('v=0\r\nc=IN IP4 127.0.0.2\r\n');
+  assert.ok(typeof decodeSignalMessage(answerCode).roomMac === 'string', '真实 answer 须带 roomMac');
+  host.acceptAnswer(answerCode);
+  assert.equal(host.state, 'connected');
+  // 攻击者不知 roomSecret：用别家 secret 计算绑定（或干脆不带绑定），受害者验签必拒
+  const evil = new SignalingSession({ role: 'host', roomId: RID, signer: signerB, roomSecret: otherSec });
+  const evilOffer = evil.createOffer('v=0\r\nc=IN IP4 127.0.0.1\r\n');
+  const victim = new SignalingSession({ role: 'guest', signer: signerA, roomSecret: roomSec });
+  assert.throws(() => victim.acceptOffer(evilOffer), /房间密钥绑定|签名|信令/);
+  assert.equal(victim.state, 'idle', '绑错密钥不得推进状态');
+  const evilNoBind = new SignalingSession({ role: 'host', roomId: RID, signer: signerB });
+  assert.throws(() => victim.acceptOffer(evilNoBind.createOffer('v=0\r\nc=IN IP4 127.0.0.1\r\n')), /房间密钥绑定|缺少/);
+  assert.equal(victim.state, 'idle', '缺绑定不得推进状态');
+});
+
 console.log('── signalVault（不可导出 CryptoKey 包裹）──');
 await ok('保险箱正样本：包裹→解密往返；密钥不可导出；密文不含明文 sec；删除后失效', async () => {
   const store = createMemoryVaultStore();

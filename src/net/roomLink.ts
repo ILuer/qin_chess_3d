@@ -14,7 +14,7 @@
  */
 
 import { bytesToBase64Url, base64UrlToBytes, hexToBytes, concatBytes } from './bin.ts';
-import type { GameModeId } from '../core/defaultMode.ts';
+import { DEFAULT_MODE_ID, SUPPORTED_MODES, isSupportedMode, type GameModeId } from '../core/defaultMode.ts';
 
 export const ROOM_LINK_VERSION = 2;
 /** 旧版链接版本：仍可解析（新端以 legacy 模式跑信令/不强制帧签名），但新链接一律发 v2 */
@@ -97,7 +97,7 @@ export function normalizeRoomLink(raw: unknown): RoomLink | null {
   let sig: string | undefined;
   if (typeof r.sig === 'string' && /^wss:\/\/[^\s]+$/i.test(r.sig)) sig = r.sig.slice(0, 512);
   let mode: GameModeId | undefined;
-  if (r.mode === 'flip') mode = 'flip';
+  if (typeof r.mode === 'string' && r.mode !== DEFAULT_MODE_ID && isSupportedMode(r.mode)) mode = r.mode;
   return {
     v: r.v as number, rid: r.rid, sec: r.sec, g: r.g as number, role: r.role,
     ...(nick ? { nick } : {}), ...(sig ? { sig } : {}), ...(mode ? { mode } : {})
@@ -143,7 +143,25 @@ export function roomIdFromLink(url: string): string | null {
 
 const SIG_CODES_ORDER = Object.keys(SIGNAL_CODES); // ['e','c','h']
 const ROLE_CODES: RoomLinkRole[] = ['host', 'guest', 'spectator'];
-const MODE_CODES: GameModeId[] = ['xiangqi', 'flip'];
+
+/**
+ * 紧凑码 mode 槽位（注册表驱动，北极星①）：
+ *  - 索引 0 保留给默认玩法（不落字节）；
+ *  - 其余槽位按 SUPPORTED_MODES 的入列顺序占 1..N（内建 'flip' 恒为 1，与历史 53B 紧凑码一致）；
+ *  - 新玩法经 registerSupportedMode 登记后自动获得下一个槽位，无需改本文件。
+ */
+function modeCodeTable(): GameModeId[] {
+  return SUPPORTED_MODES.filter(m => m !== DEFAULT_MODE_ID);
+}
+function modeCodeOf(mode: GameModeId | undefined): number {
+  if (!mode || mode === DEFAULT_MODE_ID) return 0;
+  const i = modeCodeTable().indexOf(mode);
+  return i >= 0 && i < 255 ? i + 1 : -1;   // -1 = 未注册/槽位溢出，不得进紧凑码
+}
+function modeFromCode(code: number): GameModeId | undefined {
+  if (code === 0) return undefined;
+  return modeCodeTable()[code - 1];
+}
 
 /**
  * 编码为扫码紧凑码。nick 与自定义 sig 不进二维码（昵称展示用可省，自定义地址走完整链接）。
@@ -160,7 +178,8 @@ export function encodeRoomCode(link: RoomLink): string | null {
     sigCode = idx + 1;
   }
   const roleIdx = ROLE_CODES.indexOf(clean.role);
-  const modeIdx = clean.mode ? MODE_CODES.indexOf(clean.mode) : 0;
+  const modeIdx = clean.mode && clean.mode !== DEFAULT_MODE_ID ? modeCodeOf(clean.mode) : 0;
+  if (modeIdx < 0) return null; // 未注册玩法不得进紧凑码
   const body = concatBytes(
     new Uint8Array([ROOM_LINK_VERSION]),
     hexToBytes(clean.rid),
@@ -192,11 +211,12 @@ export function decodeRoomCode(code: string): RoomLink | null {
     const modeIdx = body.length === 53 ? body[p++]! : 0;
     if (g < 1 || !ROLE_CODES[roleIdx]) return null;
     if (sigCode >= 1 + SIG_CODES_ORDER.length) return null;
-    if (!MODE_CODES[modeIdx]) return null;
+    const decodedMode = modeFromCode(modeIdx);
+    if (modeIdx !== 0 && !decodedMode) return null;
     return normalizeRoomLink({
       v: ver, rid, sec, g, role: ROLE_CODES[roleIdx]!,
       ...(sigCode > 0 ? { sig: SIGNAL_CODES[SIG_CODES_ORDER[sigCode - 1]!] } : {}),
-      ...(modeIdx > 0 ? { mode: MODE_CODES[modeIdx] } : {})
+      ...(decodedMode ? { mode: decodedMode } : {})
     });
   } catch (e) { return null; }
 }

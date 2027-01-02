@@ -16,6 +16,7 @@ import {
   encodeRoomCode, decodeRoomCode, roomCodeToLink, encodeRoomShortLink
 } from '../src/net/roomLink.ts';
 import { encodeQr } from '../src/ui/qr/qr.ts';
+import { SUPPORTED_MODES, registerSupportedMode } from '../src/core/defaultMode.ts';
 import { base64UrlToBytes } from '../src/net/bin.ts';
 import { calleesOf, calleesOfFile, callArgsContain } from './lib/static-graph.mjs';
 import { SignalingSession, decodeSignalMessage } from '../src/net/signaling.ts';
@@ -443,6 +444,52 @@ ok('S5 兼容：Q1 旧紧凑码（ver=1）仍可解析为 v1 链接', () => {
   assert.equal(link.rid, rid);
   assert.equal(link.sec, sec);
   assert.equal(link.role, 'host');
+});
+
+
+// —— 北极星① 玩法开集：mode 编解码 / 链接 / payload 由 SUPPORTED_MODES 注册表驱动（不写死双玩法）——
+const NEW_MODE = 'test-mode-x';
+function withRegisteredMode(mode, fn) {
+  registerSupportedMode(mode);
+  try { return fn(); }
+  finally {
+    const i = SUPPORTED_MODES.indexOf(mode);
+    if (i >= 0) SUPPORTED_MODES.splice(i, 1);
+  }
+}
+
+ok('玩法开集正样本：注册新玩法后链接/紧凑码/payload 自动支持（零代码改动）', () => {
+  withRegisteredMode(NEW_MODE, () => {
+    const link = normalizeRoomLink({ v: ROOM_LINK_VERSION, rid, sec, g: 1, role: 'guest', mode: NEW_MODE });
+    assert.equal(link?.mode, NEW_MODE, '受支持的新玩法 mode 必须保留');
+    const url = encodeRoomLink('https://x/', link);
+    assert.equal(decodeRoomLink(url)?.mode, NEW_MODE, '完整链接往返保留新玩法');
+    const code = encodeRoomCode(link);
+    assert.ok(code && code.startsWith(ROOM_CODE_PREFIX_V2), '新玩法须能编进紧凑码');
+    assert.equal(decodeRoomCode(code)?.mode, NEW_MODE, '紧凑码须解码回同一新玩法');
+    const flipCode = encodeRoomCode({ ...link, mode: 'flip' });
+    assert.ok(flipCode);
+    assert.equal(decodeRoomCode(flipCode)?.mode, 'flip', 'flip 历史槽位必须保持兼容');
+    assert.equal(normalizeRoomLink({ v: ROOM_LINK_VERSION, rid, sec, g: 1, role: 'guest', mode: 'xiangqi' })?.mode, undefined,
+      '默认象棋不写 mode（老链接兼容）');
+    const payload = buildRoomLinkPayload('https://x/', { rid, sec, g: 2, role: 'guest', mode: NEW_MODE });
+    assert.equal(decodeRoomLink(payload)?.mode, NEW_MODE, 'buildRoomLinkPayload 必须透传受支持玩法');
+  });
+});
+
+ok('玩法开集负样本：未注册 mode 不得进链接；写死闭集编码器必须被拒', () => {
+  const unknown = normalizeRoomLink({ v: ROOM_LINK_VERSION, rid, sec, g: 1, role: 'guest', mode: 'not-registered' });
+  assert.equal(unknown?.mode, undefined, '未注册玩法不得进入链接');
+  const url = encodeRoomLink('https://x/', { v: ROOM_LINK_VERSION, rid, sec, g: 1, role: 'guest', mode: 'not-registered' });
+  assert.equal(decodeRoomLink(url)?.mode, undefined, '未注册玩法经编码后仍不得落地');
+  const payload = buildRoomLinkPayload('https://x/', { rid, sec, g: 1, role: 'guest', mode: 'not-registered' });
+  assert.equal(decodeRoomLink(payload)?.mode, undefined, '未注册玩法不得由 payload 写出');
+  // 负样本：写死双玩法表会把受支持的新玩法拒之门外
+  const closedEncode = (mode) => (['xiangqi', 'flip'].indexOf(mode) < 0 ? null : 'ok');
+  withRegisteredMode(NEW_MODE, () => {
+    assert.equal(closedEncode(NEW_MODE), null, '写死双玩法表必然拒绝受支持的新玩法（负样本判据成立）');
+    assert.throws(() => assert.ok(closedEncode(NEW_MODE), '闭集编码器拒绝受支持的新玩法'), /闭集编码器/);
+  });
 });
 
 console.log(`\n✓ check-roomlink 通过：${pass} passed`);

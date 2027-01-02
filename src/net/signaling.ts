@@ -153,6 +153,8 @@ export interface SignalMessage {
   sig?: string;
   ts?: number;
   seq?: number;
+  /** B-N1：握手帧与房间密钥（roomSecret）绑定的 HMAC（证明发帧者持有链接里的房间密钥） */
+  roomMac?: string;
   /** 预留扩展位：ext.graph.scope = open|friends|group；解析时只做 JSON 白名单化。 */
   ext?: Record<string, unknown>;
 }
@@ -302,6 +304,7 @@ function normalizeMessage(raw: unknown): SignalMessage {
   // S6：签名字段有界（防超长帧进入 ML-DSA 验签）；ts/seq 可选（无签名旧帧保持兼容字段缺省）
   const signPk = typeof r.signPk === 'string' && r.signPk && r.signPk.length <= 8192 ? r.signPk : undefined;
   const sig = typeof r.sig === 'string' && r.sig && r.sig.length <= 8192 ? r.sig : undefined;
+  const roomMac = typeof r.roomMac === 'string' && r.roomMac && r.roomMac.length <= 256 ? r.roomMac : undefined;
   const ts = typeof r.ts === 'number' && Number.isFinite(r.ts) && r.ts >= 0 ? r.ts : undefined;
   const seq = typeof r.seq === 'number' && Number.isInteger(r.seq) && r.seq >= 0 ? r.seq : undefined;
   const ext = normalizeExt(r.ext);
@@ -320,6 +323,7 @@ function normalizeMessage(raw: unknown): SignalMessage {
     ...(uidShort ? { uidShort } : {}),
     ...(signPk ? { signPk } : {}),
     ...(sig ? { sig } : {}),
+    ...(roomMac ? { roomMac } : {}),
     ...(ts !== undefined ? { ts } : {}),
     ...(seq !== undefined ? { seq } : {}),
     ...(ext ? { ext } : {})
@@ -464,6 +468,8 @@ export class SignalingSession {
   private readonly requireSignature: boolean;
   private readonly verifier = createSignalVerifier();
   private sigSeq = 0;
+  /** B-N1：房间临时密钥（有链接/快速房间时非空；null=手动码/legacy 且不做绑定校验） */
+  private _roomSecret: string | null;
 
   constructor(opts: {
     role: Role;
@@ -474,6 +480,8 @@ export class SignalingSession {
     uid?: string;
     signer?: SignalSigner | null;
     requireSignature?: boolean;
+    /** B-N1：握手帧房间密钥绑定；可由主程在密钥就绪/轮换后经 setRoomSecret 更新 */
+    roomSecret?: string | null;
   }) {
     if (opts.role !== 'host' && opts.role !== 'guest' && opts.role !== 'spectator') {
       throw new SignalError('INVALID_MESSAGE', '未知角色');
@@ -488,18 +496,24 @@ export class SignalingSession {
     this.uid = typeof opts.uid === 'string' && /^[0-9a-f]{32}$/.test(opts.uid) ? opts.uid : null;
     this.signer = opts.signer ?? null;
     this.requireSignature = opts.requireSignature ?? (opts.signer != null);
+    this._roomSecret = typeof opts.roomSecret === 'string' && opts.roomSecret ? opts.roomSecret : null;
+  }
+
+  /** B-N1：更新房间密钥（快速房间生成/链接入房/每局轮换后由主程同步）；null 表示无密钥不绑定 */
+  setRoomSecret(sec: string | null): void {
+    this._roomSecret = typeof sec === 'string' && sec ? sec : null;
   }
 
   /** S6：给将要发出的握手帧附加签名（无 signer 原样返回；seq 单调递增） */
   private signOutgoing(msg: SignalMessage): SignalMessage {
     if (!this.signer) return msg;
     this.sigSeq += 1;
-    return signSignalMessage(msg as any, this.signer, Date.now(), this.sigSeq) as SignalMessage;
+    return signSignalMessage(msg as any, this.signer, Date.now(), this.sigSeq, this._roomSecret) as SignalMessage;
   }
 
   /** S6：校验入站握手帧签名；失败抛 INVALID_MESSAGE（调用方 catch 后拒绝，不推进状态） */
   private verifyIncoming(msg: SignalMessage): void {
-    const vr = this.verifier.verify(msg, { requireSignature: this.requireSignature });
+    const vr = this.verifier.verify(msg, { requireSignature: this.requireSignature, roomSecret: this.requireSignature ? this._roomSecret : null });
     if (!vr.ok) throw new SignalError('INVALID_MESSAGE', vr.reason || '信令帧签名校验失败');
   }
 

@@ -14,6 +14,8 @@
  */
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { sha256 } from '@noble/hashes/sha2.js';
+import { hkdf } from '@noble/hashes/hkdf.js';
+import { hmac } from '@noble/hashes/hmac.js';
 import { utf8Encode, bytesToBase64Url, base64UrlToBytes, bytesToHex, concatBytes } from './bin.ts';
 
 const SIG_UID_DOMAIN = 'qin-chat/v1/uid';
@@ -49,11 +51,14 @@ export function createIdentitySigner(keys: { uid: string; signPk: Uint8Array; si
   return { uid: keys.uid, signPk: keys.signPk, sign: (m) => ml_dsa65.sign(m, keys.signSk) };
 }
 
-/** 待签 canonical 消息（字段顺序冻结；sdp 只签摘要避免 canonical 过长） */
-export function canonicalSignalPayload(m: {
+/** 握手帧 canonical 字段（签名 + 房间绑定共用同一规范化串） */
+export interface SignalCanonicalFields {
   kind: string; role: string; gameIndex: number; sessionId: string;
   roomId?: string; uid?: string; ts?: number; seq?: number; sdp?: string;
-}): Uint8Array {
+}
+
+/** 待签 canonical 消息（字段顺序冻结；sdp 只签摘要避免 canonical 过长） */
+export function canonicalSignalPayload(m: SignalCanonicalFields): Uint8Array {
   const sdpHash = bytesToHex(sha256(utf8Encode(String(m.sdp ?? ''))));
   return utf8Encode([
     SIG_DOMAIN, m.kind, m.role, String(m.gameIndex), m.sessionId,
@@ -61,12 +66,36 @@ export function canonicalSignalPayload(m: {
   ].join('|'));
 }
 
-/** 给握手帧附加 uid/signPk/ts/seq/sig（返回新对象，不改原对象） */
-export function signSignalMessage<T extends Record<string, any>>(msg: T, signer: SignalSigner, ts: number, seq: number): T {
+const ROOM_BIND_DOMAIN = 'qin-sig/v2/room-bind';
+
+/**
+ * B-N1：由房间临时密钥（roomSecret）派生的握手绑定密钥（与帧加密 key 域分离）。
+ */
+export function deriveSignalBindKey(roomSecret: string): Uint8Array {
+  const seed = base64UrlToBytes(roomSecret);
+  if (seed.length < 16) throw new Error('房间密钥长度不足');
+  return hkdf(sha256, seed, utf8Encode(ROOM_BIND_DOMAIN), undefined, 32);
+}
+
+/**
+ * B-N1：握手帧的房间密钥绑定 MAC。
+ * 目的：签名只证明「帧未被改」且 uid 与帧内自带 signPk 自洽——恶意中继可整体替换
+ * offer/answer 为自己的 SDP+自己的签名。此 MAC 需持有链接里的 roomSecret 才能计算，
+ * 把帧绑定到房间密钥，阻断持链接之外（如公共 broker）的握手替换/中间人。
+ */
+export function computeSignalRoomMac(roomSecret: string, msg: SignalCanonicalFields): string {
+  return bytesToBase64Url(hmac(sha256, deriveSignalBindKey(roomSecret), canonicalSignalPayload(msg)));
+}
+
+/** 给握手帧附加 uid/signPk/ts/seq/sig（有 roomSecret 时另附 roomMac 绑定）；返回新对象，不改原对象 */
+export function signSignalMessage<T extends Record<string, any>>(
+  msg: T, signer: SignalSigner, ts: number, seq: number, roomSecret?: string | null
+): T {
   const base: Record<string, any> = { ...msg, uid: signer.uid, ts, seq };
-  const sig = signer.sign(canonicalSignalPayload(base as any));
+  const sig = signer.sign(canonicalSignalPayload(base as SignalCanonicalFields));
   base.signPk = bytesToBase64Url(signer.signPk);
   base.sig = bytesToBase64Url(sig);
+  if (roomSecret) base.roomMac = computeSignalRoomMac(roomSecret, base as SignalCanonicalFields);
   return base as T;
 }
 
@@ -81,7 +110,7 @@ export function createSignalVerifier(opts?: { now?: () => number; maxSkewMs?: nu
   const maxSkew = opts?.maxSkewMs ?? SIG_MAX_SKEW_MS;
   const lastByKey = new Map<string, { seq: number; sig: string }>();
 
-  function verify(msg: any, o?: { requireSignature?: boolean }): SignalVerifyResult {
+  function verify(msg: any, o?: { requireSignature?: boolean; roomSecret?: string | null }): SignalVerifyResult {
     const requireSig = o?.requireSignature !== false;
     const hasSig = typeof msg?.sig === 'string' && msg.sig.length > 0;
     if (!hasSig) {
@@ -107,6 +136,16 @@ export function createSignalVerifier(opts?: { now?: () => number; maxSkewMs?: nu
       valid = ml_dsa65.verify(sig, canonicalSignalPayload(msg), pk);
     } catch (e) { valid = false; }
     if (!valid) return { ok: false, reason: '签名校验失败' };
+    // B-N1：持有房间密钥时必须校验绑定 MAC（无密钥的中继无法伪造出有效 roomMac）
+    if (o?.roomSecret) {
+      if (typeof msg.roomMac !== 'string' || !msg.roomMac || msg.roomMac.length > 256) {
+        return { ok: false, reason: '缺少房间密钥绑定（B-N1）' };
+      }
+      let want: string;
+      try { want = computeSignalRoomMac(o.roomSecret, msg as SignalCanonicalFields); }
+      catch (e) { return { ok: false, reason: '房间密钥绑定校验失败' }; }
+      if (msg.roomMac !== want) return { ok: false, reason: '房间密钥绑定校验失败' };
+    }
     const key = `${msg.roomId ?? ''}|${msg.kind}|${msg.sessionId}|${msg.role}|${msg.uid}`;
     const prev = lastByKey.get(key);
     if (prev) {

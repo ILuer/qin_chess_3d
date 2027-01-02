@@ -15,8 +15,10 @@ import assert from 'node:assert/strict';
 import { GameState } from '../src/core/gameState.ts';
 import { generateLegalMoves } from '../src/core/rules.ts';
 import {
-  MatchSession, encodeMatchWire, decodeMatchWire, normalizeSnapshot
+  MatchSession, encodeMatchWire, decodeMatchWire, normalizeSnapshot,
+  reconcileSnapshotRecords, scoreDigest
 } from '../src/net/match.ts';
+import { SpectatorScoreLedger } from '../src/net/scoreWitness.ts';
 import { planWireSenderGate, isMoveSenderOnTurn, peerSeatOf } from '../src/net/wireSeatPolicy.ts';
 import { planMatchWireRoute } from '../src/net/matchWireRouter.ts';
 import { xiangqiUndoConsensus } from '../src/core/xiangqiUndoConsensus.ts';
@@ -371,6 +373,179 @@ okNeg('负样本：悔棋请求忽略双方同时请求（不清挂起）必须�
     }
   };
   assert.throws(() => runReconnectScenario(planMatchWireRoute, normalizeSnapshot, leakyConsensus), /双方同时请求须对称撤回/);
+});
+
+
+// ===========================================================================
+// A-N1：快照战绩逐局对账 + 观战端「双端 score 一致才记账」
+// ===========================================================================
+/** 手工构造一条合法对局记录（认输局） */
+function makeRecord(gameIndex) {
+  const gs = new GameState();
+  return { gameIndex, startFen: gs.startFen, moves: [], end: { kind: 'resigned', side: 'b' } };
+}
+const cloneRec = (r) => JSON.parse(JSON.stringify(r));
+
+function assertReconcile() {
+  const r1 = makeRecord(1), r2 = makeRecord(2);
+  assert.equal(reconcileSnapshotRecords([], [r1]).ok, true, '本地无历史（首份快照）须接受');
+  assert.equal(reconcileSnapshotRecords([r1], [r1]).ok, true, '逐局一致须接受');
+  assert.equal(reconcileSnapshotRecords([r1], [cloneRec(r1)]).ok, true, '同内容深拷贝须接受');
+  const tampered = cloneRec(r1);
+  tampered.moves.push({ from: { file: 0, rank: 0 }, to: { file: 0, rank: 1 } });
+  const a = reconcileSnapshotRecords([r1], [tampered]);
+  assert.equal(a.ok, false, '快照篡改已确认局内容必须拒绝');
+  assert.match(a.reason, /不一致/, '拒绝原因须指出不一致');
+  const b = reconcileSnapshotRecords([r1], [r1, r2]);
+  assert.equal(b.ok, false, '快照多出本地未见战绩必须拒绝');
+  assert.match(b.reason, /多出/, '拒绝原因须指出多出');
+  const c = reconcileSnapshotRecords([r1, r2], [r1]);
+  assert.equal(c.ok, false, '快照缺少本地已有战绩必须拒绝');
+  assert.match(c.reason, /缺少/, '拒绝原因须指出缺少');
+  assert.equal(reconcileSnapshotRecords([r1], [{ ...cloneRec(r1), gameIndex: 2 }]).ok, false, '快照局号被换必须拒绝');
+  assert.equal(reconcileSnapshotRecords([r1], [{ ...cloneRec(r1), startFen: 'bad-fen' }]).ok, false, '起始 FEN 被改必须拒绝');
+  assert.equal(reconcileSnapshotRecords([r1], [{ ...cloneRec(r1), end: { kind: 'board' } }]).ok, false, '终局事件被改必须拒绝');
+}
+ok('A-N1 对账：本地为空接受 / 逐局一致接受 / 篡改·多出·缺失·换局号一律拒绝', assertReconcile);
+
+okNeg('负样本：对账只看局数不比内容（篡改仍放行）必须被拒', () => {
+  assert.throws(() => {
+    const leaky = (local, snap) => (local.length === 0 || snap.length === local.length)
+      ? { ok: true } : { ok: false, reason: '局数不符' };
+    const r1 = makeRecord(1); const tam = cloneRec(r1);
+    tam.moves.push({ from: { file: 0, rank: 0 }, to: { file: 0, rank: 1 } });
+    assert.equal(leaky([r1], [tam]).ok, false, '只看局数的漏实现必须被判据拒绝');
+  }, /只看局数的漏实现/);
+});
+
+ok('A-N1 MatchSession.adoptSnapshot：本地已有战绩与快照不符/多出/缺失必须抛校验错', () => {
+  const baseSnap = new MatchSession({ gameIndex: 1 }).buildSnapshot(new GameState());
+  const r1 = makeRecord(1), r2 = makeRecord(2);
+  const ms = new MatchSession({ gameIndex: 1 });
+  ms.records.push(r1);
+  assert.throws(() => ms.adoptSnapshot({ ...baseSnap, records: [] }), /战绩与本地不一致|缺少|少于/);
+  assert.throws(() => ms.adoptSnapshot({ ...baseSnap, records: [r1, r2] }), /多出|多于|不一致/);
+  const tam = cloneRec(r1); tam.moves.push({ from: { file: 0, rank: 0 }, to: { file: 0, rank: 1 } });
+  assert.throws(() => ms.adoptSnapshot({ ...baseSnap, records: [tam] }), /不一致/);
+  assert.equal(ms.records.length, 1, '对账失败不得改写本地战绩');
+  ms.adoptSnapshot({ ...baseSnap, records: [r1] });
+  assert.equal(ms.records.length, 1, '一致快照正常 adopt');
+});
+
+ok('A-N1 路由对账：客端收到多出/篡改战绩的快照或下一局帧必须 halt；一致则放行', () => {
+  const r1 = makeRecord(1), r2 = makeRecord(2);
+  const host = new MatchSession({ gameIndex: 1 });
+  const snap = host.buildSnapshot(new GameState());
+  const guestMs = new MatchSession({ gameIndex: 1 });
+  guestMs.records.push(r1);
+  const ctx = { ms: guestMs, modeRole: 'guest', halted: false, gameOver: false, undoPending: null };
+  const extra = { ...snap, records: [r1, r2] };
+  const rs = planMatchWireRoute({ t: 'session', s: extra, from: 'host' }, ctx);
+  assert.equal(rs.kind, 'halt', '多出战绩的快照必须 halt');
+  assert.match(rs.reason, /对账失败|多出/);
+  const tam = cloneRec(r1); tam.moves.push({ from: { file: 0, rank: 0 }, to: { file: 0, rank: 1 } });
+  assert.equal(planMatchWireRoute({ t: 'session', s: { ...snap, records: [tam] }, from: 'host' }, ctx).kind, 'halt',
+    '篡改已确认战绩的快照必须 halt');
+  assert.equal(planMatchWireRoute({ t: 'session', s: { ...snap, records: [r1] }, from: 'host' }, ctx).kind,
+    'apply-snapshot', '战绩一致的快照须放行');
+  // 下一局帧：客端 gameIndex=1 → next 要求 gameIndex=2
+  host.nextGame();
+  const nextSnap = host.buildSnapshot(new GameState());
+  const rsNext = planMatchWireRoute({ t: 'next', s: { ...nextSnap, records: [r1, r2] }, from: 'host' }, ctx);
+  assert.equal(rsNext.kind, 'halt', '下一局快照多出战绩必须 halt');
+  assert.match(rsNext.reason, /对账失败|多出/);
+  assert.equal(planMatchWireRoute({ t: 'next', s: { ...nextSnap, records: [r1] }, from: 'host' }, ctx).kind,
+    'adopt-next', '下一局战绩一致须放行');
+});
+
+ok('A-N1 观战账本：房主快照只挂候选不记账；双端 score 一致且与候选相符才 commit', () => {
+  const led = new SpectatorScoreLedger();
+  const r1 = makeRecord(1), r2 = makeRecord(2);
+  const d1 = scoreDigest([r1]), d2 = scoreDigest([r1, r2]);
+  assert.equal(led.proposeSnapshot([], [r1]).action, 'ok', '仅房主快照不得直接记账');
+  assert.equal(led.observeScore(1, 'host', d1, []).action, 'ok', '单方 score 不得记账');
+  const c = led.observeScore(1, 'guest', d1, []);
+  assert.equal(c.action, 'commit', '双端 score 一致须记账');
+  assert.equal(c.records.length, 1);
+  assert.equal(scoreDigest(c.records), d1, '提交记录摘要须等于双端一致摘要');
+  assert.equal(led.proposeSnapshot([r1], [r1, r2]).action, 'ok', '第 2 局快照先挂候选');
+  assert.equal(led.observeScore(2, 'host', d2, [r1]).action, 'ok');
+  const c2 = led.observeScore(2, 'guest', d2, [r1]);
+  assert.equal(c2.action, 'commit', '第 2 局双端一致须记账');
+  assert.equal(c2.records.length, 2);
+});
+
+ok('A-N1 观战账本负样本：分叉 / 摘要与候选不符 / 篡改已确认前缀 / 快照缺漏 必须 halt', () => {
+  const r1 = makeRecord(1), r2 = makeRecord(2);
+  const d1 = scoreDigest([r1]);
+  // 1) 双端 score 不一致
+  const led = new SpectatorScoreLedger();
+  led.proposeSnapshot([], [r1]);
+  led.observeScore(1, 'host', d1, []);
+  const dv = led.observeScore(1, 'guest', d1 + 'x', []);
+  assert.equal(dv.action, 'halt', '双端 score 互不一致必须 halt');
+  assert.match(dv.reason, /分叉/);
+  // 2) 双端一致但与候选候选记录重算摘要不符
+  const led2 = new SpectatorScoreLedger();
+  led2.proposeSnapshot([], [r1]);
+  const wrong = scoreDigest([r2]);
+  assert.notEqual(wrong, d1, '构造用例前提：两局摘要应不同');
+  led2.observeScore(1, 'host', wrong, []);
+  const dh = led2.observeScore(1, 'guest', wrong, []);
+  assert.equal(dh.action, 'halt', '双端摘要与候选记录重算不符必须 halt');
+  assert.match(dh.reason, /摘要不一致/);
+  // 3) 快照篡改已确认前缀
+  const led3 = new SpectatorScoreLedger();
+  const tam = cloneRec(r1); tam.moves.push({ from: { file: 0, rank: 0 }, to: { file: 0, rank: 1 } });
+  const ph = led3.proposeSnapshot([r1], [tam]);
+  assert.equal(ph.action, 'halt', '篡改已确认记录必须 halt');
+  assert.match(ph.reason, /不一致/);
+  // 4) 快照缺漏已确认记录
+  assert.equal(led3.proposeSnapshot([r1, r2], [r1]).action, 'halt', '快照缺漏已确认记录必须 halt');
+});
+
+okNeg('负样本：观战端凭房主快照直接记账（不等双端 score）必须被拒', () => {
+  class LeakySnapshotCommit extends SpectatorScoreLedger {
+    proposeSnapshot(confirmed, snap) {
+      return snap.length > confirmed.length ? { action: 'commit', records: snap.slice() } : { action: 'ok' };
+    }
+  }
+  assert.throws(() => {
+    const led = new LeakySnapshotCommit();
+    const r = led.proposeSnapshot([], [makeRecord(1)]);
+    assert.equal(r.action, 'ok', '仅房主快照不得直接记账');
+  }, /仅房主快照不得直接记账/);
+});
+
+okNeg('负样本：观战端单方 score 即记账（不等双端一致）必须被拒', () => {
+  class LeakySingleScore extends SpectatorScoreLedger {
+    constructor() { super(); this._cand = []; }
+    proposeSnapshot(_confirmed, snap) { this._cand = snap.slice(); return { action: 'ok' }; }
+    observeScore() { return { action: 'commit', records: this._cand }; }
+  }
+  assert.throws(() => {
+    const led = new LeakySingleScore();
+    const r1 = makeRecord(1);
+    led.proposeSnapshot([], [r1]);
+    assert.equal(led.observeScore(1, 'host', scoreDigest([r1]), []).action, 'ok', '单方 score 不得记账');
+  }, /单方 score 不得记账/);
+});
+
+okNeg('负样本：观战端双端摘要不一致仍记账（不 halt）必须被拒', () => {
+  class LeakyDiverge extends SpectatorScoreLedger {
+    observeScore(gi, from, digest, confirmed) {
+      const r = super.observeScore(gi, from, digest, confirmed);
+      return r.action === 'halt' ? { action: 'commit', records: [] } : r;
+    }
+  }
+  assert.throws(() => {
+    const led = new LeakyDiverge();
+    const r1 = makeRecord(1);
+    const d1 = scoreDigest([r1]);
+    led.proposeSnapshot([], [r1]);
+    led.observeScore(1, 'host', d1, []);
+    assert.equal(led.observeScore(1, 'guest', d1 + 'x', []).action, 'halt', '双端 score 互不一致必须 halt');
+  }, /双端 score 互不一致必须 halt/);
 });
 
 console.log(`\n[dual-xiangqi] PASS pos=${pos} neg=${neg}`);
