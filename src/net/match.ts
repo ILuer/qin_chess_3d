@@ -377,6 +377,22 @@ export const MAX_PLAYER_NAME_LEN = 40;
 export const MAX_RECORDS = 64;
 /** B3：单条对局记录最多步数（与 MAX_UNDO_BASE_LEN 同口径） */
 export const MAX_RECORD_MOVES = 4096;
+/**
+ * C-N2：全部 records 的合计步数上限（64 局 × 300 手）。
+ * 单帧 512KB 允许 64 条记录各带长 moves；burst 闸只限帧数不限单帧成本 →
+ * 合计上限把「一次快照全量重放」的工作量封顶，超限直接判坏帧。
+ */
+export const MAX_RECORDS_TOTAL_MOVES = 19200;
+
+/** C-N2：records 合计步数是否超限（纯函数，供归一化与门禁复用） */
+export function recordsMovesOverLimit(records: ReadonlyArray<unknown>, max: number = MAX_RECORDS_TOTAL_MOVES): boolean {
+  let total = 0;
+  for (const r of records) {
+    const mv = (r as { moves?: unknown } | null | undefined)?.moves;
+    if (Array.isArray(mv)) { total += mv.length; if (total > max) return true; }
+  }
+  return false;
+}
 /** B3：象棋线协议单帧字符数上限（观战快照/长记录不得无界） */
 export const MAX_MATCH_WIRE_CHARS = 512_000;
 
@@ -578,6 +594,7 @@ export function normalizeSnapshot(raw: unknown): SessionSnapshot | null {
   // B3：昵称/记录数/单局步数全部有界，防一帧超长数据把主线程 JSON 解析与重放拖垮
   if (o.hostName.length > MAX_PLAYER_NAME_LEN || o.guestName.length > MAX_PLAYER_NAME_LEN) return null;
   if (!Array.isArray(o.records) || o.records.length > MAX_RECORDS || !Array.isArray((o.save as any)?.moves)) return null;
+  if (recordsMovesOverLimit(o.records as unknown[])) return null;   // C-N2：合计步数超限判坏帧
   const records: GameRecord[] = [];
   for (const r of o.records as any[]) {
     if (!r || !Number.isInteger(r.gameIndex) || typeof r.startFen !== 'string') return null;

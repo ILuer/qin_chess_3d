@@ -16,7 +16,7 @@ import { GameState } from '../src/core/gameState.ts';
 import { generateLegalMoves } from '../src/core/rules.ts';
 import {
   MatchSession, encodeMatchWire, decodeMatchWire, normalizeSnapshot,
-  reconcileSnapshotRecords, scoreDigest
+  reconcileSnapshotRecords, scoreDigest, MAX_RECORDS_TOTAL_MOVES, recordsMovesOverLimit
 } from '../src/net/match.ts';
 import { SpectatorScoreLedger } from '../src/net/scoreWitness.ts';
 import { planWireSenderGate, isMoveSenderOnTurn, peerSeatOf } from '../src/net/wireSeatPolicy.ts';
@@ -548,4 +548,28 @@ okNeg('负样本：观战端双端摘要不一致仍记账（不 halt）必须�
   }, /双端 score 互不一致必须 halt/);
 });
 
+
+ok('C-N2 records 合计步数上限：超 19200 判坏帧（且不进入全量重放）；上限内不误杀', () => {
+  const MAX = MAX_RECORDS_TOTAL_MOVES;
+  assert.equal(MAX, 19200, '合计上限须为 64×300');
+  const mkRecs = (total) => {
+    const recs = [];
+    let left = total, gi = 1;
+    while (left > 0) {
+      const n = Math.min(4096, left);
+      recs.push({ gameIndex: gi++, startFen: 'x', end: { kind: 'board' },
+        moves: Array.from({ length: n }, () => ({ from: { file: 0, rank: 0 }, to: { file: 0, rank: 1 } })) });
+      left -= n;
+    }
+    return recs;
+  };
+  assert.equal(recordsMovesOverLimit(mkRecs(MAX)), false, '恰好上限不得判超');
+  assert.equal(recordsMovesOverLimit(mkRecs(MAX + 1)), true, '超过上限须判超');
+  const raw = {
+    v: 1, gameIndex: 1, redSeat: 'host', hostName: 'h', guestName: 'g',
+    scoreboard: { host: { win: 0, loss: 0, draw: 0 }, guest: { win: 0, loss: 0, draw: 0 } },
+    scoreDigest: 'x', records: mkRecs(MAX + 1), save: { moves: [] }, fen: '', sideToMove: 'r', expectedSideToMove: 'r'
+  };
+  assert.equal(normalizeSnapshot(raw), null, '合计步数超限的快照须判坏帧');
+});
 console.log(`\n[dual-xiangqi] PASS pos=${pos} neg=${neg}`);

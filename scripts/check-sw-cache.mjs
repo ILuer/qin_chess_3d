@@ -21,6 +21,7 @@
  */
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -391,4 +392,68 @@ ok('G4/P1 负样本：预缓存不去重（CORE 重叠项二次 fetch）必须�
   assert.throws(() => assertPrecachePlan(leaky), /P1/);
 });
 
+
+// ── P1-6：sw.js 内容变更必须递增 __SHELL_VERSION__（版本号门禁化）─────────────
+function swVersionOf(text) {
+  const m = /const __SHELL_VERSION__ = 'qin-chess-shell-v(\d+)\.(\d+)\.(\d+)-(\d{8})'/.exec(text);
+  return m ? { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), date: m[4] } : null;
+}
+function normEol(s) { return String(s).replace(/\r\n/g, '\n'); }
+/** 纯判据：prev→cur 内容有变则版本必须严格递增（内容未变则任意版本合法；prev 缺省=无历史基线）。 */
+function checkSwVersionBump(prevText, curText) {
+  if (prevText == null) return { ok: true };
+  const a0 = normEol(prevText), b0 = normEol(curText);
+  if (a0 === b0) return { ok: true };
+  const a = swVersionOf(a0), b = swVersionOf(b0);
+  if (!a || !b) return { ok: false, reason: '版本串缺失或格式不符' };
+  return cmpVersion(b, a) > 0
+    ? { ok: true }
+    : { ok: false, reason: `sw.js 内容已变但版本未递增（${a.major}.${a.minor}.${a.patch}-${a.date} → ${b.major}.${b.minor}.${b.patch}-${b.date}）` };
+}
+function gitTry(args) {
+  try { return execFileSync('git', args, { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); }
+  catch (e) { return null; }
+}
+const swBumpCheck = (() => {
+  const headSw = gitTry(['show', 'HEAD:sw.js']);
+  if (headSw == null) return { ok: true, skipped: true, reason: '' };   // 非 git 环境跳过（不让环境噪声误红）
+  const r1 = checkSwVersionBump(headSw, src);                          // 工作区未提交改动
+  if (!r1.ok) return { ok: false, reason: '未提交改动：' + r1.reason };
+  if (normEol(headSw) === normEol(src)) {
+    const log = gitTry(['log', '-2', '--format=%H', '--', 'sw.js']);
+    const shas = log ? log.split(/\r?\n/).map(s => s.trim()).filter(Boolean) : [];
+    if (shas.length >= 2) {
+      const prevSw = gitTry(['show', `${shas[1]}:sw.js`]);
+      if (prevSw != null) {
+        const r2 = checkSwVersionBump(prevSw, headSw);
+        if (!r2.ok) return { ok: false, reason: '最近一次提交：' + r2.reason };
+      }
+    }
+  }
+  return { ok: true, skipped: false, reason: '' };
+})();
+
+ok('P1-6 sw.js 内容变更必须递增 __SHELL_VERSION__（工作区未提交改动 + 最近一次提交；非 git 跳过）', () => {
+  assert.equal(swBumpCheck.ok, true, swBumpCheck.reason || 'sw.js 变更未递增版本号');
+});
+
+ok('P1-6 正样本：内容变更且版本递增通过；内容未变兼容；无历史基线兼容', () => {
+  const bumped = src.replace(/qin-chess-shell-v[\d.]+-\d{8}/, 'qin-chess-shell-v3.0.0-20270102');
+  assert.notEqual(bumped, src, '替换须生效');
+  assert.equal(checkSwVersionBump(src, bumped + '\n// 内容变更\n').ok, true);
+  assert.equal(checkSwVersionBump(src, src).ok, true);
+  assert.equal(checkSwVersionBump(null, src).ok, true);
+});
+
+okNegative('负样本（P1-6）：sw.js 内容变更而版本未递增必须被拒', () => {
+  const r = checkSwVersionBump(src, src + '\n// 内容变更\n');
+  assert.ok(r.ok, '版本未递增必须被拒');
+});
+
+okNegative('负样本（P1-6）：sw.js 内容变更而版本回退必须被拒', () => {
+  const older = src.replace(/qin-chess-shell-v[\d.]+-\d{8}/, 'qin-chess-shell-v2.2.0-20261231');
+  assert.notEqual(older, src, '替换须生效');
+  const r = checkSwVersionBump(src, older + '\n// 内容变更\n');
+  assert.ok(r.ok, '版本回退必须被拒');
+});
 console.log(`\nSW-CACHE: ${pass} passed`);

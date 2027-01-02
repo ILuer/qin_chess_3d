@@ -395,6 +395,11 @@ export class MqttSignalTransport {
     for (const f of frames) this.client.publish(f.topic, f.payload, f.retain);
   }
 
+  /** C-N1：清空排队帧（sec 轮换前调用，杜绝旧密钥/topic 的排队帧被补发） */
+  clearQueuedFrames(): void {
+    this.queuedFrames.length = 0;
+  }
+
   stop(): void {
     this.stopped = true;
     this.queuedFrames.length = 0;

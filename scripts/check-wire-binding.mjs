@@ -34,6 +34,7 @@ import { buildFlipRuntimeDeps } from '../src/flipStageAssembly.ts';
 import { encodeFlipWire, decodeFlipWire } from '../src/net/flipWire.ts';
 import { animator } from '../src/render/animator.ts';
 import { varInitCallee, objectPropValues, calleesOf } from './lib/static-graph.mjs';
+import { RemoteIllegalMoveGuard } from '../src/net/illegalMoveGuard.ts';
 
 let pos = 0, neg = 0;
 function ok(name, fn) {
@@ -525,6 +526,52 @@ okNeg('neg: 象棋策略忽略基准校验（basisOk=false 仍 present）必须�
 okNeg('neg: 象棋策略对未请求同意不 halt 必须被拒', () => {
   const leaky = { ...xiangqiUndoConsensus, planAck: (i) => xiangqiUndoConsensus.planAck({ ...i, pending: i.pending ?? { requester: 'host', baseLen: 10, steps: 2 }, from: 'guest', peer: 'guest', baseLen: 10, steps: 2 }) };
   assert.throws(() => assertXiangqiUndoConsensus(leaky), /未请求的同意必须停局/);
+});
+
+
+console.log('[wire-binding] 对端连续非法走法频率闸（A-N3 / P1-5）');
+function assertIllegalMoveGuard(GuardCls = RemoteIllegalMoveGuard) {
+  let t = 1_000_000;
+  const g = new GuardCls({ max: 10, windowMs: 10_000, now: () => t });
+  for (let i = 1; i <= 9; i++) assert.equal(g.hit(), false, `第 ${i} 次非法走法不应触发停局`);
+  assert.equal(g.hit(), true, '第 10 次（10s 窗口内）须触发停局');
+  g.reset();
+  assert.equal(g.count(), 0, 'reset 须清零');
+  // 滑动窗口：滑出窗口的旧记录不累计
+  let t2 = 0;
+  const g2 = new GuardCls({ max: 3, windowMs: 1000, now: () => t2 });
+  assert.equal(g2.hit(), false);
+  t2 += 1500;
+  assert.equal(g2.hit(), false);
+  assert.equal(g2.hit(), false, '首条已滑出窗口，窗口内未达阈值不得触发');
+  assert.equal(g2.hit(), true, '窗口内第 3 次须触发');
+}
+ok('非法走法频率闸：10 次/10s 触发停局；窗口滑出正确；reset 清零', () => assertIllegalMoveGuard());
+okNeg('neg: 非法走法闸恒 false（永不停局）必须被拒', () => {
+  class NeverGuard extends RemoteIllegalMoveGuard { hit() { return false; } }
+  assert.throws(() => assertIllegalMoveGuard(NeverGuard), /须触发停局/);
+});
+okNeg('neg: 非法走法闸忽略窗口滑出（历史累计）必须被拒', () => {
+  class TotalCountGuard extends RemoteIllegalMoveGuard {
+    constructor(opts) { super(opts); this._n = 0; this._mx = opts.max; }
+    hit() { this._n += 1; return this._n >= this._mx; }
+  }
+  assert.throws(() => assertIllegalMoveGuard(TotalCountGuard), /窗口|不得触发|须触发/);
+});
+function illegalGuardWiringViolations(calls) {
+  const bad = [];
+  if (!calls.includes('remoteIllegalGuard.hit')) bad.push('wireNetSession 的 move-rejected 监听须调用 remoteIllegalGuard.hit');
+  if (!calls.includes('remoteIllegalGuard.reset')) bad.push('wireNetSession 接线时须 reset 频率闸');
+  if (!calls.includes('netHalt')) bad.push('达阈值须 netHalt 停局');
+  return bad;
+}
+ok('非法走法闸接线（结构·AST）：wireNetSession 须接 remoteIllegalGuard.hit 并 netHalt 停局', () => {
+  const calls = calleesOf('src/main.ts', 'wireNetSession');
+  assert.deepEqual(illegalGuardWiringViolations(calls), []);
+});
+okNeg('neg: wireNetSession 漏接频率闸 hit() 必须被拒', () => {
+  const calls = calleesOf('src/main.ts', 'wireNetSession').filter((c) => c !== 'remoteIllegalGuard.hit');
+  assert.throws(() => { const b = illegalGuardWiringViolations(calls); if (b.length) throw new Error(b.join('; ')); }, /hit/);
 });
 
 console.log(`[wire-binding] PASS pos=${pos} neg=${neg}`);

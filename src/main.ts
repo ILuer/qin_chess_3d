@@ -175,6 +175,7 @@ import {
   type SessionSnapshot, type Seat, type UndoPending, type UndoRequestCtx, type UndoWire
 } from './net/match.ts';
 import { SpectatorScoreLedger } from './net/scoreWitness.ts';
+import { RemoteIllegalMoveGuard } from './net/illegalMoveGuard.ts';
 import { flipFromWorld } from './core/flip/constants.ts';
 import { isFlipWireText, decodeFlipWire, flipWireSeat } from './net/flipWire.ts';
 import type { GameModeId } from './core/defaultMode.ts';
@@ -383,6 +384,8 @@ function setNetRoomSecret(sec: string | null): void {
 }
 /** A-N1：观战端战绩账本（双端 score 一致才记账；进入/离开联机时重置） */
 const spectatorLedger = new SpectatorScoreLedger();
+/** A-N3 / P1-5：对端连续非法走法频率闸（10 次 / 10s → 停局 DIVERGENCE） */
+const remoteIllegalGuard = new RemoteIllegalMoveGuard();
 /** T-29：身份胶水桥（getter 跟随 hud/net/storage 可变局部；薄壳函数一行委托） */
 const identityBridge = createIdentityBridge({
   getNet: () => net,
@@ -2474,6 +2477,7 @@ function rotateSignalSecretForNextGame(): void {
   try { if (net.peer?.isOpen) net.peer.send(JSON.stringify({ t: 'signal-key', gi, sec: newSec })); } catch (e) { /* 通道瞬断忽略 */ }
   if (net.signalTransport) {
     const shareRole = net.roomShareRole;
+    net.signalTransport.clearQueuedFrames();   // C-N1：轮换前清空旧密钥排队帧，绝不带旧 topic/旧 epoch 重放
     net.signalTransport.stop();
     net.signalTransport = null;
     if (net.signalUrl) startSignalTransport('host');
@@ -2571,6 +2575,7 @@ function handleNetWireText(text: string): void {
     net.roomLinkIsLegacy = false;
     saveResumeRecord('guest');
     if (net.signalTransport) {
+      net.signalTransport.clearQueuedFrames();   // C-N1：轮换前清空旧密钥排队帧
       net.signalTransport.stop();
       net.signalTransport = null;
       if (net.signalUrl) startSignalTransport('guest');
@@ -2743,6 +2748,7 @@ function onNetIce(kind: 'connected' | 'failed', detail: string): void {
 }
 
 function wireNetSession(session: SignalingSession, controller: MatchController): void {
+  remoteIllegalGuard.reset();   // A-N3：新会话/重连（新控制器）重新计数
   session.on('net:signaling-state', () => netStatusUpdate());
   session.on('net:connected', () => netStatusUpdate());
   session.on('net:disconnected', () => {
@@ -2773,7 +2779,11 @@ function wireNetSession(session: SignalingSession, controller: MatchController):
   });
   controller.bus.on('net:move-rejected', (payload) => {
     const p = payload as { origin?: string; reason?: string } | null | undefined;
-    if (p && p.origin === 'remote') hud.showToast(`已拒绝对方非法走法：${p.reason || '不合法'}`, 'warn', 3);
+    if (p && p.origin === 'remote') {
+      hud.showToast(`已拒绝对方非法走法：${p.reason || '不合法'}`, 'warn', 3);
+      // A-N3：对端持续非法走法（10 次 / 10s）升级停局，防恶意对端无限消耗本地校验/渲染
+      if (remoteIllegalGuard.hit()) netHalt('对端连续发送非法走法（10 次 / 10 秒），已停局', 'DIVERGENCE');
+    }
   });
   controller.bus.on('net:divergence', (payload) => {
     const p = payload as { local?: string; remote?: string } | null | undefined;
@@ -3581,6 +3591,7 @@ async function netAcceptJoin(): Promise<void> {
 function netLeave(): void {
   clearResumeRecord();                    // 主动离房清除刷新恢复凭据
   spectatorLedger.reset();
+  remoteIllegalGuard.reset();
   activeBehavior().leaveToDefault();   // 离场回到默认场景
   netClearUndoPending();
   flipRuntime?.cancelNegotiations();

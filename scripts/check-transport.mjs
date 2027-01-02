@@ -346,4 +346,22 @@ ok('控制帧 hello 走 onControl，不混入 onFrame（避免被当非法信令
   t.stop();
 });
 
+
+ok('C-N1 轮换前 clearQueuedFrames：清空后 OPEN 不补发旧密钥排队帧（对照：不清空则补发）', () => {
+  const run = (clear) => {
+    const sockets = [];
+    const mk = () => { const s = gatedSocket(); sockets.push(s); return s; };
+    const tr = new MqttSignalTransport(roomId, secret, 'host', { onFrame: () => {} }, mk, ['wss://a.example/mqtt']);
+    tr.start();
+    assert.equal(tr.publish('OLD-OFFER'), true);
+    if (clear) tr.clearQueuedFrames();
+    sockets[0].triggerOpen();
+    sockets[0].triggerConnack(0);
+    const publishes = sockets[0].sent.filter(p => p[0] === 0x30).length;
+    tr.stop();
+    return publishes;
+  };
+  assert.equal(run(true), 0, '清空后 OPEN 不得补发旧排队帧');
+  assert.equal(run(false), 1, '对照：未清空时 OPEN 后应补发 1 帧（防恒真判据）');
+});
 console.log(`\n✓ check-transport 通过：${pass} passed`);

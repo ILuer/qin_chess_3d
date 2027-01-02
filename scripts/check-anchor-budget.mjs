@@ -61,10 +61,11 @@ export function compareBudget(actual, budget, existingGateFiles = null) {
   return { ok: errors.length === 0, errors, stale, actualTotal };
 }
 
-function writeLedger(actual) {
+/** 把 actual 汇总成账本对象（不落盘） */
+function buildLedger(actual) {
   const gates = {};
   for (const g of [...actual].sort((a, b) => a.gate.localeCompare(b.gate))) gates[g.gate] = g.anchors;
-  const ledger = {
+  return {
     note: 'A9/G3 文本锚点账本（只降不升）。度量=scripts/anchor-audit.mjs：读 src/** 文本后传播到 assert/if-throw 的触达点。code（TS 源码）锚点必须为 0（门禁强制）；markup 为 src/index.template.html/CSS 静态结构契约。',
     metric: 'scripts/anchor-audit.mjs (TS AST taint from src/** reads -> assert/if-throw sinks)',
     total: actual.reduce((a, g) => a + g.anchors, 0),
@@ -72,8 +73,35 @@ function writeLedger(actual) {
     markupTotal: actual.reduce((a, g) => a + (g.markupAnchors || 0), 0),
     gates
   };
+}
+
+function writeLedger(actual) {
+  const ledger = buildLedger(actual);
   fs.writeFileSync(LEDGER_PATH, JSON.stringify(ledger, null, 2) + '\n', 'utf8');
   return ledger;
+}
+
+/**
+ * P1-4：--update 的「降-only」守卫 —— 「只降不升」从流程纪律升级为机械约束。
+ * prev=null（首建账本）允许；否则逐门禁 + total 都不得上涨；新增带锚点门禁亦拒绝（须评审）。
+ */
+export function guardLedgerUpdate(prev, next) {
+  const errors = [];
+  if (!prev || typeof prev !== 'object' || !prev.gates || typeof prev.gates !== 'object') return { ok: true, errors };
+  const prevTotal = Number.isFinite(prev.total)
+    ? prev.total : Object.values(prev.gates).reduce((a, b) => a + (Number.isFinite(b) ? b : 0), 0);
+  for (const [gate, n] of Object.entries((next && next.gates) || {})) {
+    const old = prev.gates[gate];
+    if (old === undefined) {
+      if (n > 0) errors.push(`${gate} 新增 ${n} 处锚点（--update 只降不升，新锚点须评审，不得自增）`);
+    } else if (n > old) {
+      errors.push(`${gate} 锚点上涨 ${old} → ${n}（--update 只降不升）`);
+    }
+  }
+  if ((next && next.total) > prevTotal) {
+    errors.push(`合计锚点上涨 ${prevTotal} → ${next.total}（--update 只降不升）`);
+  }
+  return { ok: errors.length === 0, errors };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -87,6 +115,15 @@ if (isMain) {
 
   const actual = auditAll();
   if (process.argv.includes('--update')) {
+    let prev = null;
+    try { prev = JSON.parse(fs.readFileSync(LEDGER_PATH, 'utf8')); } catch (e) { prev = null; }
+    const nextLedger = buildLedger(actual);
+    const guard = guardLedgerUpdate(prev, nextLedger);
+    if (!guard.ok) {
+      console.error('[anchor-budget] ❌ --update 被降-only 守卫拒绝（只允许下降/持平）：');
+      for (const e of guard.errors) console.error('  - ' + e);
+      process.exit(1);
+    }
     const l = writeLedger(actual);
     console.log(`[anchor-budget] 账本已写入 ${path.relative(ROOT, LEDGER_PATH)}：total=${l.total}，门禁 ${Object.keys(l.gates).length} 个`);
     process.exit(0);
@@ -134,6 +171,28 @@ if (isMain) {
     const r = compareBudget([{ gate: 'check-x.mjs', anchors: 0, codeAnchors: 1, markupAnchors: 0 }], { total: 0, gates: { 'check-x.mjs': 0 } });
     if (r.ok) throw new Error('未拒绝 code 锚点');
   });
+  okNeg('neg: --update 上涨（任一门禁锚点增加）必须被守卫拒绝', () => {
+    const g = guardLedgerUpdate({ total: 5, gates: { 'check-a.mjs': 5 } }, { total: 7, gates: { 'check-a.mjs': 7 } });
+    if (g.ok) throw new Error('未拒绝上涨');
+  });
+  okNeg('neg: --update 新增带锚点门禁必须被守卫拒绝', () => {
+    const g = guardLedgerUpdate({ total: 5, gates: { 'check-a.mjs': 5 } }, { total: 6, gates: { 'check-a.mjs': 5, 'check-b.mjs': 1 } });
+    if (g.ok) throw new Error('未拒绝新增门禁锚点');
+  });
+  okNeg('neg: --update total 上涨（即使逐门禁未增）必须被守卫拒绝', () => {
+    const g = guardLedgerUpdate({ total: 3, gates: { 'check-a.mjs': 3 } }, { total: 4, gates: { 'check-a.mjs': 3 } });
+    if (g.ok) throw new Error('未拒绝 total 上涨');
+  });
+  // 正样本：下降/持平/首建账本须放行
+  {
+    const down = guardLedgerUpdate({ total: 5, gates: { 'check-a.mjs': 5 } }, { total: 4, gates: { 'check-a.mjs': 4 } });
+    const same = guardLedgerUpdate({ total: 5, gates: { 'check-a.mjs': 5 } }, { total: 5, gates: { 'check-a.mjs': 5 } });
+    const first = guardLedgerUpdate(null, { total: 5, gates: { 'check-a.mjs': 5 } });
+    if (!down.ok || !same.ok || !first.ok) {
+      console.error('[anchor-budget] ❌ 降-only 守卫误拒下降/持平/首建：' + [...down.errors, ...same.errors, ...first.errors].join('; '));
+      process.exitCode = 1;
+    }
+  }
   if (!res.ok) {
     console.error('[anchor-budget] ❌ 预算校验失败：');
     for (const e of res.errors) console.error(`  - ${e}`);
