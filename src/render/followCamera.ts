@@ -167,7 +167,7 @@ export class FollowCamera {
    *   （UI-FIX-123：保证「选中棋子的全部落点标记」投影进视口；缺省用 followDistance）
    * @returns {boolean} 是否接受该目标
    */
-  setTarget(objOrVec: FollowTargetInput, opts: { fitRadius?: number } = {}): boolean {
+  setTarget(objOrVec: FollowTargetInput, opts: { fitRadius?: number | null } = {}): boolean {
     if (objOrVec && (typeof (objOrVec as THREE.Object3D).getWorldPosition === 'function' || (objOrVec as THREE.Object3D).position)) {
       this._followObj = objOrVec as THREE.Object3D;
       this._fixedTarget = null;

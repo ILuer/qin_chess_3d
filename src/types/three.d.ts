@@ -43,6 +43,7 @@ declare module 'three' {
     getObjectByName(name: string): Object3D | undefined;
     getWorldPosition(target: Vector3): Vector3;
     getWorldQuaternion(target: Quaternion): Quaternion;
+    getWorldDirection(target: Vector3): Vector3;
     worldToLocal(vector: Vector3): Vector3;
     localToWorld(vector: Vector3): Vector3;
     lookAt(x: number | Vector3, y?: number, z?: number): void;
@@ -132,6 +133,7 @@ declare module 'three' {
   export interface RendererInfo {
     render: { frame?: number; calls: number; triangles: number; points: number; lines: number; timestamp?: number };
     memory: { geometries: number; textures: number };
+    programs?: unknown[];
     autoReset?: boolean;
     reset(): void;
     update(object: Object3D, count?: number): void;

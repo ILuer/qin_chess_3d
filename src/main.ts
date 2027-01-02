@@ -14,7 +14,7 @@ import * as THREE from 'three';
 import {
   RED, BLACK, PT, FILES, RANKS, GRID, BOARD_HALF_W, PALETTE, TIMING, toWorld, fromWorld, INITIAL_FEN
 } from './core/constants.ts';
-import { GameState } from './core/gameState.ts';
+import { GameState, type MoveRecord } from './core/gameState.ts';
 import { modeRegistry, type ModeSession } from './core/modeSession.ts';
 // 阶段 2 / T-24：全局菜单 ↔ ModeSession 装配点（从 main.ts 抽出）
 // G-03a / T-G03a：全局菜单动作分流
@@ -26,11 +26,11 @@ import { undoConsensusFor } from './core/undoConsensus.ts';
 import './core/xiangqiUndoConsensus.ts';  // A3：注册象棋悔棋共识策略（查表键 'xiangqi'）
 import { presentFlipGameOver } from './core/flip/endgameRuntime.ts';
 import { ReviewController } from './core/reviewController.ts';   // L2：复盘状态机（纯逻辑）
-import { loadSave, writeSave, clearSave, buildSave } from './core/save.ts';   // M4 对局存档/恢复
+import { loadSave, writeSave, clearSave, buildSave, type SaveData } from './core/save.ts';   // M4 对局存档/恢复
 // T-009：非音频设置的单一真源；与对局存档解耦（存档字段仅保留兼容，不再作为回填真源）
 import { getSettings, saveSettings, migrateLegacyAiConfig } from './core/settings.ts';
-import { createSceneSystem, probeGraphics } from './render/scene.ts';
-import { createEffects } from './render/effects.ts';
+import { createSceneSystem, probeGraphics, type SceneSystem } from './render/scene.ts';
+import { createEffects, type Effects } from './render/effects.ts';
 import { animator, updateTweens } from './render/animator.ts';
 import { applyPawnGait, quantizeStride } from './render/combat/gait.ts';
 import { applyElephantFlight } from './render/combat/elephantFlight.ts';
@@ -45,19 +45,19 @@ import { applySeatVisibility, applyGuardVisibility, applyMeteorVisibility } from
 // 🔴 #147 召唤击杀：main 在 tickIdle 之后读状态写侍卫/陨石姿态（避免同帧被 _writeBaseline 覆盖）
 import { applyKingSummon, applyElephantSummon } from './render/combat/summonAction.ts';
 import { steerFacing } from './render/combat/facing.ts';
-import { createFollowCamera, computeFollowFitRadius } from './render/followCamera.ts';
+import { createFollowCamera, computeFollowFitRadius, type FollowCamera } from './render/followCamera.ts';
 // 🔴 阶段 A（#90）：ClipBank 四层架构地基——mixer 接线 + 调用顺序守卫
 import { PieceMixerRegistry } from './render/anim/mixerBridge.ts';
 import { markOrder, assertRuntimeOrder, staticOrderGuard, staticLeanClearGuard } from './render/anim/orderGuard.ts';
 import { ownershipConflicts } from './render/anim/ownership.ts';
-import { createInputSystem } from './ui/input.ts';
-import { createHUD, HOST_AFTER_OFFER_PHASE, type NetPhase } from './ui/hud.ts';
-import { createControls } from './ui/controls.ts';
-import { createAIEngine } from './ai/engine.ts';
+import { createInputSystem, type InputSystem, type InputGameAdapter, type InputSelection, type BoardCell, type InputMove, type InputPiece } from './ui/input.ts';
+import { createHUD, HOST_AFTER_OFFER_PHASE, type NetPhase, type HUD } from './ui/hud.ts';
+import { createControls, type Controls } from './ui/controls.ts';
+import { createAIEngine, type AIEngine } from './ai/engine.ts';
 import { createPieceMesh, disposePieceFactory, setPieceLod } from './render/pieceFactory.ts';
 import { resetPiecePresentation } from './render/piecePose.ts';
 // G-07 共享舞台单一复位契约（行为断言取代 main.ts 源码扫描；待机节流判据已归位共用动画模块）
-import { resetSharedStageOnStage } from './render/stageReset.ts';
+import { resetSharedStageOnStage, type StageResetOpts } from './render/stageReset.ts';
 // 阶段 3 / T-50（D1=A）：逐棋子帧动画共用入口（象棋态主循环与迷阵态 flipRuntime 共用）
 import {
   animatePieceFrame, buildPieceFrameContext, type PieceFrameContext,
@@ -179,6 +179,7 @@ import { isFlipWireText, decodeFlipWire, flipWireSeat } from './net/flipWire.ts'
 import type { GameModeId } from './core/defaultMode.ts';
 import { FlipRuntime } from './flipRuntime.ts';
 import { buildFlipRuntimeDeps } from './flipStageAssembly.ts';
+import type { FlipGameOverInfo } from './core/flip/endgameFlow.ts';
 import { createIdentitySigner, createEphemeralSigner, type SignalSigner } from './net/signalSignature.ts';
 import { abortBoardFlip } from './render/boardFlip.ts';
 import { CombatDirector } from './render/combat/CombatDirector.ts';
@@ -191,15 +192,17 @@ import { STORAGE_KEYS } from './core/storageKeys.ts';
 // 全局状态
 // ---------------------------------------------------------------------------
 
-let sceneSys: any = null;      // SceneSystem
-let boardGroup: any = null;    // 棋盘组（含河界文字 updateRiverText，供主循环按相机侧同步）
-let effects: any = null;       // Effects
-let input: any = null;         // InputSystem
-let hud: any = null;           // HUD
-let controls: any = null;      // Controls
-let aiEngine: any = null;      // AIEngine
-let gs: any = null;            // GameState
-let followCam: any = null;     // FollowCamera（棋子检查跟随；T 键切换）
+// 模块级单例：boot 装配（引用前均已由守卫/启动流程保证就绪）。
+// 保留 `= null` 运行期初值（与旧实现一致），类型上用延迟初始化断言表达「使用点必已装配」。
+let sceneSys = null as unknown as SceneSystem;
+let boardGroup = null as unknown as THREE.Group;  // 棋盘组（含河界文字 updateRiverText，供主循环按相机侧同步）
+let effects = null as unknown as Effects;
+let input = null as unknown as InputSystem;
+let hud = null as unknown as HUD;
+let controls = null as unknown as Controls;
+let aiEngine = null as unknown as AIEngine;
+let gs = null as unknown as GameState;
+let followCam = null as unknown as FollowCamera;  // 棋子检查跟随；T 键切换
 
 // 🔴 阶段 A（#90）：ClipBank 地基——mixer 注册表（clip 跨枚共享、mixer per-piece）
 const animMixers = new PieceMixerRegistry();
@@ -231,7 +234,7 @@ const pieceFrameDeps: PieceFrameDeps = {
 }
 
 /** 棋子网格映射：pieceMeshes[file][rank] = THREE.Group | null */
-let pieceMeshes: any[][] = [];
+let pieceMeshes: (THREE.Object3D | null)[][] = [];
 
 /** 人机对战开关；默认开启，人类执红，AI 执黑。T-009：真源取本地设置而非对局存档 */
 const _bootSettings = getSettings();
@@ -247,11 +250,11 @@ let gameOver = false;
 //    杜绝「判定弹一次、演出又弹一次」的同族回归；新局复位时置 null。
 let gameOverSettledToken: symbol | null = null;
 let gameOverPanelShownToken: symbol | null = null;
-let hoverMesh: any = null;     // 当前悬停浮起的棋子
+let hoverMesh: THREE.Object3D | null = null;  // 当前悬停浮起的棋子
 let started = false;
-let combatDirector: any = null; // CombatDirector 战场演出总调度
+let combatDirector = null as unknown as CombatDirector; // 战场演出总调度
 let routSequence: RoutSequence | null = null; // 终局 GroupBeat（59 §7.1）
-let ambience: any = null;       // AmbienceSystem · 8 层战场环境音（T1 · 死代码复活）
+let ambience: AmbienceSystem | null = null; // 8 层战场环境音（T1 · 死代码复活）
 let flipRuntime: FlipRuntime | null = null; // 迷阵玩法运行时（默认 null，boot 不触发转场）
 /** 主程唯一玩法分派入口：经 ModeRegistry 取当前激活玩法 id，再查行为注册表（零玩法 if/早退） */
 const activeModeId = (): GameModeId => (modeRegistry.active()?.id as GameModeId) || DEFAULT_MODE_ID;
@@ -413,19 +416,19 @@ const _listenerFwd = new THREE.Vector3();
 // P5：主循环逐子帧上下文 / 回合泵时间片对象复用（每帧 90 枚棋子不再各造对象 + 闭包；animatePieceFrame 同步只读不持有引用）
 let _pieceFrameCtx: PieceFrameContext | null = null;
 let _aiPumpTiming: PieceFrameTiming | null = null;
-const _routOwnedPiece = (p: any): boolean => !!routSequence && routSequence.isOwned(p);
+const _routOwnedPiece = (p: THREE.Object3D): boolean => !!routSequence && routSequence.isOwned(p);
 
 // L4b · 当前应用中的几何 LOD 档位（null=尚未评估；true=低模/远景）
 let currentLodFar: boolean | null = null;
 
 // L2 · REVIEW 复盘状态（docs/design/review-export-design.md §5）
-let reviewCtrl: any = null;        // ReviewController（纯逻辑状态机，boot 中创建）
-let reviewGs: any = null;          // scratch 局面：从 gs.startFen 重放 history[0..cursor)
-let renderGs: any = null;          // 显示局面：PLAY=gs，REVIEW=reviewGs（rebuildPieces/updateCheckRing 读它）
+let reviewCtrl = null as unknown as ReviewController;  // 纯逻辑状态机，boot 中创建
+let reviewGs = null as unknown as GameState;           // scratch 局面：从 gs.startFen 重放 history[0..cursor)（进入复盘时赋值）
+let renderGs: GameState | null = null;   // 显示局面：PLAY=gs，REVIEW=reviewGs（rebuildPieces/updateCheckRing 读它）
 let reviewActive = false;     // 镜像 reviewCtrl.active（输入/AI 冻结快速判断）
 let reviewTimer: ReturnType<typeof setTimeout> | null = null;       // 自动播放定时器句柄
 let reviewHidGameOver = false;// 进入复盘时是否隐藏了结束面板（退出时恢复）
-let lastGameOverInfo: any = null;  // 结束面板内容缓存（复盘退出后重新展示，避免重复音效/埋点）
+let lastGameOverInfo: FlipGameOverInfo | null = null;  // 结束面板内容缓存（复盘退出后重新展示，避免重复音效/埋点）
 
 // ---------------------------------------------------------------------------
 // 棋子网格管理
@@ -437,7 +440,7 @@ function rebuildPieces() {
   if (routSequence && (routSequence.active || routSequence.hold)) routSequence.abort();
   const src = renderGs || gs;
   if (sceneSys) {
-    const disposed = new Set<any>();
+    const disposed = new Set<THREE.Object3D>();
     for (let f = 0; f < FILES; f++) {
       if (!pieceMeshes[f]) continue;
       for (let r = 0; r < RANKS; r++) {
@@ -464,7 +467,7 @@ function rebuildPieces() {
   // L4b：重建后棋子默认高模（lod0）；下一帧 applyLodByDistance 按当前距离收敛
   currentLodFar = null;
 
-  src.board.forEach((p: any, f: number, r: number) => {
+  src.board.forEach((p, f: number, r: number) => {
     const mesh = createPieceMesh(p.type, p.side);
     const w = toWorld(f, r);
     mesh.position.set(w.x, 0, w.z);
@@ -494,7 +497,7 @@ function rebuildPieces() {
  * 表现为「执红先手无法走棋」「棋子没有复位」「将/帅歪倒」。
  * 现在由本函数按固定顺序一次性归零，玩法只描述自己的棋盘/状态，不碰共享舞台。
  */
-function resetSharedStage(reason: string, opts?: any): void {
+function resetSharedStage(reason: string, opts?: StageResetOpts): void {
   resetSharedStageOnStage({
     routSequence, combatDirector, animator, sceneSys, hardHideSummons, effects, aiEngine,
     setAiBusy: v => { aiBusy = v; }, setAiCooldown: v => { aiCooldown = v; },
@@ -549,7 +552,7 @@ function applyLodByDistance() {
  * 先改逻辑模型（gs.move），再委托 CombatDirector 驱动视觉演出。
  * @returns 是否真正落子；false 时由走法队列决定是否保留队首等待下一帧。
  */
-function applyMove(from: any, to: any, opts: { fromRemote?: boolean } = {}): boolean {
+function applyMove(from: BoardCell, to: BoardCell, opts: { fromRemote?: boolean } = {}): boolean {
   if (reviewActive) return false;   // L2：复盘期间冻结一切落子（防幽灵落子兜底）
   if (gameOver) return false;
   // T-008：挂起 = 锁盘。本地落子直接拒绝；远端来步则属时序违规，必须停局而非静默丢弃。
@@ -591,10 +594,10 @@ function applyMove(from: any, to: any, opts: { fromRemote?: boolean } = {}): boo
     hud.showToast(res.error || '这步棋不合法', 'warn');
     return false;
   }
-  const rec = res.record;
+  const rec = res.record!;
 
-  const movingMesh = pieceMeshes[from.file]![from.rank];
-  const captureMesh = rec.captured ? pieceMeshes[to.file]![to.rank] : null;
+  const movingMesh = pieceMeshes[from.file]?.[from.rank] ?? null;
+  const captureMesh = rec.captured ? (pieceMeshes[to.file]?.[to.rank] ?? null) : null;
 
   // 更新网格映射（逻辑已先行变更）
   pieceMeshes[from.file]![from.rank] = null;
@@ -637,7 +640,7 @@ function applyMove(from: any, to: any, opts: { fromRemote?: boolean } = {}): boo
 
     if (gs.status === 'check' || gs.status === 'checkmate') {
       const k = gs.board.findKing(gs.sideToMove);
-      const km = k ? (pieceMeshes[k.file] && pieceMeshes[k.file]![k.rank]) : null;
+      const km = k ? (pieceMeshes[k.file]?.[k.rank] ?? null) : null;
       effects.setCheckedKing(km);
       hud.setCheck(true, gs.sideToMove);
       SFX.play('check');
@@ -668,13 +671,13 @@ function applyMove(from: any, to: any, opts: { fromRemote?: boolean } = {}): boo
         impactLevel = (vType === 'P') ? 'L3' : 'L4';
         if (gs.status === 'check') impactLevel = 'L4';
       }
-      combatDirector.playCapture(movingMesh, captureMesh, from, to, {
+      combatDirector.playCapture(movingMesh!, captureMesh!, from, to, {
         aiFast,
         impactLevel,
         onComplete: done
       });
     } else {
-      combatDirector.playMove(movingMesh, from, to, {
+      combatDirector.playMove(movingMesh!, from, to, {
         aiFast,
         onComplete: done
       });
@@ -689,12 +692,12 @@ function applyMove(from: any, to: any, opts: { fromRemote?: boolean } = {}): boo
 }
 
 /** 走子完成后的统一收尾：记谱 / 将军提示 / 胜负判定 / 触发 AI */
-function afterMove(rec: any, from: any, to: any): void {
+function afterMove(rec: MoveRecord, from: BoardCell, to: BoardCell): void {
   effects.showLastMoveMarker(from, to);
 
   if (gs.status === 'check' || gs.status === 'checkmate') {
     const k = gs.board.findKing(gs.sideToMove);
-    const km = k ? (pieceMeshes[k.file] && pieceMeshes[k.file]![k.rank]) : null;
+    const km = k ? (pieceMeshes[k.file]?.[k.rank] ?? null) : null;
     effects.setCheckedKing(km);
     hud.setCheck(true, gs.sideToMove);
     SFX.play('check');
@@ -758,7 +761,7 @@ async function requestAI(): Promise<void> {
   hud.setTurn(aiSide, { aiThinking: true, moveNumber: gs.moveNumber });
   const fen = gs.board.toFen();
   try {
-    const res = await aiEngine.think(fen, aiSide);
+    const res = await aiEngine.think(fen, aiSide) as { from?: BoardCell; to?: BoardCell } | null | undefined;
     if (reviewActive) return;   // L2：思考返回时若已进入复盘，丢弃（防幽灵落子）
     if (gameOver || gs.sideToMove !== aiSide) return;
     if (!res || !res.from || !res.to) {
@@ -1057,7 +1060,7 @@ function toggleFollowCamera(): void {
  * @param {{mesh:THREE.Object3D, moves:Array}} sel input.getSelection()
  * @returns {number|null}
  */
-function followFitRadiusFor(sel: any): number | null {
+function followFitRadiusFor(sel: InputSelection | null | undefined): number | null {
   if (!sel || !sel.mesh || !sceneSys) return null;
   return computeFollowFitRadius({
     camera: sceneSys.camera,
@@ -1090,7 +1093,7 @@ function renderReview(cursor: number, len: number, sub: string, active: boolean)
   if (active) {
     reviewGs = GameState.fromFen(gs.startFen || INITIAL_FEN);
     for (let i = 0; i < cursor && i < gs.history.length; i++) {
-      const rec = gs.history[i];
+      const rec = gs.history[i]!;
       reviewGs.move(rec.from, rec.to, { force: true });
     }
     renderGs = reviewGs;
@@ -1102,7 +1105,7 @@ function renderReview(cursor: number, len: number, sub: string, active: boolean)
   if (effects) {
     effects.clearAllHints();
     if (active && cursor > 0) {
-      const rec = gs.history[cursor - 1];
+      const rec = gs.history[cursor - 1]!;
       effects.showLastMoveMarker(rec.from, rec.to);
     }
   }
@@ -1220,7 +1223,7 @@ function updateCheckRing(): void {
   const src = renderGs || gs;
   if (src.status === 'check' || src.status === 'checkmate') {
     const k = src.board.findKing(src.sideToMove);
-    const km = k ? (pieceMeshes[k.file] && pieceMeshes[k.file]![k.rank]) : null;
+    const km = k ? (pieceMeshes[k.file]?.[k.rank] ?? null) : null;
     effects.setCheckedKing(km);
     hud.setCheck(true, src.sideToMove);
   } else {
@@ -1298,8 +1301,8 @@ function onGameOver(): void {
     stats: [
       ['回合数', String(Math.max(0, gs.moveNumber - 1))],
       ['着法总数', String(gs.history.length)],
-      ['我方吃子', String(gs.captured[aiSide].length)],
-      ['对方吃子', String(gs.captured[humanSide].length)],
+      ['我方吃子', String(gs.captured[aiSide]!.length)],
+      ['对方吃子', String(gs.captured[humanSide]!.length)],
       ...(sb ? [['累计战绩', `房主 ${sb.host.win}胜/${sb.host.loss}负/${sb.host.draw}和 · 客人 ${sb.guest.win}胜/${sb.guest.loss}负/${sb.guest.draw}和`] as [string, string]] : [])
     ],
     // T-003：双方都看到「下一局由 X 执红先走」，但只有房主有「开下一局」按钮
@@ -1313,7 +1316,7 @@ function onGameOver(): void {
     refreshChatGate();   // 面板显示后再判定局间聊天条（观战可发言）
   };
   if (routSequence && !reviewActive) {
-    const pieces: any[] = [];
+    const pieces: THREE.Object3D[] = [];
     for (let f = 0; f < FILES; f++) for (let r = 0; r < RANKS; r++) {
       const m = pieceMeshes[f]?.[r];
       if (m) pieces.push(m);
@@ -1334,7 +1337,7 @@ function onGameOver(): void {
  * 迷阵终局面板：只取 flipRuntime 的公开视图派生信息，不复用 9×10 GameState 的
  * winner / getResultText / captured；迷阵不记 MatchSession 战绩（其 recordGame 依赖 FEN）。
  */
-function onFlipGameOver(info: any): void {
+function onFlipGameOver(info: FlipGameOverInfo): void {
   presentFlipGameOver(info, {
     setGameOver: v => { gameOver = v; },
     onNetGameOver: () => { netUndoAbortOnGameOver(); net.gameRecorded = true; net.lastScoreDigest = null; },
@@ -1415,7 +1418,7 @@ function clearGameSave(): void {
  * @param {object} save normalizeSave 后的存档对象
  * @returns {{restored:boolean, full:boolean}}
  */
-function restoreFromSave(save: any): { restored: boolean, full: boolean } {
+function restoreFromSave(save: SaveData): { restored: boolean, full: boolean } {
   let full = true;
   // 冗余字段校验：sideToMove 必须与当前局面 FEN 第 2 段一致
   const fenSide = save.fen.trim().split(/\s+/)[1] === 'b' ? 'b' : 'r';
@@ -1455,9 +1458,9 @@ function restoreFromSave(save: any): { restored: boolean, full: boolean } {
 /** 输入端口只判「方法是否存在」，绝不对返回值用 ??（null 是合法的棋盘外/空格结果） */
 const activeInput = () => activeBehavior().input;
 
-const inputGame = {
+const inputGame: InputGameAdapter = {
   // 🔴 玩法返回 null 表示点击在棋盘外，必须原样返回；回退 9×10 fromWorld 会触发 flipIndex 越界崩溃
-  fromWorld: (x: number, z: number): any => {
+  fromWorld: (x: number, z: number): BoardCell | null => {
     const i = activeInput();
     return i?.fromWorld ? i.fromWorld(x, z) : fromWorld(x, z);
   },
@@ -1478,28 +1481,28 @@ const inputGame = {
     }
     return !aiEnabled || side === humanSide;
   },
-  pieceAt: (f: number, r: number): any => {
+  pieceAt: (f: number, r: number): InputPiece | null => {
     const i = activeInput();
     return i?.pieceAt ? i.pieceAt(f, r) : gs.pieceAt(f, r);
   },
-  legalMoves: (f: number, r: number): any => {
+  legalMoves: (f: number, r: number): InputMove[] => {
     const i = activeInput();
     return i?.legalMoves ? i.legalMoves(f, r) : gs.getLegalMoves(f, r);
   },
-  blockedPoints: (f: number, r: number): any => {
+  blockedPoints: (f: number, r: number): BoardCell[] => {
     const i = activeInput();
     return i?.blockedPoints ? i.blockedPoints(f, r) : gs.getBlockedPoints(f, r);
   },
-  whyIllegal: (from: any, to: any): any => {
+  whyIllegal: (from: BoardCell, to: BoardCell): string | null => {
     const i = activeInput();
     return i?.whyIllegal ? i.whyIllegal(from, to) : gs.whyIllegal(from, to);
   },
-  meshAt: (f: number, r: number): any => {
+  meshAt: (f: number, r: number): THREE.Object3D | null => {
     const i = activeInput();
-    return i?.meshAt ? i.meshAt(f, r) : (pieceMeshes[f] ? pieceMeshes[f]![r] : null);
+    return i?.meshAt ? i.meshAt(f, r) : (pieceMeshes[f]?.[r] ?? null);
   },
 
-  onSelect: (sel: any): void => {
+  onSelect: (sel: InputSelection): void => {
     const i = activeInput();
     if (i?.onSelect) { i.onSelect(sel); return; }
     if (hoverMesh && hoverMesh === sel.mesh) { animator.unhover(hoverMesh); hoverMesh = null; }
@@ -1522,13 +1525,13 @@ const inputGame = {
       if (sceneSys) sceneSys.viewAutoFit = true;
     }
   },
-  onMove: (from: any, to: any): void => {
+  onMove: (from: BoardCell, to: BoardCell): void => {
     const i = activeInput();
     if (i?.onMove) { i.onMove(from, to); return; }
     applyMove(from, to);
   },
   /** 联机态点不可控棋子时给明确 toast（canControl 只是判定，不负责提示） */
-  onNoop: (_cell: any, piece: any): void => {
+  onNoop: (_cell: BoardCell, piece: InputPiece | null): void => {
     const i = activeInput();
     if (i?.onNoop) { i.onNoop(_cell, piece); return; }
     if (!netMode() || !piece || net.halted) return;
@@ -1537,14 +1540,14 @@ const inputGame = {
     else if (!net.ready) hud.showToast('联机尚未连接，暂不能落子', 'warn', 2.2);
     else if (piece.side !== gs.sideToMove) hud.showToast('现在不是你的回合', 'warn', 2.2);
   },
-  onIllegal: (from: any, to: any, reason: string, mesh: any): void => {
+  onIllegal: (from: BoardCell, to: BoardCell, reason: string, mesh: THREE.Object3D | null): void => {
     const i = activeInput();
     if (i?.onIllegal) { i.onIllegal(from, to, reason, mesh); return; }
     if (mesh) animator.shakeMesh(mesh, 0.12, 0.3);
     SFX.play('illegal');
     hud.showToast(reason || '这步棋走不了', 'warn');
   },
-  onHover: (mesh: any): void => {
+  onHover: (mesh: THREE.Object3D | null): void => {
     const i = activeInput();
     if (i?.onHover) { i.onHover(mesh); return; }
     if (hoverMesh && hoverMesh !== mesh) { animator.unhover(hoverMesh); }
@@ -2507,7 +2510,7 @@ function handleNetWireText(text: string): void {
   // S5：房主开新局轮换 sec 的控制帧（经已认证 DTLS 通道；仅 guest 接受且 gi 必须等于当前局号）
   if (text.startsWith('{"t":"signal-key"')) {
     if (net.modeRole !== 'guest') return;
-    let k: any = null;
+    let k: { t?: unknown; gi?: unknown; sec?: unknown } | null = null;
     try { k = JSON.parse(text); } catch (e) { return; }
     if (!k || k.t !== 'signal-key' || k.gi !== ms.gameIndex) return;
     if (typeof k.sec !== 'string' || k.sec.length !== 43) return;
@@ -2679,9 +2682,13 @@ function wireNetSession(session: SignalingSession, controller: MatchController):
     netStatusUpdate();
     syncControls();
   });
-  session.on('net:error', (p: any) => netHalt(`信令失败：${p?.detail || p?.code || '未知错误'}`));
+  session.on('net:error', (payload) => {
+    const p = payload as { detail?: string; code?: string } | null | undefined;
+    netHalt(`信令失败：${p?.detail || p?.code || '未知错误'}`);
+  });
 
-  controller.bus.on('net:move', (p: any) => {
+  controller.bus.on('net:move', (payload) => {
+    const p = payload as { origin?: string; payload: MovePayload; hash: string } | null | undefined;
     if (!p || p.origin !== 'local') return; // 远端来步由 onAcceptedMove 落子，不回传
     if (!shouldFanoutLocalMove(net.modeRole)) return; // 只读兜底：观众绝不发走法
     const text = encodeMatchWire({
@@ -2694,10 +2701,12 @@ function wireNetSession(session: SignalingSession, controller: MatchController):
     }
     netFanoutToSpectators(text);
   });
-  controller.bus.on('net:move-rejected', (p: any) => {
+  controller.bus.on('net:move-rejected', (payload) => {
+    const p = payload as { origin?: string; reason?: string } | null | undefined;
     if (p && p.origin === 'remote') hud.showToast(`已拒绝对方非法走法：${p.reason || '不合法'}`, 'warn', 3);
   });
-  controller.bus.on('net:divergence', (p: any) => {
+  controller.bus.on('net:divergence', (payload) => {
+    const p = payload as { local?: string; remote?: string } | null | undefined;
     netHalt(`局面分叉（本地 ${p?.local || '?'} ≠ 对端 ${p?.remote || '?'}）`, 'DIVERGENCE');
   });
 }
@@ -3635,10 +3644,11 @@ function disposeAll(): void {
   try { if (sceneSys) sceneSys.dispose(); } catch (e) { /* 幂等 */ }
 }
 
-function onFatal(e: any): void {
-  const msg = (e && e.message) || '初始化失败';
-  const detail = (e && e.error && e.error.stack) ||
-    (e && e.reason && (e.reason.stack || e.reason.message)) || '';
+function onFatal(e: unknown): void {
+  const err = e as { message?: string; error?: { stack?: string }; reason?: { stack?: string; message?: string } } | null | undefined;
+  const msg = (err && err.message) || '初始化失败';
+  const detail = (err && err.error && err.error.stack) ||
+    (err && err.reason && (err.reason.stack || err.reason.message)) || '';
   if (hud) hud.showFatalError(msg, detail);
   else {
     const ls = document.getElementById('loading-screen');
@@ -3649,9 +3659,9 @@ function onFatal(e: any): void {
   trackError(msg, detail);   // H1：本地埋点错误（不上报外部）
 }
 
-function onFatalRejection(e: any): void {
-  const reason = e && e.reason;
-  onFatal({ message: '未处理的异步错误：' + (reason && reason.message ? reason.message : reason), error: reason });
+function onFatalRejection(e: unknown): void {
+  const reason = (e as { reason?: { message?: string } } | null | undefined)?.reason;
+  onFatal({ message: '未处理的异步错误：' + (reason && reason.message ? reason.message : String(reason)), error: reason });
 }
 
 async function boot(): Promise<void> {
@@ -3784,7 +3794,7 @@ async function boot(): Promise<void> {
     // 1) 场景 / 相机 / 渲染器 / 灯光 / 视角控制
     // L5：异步渲染器工厂 —— WebGPU 可用则 WebGPURenderer，否则 WebGLRenderer 回退
     sceneSys = await createSceneSystem(container!, {
-      onQualityDrop: (fps: number): void => hud.showToast(`帧率偏低（约 ${fps}fps），已自动降低画质以保障流畅`, 'warn', 3.2)
+      onQualityDrop: (fps: number): void => { hud.showToast(`帧率偏低（约 ${fps}fps），已自动降低画质以保障流畅`, 'warn', 3.2); }
     });
     // 棋子检查跟随相机（Phase 1.5）：选中棋子平滑聚焦；T 键切换跟随 / 固定
     followCam = createFollowCamera();
@@ -3890,7 +3900,7 @@ async function boot(): Promise<void> {
       effects,
       sceneSys,
       getPieces: () => {
-        const out: any[] = [];
+        const out: THREE.Object3D[] = [];
         for (let f = 0; f < FILES; f++) for (let r = 0; r < RANKS; r++) {
           const m = pieceMeshes[f]?.[r];
           if (m) out.push(m);
@@ -3971,10 +3981,10 @@ async function boot(): Promise<void> {
     flipRuntime = new FlipRuntime(createFlipRuntimeHooks({
       FILES, RANKS, RED, BLACK,
       getGs: () => gs,
-      setGs: (v: any) => { gs = v; },
-      setRenderGs: (v: any) => { renderGs = v; },
+      setGs: (v: GameState) => { gs = v; },
+      setRenderGs: (v: GameState) => { renderGs = v; },
       getPieceMeshes: () => pieceMeshes,
-      setPieceMeshes: (v: any) => { pieceMeshes = v; },
+      setPieceMeshes: (v: (THREE.Object3D | null)[][]) => { pieceMeshes = v; },
       getGameOver: () => gameOver,
       getSceneSys: () => sceneSys,
       getEffects: () => effects,
@@ -3990,7 +4000,7 @@ async function boot(): Promise<void> {
       getHumanSide: () => humanSide,
       getNetModeRole: () => net.modeRole,
       getMySeat: () => (net.modeRole === 'host' || net.modeRole === 'guest' ? net.modeRole : null),
-      getSeatColor: (seat: any) => (net.matchSession?.redSeat() === seat ? RED : BLACK),
+      getSeatColor: (seat: 'host' | 'guest') => (net.matchSession?.redSeat() === seat ? RED : BLACK),
       sendPeer: (text: string) => !!(net.peer && net.peer.send(text)),
       fanoutSpectators: (text: string) => { for (const sp of net.spectators) if (sp.ready) sp.peer.send(text); },
       netMode,
@@ -4010,7 +4020,7 @@ async function boot(): Promise<void> {
       rebuildPieces,
       updateCheckRing,
       getCurrentLodFar: () => currentLodFar,
-      setCurrentLodFar: (v: any) => { currentLodFar = v; },
+      setCurrentLodFar: (v: boolean | null) => { currentLodFar = v; },
       createGameState: (firstSide: string) => new GameState(undefined, firstSide)
     }), buildFlipRuntimeDeps(), pieceFrameDeps);
 
@@ -4113,8 +4123,7 @@ async function boot(): Promise<void> {
       // pass 口径未统一前，不可直接与 dc 260 / 满盘 217,200 tri 对比。
       stats: () => {
         if (!telemetryDebugEnabled()) return null;
-        const r: any = sceneSys?.renderer;
-        const info: any = r?.info;
+        const info = sceneSys?.renderer?.info;
         return {
           backend: sceneSys?.backend ?? 'unknown',
           quality: sceneSys?.qualityLevel ?? null,
@@ -4169,12 +4178,12 @@ const _TENSION_MAT: Record<string, number> = {
   [PT.CANNON]: 3, [PT.HORSE]: 3.5, [PT.ROOK]: 5, [PT.PAWN]: 1
 };
 
-function computeTensionState(): any {
-  const g: any = renderGs || gs;
+function computeTensionState(): { materialAdv: number; pieceCount: number; inCheck: boolean; recentCaptures: number; enemyAdvancement: number } | null {
+  const g = renderGs || gs;
   if (!g || !g.board) return null;
   let redMat = 0, blackMat = 0, pieceCount = 0, enemyAdv = 0;
   const enemySide = g.sideToMove === RED ? BLACK : RED;
-  g.board.forEach((p: any, _f: number, r: number) => {
+  g.board.forEach((p, _f: number, r: number) => {
     pieceCount++;
     redMat += p.side === RED ? (_TENSION_MAT[p.type] || 0) : 0;
     blackMat += p.side === BLACK ? (_TENSION_MAT[p.type] || 0) : 0;
@@ -4184,7 +4193,7 @@ function computeTensionState(): any {
       if (adv > enemyAdv) enemyAdv = adv;
     }
   });
-  const recent = g.history.slice(-6).filter((h: any) => h && h.captured).length;
+  const recent = g.history.slice(-6).filter((h) => h && h.captured).length;
   const inCheck = g.status === 'check' || g.status === 'checkmate';
   return {
     materialAdv: redMat - blackMat,

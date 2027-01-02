@@ -42,19 +42,21 @@ const PICK_COARSE_RADIUS = 0.7;
 
 /** 棋盘格坐标 */
 export interface BoardCell { file: number; rank: number; }
+/** 合法落点（含吃子标记，供特效选 空点/吃点 两种提示形态） */
+export interface InputMove extends BoardCell { capture: boolean; }
 /** 棋子规则面（只读字段） */
 export interface InputPiece { side: string; type: string; }
 /** 选中态（传给 game.onSelect / getSelection） */
 export interface InputSelection {
   file: number; rank: number; side: string; type: string;
-  moves: BoardCell[]; blocked: BoardCell[]; mesh: THREE.Object3D | null;
+  moves: InputMove[]; blocked: BoardCell[]; mesh: THREE.Object3D | null;
 }
 /** game 适配器接口（由 main.ts 提供） */
 export interface InputGameAdapter {
   isLocked?: () => boolean;
   canControl(side: string): boolean;
   pieceAt(file: number, rank: number): InputPiece | null;
-  legalMoves(file: number, rank: number): BoardCell[];
+  legalMoves(file: number, rank: number): InputMove[];
   blockedPoints?(file: number, rank: number): BoardCell[];
   whyIllegal?(from: BoardCell, to: BoardCell): string | null;
   meshAt?(file: number, rank: number): THREE.Object3D | null;
